@@ -1,0 +1,113 @@
+.db-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.db-head-hint {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.62);
+  line-height: 1.45;
+}
+.db-refresh-btn,
+.db-chip-btn {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.92);
+  border-radius: 8px;
+  padding: 5px 11px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+.db-refresh-btn:hover:not(:disabled),
+.db-chip-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.15);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+.db-refresh-btn:disabled,
+.db-chip-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.db-chip-btn {
+  padding: 3px 9px;
+  font-size: 11px;
+  border-radius: 6px;
+}
+.db-empty {
+  margin: 6px 0 2px;
+  font-size: 12.5px;
+  color: rgba(255, 255, 255, 0.56);
+  line-height: 1.5;
+}
+.db-device-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.db-device-row {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  transition: opacity 150ms ease;
+}
+.db-device-row.is-hidden {
+  opacity: 0.55;
+}
+.db-device-main {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.db-device-title-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.db-alias-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 7px;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 4px 8px;
+  outline: none;
+}
+.db-alias-input:focus {
+  border-color: rgba(124, 184, 255, 0.72);
+  background: rgba(255, 255, 255, 0.1);
+}
+.db-device-reading {
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: rgba(255, 255, 255, 0.92);
+  white-space: nowrap;
+}
+.db-device-reading.is-low {
+  color: #ff6b70;
+}
+.db-device-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: rgba(255, 255, 255, 0.58);
+}
+.db-device-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}

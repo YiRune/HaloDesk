@@ -1,0 +1,16 @@
+build-artifacts/
+native-rebuild/build/
+native-rebuild/out/
+native-rebuild/.vs/
+native-rebuild/.cache/
+LumeSetup-*.exe
+LumeSE-Setup-*.exe
+HaloDesk-Setup-*.exe
+release/
+*.user
+*.suo
+*.log
+*.pfx
+*.p12
+.env
+.env.local

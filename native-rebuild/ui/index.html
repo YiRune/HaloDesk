@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN" data-ui-theme="dark-violet">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'"
+    />
+    <title>HaloDesk</title>
+    <link rel="stylesheet" href="reference.css" />
+    <link rel="stylesheet" href="titlebar.css" />
+    <link rel="stylesheet" href="app.css" />
+    <link rel="stylesheet" href="clock.css" />
+    <link rel="stylesheet" href="calendar.css" />
+    <link rel="stylesheet" href="settings-frame.css" />
+    <link rel="stylesheet" href="dynamic-island.css" />
+    <link rel="stylesheet" href="island-notifications.css" />
+    <link rel="stylesheet" href="island-tools.css" />
+    <link rel="stylesheet" href="todo-board.css" />
+    <link rel="stylesheet" href="lume-icons.css" />
+    <link rel="stylesheet" href="application-settings.css" />
+    <link rel="stylesheet" href="interaction-motion.css" />
+    <link rel="stylesheet" href="settings-choice.css" />
+    <link rel="stylesheet" href="device-battery.css" />
+    <link rel="stylesheet" href="theme.css" />
+  </head>
+  <body>
+    <div id="app">
+      <header id="titlebar" aria-label="HaloDesk 窗口栏"></header>
+      <main id="content"></main>
+      <div id="notice" role="status" hidden></div>
+    </div>
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

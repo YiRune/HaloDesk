@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" aria-hidden="true">
+  <!-- Original HaloDesk brand emblem: split luminous halo ring + central glass prism -->
+  <path fill="none" stroke="currentColor" stroke-width="48.6" stroke-linecap="round" d="M 413.58 160.38 A 184.32 184.32 0 0 1 160.38 413.58 M 98.42 351.62 A 184.32 184.32 0 0 1 351.62 98.42"/>
+  <rect x="165.10" y="165.10" width="181.80" height="181.80" rx="25.1" ry="25.1" transform="rotate(45 256 256)" fill="currentColor"/>
+</svg>
