@@ -33,7 +33,7 @@ bool OrganizerMotion::Step(Spring& spring,float target,float dt,bool reducedMoti
 }
 const OrganizerMotionFrame& OrganizerMotion::Update(const organizer::Collection& collection,const OrganizerLayout& layout,
     const std::optional<OrganizerPoint>& pointer,const std::vector<std::string>& dragged,
-    std::string_view primary,OrganizerPoint offset,float dt,bool reducedMotion,bool external,std::size_t externalCount){
+    std::string_view primary,OrganizerPoint offset,float dt,bool reducedMotion,bool external,std::size_t externalCount,float hoverBlend){
     // The collapsed title bar has no item surface. Discard expanded springs
     // and avoid rebuilding the complete item-ID set while it stays folded.
     if(layout.collapsed){Reset();return frame_;}
@@ -92,12 +92,22 @@ const OrganizerMotionFrame& OrganizerMotion::Update(const organizer::Collection&
         auto& item=found->second;
         const auto member=std::find(group.begin(),group.end(),id);
         const bool held=member!=group.end();
+        const float cullTop=layout.viewport.y-160.f;
+        const float cullBottom=layout.viewport.y+layout.viewport.height+160.f;
+        const bool targetNear=r.y+r.height>=cullTop&&r.y<=cullBottom;
+        const bool currentNear=item.y.value+item.height.value>=cullTop&&item.y.value<=cullBottom;
+        if(!held&&!item.floating&&!targetNear&&!currentNear){
+            item.x={r.x,0};item.y={r.y,0};item.width={r.width,0};item.height={r.height,0};
+            item.scale={1.f,0};item.lift={0.f,0};item.dragging=false;
+            continue;
+        }
         const bool list=!layout.collapsed&&collection.layout==organizer::Layout::List;
         const float iconScale=static_cast<float>(std::clamp(collection.iconScale,50,200))/100;
         const float iconSide=44.f*iconScale;
         const float pitch=iconSide+static_cast<float>(collection.iconSpacing);
         float influence=0,pushX=0,pushY=0;
-        if(collection.hoverMagnify&&!reducedMotion&&hasPointer&&!dragging&&!external&&Inside(layout.viewport,*pointer)){
+        const float hoverWeight=std::isfinite(hoverBlend)?std::clamp(hoverBlend,0.f,1.f):1.f;
+        if(hoverWeight>0.f&&collection.hoverMagnify&&!reducedMotion&&hasPointer&&!dragging&&!external&&Inside(layout.viewport,*pointer)){
             const auto center=IconCenter(layout,collection,r);
             const float dx=center.x-pointer->x,dy=center.y-pointer->y;
             const float dist=std::hypot(dx,dy);
@@ -106,7 +116,7 @@ const OrganizerMotionFrame& OrganizerMotion::Update(const organizer::Collection&
                 list?std::max(72.f,42.f*iconScale*1.6f):
                 pitch*1.55f;
             const float norm=dist/radius;
-            if(norm<1.f){const float f=1.f-norm*norm;influence=f*f*f;}
+            if(norm<1.f){const float f=1.f-norm*norm;influence=f*f*f*hoverWeight;}
             // Repel neighboring grid icons smoothly outward so the magnified center icon never overlaps them.
             if(!list&&!layout.collapsed){
                 const float pushRadius=pitch*2.1f;
@@ -114,7 +124,7 @@ const OrganizerMotionFrame& OrganizerMotion::Update(const organizer::Collection&
                     const float u=dist/pushRadius;
                     const float envelope=std::sin(3.14159265f*u)*(1.f-u)/0.522f;
                     const float neededPush=std::max(0.f,0.32f*iconSide-static_cast<float>(collection.iconSpacing)*0.55f);
-                    const float mag=neededPush*std::clamp(envelope,0.f,1.f);
+                    const float mag=neededPush*std::clamp(envelope,0.f,1.f)*hoverWeight;
                     pushX=(dx/dist)*mag;
                     pushY=(dy/dist)*mag;
                 }
@@ -149,7 +159,7 @@ const OrganizerMotionFrame& OrganizerMotion::Update(const organizer::Collection&
         item.dragging=held;
         const float hoverBoost=list?.32f:.48f;
         const float hoverLift=list?4.f:11.f*iconScale;
-        moving|=Step(item.scale,reducedMotion?1.f:held?1.12f:1+hoverBoost*influence,dt,reducedMotion,.0002f);
+        moving|=Step(item.scale,reducedMotion?1.f:held?1.12f:1+hoverBoost*influence,dt,reducedMotion,.001f);
         moving|=Step(item.lift,reducedMotion?0.f:held?5.f:hoverLift*influence,dt,reducedMotion,.01f);
         active_|=moving;
         const OrganizerMotionCell rendered{cell.index,{item.x.value,item.y.value,item.width.value,item.height.value},
@@ -168,6 +178,12 @@ const OrganizerMotionFrame& OrganizerMotion::Update(const organizer::Collection&
     return frame_;
 }
 bool OrganizerMotion::Active()const{return active_;}
+void OrganizerMotion::ShiftScroll(float deltaY){
+    if(!std::isfinite(deltaY)||deltaY==0.f)return;
+    for(auto& [id,item]:items_){
+        if(!item.dragging)item.y.value-=deltaY;
+    }
+}
 void OrganizerMotion::Reset(){
     items_.clear();knownIds_.clear();collectionId_.clear();externalPointer_.reset();frame_={};feedback_={};active_=false;
 }

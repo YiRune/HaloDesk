@@ -34,6 +34,9 @@ struct OrganizerViewState {
     float tabScroll=0;
     // 另一个收纳正被拖到本标题栏上（合并），或图标正被拖入本收纳。
     bool mergeTarget=false,dropTarget=false;
+    // 浮动半透明滚动条不透明度（0 隐藏，1 显示）及悬停/拖拽高亮态。
+    float scrollBarAlpha=0.f;
+    bool scrollBarHot=false;
 };
 struct OrganizerCell {
     std::size_t index=0;
@@ -41,6 +44,7 @@ struct OrganizerCell {
 };
 struct OrganizerLayout {
     WidgetRect title,search,searchInput,searchClear,viewport;
+    WidgetRect scrollTrack,scrollThumb;
     std::vector<OrganizerCell> cells;
     // Tab groups in either mode; empty for a single collection.
     WidgetRect tabStrip,header;
@@ -53,7 +57,11 @@ float OrganizerTabWidth(const std::wstring&);
 OrganizerLayout LayoutOrganizer(float width,float height,const organizer::Collection&,const OrganizerViewState& = {});
 std::vector<LumeMaterialPanel> OrganizerSearchPanels(const OrganizerLayout&,const OrganizerViewState&);
 using OrganizerImage=std::function<std::shared_ptr<const WidgetBitmap>(const organizer::Item&)>;
+void DrawOrganizer(WidgetCanvas&,float width,float height,const organizer::Collection&,const OrganizerLayout&,
+    std::optional<std::size_t> hover,const OrganizerImage& image={},const OrganizerViewState& = {},
+    const OrganizerMotionFrame* motion=nullptr,bool highQualityIcons=true);
 void DrawOrganizer(WidgetCanvas&,float width,float height,const organizer::Collection&,std::optional<std::size_t> hover,
-    const OrganizerImage& image={},const OrganizerViewState& = {},const OrganizerMotionFrame* motion=nullptr);
+    const OrganizerImage& image={},const OrganizerViewState& = {},const OrganizerMotionFrame* motion=nullptr,
+    bool highQualityIcons=true);
 OrganizerHit HitOrganizer(float width,float height,const organizer::Collection&,float x,float y,const OrganizerViewState& = {});
 }

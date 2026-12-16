@@ -28,9 +28,13 @@ public:
     const OrganizerMotionFrame& Update(const organizer::Collection&,const OrganizerLayout&,
         const std::optional<OrganizerPoint>& pointer,const std::vector<std::string>& dragged,
         std::string_view primary,OrganizerPoint offset,float dt,bool reducedMotion,
-        bool external=false,std::size_t externalCount=0);
+        bool external=false,std::size_t externalCount=0,float hoverBlend=1.f);
     // 仅未收敛的弹簧需要定时器；静止悬停、拖动和外部提示均会停止。
     bool Active()const;
+    // Shift settled/springing non-dragged item Y coordinates along with smooth
+    // scroll deltas so scrolling uses its own critically-damped curve instead of
+    // fighting per-item underdamped springs.
+    void ShiftScroll(float deltaY);
     void Reset();
 private:
     struct Spring { float value=0,velocity=0; };

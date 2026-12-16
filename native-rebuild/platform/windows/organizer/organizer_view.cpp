@@ -174,6 +174,19 @@ OrganizerLayout LayoutOrganizer(float width,float height,const organizer::Collec
     const float contentHeight=rows?static_cast<float>(rows)*(cellHeight+gap)-gap:0;
     result.maxScroll=std::max(0.f,contentHeight+6-result.viewport.height);
     const float scroll=std::clamp(view.scroll,0.f,result.maxScroll);
+    if(result.maxScroll>.5f&&result.viewport.height>24.f&&width>36.f){
+        const float trackWidth=view.scrollBarHot?5.f:4.f;
+        const float trackX=std::clamp(width-10.f-trackWidth,
+            result.viewport.x+result.viewport.width+2.f,
+            std::max(result.viewport.x+result.viewport.width+2.f,width-6.f-trackWidth));
+        const float trackTop=result.viewport.y+4.f;
+        const float trackHeight=std::max(0.f,result.viewport.height-8.f);
+        result.scrollTrack={trackX,trackTop,trackWidth,trackHeight};
+        const float totalHeight=result.viewport.height+result.maxScroll;
+        const float thumbHeight=std::clamp(trackHeight*(result.viewport.height/totalHeight),26.f,trackHeight);
+        const float progress=scroll/result.maxScroll;
+        result.scrollThumb={trackX,trackTop+(trackHeight-thumbHeight)*progress,trackWidth,thumbHeight};
+    }
     const float gridWidth=static_cast<float>(columns)*cellWidth+static_cast<float>(columns-1)*gap;
     const float gridLeft=list?result.viewport.x:result.viewport.x+std::max(0.f,(result.viewport.width-gridWidth)/2);
     for(std::size_t i=0;i<indices.size();++i){
@@ -198,8 +211,14 @@ std::vector<LumeMaterialPanel> OrganizerSearchPanels(const OrganizerLayout& layo
     return panels;
 }
 void DrawOrganizer(WidgetCanvas& canvas,float width,float height,const organizer::Collection& collection,
-    std::optional<std::size_t> hover,const OrganizerImage& image,const OrganizerViewState& view,const OrganizerMotionFrame* motion){
+    std::optional<std::size_t> hover,const OrganizerImage& image,const OrganizerViewState& view,
+    const OrganizerMotionFrame* motion,bool highQualityIcons){
     const auto layout=LayoutOrganizer(width,height,collection,view);
+    DrawOrganizer(canvas,width,height,collection,layout,hover,image,view,motion,highQualityIcons);
+}
+void DrawOrganizer(WidgetCanvas& canvas,float width,float height,const organizer::Collection& collection,
+    const OrganizerLayout& layout,std::optional<std::size_t> hover,const OrganizerImage& image,
+    const OrganizerViewState& view,const OrganizerMotionFrame* motion,bool highQualityIcons){
     if(view.mergeTarget||(layout.collapsed&&view.dropTarget)){
         // 另一个收纳拖到这里松手即合并为标签。
         const float inset=layout.collapsed?2.f:8.f,radius=layout.collapsed?8.f:18.f;
@@ -309,7 +328,7 @@ void DrawOrganizer(WidgetCanvas& canvas,float width,float height,const organizer
             canvas.Rounded(tile,5,rgb,hot?.4f:.32f);
             Outline(canvas,tile,5,.62f,1,rgb);
         }
-        if(!canvas.ImageBitmap(image?image(item):nullptr,icon))Fallback(canvas,icon,item.kind);
+        if(!canvas.ImageBitmap(image?image(item):nullptr,icon,1.f,0.f,highQualityIcons))Fallback(canvas,icon,item.kind);
         if(layout.collapsed||!showName||!collection.showNames)return;
         if(list)
             Name(canvas,OrganizerWide(item.name),{r.x+21+24*iconScale,r.y+1,r.width-38-24*iconScale,r.height-2},
@@ -317,8 +336,10 @@ void DrawOrganizer(WidgetCanvas& canvas,float width,float height,const organizer
         else {
             const float baseTop=r.y+GridNameTop(iconScale);
             const float nameTop=std::max(baseTop,icon.y+icon.height+4.f);
-            const float nameHeight=std::min(GridNameHeight,std::max(0.f,layout.viewport.y+layout.viewport.height-nameTop));
-            Name(canvas,OrganizerWide(item.name),{r.x+3,nameTop,r.width-6,nameHeight},11,WidgetTextAlign::Center,false);
+            // Keep a constant maxHeight so DirectWrite's wrapped-layout cache stays warm while scrolling;
+            // the outer viewport clip cleanly masks partially visible labels at the bottom edge.
+            if(nameTop<layout.viewport.y+layout.viewport.height)
+                Name(canvas,OrganizerWide(item.name),{r.x+3,nameTop,r.width-6,GridNameHeight},11,WidgetTextAlign::Center,false);
         }
     };
     if(motion){
@@ -358,6 +379,15 @@ void DrawOrganizer(WidgetCanvas& canvas,float width,float height,const organizer
         drawCell(cell.index,cell.bounds,1,0,false);
     }
     canvas.PopClip();
+    if(layout.scrollThumb.height>0.f&&view.scrollBarAlpha>.005f&&view.unfold>.5f){
+        const float a=std::clamp(view.scrollBarAlpha,0.f,1.f)*std::clamp((view.unfold-.5f)*2.f,0.f,1.f);
+        const auto& tr=layout.scrollTrack;
+        const auto& th=layout.scrollThumb;
+        // Subtle translucent track capsule + frosted white thumb with soft dark edge for bright wallpapers.
+        canvas.Rounded(tr,tr.width*.5f,0xffffff,(view.scrollBarHot?.14f:.07f)*a);
+        canvas.Rounded({th.x-.5f,th.y-.5f,th.width+1.f,th.height+1.f},(th.width+1.f)*.5f,0x000000,.14f*a);
+        canvas.Rounded(th,th.width*.5f,0xffffff,(view.scrollBarHot?.72f:.46f)*a);
+    }
 }
 OrganizerHit HitOrganizer(float width,float height,const organizer::Collection& collection,float x,float y,const OrganizerViewState& view){
     const auto layout=LayoutOrganizer(width,height,collection,view);

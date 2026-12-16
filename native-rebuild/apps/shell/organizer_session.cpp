@@ -11,6 +11,7 @@
 #include "platform/windows/organizer/organizer_icon_client.h"
 #include "platform/windows/organizer/organizer_drop_target.h"
 #include "platform/windows/organizer/organizer_motion.h"
+#include "platform/windows/dock/frame_clock.h"
 #include "platform/windows/organizer/desktop_organizer_source.h"
 #include "core/organizer/organizer_interaction.h"
 #include "platform/windows/widget_ui/native_widget_window.h"
@@ -52,8 +53,44 @@ constexpr UINT_PTR EditorCaretTimer=43104;
 constexpr UINT_PTR MotionTimer=43105;
 constexpr UINT_PTR DropHoverTimer=43107;
 constexpr UINT_PTR IconRetryTimer=43108;
+constexpr UINT_PTR ScrollBarFadeTimer=43109;
 constexpr UINT DropHoverMilliseconds=450;
+constexpr double ScrollBarHoldSeconds=0.85;
 constexpr float UnfoldMilliseconds=300.f;
+// 6.5 ms floor: runs 60/120/144 Hz displays natively and cleanly halves 240 Hz
+// to a locked 120 Hz without jitter from sub-ms VBlank scheduling variance.
+constexpr double MinFrameInterval=0.0065;
+double NowSeconds(){
+    static const double invFreq=[]{
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart>0?1.0/static_cast<double>(f.QuadPart):0.001;
+    }();
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    return static_cast<double>(now.QuadPart)*invFreq;
+}
+// Critically-damped scroll spring (zeta = 1.0): zero overshoot/bounce,
+// continuous velocity across consecutive wheel clicks, crisp settle.
+bool StepSmoothScroll(float& value,float& velocity,float target,float dt,bool reducedMotion){
+    if(reducedMotion||!std::isfinite(value)||!std::isfinite(velocity)){
+        value=target;velocity=0.f;return false;
+    }
+    constexpr float omega=30.f;
+    const float d=value-target;
+    if(std::abs(d)<=.35f&&std::abs(velocity)<=4.f){
+        value=target;velocity=0.f;return false;
+    }
+    if(dt<=0.f)return true;
+    const float e=std::exp(-omega*dt);
+    const float nextVal=target+(d+(velocity+omega*d)*dt)*e;
+    const float nextVel=(velocity-omega*(velocity+omega*d)*dt)*e;
+    value=nextVal;velocity=nextVel;
+    if(std::abs(value-target)<=.35f&&std::abs(velocity)<=4.f){
+        value=target;velocity=0.f;return false;
+    }
+    return true;
+}
 // Long-press a tab to lift it out of its group; release on the strip reorders
 // it, outside the window detaches it, over another collection's header moves
 // it into that group. While the press is held, small hand movement (TabPressSlop
@@ -158,18 +195,68 @@ struct OrganizerSession::Impl {
         Entry(Impl& owner,std::string id):owner(owner),id(std::move(id)),window(owner.instance,L"HaloDesk 图标收纳",Limits,Shelf(WidgetWindowPorts{
             [this](WidgetCanvas& canvas,float w,float h){
                 if(const auto* c=Collection()){
-                    const auto now=GetTickCount64();
-                    const float dt=lastMotionTick?std::min(.05f,static_cast<float>(now-lastMotionTick)/1000):0.f;
-                    lastMotionTick=now;
-                    const auto& frame=motion.Update(*c,LayoutOrganizer(w,h,*c,view),pointer,
-                        interaction.Dragged(),dragPrimary,dragOffset,dt,reducedMotion,externalDrop,externalCount);
+                    const double now=NowSeconds();
+                    const float dt=lastMotionTime>0.0?std::min(.05f,std::max(0.f,static_cast<float>(now-lastMotionTime))):0.f;
+                    lastMotionTime=now;
+                    lastFramePresentTime=now;
+                    const auto baseLayout=LayoutOrganizer(w,h,*c,view);
+                    view.scroll=std::clamp(view.scroll,0.f,baseLayout.maxScroll);
+                    view.tabScroll=std::clamp(view.tabScroll,0.f,baseLayout.maxTabScroll);
+                    const float prevVisualScroll=visualScroll;
+                    visualScroll=std::clamp(visualScroll,0.f,baseLayout.maxScroll);
+                    visualTabScroll=std::clamp(visualTabScroll,0.f,baseLayout.maxTabScroll);
+                    scrollAnimating=StepSmoothScroll(visualScroll,scrollVelocity,view.scroll,dt,reducedMotion||Collapsed());
+                    tabScrollAnimating=StepSmoothScroll(visualTabScroll,tabScrollVelocity,view.tabScroll,dt,reducedMotion);
+                    const float scrollDelta=visualScroll-prevVisualScroll;
+                    if(scrollDelta!=0.f)motion.ShiftScroll(scrollDelta);
+                    const bool hasScrollBar=baseLayout.maxScroll>.5f&&!Collapsed();
+                    const float targetBarAlpha=(hasScrollBar&&(scrollAnimating||scrollBarHover||scrollBarDragging||now<scrollBarHoldUntil))?1.f:0.f;
+                    if(reducedMotion||!hasScrollBar){
+                        scrollBarAlpha=targetBarAlpha;scrollBarAnimating=false;
+                    }else{
+                        const float diff=targetBarAlpha-scrollBarAlpha;
+                        if(std::abs(diff)<=.008f){
+                            scrollBarAlpha=targetBarAlpha;scrollBarAnimating=false;
+                        }else{
+                            if(dt>0.f){
+                                const float rate=targetBarAlpha>scrollBarAlpha?20.f:7.f;
+                                scrollBarAlpha+=diff*(1.f-std::exp(-rate*dt));
+                                if(std::abs(targetBarAlpha-scrollBarAlpha)<=.008f){
+                                    scrollBarAlpha=targetBarAlpha;scrollBarAnimating=false;
+                                }else scrollBarAnimating=true;
+                            }else scrollBarAnimating=true;
+                        }
+                    }
+                    auto renderView=view;
+                    renderView.scroll=visualScroll;
+                    renderView.tabScroll=visualTabScroll;
+                    renderView.scrollBarAlpha=scrollBarAlpha;
+                    renderView.scrollBarHot=scrollBarHover||scrollBarDragging;
+                    const auto renderLayout=(visualScroll==view.scroll&&visualTabScroll==view.tabScroll&&
+                        !renderView.scrollBarHot&&renderView.scrollBarAlpha==view.scrollBarAlpha)
+                        ?baseLayout
+                        :LayoutOrganizer(w,h,*c,renderView);
+                    // Smoothly blend hover magnification back in as scroll decelerates instead
+                    // of hard-cutting it on after scroll reaches a dead stop.
+                    float hoverBlend=1.f;
+                    if(scrollBarDragging)hoverBlend=0.f;
+                    else if(scrollAnimating&&!interaction.Dragging()&&!externalDrop&&!marquee){
+                        const float speed=std::abs(scrollVelocity);
+                        if(speed>80.f){
+                            const float t=std::clamp((speed-80.f)/370.f,0.f,1.f);
+                            hoverBlend=1.f-t*t*(3.f-2.f*t);
+                        }
+                    }
+                    const auto& frame=motion.Update(*c,renderLayout,pointer,
+                        interaction.Dragged(),dragPrimary,dragOffset,dt,reducedMotion,externalDrop,externalCount,hoverBlend);
                     auto paintFrame=frame;paintFrame.marquee=marquee;
+                    const bool animating=scrollAnimating||tabScrollAnimating||scrollBarAnimating||view.folding||view.unfold<1.f||motion.Active();
                     missingIcons=false;
-                    DrawOrganizer(canvas,w,h,*c,hover,[this](const auto& item){
+                    DrawOrganizer(canvas,w,h,*c,renderLayout,hover,[this](const auto& item){
                         auto image=icons.Find(Wide(item.path));
                         if(!image)missingIcons=true;
                         return image;
-                    },view,&paintFrame);
+                    },renderView,&paintFrame,!animating);
                     ScheduleMotion();
                 }
             },
@@ -193,7 +280,10 @@ struct OrganizerSession::Impl {
                 const auto* c=Collection();if(!c)return false;
                 if(Collapsed())return true;
                 const auto b=window.Bounds();const auto p=ContentPoint(x,y);
-                return HitOrganizer(static_cast<float>(b.width),static_cast<float>(b.height),*c,p.x,p.y,view).kind!=OrganizerHit::Kind::None;
+                const float w=static_cast<float>(b.width),h=static_cast<float>(b.height);
+                const auto layout=LayoutOrganizer(w,h,*c,view);
+                if(ScrollBarHit(layout,p,w))return true;
+                return HitOrganizer(w,h,*c,p.x,p.y,view).kind!=OrganizerHit::Kind::None;
             },false,true,false,{}
         },[this](float width,float height){
             const auto expanded=std::max(22.f,std::min(width*.064705882353f,height*.061111111111f));
@@ -238,6 +328,7 @@ struct OrganizerSession::Impl {
                 else if(r.x+r.width>strip.x+strip.width)view.tabScroll+=r.x+r.width-strip.x-strip.width;
             }
             view.tabScroll=std::clamp(view.tabScroll,0.f,Layout().maxTabScroll);
+            visualTabScroll=view.tabScroll;tabScrollVelocity=0.f;tabScrollAnimating=false;
         }
         const organizer::Collection* Host()const{return organizer::Find(owner.state,id);}
         bool Locked()const{const auto* h=Host();return h&&h->locked;}
@@ -336,6 +427,36 @@ struct OrganizerSession::Impl {
             const auto r=Layout().viewport;
             return p.x>=r.x&&p.x<r.x+r.width&&p.y>=r.y&&p.y<r.y+r.height;
         }
+        bool ScrollBarHit(const OrganizerLayout& layout,OrganizerPoint p,float windowWidth)const{
+            const auto& tr=layout.scrollTrack;
+            if(tr.width<=0.f||tr.height<=0.f||layout.maxScroll<=.5f)return false;
+            // Keep the outermost 6 DIPs free for the window's right resize border.
+            return p.x>=tr.x-6.f&&p.x<=std::min(tr.x+tr.width+6.f,windowWidth-6.f)&&
+                p.y>=tr.y-4.f&&p.y<=tr.y+tr.height+4.f;
+        }
+        void WakeScrollBar(double now){
+            scrollBarHoldUntil=now+ScrollBarHoldSeconds;
+            if(const auto hwnd=window.Handle()){
+                SetTimer(hwnd,ScrollBarFadeTimer,static_cast<UINT>(ScrollBarHoldSeconds*1000.0)+20,nullptr);
+            }
+        }
+        void DragScrollBarTo(float pointerY){
+            const auto layout=Layout();
+            const float travel=layout.scrollTrack.height-layout.scrollThumb.height;
+            if(layout.maxScroll<=.5f||travel<=0.f)return;
+            const float thumbTop=std::clamp(pointerY-scrollBarDragOffset,layout.scrollTrack.y,layout.scrollTrack.y+travel);
+            const float next=std::clamp((thumbTop-layout.scrollTrack.y)/travel*layout.maxScroll,0.f,layout.maxScroll);
+            if(next!=view.scroll){
+                view.scroll=next;
+                SyncVisualScroll();
+                RefreshIcons();
+            }
+        }
+        void SyncVisualScroll(){
+            const float delta=view.scroll-visualScroll;
+            visualScroll=view.scroll;scrollVelocity=0.f;scrollAnimating=false;
+            if(delta!=0.f)motion.ShiftScroll(delta);
+        }
         void ScheduleMotion(){
             const auto hwnd=window.Handle();if(!hwnd)return;
             bool scrolling=false;
@@ -344,9 +465,90 @@ struct OrganizerSession::Impl {
                 scrolling=pointer->x>=r.x&&pointer->x<r.x+r.width&&pointer->y>=r.y-12&&pointer->y<=r.y+r.height+12&&
                     ((pointer->y<r.y+30&&view.scroll>0)||(pointer->y>r.y+r.height-30&&view.scroll<layout.maxScroll));
             }
-            const bool needed=view.folding||view.unfold<1.f||motion.Active()||scrolling;
-            if(needed&&!motionTimer)motionTimer=SetTimer(hwnd,MotionTimer,16,nullptr)!=0;
-            else if(!needed&&motionTimer){KillTimer(hwnd,MotionTimer);motionTimer=false;lastScrollTick=0;}
+            const bool needed=view.folding||view.unfold<1.f||motion.Active()||scrolling||scrollAnimating||tabScrollAnimating||scrollBarAnimating;
+            if(needed&&!motionClockActive){
+                motionClockActive=true;
+                motionClock.Start(hwnd,NativeWidgetWindow::FrameMessage);
+            }else if(!needed){
+                if(motionClockActive){
+                    motionClock.Pause();
+                    motionClockActive=false;
+                }
+                lastMotionTime=0.0;lastScrollTime=0.0;
+                if(scrollBarAlpha>0.f&&!scrollBarHover&&!scrollBarDragging){
+                    const double remaining=scrollBarHoldUntil-NowSeconds();
+                    const UINT delay=remaining>0.0?static_cast<UINT>(remaining*1000.0)+20:16;
+                    SetTimer(hwnd,ScrollBarFadeTimer,delay,nullptr);
+                }
+            }
+        }
+        bool ApplyWheelDelta(HWND hwnd,WPARAM w,LPARAM l){
+            const float wheelSteps=-static_cast<float>(GET_WHEEL_DELTA_WPARAM(w))/WHEEL_DELTA;
+            if(wheelSteps==0.f)return false;
+            if(!view.tabs.empty()){
+                POINT screen{GET_X_LPARAM(l),GET_Y_LPARAM(l)};ScreenToClient(hwnd,&screen);
+                const auto p=ClientPoint(hwnd,MAKELPARAM(screen.x,screen.y));const auto layout=Layout();
+                const auto s=layout.tabStrip;
+                if(p.x>=s.x&&p.x<s.x+s.width&&p.y>=s.y&&p.y<s.y+s.height){
+                    const float delta=wheelSteps*60.f;
+                    const float next=std::clamp(view.tabScroll+delta,0.f,layout.maxTabScroll);
+                    if(next==view.tabScroll)return false;
+                    if((delta>0.f&&tabScrollVelocity<0.f)||(delta<0.f&&tabScrollVelocity>0.f))tabScrollVelocity=0.f;
+                    view.tabScroll=next;
+                    return true;
+                }
+            }
+            if(Collapsed())return false;
+            const float delta=wheelSteps*90.f;
+            const auto layout=Layout();
+            if(layout.maxScroll<=.5f)return false;
+            WakeScrollBar(NowSeconds());
+            const float next=std::clamp(view.scroll+delta,0.f,layout.maxScroll);
+            if(next==view.scroll)return scrollBarAlpha<1.f;
+            if((delta>0.f&&scrollVelocity<0.f)||(delta<0.f&&scrollVelocity>0.f))scrollVelocity=0.f;
+            view.scroll=next;
+            RefreshIcons();
+            if(pointer&&interaction.Dragging())PreviewDrag(*pointer);
+            hover.reset();
+            return true;
+        }
+        void DrainPendingWheel(HWND hwnd){
+            MSG msg{};
+            while(PeekMessageW(&msg,hwnd,WM_MOUSEWHEEL,WM_MOUSEWHEEL,PM_REMOVE)){
+                ApplyWheelDelta(hwnd,msg.wParam,msg.lParam);
+            }
+        }
+        void StepMotionFrame(){
+            const double now=NowSeconds();
+            if(view.folding||view.unfold<1.f){
+                const float target=view.folding?0.f:1.f;
+                const float duration=(UnfoldMilliseconds/1000.f)*std::sqrt(std::max(.01f,std::abs(target-foldFrom)));
+                const float t=std::min(1.f,std::max(0.f,static_cast<float>(now-unfoldStartTime)/duration));
+                if(t>=1.f&&view.folding){
+                    // Only now resize the real HWND to the compact strip.
+                    view.folding=false;view.unfold=1.f;
+                    if(!Configure()){owner.error="runtime";owner.Publish(true);}
+                    return;
+                }
+                const float eased=(1.f-(1.f+8.f*t)*std::exp(-8.f*t))/(1.f-9.f*std::exp(-8.f));
+                view.unfold=t>=1.f?target:foldFrom+(target-foldFrom)*eased;
+            }
+            const float elapsed=lastScrollTime>0.0?std::min(.05f,std::max(0.f,static_cast<float>(now-lastScrollTime))):.016f;
+            lastScrollTime=now;
+            if(pointer&&!Collapsed()&&(interaction.Dragging()||externalDrop||marquee)){
+                const auto layout=Layout();const auto r=layout.viewport;
+                if(pointer->x>=r.x&&pointer->x<r.x+r.width&&pointer->y>=r.y-12&&pointer->y<=r.y+r.height+12){
+                    float speed=0;
+                    if(pointer->y<r.y+30)speed=-420*std::clamp((r.y+30-pointer->y)/30,0.f,1.f);
+                    else if(pointer->y>r.y+r.height-30)speed=420*std::clamp((pointer->y-r.y-r.height+30)/30,0.f,1.f);
+                    const auto old=view.scroll;view.scroll=std::clamp(view.scroll+speed*elapsed,0.f,layout.maxScroll);
+                    if(old!=view.scroll){
+                        SyncVisualScroll();
+                        RefreshIcons();if(interaction.Dragging())PreviewDrag(*pointer);if(marquee)MarqueeSelection(*pointer);
+                    }
+                }
+            }
+            window.Paint();
         }
         void RefreshMotionSettings(){
             BOOL enabled=TRUE;
@@ -365,9 +567,9 @@ struct OrganizerSession::Impl {
                 if(folded)rect=window.PlacementFor(strip);
                 else if(view.folding)rect=foldedRect;
                 else{RECT live{};if(GetWindowRect(hwnd,&live))rect=live;}
-                if(rect&&foldFrom!=target&&!motionTimer)motionTimer=SetTimer(hwnd,MotionTimer,16,nullptr)!=0;
-                if(rect&&foldFrom!=target&&motionTimer){
-                    foldedRect=*rect;view.unfold=foldFrom;view.folding=folded;unfoldStart=GetTickCount64();
+                if(rect&&foldFrom!=target){
+                    foldedRect=*rect;view.unfold=foldFrom;view.folding=folded;unfoldStartTime=NowSeconds();
+                    if(!motionClockActive){motionClockActive=true;motionClock.Start(hwnd,NativeWidgetWindow::FrameMessage);}
                 }else{view.folding=false;view.unfold=1.f;}
             }
             wasFolded=folded;
@@ -484,7 +686,7 @@ struct OrganizerSession::Impl {
             else if(selected->bounds.y+selected->bounds.height>layout.viewport.y+layout.viewport.height)
                 view.scroll+=selected->bounds.y+selected->bounds.height-layout.viewport.y-layout.viewport.height;
             view.scroll=std::clamp(view.scroll,0.f,layout.maxScroll);
-            if(view.scroll!=previousScroll)RefreshIcons();
+            if(view.scroll!=previousScroll){WakeScrollBar(NowSeconds());RefreshIcons();}
         }
         void Filter(){
             const auto* c=Collection();if(!c)return;
@@ -505,7 +707,9 @@ struct OrganizerSession::Impl {
                 if(!shownId.empty()){FinishTitle(false);CloseSearch();}
                 interaction.Clear();view.selected.reset();view.selection.clear();view.order.clear();
                 if(!shownId.empty())tabScrollPositions[shownId]=view.scroll;
-                view.scroll=tabScrollPositions[c->id];hover.reset();shownId=c->id;
+                view.scroll=tabScrollPositions[c->id];visualScroll=view.scroll;scrollVelocity=0.f;scrollAnimating=false;
+                scrollBarAlpha=0.f;scrollBarAnimating=false;scrollBarHover=false;scrollBarDragging=false;scrollBarHoldUntil=0.0;
+                hover.reset();shownId=c->id;
             }
             if(interaction.Dragging()&&ItemIds()!=dragOriginal)CancelDrag();
             const auto* host=organizer::Find(owner.state,id);if(!host)return false;
@@ -539,7 +743,7 @@ struct OrganizerSession::Impl {
                     dropWindow=window.Handle();
             }
             PositionEditor();
-            if(!RefreshIcons())return false;
+            if(!RefreshIcons(0,true))return false;
             // Start() painted before the tab strip and visible indices were
             // initialized. Commit that completed state before reporting ready.
             return window.Paint();
@@ -556,24 +760,33 @@ struct OrganizerSession::Impl {
             iconRetryChecks=0;
             if(!iconRetryArmed)iconRetryArmed=SetTimer(hwnd,IconRetryTimer,5100,nullptr)!=0;
         }
-        bool RefreshIcons(unsigned dpi=0){
+        bool RefreshIcons(unsigned dpi=0,bool force=false){
             const auto* c=Collection();if(!c||!window.Handle()||stopping)return false;
-            const auto paths=detail::OrganizerIconPathsForViewport(*c,Layout());
             const auto receiver=window.Handle();
-            return icons.SetPaths(paths,[this,receiver]{
+            const unsigned pixelSize=OrganizerIconPixelsForDpi(MulDiv(static_cast<int>(dpi?dpi:GetDpiForWindow(receiver)),c->iconScale,100));
+            const auto paths=detail::OrganizerIconPathsForViewport(*c,Layout());
+            if(!force&&pixelSize==lastIconPixelSize&&paths==lastIconPaths)return true;
+            const bool ok=icons.SetPaths(paths,[this,receiver]{
                 if(!iconUpdatePosted.exchange(true)&&
                     !PostMessageW(receiver,NativeWidgetWindow::UpdateMessage,0,0))iconUpdatePosted=false;
-            },OrganizerIconPixelsForDpi(MulDiv(static_cast<int>(dpi?dpi:GetDpiForWindow(receiver)),c->iconScale,100)));
+            },pixelSize);
+            if(ok){lastIconPaths=paths;lastIconPixelSize=pixelSize;}
+            return ok;
         }
         void Stop(){
             stopping=true;dropTarget.Detach();dropWindow=nullptr;HideTabGhost();HideRemoveGhost();
             if(nameTip&&IsWindow(nameTip))DestroyWindow(nameTip);
             nameTip=nullptr;nameTipHit={};nameTipText.clear();
-            if(window.Handle()){KillTimer(window.Handle(),MotionTimer);KillTimer(window.Handle(),TabPressTimer);KillTimer(window.Handle(),DropHoverTimer);}
+            motionClock.Pause();motionClockActive=false;
+            if(window.Handle()){KillTimer(window.Handle(),MotionTimer);KillTimer(window.Handle(),TabPressTimer);KillTimer(window.Handle(),DropHoverTimer);KillTimer(window.Handle(),ScrollBarFadeTimer);}
             PlanIconRetry(false);missingIcons=false;
             shownId.clear();wasFolded=false;
-            motionTimer=false;motion.Reset();interaction.Clear();interaction.EndDrag();pointer.reset();marquee.reset();
-            externalDrop=false;externalCount=0;lastMotionTick=0;dragPrimary.clear();
+            motion.Reset();interaction.Clear();interaction.EndDrag();pointer.reset();marquee.reset();
+            externalDrop=false;externalCount=0;lastMotionTime=0.0;lastScrollTime=0.0;lastFramePresentTime=0.0;unfoldStartTime=0.0;dragPrimary.clear();
+            visualScroll=0.f;scrollVelocity=0.f;scrollAnimating=false;
+            visualTabScroll=0.f;tabScrollVelocity=0.f;tabScrollAnimating=false;
+            scrollBarAlpha=0.f;scrollBarAnimating=false;scrollBarHover=false;scrollBarDragging=false;scrollBarDragOffset=0.f;scrollBarHoldUntil=0.0;
+            lastIconPaths.clear();lastIconPixelSize=0;
             dropHoverPending=false;dropHoverTarget.clear();dropExpanded=false;view.dropTarget=false;view.dropTab.reset();
             DestroyEditor();icons.Stop();window.Stop();iconUpdatePosted=false;
             view={};hover.reset();pressed.reset();lastClick=0;stopping=false;
@@ -724,7 +937,7 @@ struct OrganizerSession::Impl {
             if(e->editor==hwnd&&e->editorKind==SearchEditor&&
                 (message==WM_CHAR||message==WM_SETTEXT||message==WM_PASTE||message==WM_CUT||
                  message==WM_CLEAR||message==WM_UNDO||message==EM_REPLACESEL||message==WM_IME_COMPOSITION||message==WM_IME_ENDCOMPOSITION)){
-                e->view.query=OrganizerUtf8(WindowText(hwnd));e->view.scroll=0;e->pressed.reset();e->Filter();e->RefreshIcons();e->window.Paint();
+                e->view.query=OrganizerUtf8(WindowText(hwnd));e->view.scroll=0;e->SyncVisualScroll();e->pressed.reset();e->Filter();e->RefreshIcons();e->window.Paint();
             }
             if(e->editor==hwnd){
                 switch(message){
@@ -758,7 +971,7 @@ struct OrganizerSession::Impl {
         void CloseSearch(){
             if(!view.searchOpen&&!(editor&&editorKind==SearchEditor))return;
             if(editorKind==SearchEditor)DestroyEditor();
-            view.searchOpen=false;view.query.clear();view.filtered=false;view.visible.clear();view.scroll=searchRestoreScroll;
+            view.searchOpen=false;view.query.clear();view.filtered=false;view.visible.clear();view.scroll=searchRestoreScroll;SyncVisualScroll();
             pressed.reset();RefreshIcons();window.Paint();
         }
         void ToggleSearch(){
@@ -1229,34 +1442,30 @@ struct OrganizerSession::Impl {
                 if(++iconRetryChecks>=7)PlanIconRetry(false);
                 return 0;
             }
+            if(message==NativeWidgetWindow::FrameMessage){
+                // Release the vblank latch only AFTER this frame finishes painting,
+                // so a 240 Hz FrameClock cannot re-post FrameMessage mid-Paint
+                // and starve lower-priority Win32 input messages (WM_MOUSEWHEEL / WM_MOUSEMOVE).
+                struct ConsumeGuard {
+                    FrameClock& clock;
+                    ~ConsumeGuard(){clock.Consumed();}
+                } consume{motionClock};
+                if(!motionClockActive)return 0;
+                DrainPendingWheel(hwnd);
+                const double now=NowSeconds();
+                if(lastFramePresentTime>0.0&&now-lastFramePresentTime<MinFrameInterval)return 0;
+                StepMotionFrame();return 0;
+            }
+            if(message==WM_TIMER&&w==ScrollBarFadeTimer){
+                KillTimer(hwnd,ScrollBarFadeTimer);
+                if(!scrollBarHover&&!scrollBarDragging&&scrollBarAlpha>0.f){
+                    if(!reducedMotion&&lastMotionTime<=0.0)lastMotionTime=NowSeconds()-.008;
+                    window.Paint();
+                }
+                return 0;
+            }
             if(message==WM_TIMER&&w==MotionTimer){
-                const auto now=GetTickCount64();
-                if(view.folding||view.unfold<1.f){
-                    const float target=view.folding?0.f:1.f;
-                    const float duration=UnfoldMilliseconds*std::sqrt(std::max(.01f,std::abs(target-foldFrom)));
-                    const float t=std::min(1.f,static_cast<float>(now-unfoldStart)/duration);
-                    if(t>=1.f&&view.folding){
-                        // Only now resize the real HWND to the compact strip.
-                        view.folding=false;view.unfold=1.f;
-                        if(!Configure()){owner.error="runtime";owner.Publish(true);}
-                        return 0;
-                    }
-                    const float eased=(1.f-(1.f+8.f*t)*std::exp(-8.f*t))/(1.f-9.f*std::exp(-8.f));
-                    view.unfold=t>=1.f?target:foldFrom+(target-foldFrom)*eased;
-                }
-                const float elapsed=lastScrollTick?std::min(.05f,static_cast<float>(now-lastScrollTick)/1000):.016f;
-                lastScrollTick=now;
-                if(pointer&&!Collapsed()&&(interaction.Dragging()||externalDrop||marquee)){
-                    const auto layout=Layout();const auto r=layout.viewport;
-                    if(pointer->x>=r.x&&pointer->x<r.x+r.width&&pointer->y>=r.y-12&&pointer->y<=r.y+r.height+12){
-                        float speed=0;
-                        if(pointer->y<r.y+30)speed=-420*std::clamp((r.y+30-pointer->y)/30,0.f,1.f);
-                        else if(pointer->y>r.y+r.height-30)speed=420*std::clamp((pointer->y-r.y-r.height+30)/30,0.f,1.f);
-                        const auto old=view.scroll;view.scroll=std::clamp(view.scroll+speed*elapsed,0.f,layout.maxScroll);
-                        if(old!=view.scroll){RefreshIcons();if(interaction.Dragging())PreviewDrag(*pointer);if(marquee)MarqueeSelection(*pointer);}
-                    }
-                }
-                window.Paint();return 0;
+                StepMotionFrame();return 0;
             }
             if(message==WM_CONTEXTMENU){Menu(l);return 0;}
             if(message==organizer_icon_ipc::ContextMenuFinishedMessage){owner.desktopSource.Refresh();return 0;}
@@ -1311,23 +1520,21 @@ struct OrganizerSession::Impl {
             }
             if(message==WM_KILLFOCUS){
                 if(interaction.Dragging()||marquee)CancelDrag();
+                scrollBarDragging=false;scrollBarHover=false;
                 pointer.reset();PostMessageW(hwnd,WM_COMMAND,CheckFocus,0);window.Paint();return {};
             }
             if(message==WM_MOUSEWHEEL){
-                if(!view.tabs.empty()){
-                    POINT screen{GET_X_LPARAM(l),GET_Y_LPARAM(l)};ScreenToClient(hwnd,&screen);
-                    const auto p=ClientPoint(hwnd,MAKELPARAM(screen.x,screen.y));const auto layout=Layout();
-                    const auto s=layout.tabStrip;
-                    if(p.x>=s.x&&p.x<s.x+s.width&&p.y>=s.y&&p.y<s.y+s.height){
-                        view.tabScroll=std::clamp(view.tabScroll-static_cast<float>(GET_WHEEL_DELTA_WPARAM(w))/WHEEL_DELTA*60.f,0.f,layout.maxTabScroll);
-                        window.Paint();return 0;
-                    }
+                bool changed=ApplyWheelDelta(hwnd,w,l);
+                MSG msg{};
+                while(PeekMessageW(&msg,hwnd,WM_MOUSEWHEEL,WM_MOUSEWHEEL,PM_REMOVE))
+                    changed|=ApplyWheelDelta(hwnd,msg.wParam,msg.lParam);
+                if(!changed)return 0;
+                const double now=NowSeconds();
+                if(!motionClockActive||reducedMotion||now-lastFramePresentTime>=MinFrameInterval){
+                    if(!reducedMotion&&lastMotionTime<=0.0)lastMotionTime=now-.008;
+                    window.Paint();
                 }
-                if(Collapsed())return 0;
-                view.scroll=std::clamp(view.scroll-static_cast<float>(GET_WHEEL_DELTA_WPARAM(w))/WHEEL_DELTA*90.f,0.f,Layout().maxScroll);
-                RefreshIcons();
-                if(pointer&&interaction.Dragging())PreviewDrag(*pointer);
-                hover.reset();window.Paint();return 0;
+                return 0;
             }
             if(message==WM_LBUTTONDBLCLK){
                 const auto hit=hitAt();lastClick=0;pressed.reset();
@@ -1345,6 +1552,23 @@ struct OrganizerSession::Impl {
             }
             if(message==WM_LBUTTONDOWN){
                 FinishTitle(true);
+                if(!Collapsed()){
+                    const auto point=ClientPoint(hwnd,l);
+                    const auto b=window.Bounds();
+                    const auto layout=LayoutOrganizer(static_cast<float>(b.width),static_cast<float>(b.height),*Collection(),view);
+                    if(ScrollBarHit(layout,point,static_cast<float>(b.width))){
+                        const auto& th=layout.scrollThumb;
+                        if(point.y>=th.y&&point.y<=th.y+th.height){
+                            scrollBarDragOffset=point.y-th.y;
+                        }else{
+                            scrollBarDragOffset=th.height*.5f;
+                            DragScrollBarTo(point.y);
+                        }
+                        scrollBarDragging=true;scrollBarHover=true;pressed.reset();dragging=false;
+                        WakeScrollBar(NowSeconds());
+                        SetCapture(hwnd);SetFocus(hwnd);window.Paint();return 0;
+                    }
+                }
                 const auto hit=hitAt();
                 if(hit.kind==OrganizerHit::Kind::Header||hit.kind==OrganizerHit::Kind::Title||hit.kind==OrganizerHit::Kind::Tab){
                     ClearSelection();
@@ -1382,6 +1606,12 @@ struct OrganizerSession::Impl {
             }
             if(message==WM_MOUSEMOVE){
                 pointer=ClientPoint(hwnd,l);
+                if(scrollBarDragging){
+                    DragScrollBarTo(pointer->y);
+                    WakeScrollBar(NowSeconds());
+                    if(!motionClockActive||NowSeconds()-lastFramePresentTime>=MinFrameInterval)window.Paint();
+                    return 0;
+                }
                 if(marquee){MarqueeSelection(*pointer);window.Paint();return 0;}
                 const auto hit=hitAt();
                 if(!SameHit(hit,nameTipHit))HideNameTip();
@@ -1452,17 +1682,38 @@ struct OrganizerSession::Impl {
                     HideRemoveGhost();
                     PreviewDrag(*pointer);hover.reset();window.Paint();return 0;
                 }
+                const auto b=window.Bounds();
+                const bool nextBarHover=!Collapsed()&&!interaction.Dragging()&&!marquee&&
+                    ScrollBarHit(Layout(),*pointer,static_cast<float>(b.width));
+                if(nextBarHover!=scrollBarHover){
+                    scrollBarHover=nextBarHover;
+                    if(scrollBarHover)WakeScrollBar(NowSeconds());
+                    if(!motionClockActive||NowSeconds()-lastFramePresentTime>=MinFrameInterval)window.Paint();
+                }
                 const auto next=ItemHit(hit)?std::optional<std::size_t>(hit.index):std::nullopt;
-                hover=next;window.Paint();
+                hover=next;
+                if(!motionClockActive||NowSeconds()-lastFramePresentTime>=MinFrameInterval)window.Paint();
                 return {};
             }
             if(message==WM_CAPTURECHANGED){
                 // A release reads the insertion slot before releasing capture.
+                if(scrollBarDragging){scrollBarDragging=false;WakeScrollBar(NowSeconds());window.Paint();return {};}
                 if(!pressed){HideTabGhost();owner.EndMergeHighlight();}
                 if(interaction.Dragging()||marquee)CancelDrag();else{pressed.reset();dragging=false;}
                 return {};
             }
-            if(message==WM_MOUSELEAVE){hover.reset();view.hoverTab.reset();if(!interaction.Dragging()&&!marquee)pointer.reset();window.Paint();return {};}
+            if(message==WM_MOUSELEAVE){
+                hover.reset();view.hoverTab.reset();
+                if(scrollBarHover&&!scrollBarDragging){scrollBarHover=false;scrollBarHoldUntil=NowSeconds()+.25;}
+                if(!interaction.Dragging()&&!marquee)pointer.reset();
+                window.Paint();return {};
+            }
+            if(message==WM_LBUTTONUP&&scrollBarDragging){
+                scrollBarDragging=false;
+                if(GetCapture()==hwnd)ReleaseCapture();
+                WakeScrollBar(NowSeconds());
+                window.Paint();return 0;
+            }
             if(message==WM_LBUTTONUP&&marquee){
                 MarqueeSelection(ClientPoint(hwnd,l));marquee.reset();marqueeBase.clear();
                 if(GetCapture()==hwnd)ReleaseCapture();
@@ -1606,12 +1857,19 @@ struct OrganizerSession::Impl {
         organizer::Interaction interaction;OrganizerMotion motion;OrganizerDropTarget dropTarget;HWND dropWindow=nullptr;
         std::optional<OrganizerPoint> pointer;OrganizerPoint dragOffset{};std::string dragPrimary;
         std::optional<WidgetRect> marquee;std::vector<std::string> marqueeBase,dragOriginal;float marqueeStartScroll=0;
-        bool reducedMotion=false,motionTimer=false,externalDrop=false;std::size_t externalCount=0;
-        RECT foldedRect{};ULONGLONG unfoldStart=0;float foldFrom=0;bool wasFolded=false;
+        bool reducedMotion=false,motionClockActive=false,externalDrop=false;std::size_t externalCount=0;
+        RECT foldedRect{};double unfoldStartTime=0.0;float foldFrom=0;bool wasFolded=false;
         bool dropExpanded=false,dropHoverPending=false;std::string dropHoverTarget;
         ULONGLONG dropHoverDue=0;
         float searchRestoreScroll=0;std::map<std::string,float> tabScrollPositions;
-        ULONGLONG lastMotionTick=0,lastScrollTick=0;
+        float visualScroll=0.f,scrollVelocity=0.f,visualTabScroll=0.f,tabScrollVelocity=0.f;
+        bool scrollAnimating=false,tabScrollAnimating=false;
+        float scrollBarAlpha=0.f,scrollBarDragOffset=0.f;
+        bool scrollBarAnimating=false,scrollBarHover=false,scrollBarDragging=false;
+        double scrollBarHoldUntil=0.0;
+        double lastMotionTime=0.0,lastScrollTime=0.0,lastFramePresentTime=0.0;
+        FrameClock motionClock;
+        std::vector<std::wstring> lastIconPaths;unsigned lastIconPixelSize=0;
         HWND editor=nullptr;UINT editorKind=0;WNDPROC editorProcedure=nullptr;HFONT font=nullptr;
         unsigned editorDpi=0;UINT editorCaretInterval=0;COLORREF editorMatte=0;
         bool editorPaintPending=false,editorPainting=false,editorCaretVisible=true;

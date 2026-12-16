@@ -92,6 +92,7 @@ public:
     widget::Preferences PreferredBounds()const;
     WidgetMaterialState MaterialState()const;
     static constexpr UINT UpdateMessage=WM_APP+0x620;
+    static constexpr UINT FrameMessage=WM_APP+0x621;
 private:
     struct State;
     std::unique_ptr<State> state_;

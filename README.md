@@ -14,7 +14,7 @@
 [![C++17](https://img.shields.io/badge/C%2B%2B17-Win32%20%2F%20Direct2D%20%2F%20WebView2-13478F?style=flat-square)](BUILDING.md)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-2EA043?style=flat-square)](LICENSE)
 
-[⬇️ 下载 HaloDesk-Setup-1.0.0.exe](https://github.com/YiRune/HaloDesk/releases/latest) · [📖 完整改进清单](IMPROVEMENTS.md) · [🔨 从源码构建](BUILDING.md) · [📝 更新日志](CHANGELOG.md)
+[⬇️ 下载 HaloDesk-Setup-1.0.1.exe](https://github.com/YiRune/HaloDesk/releases/latest) · [📖 完整改进清单](IMPROVEMENTS.md) · [🔨 从源码构建](BUILDING.md) · [📝 更新日志](CHANGELOG.md)
 
 </div>
 
@@ -22,7 +22,7 @@
 
 ## ✨ 一眼看懂
 
-| | HaloDesk v1.0.0 | 上游 Lumedesktop v1.1.7 |
+| | HaloDesk v1.0.1 | 上游 Lumedesktop v1.1.7 |
 | :--- | :--- | :--- |
 | **联网** | ✅ 100% 本地优先，零账号、零云同步、零更新弹窗、零后台公告 | 含壁纸库、账号登录、VIP、自动更新、远端公告 |
 | **主程序** | **9.45 MB** | 11.73 MB |
@@ -129,11 +129,11 @@ macOS 风格 Dock：应用固定、运行状态、窗口缩略图预览、图标
 | :--- | :--- |
 | 系统 | Windows 10 / 11 x64 |
 | 运行时 | Microsoft Edge WebView2 Runtime（Windows 11 默认内置） |
-| 安装包 | `HaloDesk-Setup-1.0.0.exe` · 28.43 MB |
+| 安装包 | `HaloDesk-Setup-1.0.1.exe` · 28.44 MB |
 
 ### 1. 直接安装（推荐）
 
-1. 前往 [**Releases**](https://github.com/YiRune/HaloDesk/releases/latest) 下载最新 `HaloDesk-Setup-1.0.0.exe`
+1. 前往 [**Releases**](https://github.com/YiRune/HaloDesk/releases/latest) 下载最新 `HaloDesk-Setup-1.0.1.exe`
 2. 校验 SHA-256：`FEB1B1CCF87E47ED5CA12F5F87400FEF035C5DFEB877630AA1397C380B7EB223`
 3. 运行安装程序即可
 
@@ -155,7 +155,7 @@ chcp 65001
 cmake -S native-rebuild -B build-artifacts/native-rebuild/release --preset windows-release
 cmake --build build-artifacts/native-rebuild/release --target LumeShell LumeIconHost LumeSetupShutdown lume-material-dll
 
-# 2. 打包生成安装程序（输出至 release\HaloDesk-Setup-1.0.0.exe）
+# 2. 打包生成安装程序（输出至 release\HaloDesk-Setup-1.0.1.exe）
 pwsh -NoProfile -ExecutionPolicy Bypass -File native-rebuild/tools/build-installer.ps1
 ```
 

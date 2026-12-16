@@ -446,6 +446,7 @@ struct NativeWidgetWindow::State {
             if(dragImageMessage&&message==dragImageMessage)
                 if(const auto result=s->ports.event(hwnd,message,w,l))return *result;
             switch(message){
+                case NativeWidgetWindow::FrameMessage:
                 case WM_TIMER:case WM_TIMECHANGE:case WM_SETTINGCHANGE:case WM_POWERBROADCAST:
                 case WM_MOUSEWHEEL:case WM_MOUSEHWHEEL:case WM_KEYDOWN:case WM_SYSKEYDOWN:
                 case WM_LBUTTONDOWN:case WM_LBUTTONDBLCLK:case WM_SETFOCUS:case WM_KILLFOCUS:
