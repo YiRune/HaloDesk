@@ -211,8 +211,8 @@ int main(){
             return true;
         };
         Expect(MergeGroup(groups,id(202),id(201))==Change::Changed&&Find(groups,id(202))->iconScale==73&&
-            Find(groups,id(202))->iconSpacing==17&&!Find(groups,id(202))->showNames,
-            "merge inherits host icon settings");
+            Find(groups,id(202))->iconSpacing==17&&Find(groups,id(202))->showNames&&!Find(groups,id(201))->showNames,
+            "merge inherits host icon scale/spacing while preserving each tab's own showNames");
         Expect(Find(groups,id(202))->parent==id(201)&&!Find(groups,id(202))->bounds&&Find(groups,id(201))->active==id(202),
             "merged box becomes the active tab and drops its window bounds");
         Expect(Valid(groups,key),"grouped state stays valid");
@@ -250,7 +250,8 @@ int main(){
             Expect(Find(moved,"default")->bounds&&Find(moved,"default")->bounds->x==window.x&&!Find(moved,id(201))->bounds,
                 "the new host inherits the window");
             Expect(Find(moved,"default")->iconScale==73&&Find(moved,"default")->iconSpacing==17&&
-                !Find(moved,"default")->showNames,"promoted tab inherits host icon settings");
+                Find(moved,"default")->showNames&&!Find(moved,id(201))->showNames&&Find(moved,id(202))->showNames,
+                "promoted tab inherits host scale/spacing while preserving each tab's own showNames");
             Expect(ActiveTab(moved,"default")->id==id(202)&&Valid(moved,key),"the visible tab is kept");
             Expect(MoveTab(moved,id(202),0)==Change::Changed&&ActiveTab(moved,id(202))->id==id(202)&&Valid(moved,key),
                 "moving the visible tab to the front keeps it visible");

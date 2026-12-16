@@ -191,7 +191,7 @@ void PromoteFirstChild(State& state,const std::string& hostId){
     if(heir->id!=DefaultCollectionId)heir->enabled=host->enabled;
     heir->locked=host->locked;
     heir->frosted=host->frosted;heir->transparent=host->transparent;heir->acrylic=host->acrylic;heir->mode=host->mode;heir->layout=host->layout;
-    heir->iconScale=host->iconScale;heir->iconSpacing=host->iconSpacing;heir->showNames=host->showNames;heir->hoverMagnify=host->hoverMagnify;
+    heir->iconScale=host->iconScale;heir->iconSpacing=host->iconSpacing;heir->hoverMagnify=host->hoverMagnify;
     heir->active=host->active==hostId||host->active==heirId?std::string{}:host->active;
     for(auto& value:state.collections)if(value.parent==hostId&&value.id!=heirId)value.parent=heirId;
 }
@@ -201,7 +201,7 @@ Change MergeGroup(State& state,std::string_view sourceId,std::string_view target
     if(!source||!target||source==target)return Change::Invalid;
     const std::string sourceHost=source->id,targetHost=target->id;
     const auto mode=target->mode;const auto layout=target->layout;const auto iconScale=target->iconScale;
-    const auto iconSpacing=target->iconSpacing;const auto showNames=target->showNames;const auto hoverMagnify=target->hoverMagnify;
+    const auto iconSpacing=target->iconSpacing;const auto hoverMagnify=target->hoverMagnify;
     std::vector<Collection> moved,kept;
     for(auto& value:state.collections){
         if(value.id==sourceHost||value.parent==sourceHost)moved.push_back(std::move(value));
@@ -211,7 +211,7 @@ Change MergeGroup(State& state,std::string_view sourceId,std::string_view target
     for(auto& value:moved){
         value.parent=targetHost;value.active.clear();value.bounds.reset();
         if(value.id!=DefaultCollectionId)value.enabled=true;
-        value.mode=mode;value.layout=layout;value.iconScale=iconScale;value.iconSpacing=iconSpacing;value.showNames=showNames;value.hoverMagnify=hoverMagnify;
+        value.mode=mode;value.layout=layout;value.iconScale=iconScale;value.iconSpacing=iconSpacing;value.hoverMagnify=hoverMagnify;
     }
     // Insert after the target group's last tab so tab order follows drops.
     auto at=kept.begin();
@@ -238,7 +238,7 @@ Change DetachTab(State& state,std::string_view tabId,Bounds bounds){
     if(tab->id!=DefaultCollectionId)tab->enabled=true;
     tab->locked=false;tab->frosted=host->frosted;tab->transparent=host->transparent;tab->acrylic=host->acrylic;
     tab->mode=Mode::Expanded;tab->layout=host->layout;tab->active.clear();
-    tab->iconScale=host->iconScale;tab->iconSpacing=host->iconSpacing;tab->showNames=host->showNames;tab->hoverMagnify=host->hoverMagnify;
+    tab->iconScale=host->iconScale;tab->iconSpacing=host->iconSpacing;tab->hoverMagnify=host->hoverMagnify;
     const std::string hostId=tab->parent;tab->parent.clear();
     auto* owner=Find(state,hostId);if(owner->active==id)owner->active.clear();
     return Change::Changed;
@@ -271,7 +271,7 @@ Change MoveTab(State& state,std::string_view tabId,std::size_t to){
         if(next->id!=DefaultCollectionId)next->enabled=previous->enabled;
         next->locked=previous->locked;
         next->frosted=previous->frosted;next->transparent=previous->transparent;next->acrylic=previous->acrylic;next->mode=previous->mode;next->layout=previous->layout;
-        next->iconScale=previous->iconScale;next->iconSpacing=previous->iconSpacing;next->showNames=previous->showNames;next->hoverMagnify=previous->hoverMagnify;
+        next->iconScale=previous->iconScale;next->iconSpacing=previous->iconSpacing;next->hoverMagnify=previous->hoverMagnify;
         next->active=visible==newHost?std::string{}:visible;
         previous->parent=newHost;previous->active.clear();previous->bounds.reset();
         if(previous->id!=DefaultCollectionId)previous->enabled=true;
@@ -291,7 +291,7 @@ void SyncGroups(State& state){
         if(tab.parent.empty())continue;
         const auto* host=Find(state,tab.parent);if(!host)continue;
         tab.mode=host->mode;tab.layout=host->layout;tab.frosted=host->frosted;tab.transparent=host->transparent;tab.acrylic=host->acrylic;tab.locked=host->locked;
-        tab.iconScale=host->iconScale;tab.iconSpacing=host->iconSpacing;tab.showNames=host->showNames;tab.hoverMagnify=host->hoverMagnify;
+        tab.iconScale=host->iconScale;tab.iconSpacing=host->iconSpacing;tab.hoverMagnify=host->hoverMagnify;
         if(tab.id!=DefaultCollectionId)tab.enabled=true;
         tab.bounds.reset();tab.active.clear();
     }

@@ -2007,7 +2007,7 @@ struct OrganizerSession::Impl {
             {"layout",host&&host->layout==organizer::Layout::List?"list":"icons"},{"collections",std::move(collections)}};
         value["iconScale"]=host?host->iconScale:70;
         value["iconSpacing"]=host?host->iconSpacing:organizer::DefaultIconSpacing;
-        value["showNames"]=host?host->showNames:true;
+        value["showNames"]=shownTab?shownTab->showNames:true;
         value["hoverMagnify"]=host?host->hoverMagnify:true;
         const auto instances=SettingsInstances();
         const auto shown=std::find_if(instances.begin(),instances.end(),[&](const auto& value){
@@ -2242,6 +2242,8 @@ struct OrganizerSession::Impl {
         }
         // The page's settings are those of one window: its host and its tabs.
         const auto* shownHost=Shown();const std::string shownId=shownHost?shownHost->id:std::string(organizer::DefaultCollectionId);
+        const auto* shownTab=shownHost?organizer::ActiveTab(state,shownId):nullptr;
+        const std::string shownTabId=shownTab?shownTab->id:shownId;
         const auto group=[shownId](organizer::State& s,const std::function<void(organizer::Collection&)>& change){
             for(auto& c:s.collections)if(c.id==shownId||c.parent==shownId)change(c);
         };
@@ -2275,8 +2277,8 @@ struct OrganizerSession::Impl {
             case ui::PageCommand::OrganizerFrostedGlass:handled=Apply([&](auto& s){group(s,[](auto& c){c.acrylic=false;c.frosted=true;c.transparent=false;});});break;
             case ui::PageCommand::OrganizerAcrylic:handled=Apply([&](auto& s){group(s,[](auto& c){c.acrylic=true;c.frosted=false;c.transparent=false;});});break;
             case ui::PageCommand::OrganizerMaterialNone:handled=Apply([&](auto& s){group(s,[](auto& c){c.acrylic=false;c.frosted=false;c.transparent=true;});});break;
-            case ui::PageCommand::OrganizerShowNamesOn:handled=Apply([&](auto& s){group(s,[](auto& c){c.showNames=true;});});break;
-            case ui::PageCommand::OrganizerShowNamesOff:handled=Apply([&](auto& s){group(s,[](auto& c){c.showNames=false;});});break;
+            case ui::PageCommand::OrganizerShowNamesOn:handled=Apply([&](auto& s){if(auto* c=organizer::Find(s,shownTabId))c->showNames=true;});break;
+            case ui::PageCommand::OrganizerShowNamesOff:handled=Apply([&](auto& s){if(auto* c=organizer::Find(s,shownTabId))c->showNames=false;});break;
             case ui::PageCommand::OrganizerHoverMagnifyOn:handled=Apply([&](auto& s){group(s,[](auto& c){c.hoverMagnify=true;});});break;
             case ui::PageCommand::OrganizerHoverMagnifyOff:handled=Apply([&](auto& s){group(s,[](auto& c){c.hoverMagnify=false;});});break;
             case ui::PageCommand::OrganizerReset:handled=Apply([&](auto& s){
