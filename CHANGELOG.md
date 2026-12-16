@@ -4,6 +4,13 @@
 
 ---
 
+## v1.0.3（2026-12-16）— 修复 MSIX / Microsoft Store 应用在 Dock 的图标显示
+
+### 缺陷修复
+- **修复 WindowsApps / MSIX 应用图标显示为通用白框**：在 `HaloDeskIconHost` 中新增 `PackagedAppIcon` 解析逻辑。当 `WindowsApps\<PackageFullName>\...` 下的可执行文件（如 Muse 等 WinUI 3 / Microsoft Store 打包应用）未内嵌 Win32 图标资源时，通过 Win32 AppModel API（`OpenPackageInfoByFullName` + `GetPackageApplicationIds`）解析包内 `AUMID`，并经 `shell:AppsFolder\<AUMID>` 提取原生高清应用图标，与 Windows 任务栏保持一致。
+
+---
+
 ## v1.0.2（2026-12-16）— 图标收纳按标签页独立设置图标名称
 
 ### 功能改进

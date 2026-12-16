@@ -5,7 +5,7 @@
 #error OutputDir must be supplied by build-installer.ps1
 #endif
 #ifndef AppVersion
-#define AppVersion "1.0.2"
+#define AppVersion "1.0.3"
 #endif
 #ifndef OutputBaseFilename
 #define OutputBaseFilename "HaloDesk-Setup-" + AppVersion

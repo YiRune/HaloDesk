@@ -3,6 +3,7 @@
 #include "platform/windows/organizer/shell_open.h"
 #include "platform/windows/windows_settings.h"
 #include <windows.h>
+#include <appmodel.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -101,6 +102,41 @@ bool HasExtension(const wchar_t* path,const wchar_t* extension) {
 bool NativeAppIcon(const wchar_t* path) {
     return HasExtension(path,L".exe")||HasExtension(path,L".ico");
 }
+bool PackagedAppIcon(IWICImagingFactory* factory,const wchar_t* rawPath,Message& message) {
+    const std::wstring_view path(rawPath);
+    std::size_t start=std::wstring_view::npos;
+    for(std::size_t i=0;i+13<path.size();++i) {
+        if((path[i]==L'\\'||path[i]==L'/')&&
+           _wcsnicmp(path.data()+i+1,L"windowsapps",11)==0&&
+           (path[i+12]==L'\\'||path[i+12]==L'/')) {
+            start=i+13;
+            break;
+        }
+    }
+    if(start==std::wstring_view::npos||start>=path.size())return false;
+    std::size_t end=start;
+    while(end<path.size()&&path[end]!=L'\\'&&path[end]!=L'/')++end;
+    if(end<=start)return false;
+    const std::wstring packageFullName(path.substr(start,end-start));
+    PACKAGE_INFO_REFERENCE packageInfo=nullptr;
+    if(OpenPackageInfoByFullName(packageFullName.c_str(),0,&packageInfo)!=ERROR_SUCCESS||!packageInfo)return false;
+    struct PackageCloser {
+        PACKAGE_INFO_REFERENCE ref;
+        ~PackageCloser(){ClosePackageInfo(ref);}
+    } closer{packageInfo};
+    UINT32 bufferLength=0,count=0;
+    const LONG query=GetPackageApplicationIds(packageInfo,&bufferLength,nullptr,&count);
+    if((query!=ERROR_INSUFFICIENT_BUFFER&&query!=ERROR_SUCCESS)||!bufferLength||!count)return false;
+    std::vector<BYTE> buffer(bufferLength);
+    if(GetPackageApplicationIds(packageInfo,&bufferLength,buffer.data(),&count)!=ERROR_SUCCESS||!count)return false;
+    const auto* appIds=reinterpret_cast<const PCWSTR*>(buffer.data());
+    for(UINT32 i=0;i<count;++i) {
+        if(!appIds[i]||!*appIds[i])continue;
+        const std::wstring app=std::wstring(L"shell:AppsFolder\\")+appIds[i];
+        if(ShellImage(factory,app.c_str(),message))return true;
+    }
+    return false;
+}
 bool InternetShortcutIcon(IWICImagingFactory* factory,Message& message) {
     constexpr auto section=L"InternetShortcut";
     wchar_t icon[MaxPath]{};
@@ -143,6 +179,7 @@ bool ExtractImage(IWICImagingFactory* factory,Message& message) {
     }
     if(HasExtension(message.path,L".url")&&InternetShortcutIcon(factory,message))return true;
     if(NativeAppIcon(message.path)&&ResourceIcon(factory,message.path,0,message))return true;
+    if(NativeAppIcon(message.path)&&PackagedAppIcon(factory,message.path,message))return true;
     return ShellImage(factory,message.path,message)||ResourceIcon(factory,message.path,0,message);
 }
 void NormalizeArtwork(IWICImagingFactory* factory,Message& message) {

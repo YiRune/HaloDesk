@@ -175,7 +175,7 @@ export function mountApplicationSettings(host, { bridge, onBack = () => {}, onLa
     <div data-directory-notice></div><div data-settings-text="dataFolderCancel" hidden></div></div></div></div></div>
     <div class="application-settings__panel application-settings__about" data-settings-panel="about" hidden>
     <div class="application-settings__brand"><div class="application-settings__logo">${HALODESK_LOGO}</div><div class="application-settings__brand-name">HaloDesk</div>
-    <div class="application-settings__version"><span data-settings-text="version"></span> 1.0.2</div>
+    <div class="application-settings__version"><span data-settings-text="version"></span> 1.0.3</div>
     <p class="application-settings__description" data-settings-text="aboutSubtitle"></p></div></div></div>
     <p class="application-settings__message" data-settings-message role="status" aria-live="polite"></p></section>`;
   host.replaceChildren(root);
