@@ -18,7 +18,7 @@ namespace lume::platform::windows {
 namespace {
 using namespace application_settings;
 using Clock = std::chrono::steady_clock;
-constexpr DWORD MaxBytes = 65536;
+constexpr DWORD MaxBytes = 262144;
 struct InternetHandle {
     HINTERNET value = nullptr;
     explicit InternetHandle(HINTERNET handle) : value(handle) {}
@@ -102,14 +102,14 @@ public:
         if (verification_) return {{}, "update-verification"};
         try {
             const auto deadline = Clock::now() + std::chrono::seconds(15);
-            InternetHandle session(WinHttpOpen(L"LumeNative/1.1.7", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            InternetHandle session(WinHttpOpen(L"HaloDesk/1.0.4", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC));
             if (!session.value || !WinHttpSetTimeouts(session.value, 5000, 5000, 5000, 5000))
                 return {{}, "update-network"};
-            // No caller-supplied URLs and no redirects, even to other official hosts.
-            InternetHandle connection(WinHttpConnect(session.value, L"lumedesktop.com", INTERNET_DEFAULT_HTTPS_PORT, 0));
+            // Fixed official GitHub Releases API endpoint, no caller-supplied URLs or redirects.
+            InternetHandle connection(WinHttpConnect(session.value, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0));
             if (!connection.value) return {{}, "update-network"};
-            Request request(WinHttpOpenRequest(connection.value, L"GET", L"/updates.json", nullptr,
+            Request request(WinHttpOpenRequest(connection.value, L"GET", L"/repos/YiRune/HaloDesk/releases/latest", nullptr,
                 WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
             if (!request.Attach()) return {{}, "update-network"};
             DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
@@ -121,7 +121,8 @@ public:
                 return {{}, "update-network"};
             if (cancellation.cancelled) return {{}, "update-cancelled"};
             request.Begin();
-            if (!request.Await(WinHttpSendRequest(request.Get(), L"Accept: application/json\r\nAccept-Encoding: identity\r\nCache-Control: no-cache\r\n",
+            if (!request.Await(WinHttpSendRequest(request.Get(),
+                L"Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\nAccept-Encoding: identity\r\nCache-Control: no-cache\r\n",
                 static_cast<DWORD>(-1L), WINHTTP_NO_REQUEST_DATA, 0, 0, reinterpret_cast<DWORD_PTR>(&request)),
                 WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, cancellation, deadline))
                 return {{}, request.Error(cancellation, deadline)};
@@ -134,6 +135,8 @@ public:
                 WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX))
                 return {{}, "update-response"};
             if (status >= 300 && status < 400) return {{}, "update-redirect"};
+            if (status == 404) return {{}, "update-no-release"};
+            if (status == 403 || status == 429) return {{}, "update-rate-limit"};
             if (status != 200) return {{}, "update-http"};
             DWORD expected = 0;
             size = sizeof(expected);
@@ -219,7 +222,7 @@ public:
         std::error_code error;
         if (!directory_.empty()) {
             std::filesystem::remove(directory_ / L"installer.part", error);
-            std::filesystem::remove(directory_ / L"LumeSetup.exe", error);
+            std::filesystem::remove(directory_ / L"HaloDeskSetup.exe", error);
             std::filesystem::remove(directory_, error);
         }
     }
@@ -239,61 +242,89 @@ public:
                     return {{}, "update-cache"};
                 std::wstring suffix;
                 for (auto c : random) { suffix += L"0123456789abcdef"[c >> 4]; suffix += L"0123456789abcdef"[c & 15]; }
-                directory_ = std::filesystem::path(temporary) / (L"LumeUpdate-" + suffix);
+                directory_ = std::filesystem::path(temporary) / (L"HaloDeskUpdate-" + suffix);
                 if (!CreateDirectoryW(directory_.c_str(), nullptr)) { directory_.clear(); return {{}, "update-cache"}; }
             }
             const auto partial = directory_ / L"installer.part";
             NativeFile file;
             file.value = CreateFileW(partial.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (file.value == INVALID_HANDLE_VALUE) return {{}, "update-cache"};
-            std::wstring url(release.installer.url.begin(), release.installer.url.end());
-            URL_COMPONENTS parts{}; parts.dwStructSize = sizeof(parts);
-            parts.dwHostNameLength = parts.dwUrlPathLength = parts.dwExtraInfoLength = static_cast<DWORD>(-1);
-            if (!WinHttpCrackUrl(url.c_str(), 0, 0, &parts) || parts.nScheme != INTERNET_SCHEME_HTTPS) return {{}, "update-manifest"};
-            const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
-            std::wstring path(parts.lpszUrlPath, parts.dwUrlPathLength);
-            if (parts.dwExtraInfoLength) path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
-            InternetHandle session(WinHttpOpen(L"LumeNativeUpdate/1.1.7", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            InternetHandle session(WinHttpOpen(L"HaloDeskUpdate/1.0.4", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC));
             if (!session.value || !WinHttpSetTimeouts(session.value, 5000, 10000, 15000, 15000)) return {{}, "update-network"};
-            InternetHandle connection(WinHttpConnect(session.value, host.c_str(), parts.nPort, 0));
-            if (!connection.value) return {{}, "update-network"};
-            Request request(WinHttpOpenRequest(connection.value, L"GET", path.c_str(), nullptr,
-                WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
-            DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-            DWORD disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
-            if (!request.Attach() || !WinHttpSetOption(request.Get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects)) ||
-                !WinHttpSetOption(request.Get(), WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled))) return {{}, "update-network"};
             const auto deadline = Clock::now() + std::chrono::minutes(10);
-            request.Begin();
-            if (!request.Await(WinHttpSendRequest(request.Get(), L"Accept-Encoding: identity\r\n", static_cast<DWORD>(-1),
-                WINHTTP_NO_REQUEST_DATA, 0, 0, reinterpret_cast<DWORD_PTR>(&request)),
-                WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, cancel, deadline)) return {{}, request.Error(cancel, deadline)};
-            request.Begin();
-            if (!request.Await(WinHttpReceiveResponse(request.Get(), nullptr), WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE,
-                cancel, deadline)) return {{}, request.Error(cancel, deadline)};
-            DWORD status = 0, length = sizeof(status);
-            if (!WinHttpQueryHeaders(request.Get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                WINHTTP_HEADER_NAME_BY_INDEX, &status, &length, WINHTTP_NO_HEADER_INDEX)) return {{}, "update-response"};
-            if (status >= 300 && status < 400) return {{}, "update-redirect"};
-            if (status != 200) return {{}, "update-http"};
+            std::string currentUrl = release.installer.url;
             std::uint64_t received = 0;
             Sha256 hash;
             int reported = -1;
-            for (;;) {
+            bool downloaded = false;
+            // Follow up to 3 HTTPS redirects strictly across allowlisted GitHub CDN hosts.
+            for (int hop = 0; hop <= 3; ++hop) {
+                if (!IsOfficialUpdateUrl(currentUrl)) return {{}, "update-redirect"};
+                std::wstring url(currentUrl.begin(), currentUrl.end());
+                URL_COMPONENTS parts{}; parts.dwStructSize = sizeof(parts);
+                parts.dwHostNameLength = parts.dwUrlPathLength = parts.dwExtraInfoLength = static_cast<DWORD>(-1);
+                if (!WinHttpCrackUrl(url.c_str(), 0, 0, &parts) || parts.nScheme != INTERNET_SCHEME_HTTPS) return {{}, "update-manifest"};
+                const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
+                std::wstring path(parts.lpszUrlPath, parts.dwUrlPathLength);
+                if (parts.dwExtraInfoLength) path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
+                InternetHandle connection(WinHttpConnect(session.value, host.c_str(), parts.nPort, 0));
+                if (!connection.value) return {{}, "update-network"};
+                Request request(WinHttpOpenRequest(connection.value, L"GET", path.c_str(), nullptr,
+                    WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
+                DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+                DWORD disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+                if (!request.Attach() || !WinHttpSetOption(request.Get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects)) ||
+                    !WinHttpSetOption(request.Get(), WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled))) return {{}, "update-network"};
                 request.Begin();
-                if (!request.Await(WinHttpReadData(request.Get(), request.buffer.data(), static_cast<DWORD>(request.buffer.size()), nullptr),
-                    WINHTTP_CALLBACK_STATUS_READ_COMPLETE, cancel, deadline)) return {{}, request.Error(cancel, deadline)};
-                const DWORD bytes = request.Bytes();
-                if (!bytes) break;
-                if (bytes > request.buffer.size() || received + bytes > release.installer.size) return {{}, "update-response"};
-                DWORD written = 0;
-                if (!WriteFile(file.value, request.buffer.data(), bytes, &written, nullptr) || written != bytes ||
-                    !hash.Add(request.buffer.data(), bytes)) return {{}, "update-cache"};
-                received += bytes;
-                const int percent = static_cast<int>(received * 100 / release.installer.size);
-                if (percent != reported && progress) { reported = percent; progress(percent); }
+                if (!request.Await(WinHttpSendRequest(request.Get(), L"Accept-Encoding: identity\r\n", static_cast<DWORD>(-1),
+                    WINHTTP_NO_REQUEST_DATA, 0, 0, reinterpret_cast<DWORD_PTR>(&request)),
+                    WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, cancel, deadline)) return {{}, request.Error(cancel, deadline)};
+                request.Begin();
+                if (!request.Await(WinHttpReceiveResponse(request.Get(), nullptr), WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE,
+                    cancel, deadline)) return {{}, request.Error(cancel, deadline)};
+                DWORD status = 0, length = sizeof(status);
+                if (!WinHttpQueryHeaders(request.Get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    WINHTTP_HEADER_NAME_BY_INDEX, &status, &length, WINHTTP_NO_HEADER_INDEX)) return {{}, "update-response"};
+                if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                    if (hop == 3) return {{}, "update-redirect"};
+                    DWORD locBytes = 0;
+                    WinHttpQueryHeaders(request.Get(), WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
+                        WINHTTP_NO_OUTPUT_BUFFER, &locBytes, WINHTTP_NO_HEADER_INDEX);
+                    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || locBytes < 2 || locBytes > 8192)
+                        return {{}, "update-redirect"};
+                    std::wstring nextWide(locBytes / sizeof(wchar_t), L'\0');
+                    if (!WinHttpQueryHeaders(request.Get(), WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
+                        nextWide.data(), &locBytes, WINHTTP_NO_HEADER_INDEX)) return {{}, "update-redirect"};
+                    nextWide.resize(wcsnlen(nextWide.c_str(), nextWide.size()));
+                    std::string nextUrl;
+                    nextUrl.reserve(nextWide.size());
+                    for (wchar_t ch : nextWide) {
+                        if (ch <= 32 || ch >= 127) return {{}, "update-redirect"};
+                        nextUrl.push_back(static_cast<char>(ch));
+                    }
+                    currentUrl = std::move(nextUrl);
+                    continue;
+                }
+                if (status != 200) return {{}, "update-http"};
+                for (;;) {
+                    request.Begin();
+                    if (!request.Await(WinHttpReadData(request.Get(), request.buffer.data(), static_cast<DWORD>(request.buffer.size()), nullptr),
+                        WINHTTP_CALLBACK_STATUS_READ_COMPLETE, cancel, deadline)) return {{}, request.Error(cancel, deadline)};
+                    const DWORD bytes = request.Bytes();
+                    if (!bytes) break;
+                    if (bytes > request.buffer.size() || received + bytes > release.installer.size) return {{}, "update-response"};
+                    DWORD written = 0;
+                    if (!WriteFile(file.value, request.buffer.data(), bytes, &written, nullptr) || written != bytes ||
+                        !hash.Add(request.buffer.data(), bytes)) return {{}, "update-cache"};
+                    received += bytes;
+                    const int percent = static_cast<int>(received * 100 / release.installer.size);
+                    if (percent != reported && progress) { reported = percent; progress(percent); }
+                }
+                downloaded = true;
+                break;
             }
+            if (!downloaded) return {{}, "update-redirect"};
             auto expected = release.installer.sha256;
             std::transform(expected.begin(), expected.end(), expected.begin(), [](unsigned char c) {
                 return static_cast<char>(c >= 'A' && c <= 'F' ? c + 32 : c);
@@ -302,7 +333,7 @@ public:
             if (received != release.installer.size || hash.Finish() != expected) return {{}, "update-checksum"};
             if (!FlushFileBuffers(file.value)) return {{}, "update-cache"};
             file.Close();
-            prepared_ = directory_ / L"LumeSetup.exe";
+            prepared_ = directory_ / L"HaloDeskSetup.exe";
             if (!MoveFileExW(partial.c_str(), prepared_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
                 return {{}, "update-cache"};
             return {prepared_.wstring(), {}};
@@ -317,7 +348,7 @@ public:
         // Deny writes/deletes until ShellExecute has accepted this exact verified file.
         file.value = CreateFileW(prepared_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file.value == INVALID_HANDLE_VALUE || !CheckFile(file.value, release)) return "update-checksum";
-        const std::wstring arguments = L"/SILENT /NORESTART /LUMEUPDATE=1 /DIR=\"" + installDirectory + L"\"";
+        const std::wstring arguments = L"/SILENT /NORESTART /HALODESKUPDATE=1 /DIR=\"" + installDirectory + L"\"";
         const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         SHELLEXECUTEINFOW info{}; info.cbSize = sizeof(info); info.fMask = SEE_MASK_NOCLOSEPROCESS;
         info.lpVerb = L"open"; info.lpFile = update.path.c_str(); info.lpParameters = arguments.c_str();

@@ -66,7 +66,7 @@ class WindowEvents {
   }
   std::shared_ptr<WakeSignal> signal_;
   HWND owner_ = nullptr;
-  std::unordered_set<HWND> overlappingOwn_;
+  std::unordered_set<HWND> overlapping_;
   static bool OverlapsOwner(HWND window, HWND owner) {
     RECT other{}, own{}, overlap{};
     if (!owner || !GetWindowRect(window, &other) || !GetWindowRect(owner, &own)) return true;
@@ -83,16 +83,15 @@ class WindowEvents {
     const bool desktopIconEvent = object == OBJID_CLIENT && IsDesktopIconWindow(window);
     if (!wholeWindowEvent && !desktopIconEvent) return;
     if (window && GetPropW(window, lume::window_ids::GlassSurfaceOwnerProp)) return;
+    if (event == EVENT_OBJECT_DESTROY && wholeWindowEvent && window) {
+      current_->overlapping_.erase(window);
+    }
     if (event == EVENT_OBJECT_LOCATIONCHANGE && wholeWindowEvent && window &&
         current_->owner_ && window != current_->owner_) {
-      DWORD pid = 0;
-      GetWindowThreadProcessId(window, &pid);
-      if (pid == GetCurrentProcessId()) {
-        if (OverlapsOwner(window, current_->owner_)) {
-          current_->overlappingOwn_.insert(window);
-        } else if (current_->overlappingOwn_.erase(window) == 0) {
-          return;
-        }
+      if (IsWindowVisible(window) && OverlapsOwner(window, current_->owner_)) {
+        current_->overlapping_.insert(window);
+      } else if (current_->overlapping_.erase(window) == 0) {
+        return;
       }
     }
     current_->signal_->Notify();

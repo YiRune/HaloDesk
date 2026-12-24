@@ -14,7 +14,7 @@ private:
     static LRESULT CALLBACK WindowProc(HWND, UINT, WPARAM, LPARAM);
     static void CALLBACK EventProc(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
     HWND window_ = nullptr;
-    HWINEVENTHOOK foreground_ = nullptr, objects_ = nullptr;
+    HWINEVENTHOOK foreground_ = nullptr, objects_ = nullptr, stateObjects_ = nullptr;
     UINT taskbarCreated_ = 0;
     Change change_ = Change::None;
     static thread_local TaskbarWatch* current_;

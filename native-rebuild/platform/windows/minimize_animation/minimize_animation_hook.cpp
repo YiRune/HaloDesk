@@ -279,10 +279,31 @@ bool Capture(Animation& a) {
         for (int x=0;x<w;++x) row[x*4+3]=255;
     }
     if (a.settings.dockOnly) {
-        // Some accelerated windows acknowledge PrintWindow before painting their first frame.
-        const auto* pixels=static_cast<const DWORD*>(a.image.bits);
-        if (std::all_of(pixels+1,pixels+static_cast<std::size_t>(w)*h,
-                        [first=*pixels](DWORD pixel){return pixel==first;})) return false;
+        auto isSolid = [&]() {
+            const auto* pixels=static_cast<const DWORD*>(a.image.bits);
+            return std::all_of(pixels+1,pixels+static_cast<std::size_t>(w)*h,
+                               [first=*pixels](DWORD pixel){return pixel==first;});
+        };
+        if (isSolid()) {
+            // Hardware-accelerated DX/Vulkan borderless games often return a
+            // solid black surface to PrintWindow. For a foreground window being
+            // minimized, fall back to a fast desktop BitBlt of its bounds.
+            bool recovered = false;
+            if (a.kind == Kind::Minimize && GetForegroundWindow() == a.target) {
+                if (HDC screen = GetDC(nullptr)) {
+                    if (BitBlt(a.image.dc, 0, 0, w, h, screen, a.rect.left, a.rect.top, SRCCOPY)) {
+                        GdiFlush();
+                        for (int y = 0; y < h; ++y) {
+                            auto* row = destination + static_cast<std::size_t>(y) * stride;
+                            for (int x = 0; x < w; ++x) row[x * 4 + 3] = 255;
+                        }
+                        recovered = !isSolid();
+                    }
+                    ReleaseDC(nullptr, screen);
+                }
+            }
+            if (!recovered) return false;
+        }
     }
     InterlockedIncrement(&a.link->state->captures);
     return true;

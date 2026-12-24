@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <deque>
 #include <cstdint>
 #include <iostream>
@@ -35,11 +36,20 @@ constexpr wchar_t kPageUrl[] = L"https://lume.local/index.html";
 constexpr UINT kDragMessage = WM_APP + 21;
 constexpr UINT kFullscreenMessage = WM_APP + 22;
 constexpr UINT kPageCommandMessage = WM_APP + 23;
+constexpr UINT kResizeMessage = WM_APP + 24;
+constexpr UINT kIntegrityDoneMessage = WM_APP + 25;
 constexpr UINT kApplicationCommandMessage = WM_APP + 26;
 constexpr UINT kLifecycleCleanupMessage = WM_APP + 27;
+constexpr UINT kForceCloseMessage = WM_APP + 28;
 constexpr UINT_PTR kStartupTimeout = 1;
 constexpr UINT_PTR kCleanupTimeout = 2;
 constexpr UINT_PTR kIntegrityPoll = 3;
+constexpr UINT_PTR kIdleReclaimTimeout = 4;
+constexpr UINT kIdleReclaimMs = 60000;
+constexpr int kMinWindowWidthDip = 820;
+constexpr int kMinWindowHeightDip = 560;
+constexpr int kDefaultWindowWidthDip = 1140;
+constexpr int kDefaultWindowHeightDip = 740;
 constexpr auto kWebView3Id = L"{A0D6DF20-3B92-416D-AA0C-437A9C727857}";
 constexpr auto kController2Id = L"{c979903e-d4ca-4228-92eb-47ee3fa96eab}";
 constexpr auto kController3Id = L"{f9614724-5d2b-41dc-aef7-73d62b51543b}";
@@ -72,8 +82,80 @@ struct UiIntegrityTask {
     std::atomic<bool> done{false};
     UiIntegrityResult result;
 };
+std::filesystem::path WindowBoundsFile() {
+    PWSTR local = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) return {};
+    const auto path = std::filesystem::path(local) / L"HaloDesk" / L"window-bounds.txt";
+    CoTaskMemFree(local);
+    return path;
+}
+bool LoadWindowSizeDip(int& widthDip, int& heightDip) {
+    const auto file = WindowBoundsFile();
+    if (file.empty()) return false;
+    std::ifstream in(file);
+    int w = 0, h = 0;
+    if (!(in >> w >> h)) return false;
+    if (w < kMinWindowWidthDip || h < kMinWindowHeightDip || w > 6000 || h > 4000) return false;
+    widthDip = w;
+    heightDip = h;
+    return true;
+}
+void SaveWindowSizeDip(HWND hwnd) {
+    if (!hwnd || IsIconic(hwnd) || IsZoomed(hwnd)) return;
+    RECT r{};
+    if (!GetWindowRect(hwnd, &r)) return;
+    const unsigned dpi = GetDpiForWindow(hwnd);
+    const double scale = dpi ? static_cast<double>(dpi) / 96.0 : 1.0;
+    const int w = static_cast<int>(std::lround((r.right - r.left) / scale));
+    const int h = static_cast<int>(std::lround((r.bottom - r.top) / scale));
+    if (w < kMinWindowWidthDip || h < kMinWindowHeightDip) return;
+    const auto file = WindowBoundsFile();
+    if (file.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(file.parent_path(), ec);
+    std::ofstream out(file, std::ios::trunc);
+    if (out) out << w << ' ' << h << '\n';
+}
+void ForceWindowForeground(HWND hwnd) {
+    if (!hwnd) return;
+    BringWindowToTop(hwnd);
+    if (SetForegroundWindow(hwnd)) {
+        SetActiveWindow(hwnd);
+        return;
+    }
+    const HWND fg = GetForegroundWindow();
+    if (fg && IsHungAppWindow(fg)) return;
+    const DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    const DWORD myTid = GetCurrentThreadId();
+    const bool attached = fgTid && fgTid != myTid && AttachThreadInput(fgTid, myTid, TRUE) != FALSE;
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+    SetActiveWindow(hwnd);
+    if (attached) AttachThreadInput(fgTid, myTid, FALSE);
+}
+UINT ParseResizeHitCode(std::wstring_view json) {
+    if (json.find(L"\"window-resize\"") == std::wstring_view::npos) return 0;
+    const auto key = json.find(L"\"edge\"");
+    if (key == std::wstring_view::npos) return 0;
+    const auto colon = json.find(L':', key + 6);
+    if (colon == std::wstring_view::npos) return 0;
+    const auto q1 = json.find(L'"', colon + 1);
+    if (q1 == std::wstring_view::npos) return 0;
+    const auto q2 = json.find(L'"', q1 + 1);
+    if (q2 == std::wstring_view::npos || q2 <= q1 + 1) return 0;
+    const auto edge = json.substr(q1 + 1, q2 - q1 - 1);
+    if (edge == L"n") return HTTOP;
+    if (edge == L"s") return HTBOTTOM;
+    if (edge == L"w") return HTLEFT;
+    if (edge == L"e") return HTRIGHT;
+    if (edge == L"nw") return HTTOPLEFT;
+    if (edge == L"ne") return HTTOPRIGHT;
+    if (edge == L"sw") return HTBOTTOMLEFT;
+    if (edge == L"se") return HTBOTTOMRIGHT;
+    return 0;
+}
 std::shared_ptr<UiIntegrityTask> StartIntegrityTask(const std::filesystem::path& directory,
-    const std::filesystem::path& cache,bool verification) {
+    const std::filesystem::path& cache,bool verification,HWND notifyHwnd) {
     static std::mutex mutex;
     static std::weak_ptr<UiIntegrityTask> active[2];
     std::lock_guard lock(mutex);
@@ -84,10 +166,11 @@ std::shared_ptr<UiIntegrityTask> StartIntegrityTask(const std::filesystem::path&
     if(task&&!task->done.load())return task;
     task=std::make_shared<UiIntegrityTask>();
     auto manifest=BuiltUiManifest();
-    std::thread([task,directory,cache,manifest=std::move(manifest)]{
+    std::thread([task,directory,cache,notifyHwnd,manifest=std::move(manifest)]{
         try{task->result=PrepareUiDirectory(directory/L"ui",directory/L"ui-recovery",cache,manifest);}
         catch(...){task->result.failedFile=L"ui";}
         task->done.store(true);
+        if(notifyHwnd && IsWindow(notifyHwnd)) PostMessageW(notifyHwnd, kIntegrityDoneMessage, 0, 0);
     }).detach();
     slot=task;
     return task;
@@ -98,6 +181,7 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
     HWND hwnd = nullptr;
     HMODULE loader = nullptr;
     bool closing = false, ready = false, fullscreen = false, verification = false, ending = false;
+    bool hideOnClose = false, hiddenByClose = false, forceDestroy = false, presentWhenReady = true;
     int result = 0;
     RECT windowed{};
     RECT windowedWorkArea{};
@@ -121,13 +205,46 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
     ComPtr<ICoreWebView2_19> memoryView;
     ui::WebViewLifecycle lifecycle;
     bool suspendInFlight = false, gameCovered = false;
-    void UpdateVisibility(bool minimized) {
-        if (closing) return;
-        const bool show=!gameCovered && !minimized;
+    bool UpdateVisibility(bool minimized) {
+        if (closing) return false;
+        const bool show=!gameCovered && !minimized && !hiddenByClose;
         if (controller) controller->put_IsVisible(show);
         const auto actions=show ? lifecycle.OnVisible() : lifecycle.OnHidden();
-        ApplyLifecycleActions(actions);
+        const bool synced = ApplyLifecycleActions(actions);
         if(show && actions.empty() && ready) Post(L"{\"version\":1,\"type\":\"visibility\",\"visible\":true}");
+        return synced;
+    }
+    void HideForClose() {
+        if (closing || !hwnd || hiddenByClose) return;
+        if (!fullscreen && !verification) SaveWindowSizeDip(hwnd);
+        hiddenByClose = true;
+        ShowWindow(hwnd, SW_HIDE);
+        UpdateVisibility(true);
+        if (visibilityHandler) visibilityHandler(false);
+        if (!verification) SetTimer(hwnd, kIdleReclaimTimeout, kIdleReclaimMs, nullptr);
+    }
+    void PresentWindow() {
+        if (closing || !hwnd) return;
+        KillTimer(hwnd, kIdleReclaimTimeout);
+        if (!ready && error.empty()) {
+            presentWhenReady = true;
+            return;
+        }
+        const bool wasHidden = hiddenByClose || !IsWindowVisible(hwnd);
+        const bool wasIconic = IsIconic(hwnd) != FALSE;
+        hiddenByClose = false;
+        presentWhenReady = false;
+        ShowWindow(hwnd, wasIconic ? SW_RESTORE : SW_SHOW);
+        UpdateWindow(hwnd);
+        HWND target = GetLastActivePopup(hwnd);
+        if (!target || !IsWindowVisible(target) || !IsWindowEnabled(target)) target = hwnd;
+        ForceWindowForeground(target);
+        desktop_level::ManagerSelected();
+        const bool synced = UpdateVisibility(false);
+        Layout();
+        if (wasHidden && !synced && visibilityHandler) visibilityHandler(true);
+        if (!gameCovered && (wasHidden || wasIconic))
+            Post(L"{\"version\":1,\"type\":\"visibility\",\"visible\":true,\"present\":true}");
     }
     EventRegistrationToken messageToken{}, navigationToken{}, popupToken{}, completedToken{};
     bool messageRegistered = false, navigationRegistered = false, popupRegistered = false, completedRegistered = false;
@@ -141,6 +258,7 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
         if (hwnd) KillTimer(hwnd, kStartupTimeout);
         if (hwnd) KillTimer(hwnd, kCleanupTimeout);
         if (hwnd) KillTimer(hwnd, kIntegrityPoll);
+        if (hwnd) KillTimer(hwnd, kIdleReclaimTimeout);
         integrityTask.reset();
         if (view) {
             if (messageRegistered) view->remove_WebMessageReceived(messageToken);
@@ -184,6 +302,7 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
         Post(fullscreen ? L"{\"version\":1,\"type\":\"window\",\"fullscreen\":true}" : L"{\"version\":1,\"type\":\"window\",\"fullscreen\":false}");
     }
     double Zoom() const {
+        if (!verification) return 1.0;
         if (!fullscreen && referenceWidth > 0 && referenceHeight > 0)
             return ui::CalculateManagerZoom(MulDiv(referenceWidth,96,referenceDpi),
                 MulDiv(referenceHeight,96,referenceDpi),interfaceScale);
@@ -199,6 +318,7 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
     }
     bool SetScale(int percent) {
         if (percent<50 || percent>75 || closing) return false;
+        if (!verification) { interfaceScale = percent; return true; }
         if (percent==interfaceScale) return true;
         if (fullscreen) {
             const auto restored=ui::ScaleManagerWindowBounds({windowed.left,windowed.top,
@@ -227,9 +347,10 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
         const double dpi = static_cast<double>(verificationRasterDpi?verificationRasterDpi:GetDpiForWindow(hwnd))/96.0;
         const double zoom = Zoom();
         if (controller) controller->SetBoundsAndZoomFactor(client,zoom);
-        // CSS owns the original 34px radius. Preserve its coverage alpha all
-        // the way to DWM instead of clipping it again with a binary HRGN.
-        ConfigureRoundedWindow(hwnd,fullscreen?0.f:static_cast<float>(34.0*zoom*dpi),true);
+        // CSS owns the window radius. Preserve its coverage alpha all the way
+        // to DWM instead of clipping it again with a binary HRGN.
+        const float radiusDip = verification ? 34.f : 18.f;
+        ConfigureRoundedWindow(hwnd,fullscreen?0.f:static_cast<float>(radiusDip*zoom*dpi),true);
     }
     void StartSuspend(std::uint32_t generation) {
         if (closing || suspendInFlight) return;
@@ -254,9 +375,10 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
             ApplyLifecycleActions(lifecycle.OnSuspendCompleted(generation, false));
         }
     }
-    void ApplyLifecycleActions(const std::vector<ui::WebViewLifecycle::Action>& actions) {
+    bool ApplyLifecycleActions(const std::vector<ui::WebViewLifecycle::Action>& actions) {
+        bool synced = false;
         for (const auto& action : actions) {
-            if (closing) return;
+            if (closing) return synced;
             using Type = ui::WebViewLifecycle::Action::Type;
             switch (action.type) {
             case Type::NotifyVisibility:
@@ -283,10 +405,14 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
                 if (controller) controller->put_IsVisible(TRUE);
                 break;
             case Type::RequestStateSync:
-                if (visibilityHandler) visibilityHandler(true);
+                if (visibilityHandler) {
+                    visibilityHandler(true);
+                    synced = true;
+                }
                 break;
             }
         }
+        return synced;
     }
     void ToggleFullscreen() {
         if (closing || !hwnd) return;
@@ -297,8 +423,9 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
             windowedWorkArea = monitor.rcWork;
             windowedDpi = verificationRasterDpi?static_cast<int>(verificationRasterDpi):static_cast<int>(GetDpiForWindow(hwnd));
             fullscreen = true;
-            SetWindowPos(hwnd, HWND_TOP, monitor.rcMonitor.left, monitor.rcMonitor.top,
-                monitor.rcMonitor.right - monitor.rcMonitor.left, monitor.rcMonitor.bottom - monitor.rcMonitor.top, SWP_NOOWNERZORDER);
+            const RECT& target = verification ? monitor.rcMonitor : monitor.rcWork;
+            SetWindowPos(hwnd, HWND_TOP, target.left, target.top,
+                target.right - target.left, target.bottom - target.top, SWP_NOOWNERZORDER);
         } else {
             fullscreen = false;
             MONITORINFO monitor{}; monitor.cbSize = sizeof(monitor);
@@ -311,18 +438,21 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
             SetWindowPos(hwnd, nullptr, restored.x, restored.y, restored.width, restored.height, SWP_NOZORDER | SWP_NOOWNERZORDER);
         }
         Layout(); NotifyWindow();
+        desktop_level::RequestAll();
     }
     void FitFullscreenMonitor() {
         MONITORINFO monitor{}; monitor.cbSize = sizeof(monitor);
-        if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor))
-            SetWindowPos(hwnd, nullptr, monitor.rcMonitor.left, monitor.rcMonitor.top,
-                monitor.rcMonitor.right-monitor.rcMonitor.left, monitor.rcMonitor.bottom-monitor.rcMonitor.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) {
+            const RECT& target = verification ? monitor.rcMonitor : monitor.rcWork;
+            SetWindowPos(hwnd, nullptr, target.left, target.top,
+                target.right-target.left, target.bottom-target.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
     }
     void Command(ui::PageCommand command) {
         if (closing || command == ui::PageCommand::Invalid) return;
         using C = ui::PageCommand;
         switch (command) {
-        case C::Minimize: ShowWindow(hwnd, SW_MINIMIZE); return;
+        case C::Minimize: PostMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0); return;
         case C::ToggleFullscreen: PostMessageW(hwnd, kFullscreenMessage, 0, 0); return;
         case C::Close: PostMessageW(hwnd, WM_CLOSE, 0, 0); return;
         case C::Drag: if (!fullscreen) PostMessageW(hwnd, kDragMessage, 0, 0); return;
@@ -340,7 +470,15 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
         // prepared. Keep the native loading surface offscreen until then.
         if(command==C::Ready&&!closing&&hwnd) {
             Startup("page-ready");
-            ShowWindow(hwnd,SW_SHOWNORMAL);UpdateWindow(hwnd);
+            if (presentWhenReady) {
+                hiddenByClose = false;
+                presentWhenReady = false;
+                ShowWindow(hwnd, SW_SHOWNORMAL);
+                UpdateWindow(hwnd);
+                if (!verification) ForceWindowForeground(hwnd);
+                desktop_level::ManagerSelected();
+                if (visibilityHandler) visibilityHandler(true);
+            }
             if (gameCovered) UpdateVisibility(IsIconic(hwnd)!=FALSE);
         }
         if(command==C::Ready && verification && !closing && view && !verificationReadyScript.empty()) {
@@ -402,7 +540,9 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
                     // WebView2 forbids modal loops inside an event callback.
                     // Finish the COM event before dispatching any native command.
                     if(command!=ui::PageCommand::Invalid)PostMessageW(self->hwnd,kPageCommandMessage,static_cast<WPARAM>(command),0);
-                    else {
+                    else if (const UINT hitCode = ParseResizeHitCode(data)) {
+                        if (!self->fullscreen) PostMessageW(self->hwnd, kResizeMessage, hitCode, 0);
+                    } else {
                         bool handled=false;
                         if(const auto lifecycleCommand=ui::ParseLifecyclePageJson(data)) {
                             handled=true;
@@ -456,9 +596,9 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
         const auto profile = ProfileDirectory(verification);
         const auto cache=profile.empty()?std::filesystem::path{}:
             profile.parent_path()/L"UiRecovery"/BuiltUiIdentity();
-        try{integrityTask=StartIntegrityTask(directory,cache,verification);}
+        try{integrityTask=StartIntegrityTask(directory,cache,verification,hwnd);}
         catch(...){Fail(L"无法启动界面文件检查",E_FAIL);return;}
-        if(!SetTimer(hwnd,kIntegrityPoll,50,nullptr)){
+        if(!SetTimer(hwnd,kIntegrityPoll,25,nullptr)){
             integrityTask.reset();Fail(L"无法等待界面文件检查",HRESULT_FROM_WIN32(GetLastError()));return;
         }
         CompleteIntegrity();
@@ -521,6 +661,40 @@ LRESULT CALLBACK WebViewPageWindow::WindowProc(HWND hwnd, UINT message, WPARAM w
     }
     if (!state) return DefWindowProcW(hwnd, message, wparam, lparam);
     switch (message) {
+    case WM_NCCALCSIZE:
+        if (!state->verification && wparam == TRUE) {
+            if (IsZoomed(hwnd)) {
+                auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
+                MONITORINFO monitor{}; monitor.cbSize = sizeof(monitor);
+                if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) {
+                    params->rgrc[0] = monitor.rcWork;
+                }
+            }
+            return 0;
+        }
+        break;
+    case WM_GETMINMAXINFO: {
+        if (!state->verification) {
+            auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
+            const unsigned dpi = GetDpiForWindow(hwnd);
+            const double scale = dpi ? static_cast<double>(dpi) / 96.0 : 1.0;
+            info->ptMinTrackSize.x = static_cast<LONG>(std::lround(kMinWindowWidthDip * scale));
+            info->ptMinTrackSize.y = static_cast<LONG>(std::lround(kMinWindowHeightDip * scale));
+            MONITORINFO monitor{}; monitor.cbSize = sizeof(monitor);
+            if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) {
+                info->ptMaxPosition.x = monitor.rcWork.left - monitor.rcMonitor.left;
+                info->ptMaxPosition.y = monitor.rcWork.top - monitor.rcMonitor.top;
+                info->ptMaxSize.x = monitor.rcWork.right - monitor.rcWork.left;
+                info->ptMaxSize.y = monitor.rcWork.bottom - monitor.rcWork.top;
+            }
+            return 0;
+        }
+        break;
+    }
+    case WM_EXITSIZEMOVE:
+        if (!state->verification && !state->fullscreen) SaveWindowSizeDip(hwnd);
+        desktop_level::RequestAll();
+        return 0;
     case WM_SIZE:
         if (state->resizingInterface) { state->Layout(); return 0; }
         state->UpdateVisibility(wparam==SIZE_MINIMIZED);
@@ -568,9 +742,29 @@ LRESULT CALLBACK WebViewPageWindow::WindowProc(HWND hwnd, UINT message, WPARAM w
             ReleaseCapture(); SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
         }
         return 0;
+    case kResizeMessage:
+        if (!state->fullscreen && (GetAsyncKeyState(VK_LBUTTON)&0x8000)) {
+            ReleaseCapture(); SendMessageW(hwnd, WM_NCLBUTTONDOWN, wparam, 0);
+        }
+        return 0;
+    case kIntegrityDoneMessage:
+        state->CompleteIntegrity();
+        return 0;
+    case kForceCloseMessage:
+        state->forceDestroy = true;
+        DestroyWindow(hwnd);
+        return 0;
     case WM_TIMER:
         if(wparam==kIntegrityPoll)state->CompleteIntegrity();
         else if(wparam==kCleanupTimeout){KillTimer(hwnd,kCleanupTimeout);state->ApplyLifecycleActions(state->lifecycle.OnCleanupTimeout());}
+        else if(wparam==kIdleReclaimTimeout){
+            KillTimer(hwnd,kIdleReclaimTimeout);
+            if(state->hiddenByClose&&!state->closing&&!state->verification){
+                diag::Log("webview-lifecycle","idle-reclaim-destroy after 60s hidden");
+                state->forceDestroy=true;
+                DestroyWindow(hwnd);
+            }
+        }
         else if (wparam == kStartupTimeout && !state->ready) state->Fail(L"界面初始化超时", HRESULT_FROM_WIN32(ERROR_TIMEOUT));
         return 0;
     case WM_ERASEBKGND: return 1;
@@ -594,7 +788,13 @@ LRESULT CALLBACK WebViewPageWindow::WindowProc(HWND hwnd, UINT message, WPARAM w
         buffer.Present(state->fullscreen?0.f:static_cast<float>(34*zoom*dpi));
         EndPaint(hwnd, &paint); return 0;
     }
-    case WM_CLOSE: DestroyWindow(hwnd); return 0;
+    case WM_CLOSE:
+        if (state->hideOnClose && !state->forceDestroy && state->error.empty()) {
+            state->HideForClose();
+            return 0;
+        }
+        if (!state->verification && !state->fullscreen) SaveWindowSizeDip(hwnd);
+        DestroyWindow(hwnd); return 0;
     case WM_DESTROY: state->Close(); if(!state->ending)PostQuitMessage(state->result); return 0;
     case WM_NCDESTROY: state->hwnd = nullptr; SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0); break;
     }
@@ -606,6 +806,7 @@ int WebViewPageWindow::Run(HINSTANCE instance,CommandHandler handler,bool verifi
     const auto initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(initialized)) return 1;
     state_ = std::make_shared<State>(); state_->handler = std::move(handler); state_->verification = verification;
+    state_->hideOnClose = hideOnClose_ && !verification;
     state_->applicationHandler=applicationHandler_;
     state_->visibilityHandler=visibilityHandler_;
     if(verification) {
@@ -631,30 +832,51 @@ int WebViewPageWindow::Run(HINSTANCE instance,CommandHandler handler,bool verifi
     const unsigned openDpi = state_->verificationRasterDpi ? state_->verificationRasterDpi : monitorDpi;
     const double scale = static_cast<double>(openDpi)/96.0;
     const auto& area = monitor.rcWork;
-    auto bounds = ui::CalculateManagerWindowBounds({0,0,static_cast<int>(std::lround((area.right-area.left)/scale)),static_cast<int>(std::lround((area.bottom-area.top)/scale))});
-    if(state_->verificationRasterDpi) {
-        bounds.width=960;bounds.height=540;
-        bounds.x=static_cast<int>(std::lround(((area.right-area.left)/scale-bounds.width)/2));
-        bounds.y=static_cast<int>(std::lround(((area.bottom-area.top)/scale-bounds.height)/2));
-    }
-    {
-        // Keep the size whole in physical pixels: a fractional width (for
-        // example 1493 DIP at 125%) leaves the page and the rounded frame a
-        // quarter pixel apart at the right corners.
+    const int workWidthDip = static_cast<int>(std::lround((area.right - area.left) / scale));
+    const int workHeightDip = static_cast<int>(std::lround((area.bottom - area.top) / scale));
+    int initWidthPx = 0, initHeightPx = 0, initXPx = 0, initYPx = 0;
+    if (verification) {
+        auto bounds = ui::CalculateManagerWindowBounds({0,0,workWidthDip,workHeightDip});
+        if(state_->verificationRasterDpi) {
+            bounds.width=960;bounds.height=540;
+            bounds.x=static_cast<int>(std::lround((workWidthDip-bounds.width)/2.0));
+            bounds.y=static_cast<int>(std::lround((workHeightDip-bounds.height)/2.0));
+        }
         const int dpi=static_cast<int>(openDpi);
         const int step=dpi>0?96/std::gcd(96,dpi):1;
         const int width=bounds.width-bounds.width%step,height=bounds.height-bounds.height%step;
         bounds.x+=(bounds.width-width)/2;bounds.y+=(bounds.height-height)/2;
         bounds.width=width;bounds.height=height;
+        state_->interfaceScale=interfaceScale_;
+        state_->referenceWidth=static_cast<int>(std::lround(bounds.width*scale));
+        state_->referenceHeight=static_cast<int>(std::lround(bounds.height*scale));
+        state_->referenceDpi=static_cast<int>(openDpi);
+        const auto scaled=ui::ScaleManagerWindowBounds({0,0,state_->referenceWidth,state_->referenceHeight},interfaceScale_);
+        initWidthPx = scaled.width;
+        initHeightPx = scaled.height;
+        initXPx = area.left + static_cast<int>(std::lround(bounds.x*scale));
+        initYPx = area.top + static_cast<int>(std::lround(bounds.y*scale));
+    } else {
+        int widthDip = kDefaultWindowWidthDip, heightDip = kDefaultWindowHeightDip;
+        LoadWindowSizeDip(widthDip, heightDip);
+        const int maxW = std::max(kMinWindowWidthDip, workWidthDip - 48);
+        const int maxH = std::max(kMinWindowHeightDip, workHeightDip - 48);
+        widthDip = std::clamp(widthDip, kMinWindowWidthDip, maxW);
+        heightDip = std::clamp(heightDip, kMinWindowHeightDip, maxH);
+        initWidthPx = static_cast<int>(std::lround(widthDip * scale));
+        initHeightPx = static_cast<int>(std::lround(heightDip * scale));
+        initXPx = static_cast<int>(area.left) + std::max(0, (static_cast<int>(area.right - area.left) - initWidthPx) / 2);
+        initYPx = static_cast<int>(area.top) + std::max(0, (static_cast<int>(area.bottom - area.top) - initHeightPx) / 2);
+        state_->interfaceScale = interfaceScale_;
+        state_->referenceWidth = initWidthPx;
+        state_->referenceHeight = initHeightPx;
+        state_->referenceDpi = static_cast<int>(openDpi);
     }
-    state_->interfaceScale=interfaceScale_;
-    state_->referenceWidth=static_cast<int>(std::lround(bounds.width*scale));
-    state_->referenceHeight=static_cast<int>(std::lround(bounds.height*scale));
-    state_->referenceDpi=static_cast<int>(openDpi);
-    const auto scaled=ui::ScaleManagerWindowBounds({0,0,state_->referenceWidth,state_->referenceHeight},interfaceScale_);
-    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW, kClassName, L"HaloDesk", WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX,
-        area.left + static_cast<int>(std::lround(bounds.x*scale)), area.top + static_cast<int>(std::lround(bounds.y*scale)),
-        scaled.width,scaled.height,nullptr,nullptr,instance,state_.get());
+    const DWORD style = verification
+        ? (WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX)
+        : (WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX);
+    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW, kClassName, L"HaloDesk", style,
+        initXPx, initYPx, initWidthPx, initHeightPx, nullptr, nullptr, instance, state_.get());
     if (!hwnd) { state_.reset(); CoUninitialize(); return 1; }
     state_->Layout();
     state_->Initialize();
@@ -684,6 +906,10 @@ void WebViewPageWindow::ConfigureApplicationCommands(ApplicationCommandHandler h
 void WebViewPageWindow::ConfigureVisibility(VisibilityHandler handler) {
     visibilityHandler_=std::move(handler);
 }
+void WebViewPageWindow::ConfigureHideOnClose(bool enabled) {
+    hideOnClose_ = enabled;
+    if (state_) state_->hideOnClose = enabled && !state_->verification;
+}
 bool WebViewPageWindow::SetInterfaceScale(int percent) {
     if (percent<50 || percent>75) return false;
     if (state_ && state_->hwnd && !state_->SetScale(percent)) return false;
@@ -696,13 +922,14 @@ void WebViewPageWindow::SetGameCovered(bool covered) {
     state_->UpdateVisibility(IsIconic(state_->hwnd)!=FALSE);
 }
 void WebViewPageWindow::RequestClose() { if (state_ && state_->hwnd) PostMessageW(state_->hwnd, WM_CLOSE, 0, 0); }
+void WebViewPageWindow::ForceClose() { if (state_ && state_->hwnd) PostMessageW(state_->hwnd, kForceCloseMessage, 0, 0); }
+bool WebViewPageWindow::IsShown() const {
+    return state_ && !state_->closing && state_->hwnd && !state_->hiddenByClose && IsWindowVisible(state_->hwnd) != FALSE;
+}
 HWND WebViewPageWindow::Handle() const { return state_?state_->hwnd:nullptr; }
 void WebViewPageWindow::Post(const std::wstring& message) { if (state_) state_->Post(message); }
 void WebViewPageWindow::Present() {
-    if (!state_ || !state_->hwnd || (!state_->ready&&state_->error.empty())) return;
-    ShowWindow(state_->hwnd, IsIconic(state_->hwnd) ? SW_RESTORE : SW_SHOW);
-    SetForegroundWindow(state_->hwnd);
-    desktop_level::ManagerSelected();
-    state_->Post(L"{\"version\":1,\"type\":\"visibility\",\"visible\":true}");
+    if (!state_) return;
+    state_->PresentWindow();
 }
 }

@@ -329,6 +329,7 @@ struct IslandWindow::Impl {
         std::function<bool()> audioPlaying{};
         std::function<std::wstring()> voiceCaption{};
         std::function<void()> shown{};
+        std::function<void()> dismiss{};
         bool update = false;
     };
     std::optional<Notice> notice;
@@ -2192,7 +2193,7 @@ struct IslandWindow::Impl {
         Notice next{value.id, value.body.substr(0, 512), value.title.substr(0, 128), true, value.activate,
             GetTickCount64() + 60000, notificationIcons.Load(value.icon),value.coalesceKey,
             std::clamp(value.durationMs, 1000u, 60000u), value.presented, false, value.audioLevel, value.audioPlaying,
-            value.voiceCaption, value.shown, value.icon == "update"};
+            value.voiceCaption, value.shown, value.dismiss, value.icon == "update"};
         if (value.immediate && (!notice || notice->id != next.id)) {
             // Timed voice reminders show at their scheduled instant. Preserve
             // ordinary content to resume afterwards, without replaying a voice.
@@ -3264,7 +3265,12 @@ struct IslandWindow::Impl {
             }
             return;
         }
-        if (hit == 410) { DismissNotice(); return; }
+        if (hit == 410) {
+            const auto onDismiss = (notice && notice->transient) ? notice->dismiss : std::function<void()>{};
+            DismissNotice();
+            if (onDismiss) onDismiss();
+            return;
+        }
         if (hit == 412) return;
         if (hit == 540) { reminders.clear(); Expand(false); Animate(); return; }
         if (hit >= 500 && hit < 520 + MaxReminders) {

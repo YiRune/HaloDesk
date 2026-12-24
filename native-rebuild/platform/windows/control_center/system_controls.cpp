@@ -1,348 +1,28 @@
-#include <winsock2.h>
-#include <ws2ipdef.h>
-#include <iptypes.h>
 #include "platform/windows/control_center/system_controls.h"
-#include "platform/windows/silent_privacy.h"
 #include "platform/windows/diagnostics/runtime_log.h"
 #include <dwmapi.h>
-#include <wlanapi.h>
-#include <mmdeviceapi.h>
-#include <endpointvolume.h>
-#include <functiondiscoverykeys_devpkey.h>
-#include <physicalmonitorenumerationapi.h>
-#include <highlevelmonitorconfigurationapi.h>
+#include <objbase.h>
 #include <uiautomation.h>
-#include <wbemidl.h>
-#include <iphlpapi.h>
-#include <winrt/base.h>
-#include <winrt/Windows.Foundation.h>
-#include <winrt/Windows.Foundation.Collections.h>
-#include <winrt/Windows.Devices.Radios.h>
-#include <winrt/Windows.Networking.Connectivity.h>
-#include <winrt/Windows.Networking.NetworkOperators.h>
+#include <wrl/client.h>
 #include <algorithm>
-#include <chrono>
+#include <atomic>
 #include <cmath>
-#include <map>
-#include <mutex>
-#include <set>
+#include <cstdint>
+#include <string>
+#include <thread>
+#include <vector>
 
 namespace lume::platform::windows::control_center {
 namespace {
-using winrt::com_ptr;
-namespace Radios = winrt::Windows::Devices::Radios;
-namespace Operators = winrt::Windows::Networking::NetworkOperators;
-namespace Connectivity = winrt::Windows::Networking::Connectivity;
+using Microsoft::WRL::ComPtr;
+std::atomic_bool controlsShuttingDown{false};
 
-// --- radios ---------------------------------------------------------------
-std::vector<Radios::Radio> AllRadios() {
-    std::vector<Radios::Radio> out;
-    try {
-        const auto operation = Radios::Radio::GetRadiosAsync();
-        const auto status = operation.wait_for(std::chrono::seconds(2));
-        if (status == winrt::Windows::Foundation::AsyncStatus::Completed) {
-            for (auto radio : operation.GetResults()) out.push_back(radio);
-        } else if (status == winrt::Windows::Foundation::AsyncStatus::Started) {
-            operation.Cancel();
-        }
-    } catch (...) {}
-    return out;
-}
-bool Wireless(Radios::RadioKind kind) {
-    return kind == Radios::RadioKind::WiFi || kind == Radios::RadioKind::Bluetooth || kind == Radios::RadioKind::MobileBroadband;
-}
-bool SetState(Radios::Radio& radio, bool on) {
-    try {
-        return radio.SetStateAsync(on ? Radios::RadioState::On : Radios::RadioState::Off).get() == Radios::RadioAccessStatus::Allowed;
-    } catch (...) { return false; }
-}
-// Radios turned off by Lume's airplane mode, restored when it is switched off.
-std::set<std::wstring> airplaneRestore;
-
-// --- Wi-Fi network ----------------------------------------------------------
-void ReadWifi(State& state) {
-    if (!HasExistingCapabilityAccess(L"wiFiControl")) return;
-    HANDLE handle = nullptr;
-    DWORD version = 0;
-    if (WlanOpenHandle(2, nullptr, &version, &handle) != ERROR_SUCCESS) return;
-    PWLAN_INTERFACE_INFO_LIST list = nullptr;
-    if (WlanEnumInterfaces(handle, nullptr, &list) == ERROR_SUCCESS && list) {
-        for (DWORD i = 0; i < list->dwNumberOfItems && state.ssid.empty(); ++i) {
-            if (list->InterfaceInfo[i].isState != wlan_interface_state_connected) continue;
-            DWORD size = 0;
-            PWLAN_CONNECTION_ATTRIBUTES attributes = nullptr;
-            if (WlanQueryInterface(handle, &list->InterfaceInfo[i].InterfaceGuid, wlan_intf_opcode_current_connection, nullptr,
-                                   &size, reinterpret_cast<void**>(&attributes), nullptr) != ERROR_SUCCESS || !attributes) continue;
-            const auto& ssid = attributes->wlanAssociationAttributes.dot11Ssid;
-            const std::string bytes(reinterpret_cast<const char*>(ssid.ucSSID), std::min<ULONG>(ssid.uSSIDLength, 32));
-            const int length = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
-            std::wstring name(static_cast<std::size_t>(std::max(length, 0)), L'\0');
-            if (length > 0) MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), name.data(), length);
-            state.ssid = name;
-            state.signal = static_cast<int>(attributes->wlanAssociationAttributes.wlanSignalQuality);
-            WlanFreeMemory(attributes);
-        }
-        WlanFreeMemory(list);
-    }
-    WlanCloseHandle(handle, nullptr);
-}
-void ReadAdapters(State& state) {
-    ULONG bytes = 16 * 1024;
-    std::vector<unsigned char> buffer(bytes);
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        const auto result = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-                                                 nullptr, reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data()), &bytes);
-        if (result == ERROR_BUFFER_OVERFLOW) { buffer.resize(bytes); continue; }
-        if (result != NO_ERROR) return;
-        state.wifiAdapter=false;
-        for (auto* adapter = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data()); adapter; adapter = adapter->Next) {
-            if(adapter->IfType==IF_TYPE_IEEE80211) state.wifiAdapter=true;
-            if (adapter->OperStatus == IfOperStatusUp && adapter->IfType == IF_TYPE_ETHERNET_CSMACD && adapter->FirstUnicastAddress)
-                state.ethernet=true;
-        }
-        return;
-    }
-}
-
-// --- mobile hotspot -------------------------------------------------------
-std::optional<Operators::NetworkOperatorTetheringManager> Tethering(std::wstring& reason) {
-    try {
-        const auto profile = Connectivity::NetworkInformation::GetInternetConnectionProfile();
-        if (!profile) { reason = L"no-network"; return std::nullopt; }
-        const auto capability = Operators::NetworkOperatorTetheringManager::GetTetheringCapabilityFromConnectionProfile(profile);
-        if (capability != Operators::TetheringCapability::Enabled) {
-            reason = capability == Operators::TetheringCapability::DisabledByGroupPolicy ? L"policy" :
-                     capability == Operators::TetheringCapability::DisabledByHardwareLimitation ? L"hardware" : L"unsupported";
-            return std::nullopt;
-        }
-        return Operators::NetworkOperatorTetheringManager::CreateFromConnectionProfile(profile);
-    } catch (...) { reason = L"unsupported"; return std::nullopt; }
-}
-
-// --- audio ------------------------------------------------------------------
-// Undocumented but stable since Windows 7; the only way to change the
-// default output device. Used only for SetDefaultEndpoint.
-struct __declspec(uuid("f8679f50-850a-41cf-9c72-430f290290c8")) IPolicyConfig : IUnknown {
-    virtual HRESULT STDMETHODCALLTYPE GetMixFormat(PCWSTR, void**) = 0;
-    virtual HRESULT STDMETHODCALLTYPE GetDeviceFormat(PCWSTR, INT, void**) = 0;
-    virtual HRESULT STDMETHODCALLTYPE ResetDeviceFormat(PCWSTR) = 0;
-    virtual HRESULT STDMETHODCALLTYPE SetDeviceFormat(PCWSTR, void*, void*) = 0;
-    virtual HRESULT STDMETHODCALLTYPE GetProcessingPeriod(PCWSTR, INT, PINT64, PINT64) = 0;
-    virtual HRESULT STDMETHODCALLTYPE SetProcessingPeriod(PCWSTR, PINT64) = 0;
-    virtual HRESULT STDMETHODCALLTYPE GetShareMode(PCWSTR, void*) = 0;
-    virtual HRESULT STDMETHODCALLTYPE SetShareMode(PCWSTR, void*) = 0;
-    virtual HRESULT STDMETHODCALLTYPE GetPropertyValue(PCWSTR, const PROPERTYKEY&, PROPVARIANT*) = 0;
-    virtual HRESULT STDMETHODCALLTYPE SetPropertyValue(PCWSTR, const PROPERTYKEY&, PROPVARIANT*) = 0;
-    virtual HRESULT STDMETHODCALLTYPE SetDefaultEndpoint(PCWSTR, ERole) = 0;
-    virtual HRESULT STDMETHODCALLTYPE SetEndpointVisibility(PCWSTR, INT) = 0;
-};
-constexpr CLSID PolicyConfigClient{0x870af99c, 0x171d, 0x4f9e, {0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9}};
-com_ptr<IMMDeviceEnumerator> Devices() {
-    com_ptr<IMMDeviceEnumerator> devices;
-    CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(devices.put()));
-    return devices;
-}
-com_ptr<IAudioEndpointVolume> Endpoint() {
-    com_ptr<IAudioEndpointVolume> endpoint;
-    com_ptr<IMMDevice> device;
-    if (const auto devices = Devices(); devices && SUCCEEDED(devices->GetDefaultAudioEndpoint(eRender, eMultimedia, device.put())))
-        device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, endpoint.put_void());
-    return endpoint;
-}
-std::wstring DeviceId(IMMDevice* device) {
-    LPWSTR id = nullptr;
-    std::wstring out;
-    if (SUCCEEDED(device->GetId(&id)) && id) out = id;
-    CoTaskMemFree(id);
-    return out;
-}
-void ReadAudio(State& state) {
-    const auto devices = Devices();
-    if (!devices) return;
-    com_ptr<IMMDevice> current;
-    if (SUCCEEDED(devices->GetDefaultAudioEndpoint(eRender, eMultimedia, current.put()))) state.output = DeviceId(current.get());
-    com_ptr<IMMDeviceCollection> all;
-    UINT count = 0;
-    if (SUCCEEDED(devices->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, all.put())) && SUCCEEDED(all->GetCount(&count)))
-        for (UINT i = 0; i < count && i < 32; ++i) {
-            com_ptr<IMMDevice> device;
-            com_ptr<IPropertyStore> properties;
-            if (FAILED(all->Item(i, device.put())) || FAILED(device->OpenPropertyStore(STGM_READ, properties.put()))) continue;
-            PROPVARIANT name;
-            PropVariantInit(&name);
-            if (SUCCEEDED(properties->GetValue(PKEY_Device_FriendlyName, &name)) && name.vt == VT_LPWSTR && name.pwszVal)
-                state.outputs.push_back({DeviceId(device.get()), name.pwszVal});
-            PropVariantClear(&name);
-        }
-    if (const auto endpoint = Endpoint()) {
-        float level = 0;
-        BOOL muted = FALSE;
-        if (SUCCEEDED(endpoint->GetMasterVolumeLevelScalar(&level)) && SUCCEEDED(endpoint->GetMute(&muted))) {
-            state.audioAvailable = true;
-            state.volume = static_cast<int>(std::lround(level * 100));
-            state.muted = muted != FALSE;
-        }
-    }
-}
-
-// --- brightness -------------------------------------------------------------
-struct DisplayInfo {
-    std::wstring device, name;
-    bool internal = false;
-};
-std::vector<DisplayInfo> ActiveDisplays() {
-    std::vector<DisplayInfo> out;
-    UINT32 pathCount = 0, modeCount = 0;
-    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS) return out;
-    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
-    std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
-    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) != ERROR_SUCCESS) return out;
-    paths.resize(pathCount);
-    for (const auto& path : paths) {
-        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
-        source.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(source), path.sourceInfo.adapterId, path.sourceInfo.id};
-        DISPLAYCONFIG_TARGET_DEVICE_NAME target{};
-        target.header = {DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, sizeof(target), path.targetInfo.adapterId, path.targetInfo.id};
-        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS) continue;
-        DisplayInfo info;
-        info.device = source.viewGdiDeviceName;
-        if (DisplayConfigGetDeviceInfo(&target.header) == ERROR_SUCCESS) info.name = target.monitorFriendlyDeviceName;
-        const auto tech = path.targetInfo.outputTechnology;
-        info.internal = tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL || tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED ||
-                        tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED;
-        if (info.name.empty()) info.name = info.internal ? L"内置显示器" : info.device.substr(info.device.find_last_of(L'\\') + 1);
-        if (std::none_of(out.begin(), out.end(), [&](const auto& d) { return d.device == info.device; })) out.push_back(info);
-    }
-    return out;
-}
-HMONITOR MonitorFor(const std::wstring& device) {
-    struct Search { const std::wstring* device; HMONITOR found = nullptr; } search{&device};
-    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL {
-        auto& s = *reinterpret_cast<Search*>(data);
-        MONITORINFOEXW info{};
-        info.cbSize = sizeof(info);
-        if (GetMonitorInfoW(monitor, &info) && *s.device == info.szDevice) { s.found = monitor; return FALSE; }
-        return TRUE;
-    }, reinterpret_cast<LPARAM>(&search));
-    return search.found;
-}
-// DDC/CI over the monitor cable: external displays.
-template <typename F> bool WithPhysical(const std::wstring& device, F&& use) {
-    const auto monitor = MonitorFor(device);
-    DWORD count = 0;
-    if (!monitor || !GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &count) || !count || count > 8) return false;
-    std::vector<PHYSICAL_MONITOR> physical(count);
-    if (!GetPhysicalMonitorsFromHMONITOR(monitor, count, physical.data())) return false;
-    const bool ok = use(physical[0].hPhysicalMonitor);
-    DestroyPhysicalMonitors(count, physical.data());
-    return ok;
-}
-std::optional<int> DdcRead(const std::wstring& device) {
-    int percent = -1;
-    WithPhysical(device, [&](HANDLE handle) {
-        DWORD minimum = 0, current = 0, maximum = 0;
-        if (!GetMonitorBrightness(handle, &minimum, &current, &maximum) || maximum <= minimum) return false;
-        percent = static_cast<int>(std::lround(100.0 * (current - minimum) / (maximum - minimum)));
-        return true;
-    });
-    return percent >= 0 ? std::optional<int>(percent) : std::nullopt;
-}
-bool DdcWrite(const std::wstring& device, int percent) {
-    return WithPhysical(device, [&](HANDLE handle) {
-        DWORD minimum = 0, current = 0, maximum = 0;
-        if (!GetMonitorBrightness(handle, &minimum, &current, &maximum) || maximum <= minimum) return false;
-        return SetMonitorBrightness(handle, minimum + static_cast<DWORD>(std::lround((maximum - minimum) * percent / 100.0))) != FALSE;
-    });
-}
-// WMI: laptop and tablet panels.
-com_ptr<IWbemServices> Wmi() {
-    com_ptr<IWbemLocator> locator;
-    com_ptr<IWbemServices> services;
-    if (FAILED(CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(locator.put())))) return nullptr;
-    BSTR space = SysAllocString(L"ROOT\\WMI");
-    const HRESULT connected = locator->ConnectServer(space, nullptr, nullptr, nullptr, 0, nullptr, nullptr, services.put());
-    SysFreeString(space);
-    if (FAILED(connected)) return nullptr;
-    CoSetProxyBlanket(services.get(), RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr, RPC_C_AUTHN_LEVEL_CALL,
-                      RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE);
-    return services;
-}
-std::optional<int> WmiRead() {
-    const auto services = Wmi();
-    if (!services) return std::nullopt;
-    com_ptr<IEnumWbemClassObject> rows;
-    BSTR language = SysAllocString(L"WQL"), query = SysAllocString(L"SELECT CurrentBrightness FROM WmiMonitorBrightness WHERE Active=TRUE");
-    const HRESULT hr = services->ExecQuery(language, query, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, rows.put());
-    SysFreeString(language);
-    SysFreeString(query);
-    if (FAILED(hr) || !rows) return std::nullopt;
-    com_ptr<IWbemClassObject> row;
-    ULONG returned = 0;
-    if (FAILED(rows->Next(2000, 1, row.put(), &returned)) || !returned) return std::nullopt;
-    VARIANT value;
-    VariantInit(&value);
-    std::optional<int> out;
-    if (SUCCEEDED(row->Get(L"CurrentBrightness", 0, &value, nullptr, nullptr)) && (value.vt == VT_UI1 || value.vt == VT_I4))
-        out = value.vt == VT_UI1 ? value.bVal : value.lVal;
-    VariantClear(&value);
-    return out;
-}
-bool WmiWrite(int percent) {
-    const auto services = Wmi();
-    if (!services) return false;
-    com_ptr<IEnumWbemClassObject> rows;
-    BSTR language = SysAllocString(L"WQL"), query = SysAllocString(L"SELECT * FROM WmiMonitorBrightnessMethods WHERE Active=TRUE");
-    const HRESULT hr = services->ExecQuery(language, query, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, rows.put());
-    SysFreeString(language);
-    SysFreeString(query);
-    if (FAILED(hr) || !rows) return false;
-    com_ptr<IWbemClassObject> row, type, signature, input;
-    ULONG returned = 0;
-    if (FAILED(rows->Next(2000, 1, row.put(), &returned)) || !returned) return false;
-    VARIANT path;
-    VariantInit(&path);
-    if (FAILED(row->Get(L"__PATH", 0, &path, nullptr, nullptr)) || path.vt != VT_BSTR) return false;
-    BSTR className = SysAllocString(L"WmiMonitorBrightnessMethods"), method = SysAllocString(L"WmiSetBrightness");
-    bool ok = SUCCEEDED(services->GetObject(className, 0, nullptr, type.put(), nullptr)) &&
-              SUCCEEDED(type->GetMethod(method, 0, signature.put(), nullptr)) && SUCCEEDED(signature->SpawnInstance(0, input.put()));
-    if (ok) {
-        VARIANT timeout, level;
-        VariantInit(&timeout);
-        VariantInit(&level);
-        timeout.vt = VT_I4;timeout.lVal = 0;
-        level.vt = VT_UI1;level.bVal = static_cast<BYTE>(std::clamp(percent, 0, 100));
-        ok = SUCCEEDED(input->Put(L"Timeout", 0, &timeout, 0)) && SUCCEEDED(input->Put(L"Brightness", 0, &level, 0)) &&
-             SUCCEEDED(services->ExecMethod(path.bstrVal, method, 0, nullptr, input.get(), nullptr, nullptr));
-    }
-    SysFreeString(className);
-    SysFreeString(method);
-    VariantClear(&path);
-    return ok;
-}
-// How each adjustable display is driven; refreshed with readBrightness.
-struct Adjustable { std::wstring device, name; bool wmi = false; int level = 0; };
-std::vector<Adjustable> adjustable;
-void ReadBrightness() {
-    adjustable.clear();
-    bool wmiUsed = false;
-    for (const auto& display : ActiveDisplays()) {
-        if (display.internal && !wmiUsed) {
-            if (const auto level = WmiRead()) {
-                adjustable.push_back({display.device, display.name, true, *level});
-                wmiUsed = true;
-                continue;
-            }
-        }
-        if (const auto level = DdcRead(display.device)) adjustable.push_back({display.device, display.name, false, *level});
-    }
-}
-
-// --- notification area -----------------------------------------------------
+// --- notification area overflow --------------------------------------------
 HWND Win10Chevron() {
     const HWND notify = FindWindowExW(FindWindowW(L"Shell_TrayWnd", nullptr), nullptr, L"TrayNotifyWnd", nullptr);
     const HWND button = notify ? FindWindowExW(notify, nullptr, L"Button", nullptr) : nullptr;
     // IsWindowVisible also tests the parent, which Lume may have hidden.
-    return button && (GetWindowLongPtrW(button,GWL_STYLE)&WS_VISIBLE) ? button : nullptr;
+    return button && (GetWindowLongPtrW(button, GWL_STYLE) & WS_VISIBLE) ? button : nullptr;
 }
 struct BstrGuard {
     BSTR value = nullptr;
@@ -362,14 +42,14 @@ bool IsChevronGlyph(BSTR text) {
 }
 bool HasChevronGlyph(IUIAutomationTreeWalker* walker, IUIAutomationElement* element, int depth, ULONGLONG started) {
     if (!walker || !element || depth > 2 || GetTickCount64() - started >= 700) return false;
-    com_ptr<IUIAutomationElement> child;
-    if (FAILED(walker->GetFirstChildElement(element, child.put()))) return false;
+    ComPtr<IUIAutomationElement> child;
+    if (FAILED(walker->GetFirstChildElement(element, &child))) return false;
     while (child && GetTickCount64() - started < 700) {
         BstrGuard name;
         if (SUCCEEDED(child->get_CurrentName(&name.value)) && IsChevronGlyph(name.value)) return true;
-        if (depth < 2 && HasChevronGlyph(walker, child.get(), depth + 1, started)) return true;
-        com_ptr<IUIAutomationElement> next;
-        if (FAILED(walker->GetNextSiblingElement(child.get(), next.put()))) break;
+        if (depth < 2 && HasChevronGlyph(walker, child.Get(), depth + 1, started)) return true;
+        ComPtr<IUIAutomationElement> next;
+        if (FAILED(walker->GetNextSiblingElement(child.Get(), &next))) break;
         child = std::move(next);
     }
     return false;
@@ -377,13 +57,12 @@ bool HasChevronGlyph(IUIAutomationTreeWalker* walker, IUIAutomationElement* elem
 // Windows 11: the chevron is a SystemTray.NormalButton or (when taskbar accent
 // styling / newer 24H2+ tray styles are active) SystemTray.AccentButton with a
 // Fluent chevron glyph and no Image child. Language independent.
-com_ptr<IUIAutomationInvokePattern> Win11Chevron(HWND tray) {
-    // Explorer creates the overflow lazily. Its absence before the first click
-    // says nothing about whether the chevron exists.
-    com_ptr<IUIAutomation> automation;
-    if (FAILED(CoCreateInstance(__uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(automation.put()))) &&
-        FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(automation.put())))) return nullptr;
-    if (const auto limits=automation.try_as<IUIAutomation2>()) {
+ComPtr<IUIAutomationInvokePattern> Win11Chevron(HWND tray) {
+    ComPtr<IUIAutomation> automation;
+    if (FAILED(CoCreateInstance(__uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&automation))) &&
+        FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&automation)))) return nullptr;
+    ComPtr<IUIAutomation2> limits;
+    if (SUCCEEDED(automation.As(&limits)) && limits) {
         limits->put_ConnectionTimeout(500);
         limits->put_TransactionTimeout(700);
     }
@@ -396,53 +75,55 @@ com_ptr<IUIAutomationInvokePattern> Win11Chevron(HWND tray) {
     }
     hosts.push_back(tray);
     auto makeClassCondition = [&](const wchar_t* className) {
-        com_ptr<IUIAutomationCondition> cond;
+        ComPtr<IUIAutomationCondition> cond;
         VARIANT v;
         VariantInit(&v);
         v.vt = VT_BSTR;
         v.bstrVal = SysAllocString(className);
-        if (v.bstrVal) automation->CreatePropertyCondition(UIA_ClassNamePropertyId, v, cond.put());
+        if (v.bstrVal) automation->CreatePropertyCondition(UIA_ClassNamePropertyId, v, &cond);
         VariantClear(&v);
         return cond;
     };
     const auto byNormal = makeClassCondition(L"SystemTray.NormalButton");
     const auto byAccent = makeClassCondition(L"SystemTray.AccentButton");
-    com_ptr<IUIAutomationCondition> byClass, image;
-    if (byNormal && byAccent) automation->CreateOrCondition(byNormal.get(), byAccent.get(), byClass.put());
+    ComPtr<IUIAutomationCondition> byClass, image;
+    if (byNormal && byAccent) automation->CreateOrCondition(byNormal.Get(), byAccent.Get(), &byClass);
     else byClass = byNormal ? byNormal : byAccent;
     VARIANT type;
     VariantInit(&type);
-    type.vt = VT_I4;type.lVal = UIA_ImageControlTypeId;
-    automation->CreatePropertyCondition(UIA_ControlTypePropertyId, type, image.put());
-    com_ptr<IUIAutomationCacheRequest> cache;
-    if (!byClass || !image || FAILED(automation->CreateCacheRequest(cache.put())) || !cache ||
+    type.vt = VT_I4;
+    type.lVal = UIA_ImageControlTypeId;
+    automation->CreatePropertyCondition(UIA_ControlTypePropertyId, type, &image);
+    ComPtr<IUIAutomationCacheRequest> cache;
+    if (!byClass || !image || FAILED(automation->CreateCacheRequest(&cache)) || !cache ||
         FAILED(cache->AddProperty(UIA_BoundingRectanglePropertyId)) ||
         FAILED(cache->AddProperty(UIA_ClassNamePropertyId)) ||
         FAILED(cache->AddProperty(UIA_AutomationIdPropertyId))) return nullptr;
-    com_ptr<IUIAutomationTreeWalker> rawWalker;
-    automation->get_RawViewWalker(rawWalker.put());
-    const auto started=GetTickCount64();
+    ComPtr<IUIAutomationTreeWalker> rawWalker;
+    automation->get_RawViewWalker(&rawWalker);
+    const auto started = GetTickCount64();
     struct Candidate {
         LONG left = 0;
         bool isNormal = false;
         bool isNotifyItem = false;
-        com_ptr<IUIAutomationElement> button;
+        ComPtr<IUIAutomationElement> button;
     };
     for (HWND host : hosts) {
-        if(!host)continue;
-        if(GetTickCount64()-started>=700)break;
-        com_ptr<IUIAutomationElement> root;
-        com_ptr<IUIAutomationElementArray> buttons;
-        int count=0;
-        if(FAILED(automation->ElementFromHandle(host,root.put()))||!root||GetTickCount64()-started>=700||
-           FAILED(root->FindAllBuildCache(TreeScope_Descendants,byClass.get(),cache.get(),buttons.put()))||!buttons||
-           FAILED(buttons->get_Length(&count)))continue;
+        if (!host) continue;
+        if (GetTickCount64() - started >= 700) break;
+        ComPtr<IUIAutomationElement> root;
+        ComPtr<IUIAutomationElementArray> buttons;
+        int count = 0;
+        if (FAILED(automation->ElementFromHandle(host, &root)) || !root || GetTickCount64() - started >= 700 ||
+            FAILED(root->FindAllBuildCache(TreeScope_Descendants, byClass.Get(), cache.Get(), &buttons)) || !buttons ||
+            FAILED(buttons->get_Length(&count))) continue;
         std::vector<Candidate> candidates;
         candidates.reserve(static_cast<std::size_t>(std::max(count, 0)));
-        for(int i=0;i<count;++i){
-            com_ptr<IUIAutomationElement> button;
+        for (int i = 0; i < count; ++i) {
+            ComPtr<IUIAutomationElement> button;
             RECT bounds{};
-            if(SUCCEEDED(buttons->GetElement(i,button.put()))&&button&&SUCCEEDED(button->get_CachedBoundingRectangle(&bounds))&&!IsRectEmpty(&bounds)) {
+            if (SUCCEEDED(buttons->GetElement(i, &button)) && button &&
+                SUCCEEDED(button->get_CachedBoundingRectangle(&bounds)) && !IsRectEmpty(&bounds)) {
                 BstrGuard cls, aid;
                 button->get_CachedClassName(&cls.value);
                 button->get_CachedAutomationId(&aid.value);
@@ -451,46 +132,49 @@ com_ptr<IUIAutomationInvokePattern> Win11Chevron(HWND tray) {
                 candidates.push_back({bounds.left, isNormal, isNotify, std::move(button)});
             }
         }
-        std::stable_sort(candidates.begin(),candidates.end(),[](const auto& a,const auto& b){return a.left<b.left;});
+        std::stable_sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.left < b.left; });
         std::vector<std::size_t> normalFallback;
         for (std::size_t idx = 0; idx < candidates.size(); ++idx) {
-            if(GetTickCount64()-started>=700)break;
+            if (GetTickCount64() - started >= 700) break;
             const auto& c = candidates[idx];
             if (c.isNotifyItem) continue;
-            com_ptr<IUIAutomationElement> child;
-            if(FAILED(c.button->FindFirst(TreeScope_Descendants,image.get(),child.put()))||child)continue;
-            if (rawWalker && HasChevronGlyph(rawWalker.get(), c.button.get(), 0, started)) {
-                com_ptr<IUIAutomationInvokePattern> invoke;
-                if(SUCCEEDED(c.button->GetCurrentPatternAs(UIA_InvokePatternId,IID_PPV_ARGS(invoke.put())))&&invoke)return invoke;
+            ComPtr<IUIAutomationElement> child;
+            if (FAILED(c.button->FindFirst(TreeScope_Descendants, image.Get(), &child)) || child) continue;
+            if (rawWalker && HasChevronGlyph(rawWalker.Get(), c.button.Get(), 0, started)) {
+                ComPtr<IUIAutomationInvokePattern> invoke;
+                if (SUCCEEDED(c.button->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(&invoke))) && invoke) return invoke;
             }
             if (c.isNormal) normalFallback.push_back(idx);
         }
-        // Fallback for classic Windows 11 NormalButton builds where Quick Settings
-        // and Clock do not share SystemTray.NormalButton.
         for (const auto idx : normalFallback) {
-            if(GetTickCount64()-started>=700)break;
-            com_ptr<IUIAutomationInvokePattern> invoke;
-            if(SUCCEEDED(candidates[idx].button->GetCurrentPatternAs(UIA_InvokePatternId,IID_PPV_ARGS(invoke.put())))&&invoke)return invoke;
+            if (GetTickCount64() - started >= 700) break;
+            ComPtr<IUIAutomationInvokePattern> invoke;
+            if (SUCCEEDED(candidates[idx].button->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(&invoke))) && invoke) return invoke;
         }
     }
     return nullptr;
 }
 bool VisibleTrayWindow(HWND window) {
-    if (!window || !IsWindowVisible(window) || IsIconic(window)) return false;
-    DWORD cloaked=0;
-    if (SUCCEEDED(DwmGetWindowAttribute(window,DWMWA_CLOAKED,&cloaked,sizeof(cloaked))) && cloaked) return false;
-    if (GetWindowLongPtrW(window,GWL_EXSTYLE)&WS_EX_LAYERED) {
-        COLORREF key=0;BYTE alpha=255;DWORD flags=0;
-        if (GetLayeredWindowAttributes(window,&key,&alpha,&flags) && (flags&LWA_ALPHA) && !alpha) return false;
+    if (!window || !IsWindow(window) || !IsWindowVisible(window) || IsIconic(window)) return false;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return false;
+    if (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_LAYERED) {
+        COLORREF key = 0;
+        BYTE alpha = 255;
+        DWORD flags = 0;
+        if (GetLayeredWindowAttributes(window, &key, &alpha, &flags) && (flags & LWA_ALPHA) && !alpha) return false;
     }
-    RECT bounds{},intersection{};MONITORINFO monitor{sizeof(monitor)};
-    return GetWindowRect(window,&bounds) && GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&monitor) &&
-        IntersectRect(&intersection,&bounds,&monitor.rcMonitor) &&
-        intersection.right-intersection.left>8 && intersection.bottom-intersection.top>8;
+    RECT bounds{}, intersection{};
+    MONITORINFO monitor{sizeof(monitor)};
+    return GetWindowRect(window, &bounds) &&
+        GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor) &&
+        IntersectRect(&intersection, &bounds, &monitor.rcMonitor) &&
+        intersection.right - intersection.left > 8 && intersection.bottom - intersection.top > 8;
 }
 HWND VisibleOverflow() {
-    for (const auto* name : {L"TopLevelWindowForOverflowXamlIsland",L"NotifyIconOverflowWindow"}) {
-        const auto window=FindWindowW(name,nullptr);if(VisibleTrayWindow(window))return window;
+    for (const auto* name : {L"TopLevelWindowForOverflowXamlIsland", L"NotifyIconOverflowWindow"}) {
+        const auto window = FindWindowW(name, nullptr);
+        if (VisibleTrayWindow(window)) return window;
     }
     return nullptr;
 }
@@ -507,157 +191,242 @@ bool InvokeChevron(HWND tray) {
     if (SUCCEEDED(apartment)) CoUninitialize();
     return invoked;
 }
-}  // namespace
-
-State Read(const std::wstring& display, bool readBrightness) {
-    State state;
-    const auto radios = AllRadios();
-    for (const auto& radio : radios) {
-        const bool on = radio.State() == Radios::RadioState::On;
-        if (radio.Kind() == Radios::RadioKind::WiFi && !state.wifi.available) state.wifi = {true, on};
-        if (radio.Kind() == Radios::RadioKind::Bluetooth && !state.bluetooth.available) state.bluetooth = {true, on};
-        if (Wireless(radio.Kind())) {
-            state.airplaneAvailable = true;
-            if (on) state.airplaneOn = false;
-        }
-    }
-    // Airplane is on only when every wireless radio is off.
-    if (state.airplaneAvailable) {
-        state.airplaneOn = true;
-        for (const auto& radio : radios)
-            if (Wireless(radio.Kind()) && radio.State() == Radios::RadioState::On) state.airplaneOn = false;
-    }
-    ReadAdapters(state);
-    if (state.wifi.on || (!state.wifi.available && state.wifiAdapter.value_or(false))) ReadWifi(state);
-    if (const auto manager = Tethering(state.hotspotReason)) {
-        state.hotspotAvailable = true;
-        try { state.hotspotOn = manager->TetheringOperationalState() == Operators::TetheringOperationalState::On; } catch (...) {}
-    }
-    ReadAudio(state);
-    if (readBrightness) ReadBrightness();
-    for (const auto& item : adjustable) state.displays.push_back({item.device, item.name});
-    if (!adjustable.empty()) {
-        const auto found = std::find_if(adjustable.begin(), adjustable.end(), [&](const auto& a) { return a.device == display; });
-        const auto& chosen = found != adjustable.end() ? *found : adjustable.front();
-        state.brightnessAvailable = true;
-        state.display = chosen.device;
-        state.brightness = chosen.level;
-    }
-    SYSTEM_POWER_STATUS power{};
-    if (GetSystemPowerStatus(&power) && power.BatteryLifePercent != 255 && !(power.BatteryFlag & 128)) {
-        state.batteryAvailable = true;
-        state.battery = power.BatteryLifePercent;
-        state.charging = (power.BatteryFlag & BATTERY_FLAG_CHARGING) || power.ACLineStatus == 1;
-    }
-    // Checked on every read and cheaply: the taskbar exists. Finding the
-    // overflow button (UI Automation, slow, and not ready while Explorer
-    // starts) waits for the click, so the row never appears late.
-    return state;
-}
-
-bool SetRadio(bool wifi, bool on) {
-    bool ok = false;
-    for (auto& radio : AllRadios())
-        if (radio.Kind() == (wifi ? Radios::RadioKind::WiFi : Radios::RadioKind::Bluetooth)) ok = SetState(radio, on) || ok;
-    if (on) airplaneRestore.clear();
-    return ok;
-}
-bool SetAirplane(bool on) {
-    bool ok = false;
-    auto radios = AllRadios();
-    if (on) {
-        airplaneRestore.clear();
-        for (auto& radio : radios) {
-            if (!Wireless(radio.Kind())) continue;
-            if (radio.State() == Radios::RadioState::On) airplaneRestore.insert(std::wstring(radio.Name()));
-            ok = SetState(radio, false) || ok;
-        }
-    } else {
-        // Restore what airplane mode switched off, or everything when unknown.
-        for (auto& radio : radios)
-            if (Wireless(radio.Kind()) && (airplaneRestore.empty() || airplaneRestore.count(std::wstring(radio.Name()))))
-                ok = SetState(radio, true) || ok;
-        airplaneRestore.clear();
-    }
-    return ok;
-}
-bool SetHotspot(bool on) {
-    std::wstring reason;
-    const auto manager = Tethering(reason);
-    if (!manager) return false;
-    try {
-        const auto result = on ? manager->StartTetheringAsync().get() : manager->StopTetheringAsync().get();
-        return result.Status() == Operators::TetheringOperationStatus::Success;
-    } catch (...) { return false; }
-}
-bool SetVolume(int percent) {
-    const auto endpoint = Endpoint();
-    return endpoint && SUCCEEDED(endpoint->SetMasterVolumeLevelScalar(std::clamp(percent, 0, 100) / 100.f, nullptr)) &&
-           (percent == 0 || SUCCEEDED(endpoint->SetMute(FALSE, nullptr)));
-}
-bool SetMute(bool muted) {
-    const auto endpoint = Endpoint();
-    return endpoint && SUCCEEDED(endpoint->SetMute(muted, nullptr));
-}
-bool SetOutput(const std::wstring& id) {
-    State known;
-    ReadAudio(known);
-    if (std::none_of(known.outputs.begin(), known.outputs.end(), [&](const auto& o) { return o.id == id; })) return false;
-    com_ptr<IPolicyConfig> policy;
-    if (FAILED(CoCreateInstance(PolicyConfigClient, nullptr, CLSCTX_ALL, __uuidof(IPolicyConfig), policy.put_void())) || !policy)
-        return false;
-    bool ok = true;
-    for (const auto role : {eConsole, eMultimedia, eCommunications}) ok = SUCCEEDED(policy->SetDefaultEndpoint(id.c_str(), role)) && ok;
-    return ok;
-}
-bool SetBrightness(const std::wstring& display, int percent) {
-    percent = std::clamp(percent, 0, 100);
-    for (auto& item : adjustable)
-        if (item.device == display) {
-            const bool ok = item.wmi ? WmiWrite(percent) : DdcWrite(display, percent);
-            if (ok) item.level = percent;
-            return ok;
-        }
-    return false;
-}
-bool OpenTrayOverflow(POINT anchor, TrayPlacement placement) {
-    const auto started=GetTickCount64();
-    const auto finish=[started](bool ok,const char* stage){diag::Log("control-center-tray",std::string(stage)+(ok?" success":" failed")+" elapsed-ms="+std::to_string(GetTickCount64()-started));return ok;};
-    const HWND tray=FindWindowW(L"Shell_TrayWnd",nullptr);
-    if(!tray)return finish(false,"taskbar-missing");
-    HWND overflow=VisibleOverflow();
-    bool invoked=false;
-    if(!overflow){
-        invoked=InvokeChevron(tray);
-        // Explorer may have finished opening during Invoke; do not sleep first.
-        if(invoked){
-            const auto deadline=GetTickCount64()+1200;
-            while(!(overflow=VisibleOverflow())&&GetTickCount64()<deadline)Sleep(12);
-        }
-    }
-    if(!overflow)return finish(false,invoked?"tray-open-unconfirmed":"overflow-button-unavailable");
-    RECT bounds{};
-    if(!GetWindowRect(overflow, &bounds))return finish(false,"overflow-bounds");
-    const int width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
+std::atomic<std::uint64_t> overflowAnchorGeneration{0};
+bool ComputeOverflowPosition(HWND overflow, POINT anchor, TrayPlacement placement, POINT& out, RECT& current) {
+    if (!GetWindowRect(overflow, &current)) return false;
+    const int width = current.right - current.left, height = current.bottom - current.top;
     MONITORINFO monitor{sizeof(monitor)};
-    if(width<=0||height<=0||!GetMonitorInfoW(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST), &monitor))return finish(false,"overflow-monitor");
+    if (width <= 0 || height <= 0 || !GetMonitorInfoW(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST), &monitor))
+        return false;
     const auto& work = monitor.rcMonitor;
     const int desiredLeft = placement == TrayPlacement::Left ? anchor.x - width :
         placement == TrayPlacement::Right ? anchor.x : anchor.x - width / 2;
     const int desiredTop = placement == TrayPlacement::Above ? anchor.y - height :
         placement == TrayPlacement::Below ? anchor.y : anchor.y - height / 2;
-    const int left = std::clamp(desiredLeft, static_cast<int>(work.left), std::max(static_cast<int>(work.left),static_cast<int>(work.right) - width));
-    const int top = std::clamp(desiredTop,static_cast<int>(work.top),std::max(static_cast<int>(work.top),static_cast<int>(work.bottom)-height));
-    if(!SetWindowPos(overflow, HWND_TOPMOST, left, top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE))return finish(false,"overflow-position");
-    SetForegroundWindow(overflow);
-    return finish(VisibleTrayWindow(overflow),"overflow-visible");
+    out.x = std::clamp(desiredLeft, static_cast<int>(work.left), std::max(static_cast<int>(work.left), static_cast<int>(work.right) - width));
+    out.y = std::clamp(desiredTop, static_cast<int>(work.top), std::max(static_cast<int>(work.top), static_cast<int>(work.bottom) - height));
+    return true;
 }
+bool AnchorOverflowOnce(HWND overflow, POINT anchor, TrayPlacement placement, bool forceMove) {
+    POINT target{};
+    RECT current{};
+    if (!ComputeOverflowPosition(overflow, anchor, placement, target, current)) return false;
+    if (!forceMove && std::abs(current.left - target.x) <= 1 && std::abs(current.top - target.y) <= 1) return true;
+    return SetWindowPos(overflow, HWND_TOPMOST, target.x, target.y, 0, 0,
+                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER) != FALSE;
+}
+// Win11's TopLevelWindowForOverflowXamlIsland finishes XAML layout 50-300ms
+// after becoming visible and Explorer snaps it back to the native taskbar
+// corner. Keep guarding its anchor until the popup closes or a newer click runs.
+void StartOverflowAnchorGuard(HWND overflow, POINT anchor, TrayPlacement placement) {
+    if (controlsShuttingDown.load(std::memory_order_acquire)) return;
+    const auto generation = overflowAnchorGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+    try {
+        std::thread([overflow, anchor, placement, generation] {
+            const auto started = GetTickCount64();
+            const auto fastUntil = started + 900;
+            const auto maxUntil = started + 60000;
+            while (!controlsShuttingDown.load(std::memory_order_acquire) &&
+                   overflowAnchorGeneration.load(std::memory_order_acquire) == generation) {
+                const auto now = GetTickCount64();
+                if (now >= maxUntil) break;
+                if (!IsWindow(overflow) || !VisibleTrayWindow(overflow)) break;
+                AnchorOverflowOnce(overflow, anchor, placement, false);
+                Sleep(now < fastUntil ? 16 : 50);
+            }
+        }).detach();
+    } catch (...) {}
+}
+
+// --- native Windows Quick Settings (ControlCenterWindow) -------------------
+std::atomic<HWND> cachedQuickSettingsHwnd{nullptr};
+std::atomic<std::uint64_t> quickSettingsAnchorGeneration{0};
+std::atomic<ULONGLONG> lastQuickSettingsClosedAt{0};
+
+bool IsQuickSettingsWindow(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    wchar_t cls[64]{};
+    if (!GetClassNameW(hwnd, cls, ARRAYSIZE(cls))) return false;
+    if (wcscmp(cls, L"ControlCenterWindow") == 0) return true;
+    if (wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0) {
+        wchar_t title[128]{};
+        if (GetWindowTextW(hwnd, title, ARRAYSIZE(title)) > 0) {
+            return wcsstr(title, L"快速设置") != nullptr ||
+                   wcsstr(title, L"Quick settings") != nullptr ||
+                   wcsstr(title, L"操作中心") != nullptr ||
+                   wcsstr(title, L"Action Center") != nullptr;
+        }
+    }
+    return false;
+}
+
+HWND VisibleQuickSettings() {
+    if (const HWND fg = GetForegroundWindow(); IsQuickSettingsWindow(fg)) {
+        cachedQuickSettingsHwnd.store(fg, std::memory_order_release);
+        if (VisibleTrayWindow(fg)) return fg;
+    }
+    if (const HWND cached = cachedQuickSettingsHwnd.load(std::memory_order_acquire); IsQuickSettingsWindow(cached)) {
+        if (VisibleTrayWindow(cached)) return cached;
+    }
+    return nullptr;
+}
+
+bool SendWinKeyChord(WORD vk) {
+    if (GetAsyncKeyState(VK_CONTROL) < 0 || GetAsyncKeyState(VK_MENU) < 0 || GetAsyncKeyState(VK_SHIFT) < 0)
+        return false;
+    INPUT input[4]{};
+    input[0].type = INPUT_KEYBOARD;
+    input[0].ki.wVk = VK_LWIN;
+    input[0].ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+    input[1].type = INPUT_KEYBOARD;
+    input[1].ki.wVk = vk;
+    input[2].type = INPUT_KEYBOARD;
+    input[2].ki.wVk = vk;
+    input[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    input[3].type = INPUT_KEYBOARD;
+    input[3].ki.wVk = VK_LWIN;
+    input[3].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
+    const UINT sent = SendInput(4, input, sizeof(INPUT));
+    if (sent && sent < 4) {
+        const UINT releases = sent == 2 ? 2u : 1u;
+        SendInput(releases, input + 4 - releases, sizeof(INPUT));
+    }
+    return sent == 4;
+}
+
+bool AnchorQuickSettingsOnce(HWND hwnd, RECT anchor, TrayPlacement placement, bool forceMove) {
+    RECT current{};
+    if (!hwnd || !IsWindow(hwnd) || !GetWindowRect(hwnd, &current)) return false;
+    const int width = current.right - current.left;
+    const int height = current.bottom - current.top;
+    if (width <= 0 || height <= 0) return false;
+    const HMONITOR monHandle = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO monitor{sizeof(monitor)};
+    if (!monHandle || !GetMonitorInfoW(monHandle, &monitor)) return false;
+    UINT dpi = GetDpiForWindow(hwnd);
+    if (!dpi) dpi = 96;
+    const int gap = MulDiv(6, static_cast<int>(dpi), 96);
+    const int edgePad = MulDiv(8, static_cast<int>(dpi), 96);
+    const RECT& mon = monitor.rcMonitor;
+    const int minLeft = static_cast<int>(mon.left) + edgePad;
+    const int maxLeft = std::max(minLeft, static_cast<int>(mon.right) - width - edgePad);
+
+    int targetX = current.left;
+    int targetY = current.top;
+
+    // IMPORTANT: Never resize ControlCenterWindow (always pass SWP_NOSIZE).
+    // Sending WM_SIZE to ShellHost's XAML host clips the upper rows of Quick Settings.
+    // The card is bottom-aligned inside the full-height transparent ControlCenterWindow,
+    // so translating Y (top may be slightly negative in empty transparent space) aligns
+    // the bottom edge cleanly above the Dock with 100% intact rounded chrome.
+    if (placement == TrayPlacement::Above) {
+        const int centerX = (anchor.left + anchor.right) / 2;
+        targetX = std::clamp(centerX - width / 2, minLeft, maxLeft);
+        const int desiredBottom = std::clamp(static_cast<int>(anchor.top) - gap,
+                                             static_cast<int>(mon.top) + MulDiv(420, static_cast<int>(dpi), 96),
+                                             static_cast<int>(mon.bottom) - edgePad);
+        targetY = desiredBottom - height;
+    } else if (placement == TrayPlacement::Below) {
+        const int centerX = (anchor.left + anchor.right) / 2;
+        targetX = std::clamp(centerX - width / 2, minLeft, maxLeft);
+        const int approxCardH = MulDiv(410, static_cast<int>(dpi), 96);
+        const int desiredBottom = std::clamp(static_cast<int>(anchor.bottom) + gap + approxCardH,
+                                             static_cast<int>(mon.top) + approxCardH,
+                                             static_cast<int>(mon.bottom) - edgePad);
+        targetY = desiredBottom - height;
+    } else {
+        const int rawX = placement == TrayPlacement::Right
+            ? static_cast<int>(anchor.right) + gap
+            : static_cast<int>(anchor.left) - width - gap;
+        targetX = std::clamp(rawX, minLeft, maxLeft);
+        const int desiredBottom = std::clamp(static_cast<int>(anchor.bottom) + MulDiv(12, static_cast<int>(dpi), 96),
+                                             static_cast<int>(mon.top) + MulDiv(420, static_cast<int>(dpi), 96),
+                                             static_cast<int>(mon.bottom) - edgePad);
+        targetY = desiredBottom - height;
+    }
+
+    if (!forceMove && std::abs(current.left - targetX) <= 1 && std::abs(current.top - targetY) <= 1) {
+        return true;
+    }
+    // ControlCenterWindow lives in a higher Z-band; pass SWP_NOSIZE | SWP_NOZORDER.
+    return SetWindowPos(hwnd, nullptr, targetX, targetY, 0, 0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) != FALSE;
+}
+
+void StartQuickSettingsAnchorGuard(HWND hwnd, RECT anchor, TrayPlacement placement) {
+    if (controlsShuttingDown.load(std::memory_order_acquire)) return;
+    const auto generation = quickSettingsAnchorGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+    try {
+        std::thread([hwnd, anchor, placement, generation] {
+            const auto started = GetTickCount64();
+            const auto fastUntil = started + 1200;
+            const auto maxUntil = started + 120000;
+            while (!controlsShuttingDown.load(std::memory_order_acquire) &&
+                   quickSettingsAnchorGeneration.load(std::memory_order_acquire) == generation) {
+                const auto now = GetTickCount64();
+                if (now >= maxUntil) break;
+                if (!IsWindow(hwnd) || !VisibleTrayWindow(hwnd)) {
+                    lastQuickSettingsClosedAt.store(GetTickCount64(), std::memory_order_release);
+                    break;
+                }
+                AnchorQuickSettingsOnce(hwnd, anchor, placement, false);
+                Sleep(now < fastUntil ? 16 : 50);
+            }
+        }).detach();
+    } catch (...) {}
+}
+}  // namespace
+
+bool OpenTrayOverflow(POINT anchor, TrayPlacement placement) {
+    const auto started = GetTickCount64();
+    const auto finish = [started](bool ok, const char* stage) {
+        diag::Log("control-center-tray", std::string(stage) + (ok ? " success" : " failed") +
+                  " elapsed-ms=" + std::to_string(GetTickCount64() - started));
+        return ok;
+    };
+    const HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!tray) return finish(false, "taskbar-missing");
+    // Defensive uncloak in case a silent tray-wake cloak was ever interrupted.
+    constexpr wchar_t cloakMark[] = L"Lume.TrayOverflow.Cloaked.v1";
+    for (const auto* name : {L"TopLevelWindowForOverflowXamlIsland", L"NotifyIconOverflowWindow"}) {
+        const HWND w = FindWindowW(name, nullptr);
+        if (!w) continue;
+        const bool marked = GetPropW(w, cloakMark) != nullptr;
+        const auto ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
+        bool alphaZero = false;
+        if (ex & WS_EX_LAYERED) {
+            COLORREF key = 0; BYTE alpha = 255; DWORD flags = 0;
+            alphaZero = GetLayeredWindowAttributes(w, &key, &alpha, &flags) && (flags & LWA_ALPHA) && alpha == 0;
+        }
+        if (marked || alphaZero) {
+            SetLayeredWindowAttributes(w, 0, 255, LWA_ALPHA);
+            SetWindowLongPtrW(w, GWL_EXSTYLE, ex & ~static_cast<LONG_PTR>(WS_EX_LAYERED | WS_EX_TRANSPARENT));
+            RemovePropW(w, cloakMark);
+        }
+    }
+    HWND overflow = VisibleOverflow();
+    bool invoked = false;
+    if (!overflow) {
+        invoked = InvokeChevron(tray);
+        if (invoked) {
+            const auto deadline = GetTickCount64() + 1200;
+            while (!(overflow = VisibleOverflow()) && GetTickCount64() < deadline) Sleep(12);
+        }
+    }
+    if (!overflow) return finish(false, invoked ? "tray-open-unconfirmed" : "overflow-button-unavailable");
+    if (!AnchorOverflowOnce(overflow, anchor, placement, true)) return finish(false, "overflow-position");
+    SetForegroundWindow(overflow);
+    StartOverflowAnchorGuard(overflow, anchor, placement);
+    return finish(VisibleTrayWindow(overflow), "overflow-visible");
+}
+
 bool ToggleTrayOverflow(POINT anchor, TrayPlacement placement) {
     if (HWND overflow = VisibleOverflow()) {
+        overflowAnchorGeneration.fetch_add(1, std::memory_order_acq_rel);
         const auto started = GetTickCount64();
         const auto finish = [started](bool ok, const char* stage) {
             diag::Log("control-center-tray", std::string(stage) + (ok ? " success" : " failed") +
-                " elapsed-ms=" + std::to_string(GetTickCount64() - started));
+                      " elapsed-ms=" + std::to_string(GetTickCount64() - started));
             return ok;
         };
         const HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
@@ -676,4 +445,68 @@ bool ToggleTrayOverflow(POINT anchor, TrayPlacement placement) {
     }
     return OpenTrayOverflow(anchor, placement);
 }
+
+bool ToggleNativeQuickSettings(RECT anchor, TrayPlacement placement) {
+    if (controlsShuttingDown.load(std::memory_order_acquire)) return false;
+    const auto started = GetTickCount64();
+    const auto finish = [started](bool ok, const char* stage) {
+        diag::Log("native-quick-settings", std::string(stage) + (ok ? " success" : " failed") +
+                  " elapsed-ms=" + std::to_string(GetTickCount64() - started));
+        return ok;
+    };
+    if (HWND existing = VisibleQuickSettings()) {
+        quickSettingsAnchorGeneration.fetch_add(1, std::memory_order_acq_rel);
+        SendWinKeyChord('A');
+        const auto deadline = GetTickCount64() + 450;
+        while (VisibleQuickSettings() && GetTickCount64() < deadline) Sleep(12);
+        if (VisibleQuickSettings() && GetForegroundWindow() == existing) {
+            if (const HWND desktop = GetShellWindow()) SetForegroundWindow(desktop);
+        }
+        lastQuickSettingsClosedAt.store(GetTickCount64(), std::memory_order_release);
+        return finish(!VisibleQuickSettings(), "quick-settings-closed");
+    }
+    // Debounce: if Quick Settings was dismissed by this very click moments earlier, do not reopen it.
+    const auto closedAt = lastQuickSettingsClosedAt.load(std::memory_order_acquire);
+    if (closedAt && started >= closedAt && started - closedAt < 240ULL) {
+        return finish(true, "quick-settings-close-debounced");
+    }
+    if (!SendWinKeyChord('A')) return finish(false, "send-win-a");
+    HWND window = nullptr;
+    const auto deadline = GetTickCount64() + 1200;
+    while (!(window = VisibleQuickSettings()) && GetTickCount64() < deadline) Sleep(10);
+    if (!window) return finish(false, "quick-settings-not-found");
+    if (!AnchorQuickSettingsOnce(window, anchor, placement, true)) {
+        return finish(false, "quick-settings-position");
+    }
+    StartQuickSettingsAnchorGuard(window, anchor, placement);
+    return finish(VisibleTrayWindow(window), "quick-settings-visible");
+}
+
+void CloseNativeQuickSettings() {
+    if (HWND existing = VisibleQuickSettings()) {
+        quickSettingsAnchorGeneration.fetch_add(1, std::memory_order_acq_rel);
+        if (GetForegroundWindow() == existing) {
+            if (const HWND desktop = GetShellWindow()) SetForegroundWindow(desktop);
+        }
+        lastQuickSettingsClosedAt.store(GetTickCount64(), std::memory_order_release);
+    }
+}
+
+bool IsQuickSettingsOpen() {
+    return VisibleQuickSettings() != nullptr;
+}
+
+bool QuickSettingsRect(RECT& out) {
+    if (HWND existing = VisibleQuickSettings()) {
+        return GetWindowRect(existing, &out) != FALSE;
+    }
+    return false;
+}
+
+void ShutdownNativeControls() {
+    controlsShuttingDown.store(true, std::memory_order_release);
+    overflowAnchorGeneration.fetch_add(1, std::memory_order_acq_rel);
+    quickSettingsAnchorGeneration.fetch_add(1, std::memory_order_acq_rel);
+}
+
 }  // namespace lume::platform::windows::control_center

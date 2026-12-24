@@ -47,13 +47,23 @@ inline bool ExclusiveNotificationState(QUERY_USER_NOTIFICATION_STATE state) {
 inline bool ForegroundCoversMonitor(const RECT& bounds, const RECT& monitor, bool maximized, DWORD style,
                                    QUERY_USER_NOTIFICATION_STATE notification) {
     // Changing taskbar/work-area visibility can give an ordinary maximized
-    // window the full monitor rectangle for a few frames. Chromium custom
-    // frames may retain THICKFRAME without CAPTION, so account for both.
-    // A borderless/POPUP fullscreen can also report IsZoomed: its geometry,
-    // and genuine exclusive/presentation state, must continue to protect.
-    const bool ordinaryFrame = !(style & WS_POPUP) &&
-        ((style & WS_THICKFRAME) || (style & WS_CAPTION) == WS_CAPTION);
-    return Covers(bounds, monitor) &&
+    // window the full monitor rectangle (or whole display when taskbar is
+    // fully hidden). Chromium custom frames may retain THICKFRAME without
+    // CAPTION; Qt (Weixin 4.x) and UWP (ApplicationFrameWindow) also combine
+    // WS_POPUP with WS_THICKFRAME + WS_MAXIMIZEBOX for normal resizable windows.
+    // A genuine borderless/POPUP fullscreen strips THICKFRAME/MAXIMIZEBOX, and
+    // exclusive/presentation state continues to protect regardless of style.
+    const bool hasWindowFrame = (style & WS_THICKFRAME) != 0 ||
+                                (style & WS_CAPTION) == WS_CAPTION;
+    const bool ordinaryFrame = hasWindowFrame &&
+        (!(style & WS_POPUP) || ((style & WS_THICKFRAME) && (style & WS_MAXIMIZEBOX)));
+    // Borderless fullscreen games can report 1-2px inset extended frame bounds
+    // while still occupying the entire display.
+    const bool covers = ordinaryFrame
+        ? Covers(bounds, monitor)
+        : (bounds.left <= monitor.left + 2 && bounds.top <= monitor.top + 2 &&
+           bounds.right >= monitor.right - 2 && bounds.bottom >= monitor.bottom - 2);
+    return covers &&
         (!maximized || !ordinaryFrame || ExclusiveNotificationState(notification));
 }
 inline bool ForegroundCanOccludeContent(DWORD exStyle) {
@@ -86,6 +96,7 @@ inline Context Capture() {
     const bool application = foreground && IsWindowVisible(foreground) && !IsIconic(foreground) &&
         pid && pid != GetCurrentProcessId() && !ShellDesktop(foreground);
     result.foreignForeground = application;
+    bool ordinaryNonFullscreen = false;
     if (application) {
         RECT bounds{};
         DWORD cloaked = 0;
@@ -111,8 +122,25 @@ inline Context Capture() {
                     if (GetMonitorInfoW(mon, &info)) result.maximized.push_back(info.rcMonitor);
                 }
             }
+            const bool hasWindowFrame = (scan.style & WS_THICKFRAME) != 0 ||
+                                        (scan.style & WS_CAPTION) == WS_CAPTION;
+            const bool ordinaryFrame = hasWindowFrame &&
+                (!(scan.style & WS_POPUP) || ((scan.style & WS_THICKFRAME) && (scan.style & WS_MAXIMIZEBOX)));
+            if (ordinaryFrame && result.fullscreen.empty()) {
+                if (const HMONITOR mon = MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST)) {
+                    MONITORINFO info{sizeof(info)};
+                    if (GetMonitorInfoW(mon, &info) && !Covers(bounds, info.rcMonitor))
+                        ordinaryNonFullscreen = true;
+                }
+            }
         }
     }
+    // When the user Alt+Tabs out of a D3D fullscreen game to a normal windowed
+    // application, SHQueryUserNotificationState can keep reporting QUNS_RUNNING_D3D_FULL_SCREEN
+    // while the game stays visible behind it. Do not treat that stale QUNS state
+    // as fullscreen protection for the active desktop window.
+    if (ordinaryNonFullscreen && ExclusiveNotificationState(state))
+        state = QUNS_ACCEPTS_NOTIFICATIONS;
     bool shellForeground = ShellDesktop(foreground) || ShellDesktop(GetAncestor(foreground, GA_ROOT));
     // Avoid opening the foreground process on ordinary windowed-app refreshes.
     if (!shellForeground && (!result.fullscreen.empty() || !result.maximized.empty() || ExclusiveNotificationState(state)))
@@ -161,8 +189,15 @@ inline const Entry* IslandPolicy(const Entry& entry) {
     return nullptr;
 }
 inline bool Overlay(const Entry& entry) {
-    const auto* island=IslandPolicy(entry);
-    return island && island->aboveApplications;
+    const Entry* current = &entry;
+    for (unsigned depth = 0; depth < 8; ++depth) {
+        if ((current->kind == Kind::Island || current->kind == Kind::Desktop || current->kind == Kind::Popup) &&
+            current->aboveApplications) return true;
+        const auto parent = windows.find(current->owner);
+        if (parent == windows.end()) break;
+        current = &parent->second;
+    }
+    return false;
 }
 inline bool Suppressed(HWND window) {
     return window && GetPropW(window, lume::window_ids::LayerSuppressedProp) != nullptr;
@@ -171,7 +206,7 @@ inline bool Registered(HWND window) {
     return window && GetPropW(window, lume::window_ids::LayerRoleProp) != nullptr;
 }
 inline bool ResidentDesktop(const Entry& entry) {
-    return !entry.owner && (entry.kind == Kind::Desktop || (entry.kind == Kind::Island && !Overlay(entry)));
+    return !entry.owner && (entry.kind == Kind::Desktop || entry.kind == Kind::Island) && !Overlay(entry);
 }
 inline bool WantsDesktop(HWND window) {
     const auto found = windows.find(window);
@@ -421,6 +456,13 @@ inline void ConfigureIsland(HWND window,bool aboveApplications,bool hideFullscre
     const auto found=windows.find(window);
     if(found==windows.end()||found->second.kind!=Kind::Island)return;
     found->second.aboveApplications=aboveApplications;found->second.hideFullscreen=hideFullscreen;
+    if(enabled){context=ReadContext();Apply(window);}
+}
+inline void SetAboveApplications(HWND window,bool aboveApplications) {
+    const auto found=windows.find(window);
+    if(found==windows.end()||(found->second.kind!=Kind::Desktop&&found->second.kind!=Kind::Island&&found->second.kind!=Kind::Popup))return;
+    if(found->second.aboveApplications==aboveApplications)return;
+    found->second.aboveApplications=aboveApplications;
     if(enabled){context=ReadContext();Apply(window);}
 }
 inline bool SetFullscreenBypass(HWND window,bool bypass) {

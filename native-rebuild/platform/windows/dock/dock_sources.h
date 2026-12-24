@@ -1,7 +1,9 @@
 #pragma once
 #include "core/dock/dock_model.h"
 #include <windows.h>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace lume::platform::windows::dock_sources {
@@ -12,6 +14,81 @@ bool IsWindowsSettings(const std::string& path);
 // Files and folders on the user and public desktops, excluding hidden and
 // system entries such as desktop.ini. Paths are normalized UTF-8.
 std::vector<std::string> DesktopPaths();
+// Installed application shortcuts from per-user and common Start Menu Programs
+// folders, filtered to exclude uninstallers/help/documentation and deduplicated.
+std::vector<std::string> StartMenuPaths();
+std::wstring ExecutablePathForPid(DWORD pid);
+struct ImeStatus {
+    bool isChinese = false;
+    bool chineseLayout = false;
+    bool capsLock = false;
+    std::wstring imeBadge;
+    std::wstring shortLabel = L"EN";
+    std::wstring fullLabel;
+};
+struct InputMethodOption {
+    std::wstring label;
+    bool active = false;
+    bool isTip = false;
+    LANGID langId = 0;
+    GUID clsid{};
+    GUID guidProfile{};
+    HKL hkl = nullptr;
+};
+ImeStatus ReadForegroundImeStatus(HWND target = nullptr);
+std::vector<InputMethodOption> ListInputMethods(HWND target = nullptr);
+bool ActivateInputMethod(const InputMethodOption& option, HWND target = nullptr);
+bool ToggleForegroundIme(HWND target = nullptr);
+bool ToggleCapsLock();
+bool SwitchKeyboardLayout(HWND target = nullptr);
+bool SendWinChord(WORD vk);
+bool IsAppVisibleOnScreen(std::string_view source);
+bool IsTrayAppRunning(std::string_view source);
+struct TrayAppPresence {
+    bool wechat = false;
+    bool qq = false;
+};
+TrayAppPresence ReadTrayAppPresence();
+struct LiveAudioStatus {
+    bool available = false;
+    bool muted = false;
+    int volume = 0;  // 0..100
+};
+struct LiveBatteryStatus {
+    bool available = false;
+    bool charging = false;
+    bool acOnline = false;
+    bool powerSaver = false;
+    int percent = 0;          // 0..100
+    int remainingMinutes = -1;
+};
+struct LiveNetworkStatus {
+    bool connected = false;
+    bool ethernet = false;
+    bool wifi = false;
+    int signal = 0;           // 0..100
+    std::wstring label;       // SSID or L"以太网" / L"未连接"
+};
+LiveAudioStatus ReadLiveAudio();
+std::optional<LiveAudioStatus> AdjustLiveVolume(int deltaPercent);
+std::optional<LiveAudioStatus> ToggleLiveMute();
+void ResetLiveAudioCache();
+LiveBatteryStatus ReadLiveBattery();
+LiveNetworkStatus ReadLiveNetwork();
+bool SystemUsesLightTheme();
+class SystemNotificationWatcher final {
+public:
+    SystemNotificationWatcher();
+    ~SystemNotificationWatcher();
+    void Start(HWND target, UINT message);
+    void Stop();
+    void Wake();
+    void SetPaused(bool paused);
+    unsigned Count() const;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 // The program a shortcut starts, or the path itself for anything else.
 std::string ShortcutTarget(const std::string& path);
 // Programs with a taskbar-style window (visible, unowned, not a tool window,
@@ -31,6 +108,8 @@ bool ActivateWindow(std::uint64_t handle, bool animateActivation = false);
 bool FocusWindow(std::uint64_t handle);
 // True when `path` is the Recycle Bin, or a shortcut to it.
 bool IsRecycleBin(const std::string& path);
+// True when the Windows Recycle Bin currently contains zero items.
+bool IsRecycleBinEmpty();
 // Accepts existing, real local targets. Managed Shell shortcuts and drive roots
 // are never passed to the Recycle Bin.
 bool CanRecycle(const std::string& path);

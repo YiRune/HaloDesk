@@ -1,11 +1,8 @@
 import { titlebarBackIcon } from "./dom.js";
 import { syncSettingsControlBusy, syncSettingsPending } from "./settings-frame.js";
 import { validApplicationSettingsState } from "./settings-account-protocol.js";
-import { settingsRange } from "./settings-range.js";
-import { mountInterfaceScaleControl } from "./interface-scale-control.js";
 import { localizeChinese } from "./localization.js";
-
-const HALODESK_LOGO = '<svg viewBox="0 0 512 512" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="48.6" stroke-linecap="round" d="M 413.58 160.38 A 184.32 184.32 0 0 1 160.38 413.58 M 98.42 351.62 A 184.32 184.32 0 0 1 351.62 98.42"/><rect x="165.10" y="165.10" width="181.80" height="181.80" rx="25.1" ry="25.1" transform="rotate(45 256 256)" fill="currentColor"/></svg>';
+import { HALODESK_LOGO, hdIcon } from "./halodesk-icons.js";
 
 export { validApplicationSettingsState as isApplicationSettingsSnapshot };
 
@@ -28,6 +25,10 @@ const text = {
     general: "通用",
     about: "关于",
     language: "语言",
+    appearance: "外观主题",
+    themeSystem: "跟随系统",
+    themeDark: "曜石深色",
+    themeLight: "雾白浅色",
     interfaceScale: "界面缩放",
     interfaceScaleRatio: "缩放比例",
     autostartLabel: "开机自启（仅启动桌面美化组件）",
@@ -50,6 +51,31 @@ const text = {
     changeFolder: "更改…",
     version: "版本",
     aboutSubtitle: "轻量本地桌面美化工作台（开源、零账号、零弹窗、零后台推送）",
+    updateHeading: "在线更新",
+    updateSafeNote: "从 GitHub Releases 安全下载并校验 SHA-256，更新后完整保留你的全部设置与待办数据。",
+    updateCheck: "检查更新",
+    updateRecheck: "重新检查",
+    updateChecking: "正在检查更新…",
+    updateCurrent: "当前已是最新版本（v{version}）",
+    updateAvailable: "发现新版本 v{version}",
+    updateDownload: "下载并更新",
+    updateDownloading: "正在下载 v{version}（{progress}%）",
+    updateReady: "v{version} 已校验就绪",
+    updateInstall: "立即安装并重启",
+    updateInstalling: "正在启动安装程序并自动重启 HaloDesk…",
+    updateIncompatible: "检测到 v{version}，但与当前安装渠道不兼容。",
+    updateIdle: "点击检查 GitHub 最新版本。",
+    updateOffline: "无法连接网络，请检查网络连接或代理设置。",
+    updateTimeout: "检查或下载超时，请稍后重试。",
+    updateTls: "安全连接校验失败，请检查系统时间或网络代理。",
+    updateNetwork: "网络请求失败，请稍后重试。",
+    updateChecksum: "安装包 SHA-256 校验失败，已自动丢弃，请重试。",
+    updateManifest: "更新清单格式异常或缺少安全校验信息。",
+    updateRateLimit: "GitHub API 请求受限，请稍后再试。",
+    updateNoRelease: "暂未检测到正式发布版本。",
+    updateInstaller: "无法启动更新安装程序，请重试。",
+    updateInstallCancelled: "已取消安装，可点击立即安装重新启动。",
+    updateCancelled: "已取消更新操作。",
     loading: "正在读取设置...",
     save: "保存失败，已恢复此前设置，请重试。",
     startupError: "开机启动设置保存失败，请重试。",
@@ -67,6 +93,10 @@ const text = {
     general: "General",
     about: "About",
     language: "Language",
+    appearance: "Appearance",
+    themeSystem: "System",
+    themeDark: "Obsidian dark",
+    themeLight: "Mist light",
     interfaceScale: "Interface scale",
     interfaceScaleRatio: "Scale",
     autostartLabel: "Start with Windows (desktop widgets only)",
@@ -89,6 +119,31 @@ const text = {
     changeFolder: "Change…",
     version: "Version",
     aboutSubtitle: "Lightweight local Windows desktop suite (open-source, no login, no popups, no cloud feeds)",
+    updateHeading: "Software Update",
+    updateSafeNote: "Downloaded from GitHub Releases with SHA-256 verification. All your settings and tasks are preserved across updates.",
+    updateCheck: "Check for Updates",
+    updateRecheck: "Check Again",
+    updateChecking: "Checking for updates…",
+    updateCurrent: "You are up to date (v{version})",
+    updateAvailable: "Update available: v{version}",
+    updateDownload: "Download & Update",
+    updateDownloading: "Downloading v{version} ({progress}%)",
+    updateReady: "v{version} verified and ready",
+    updateInstall: "Install & Restart",
+    updateInstalling: "Launching installer and restarting HaloDesk…",
+    updateIncompatible: "Version v{version} is incompatible with this installation channel.",
+    updateIdle: "Check GitHub Releases for the latest version.",
+    updateOffline: "No internet connection. Check your network or proxy settings.",
+    updateTimeout: "Update request timed out. Please try again.",
+    updateTls: "TLS verification failed. Check your system clock or proxy.",
+    updateNetwork: "Network error while checking for updates. Please try again.",
+    updateChecksum: "Installer SHA-256 verification failed. The file was discarded.",
+    updateManifest: "Invalid release metadata or missing SHA-256 digest.",
+    updateRateLimit: "GitHub API rate limit reached. Please try again later.",
+    updateNoRelease: "No published release found yet.",
+    updateInstaller: "Could not launch the update installer. Please try again.",
+    updateInstallCancelled: "Installation cancelled. Click Install to try again.",
+    updateCancelled: "Update cancelled.",
     loading: "Loading settings...",
     save: "Could not save. Your previous settings have been restored.",
     startupError: "Could not save the startup setting. Please try again.",
@@ -124,6 +179,24 @@ const errorKeys = {
   "startup-write": "startupError",
   "startup-rollback": "startupRollback",
   "high-priority-startup": "highPriorityError",
+  "update-offline": "updateOffline",
+  "update-timeout": "updateTimeout",
+  "update-tls": "updateTls",
+  "update-network": "updateNetwork",
+  "update-response": "updateNetwork",
+  "update-http": "updateNetwork",
+  "update-redirect": "updateNetwork",
+  "update-too-large": "updateManifest",
+  "update-checksum": "updateChecksum",
+  "update-manifest": "updateManifest",
+  "update-version": "updateManifest",
+  "update-incompatible": "updateIncompatible",
+  "update-rate-limit": "updateRateLimit",
+  "update-no-release": "updateNoRelease",
+  "update-cache": "updateInstaller",
+  "update-installer": "updateInstaller",
+  "update-install-cancelled": "updateInstallCancelled",
+  "update-cancelled": "updateCancelled",
   unavailable: "unavailable",
   unsupported: "unsupported",
 };
@@ -140,7 +213,7 @@ const sectionIcon = {
   ),
 };
 
-export function mountApplicationSettings(host, { bridge, onBack = () => {}, onLanguage = () => {} } = {}) {
+export function mountApplicationSettings(host, { bridge, theme = null, onBack = () => {}, onLanguage = () => {} } = {}) {
   const doc = host.ownerDocument;
   const root = doc.createElement("div");
   root.className = "application-settings";
@@ -150,7 +223,14 @@ export function mountApplicationSettings(host, { bridge, onBack = () => {}, onLa
     <nav class="settings-side-nav__links">${sections.map((s) => `<button type="button" data-settings-section="${s}">${sectionIcon[s]}<span class="settings-side-nav__label" data-settings-text="${s}"></span></button>`).join("")}</nav></aside>
     <section class="application-settings__content"><h2 data-settings-heading></h2>
     <div class="application-settings__body"><div class="application-settings__panel" data-settings-panel="general">
-    <div class="application-settings__fields"><label class="application-settings__field"><span class="application-settings__label" data-settings-text="language"></span>
+    <div class="application-settings__fields">
+    <div class="application-settings__field" data-theme-control><span class="application-settings__label" data-settings-text="appearance"></span>
+    <div class="hd-theme-picker" role="group" aria-label="外观主题">
+    <button type="button" class="hd-theme-option" data-theme-mode="system" aria-pressed="false">${hdIcon("monitor")}<span data-settings-text="themeSystem"></span></button>
+    <button type="button" class="hd-theme-option" data-theme-mode="dark" aria-pressed="true">${hdIcon("moon")}<span data-settings-text="themeDark"></span></button>
+    <button type="button" class="hd-theme-option" data-theme-mode="light" aria-pressed="false">${hdIcon("sun")}<span data-settings-text="themeLight"></span></button>
+    </div></div>
+    <label class="application-settings__field"><span class="application-settings__label" data-settings-text="language"></span>
     <select data-setting="language"><option value="zh-CN">简体中文</option><option value="zh-TW">繁體中文</option><option value="en">English</option></select></label>
     <div class="application-settings__field">
     <div class="application-settings__switch-row" data-autostart-standard>
@@ -164,9 +244,6 @@ export function mountApplicationSettings(host, { bridge, onBack = () => {}, onLa
     <button type="button" class="application-settings__path-button application-settings__priority-button" data-settings-action="disableHighPriorityStartup" data-settings-text="disableHighPriority"></button>
     </div>
     <p class="application-settings__description" data-autostart-description></p></div>
-    <div class="application-settings__field" data-interface-scale-control>
-    <div class="application-settings__label" data-settings-text="interfaceScale"></div>
-    ${settingsRange("application-interface-scale", "缩放比例", 75, 50, 75, "%", true, "app-settings", "interfaceScale")}</div>
     <div class="application-settings__field"><div class="application-settings__label" data-settings-text="dataFolder"></div>
     <div class="application-settings__path-row"><code class="application-settings__path" data-settings-path="data">—</code>
     <button type="button" class="application-settings__path-button" data-settings-action="chooseDataDirectory" data-settings-text="changeFolder"></button></div>
@@ -175,8 +252,20 @@ export function mountApplicationSettings(host, { bridge, onBack = () => {}, onLa
     <div data-directory-notice></div><div data-settings-text="dataFolderCancel" hidden></div></div></div></div></div>
     <div class="application-settings__panel application-settings__about" data-settings-panel="about" hidden>
     <div class="application-settings__brand"><div class="application-settings__logo">${HALODESK_LOGO}</div><div class="application-settings__brand-name">HaloDesk</div>
-    <div class="application-settings__version"><span data-settings-text="version"></span> 1.0.3</div>
-    <p class="application-settings__description" data-settings-text="aboutSubtitle"></p></div></div></div>
+    <div class="application-settings__version"><span data-settings-text="version"></span> 1.0.4</div>
+    <p class="application-settings__description" data-settings-text="aboutSubtitle"></p>
+    <div class="hd-about-pills"><span>AGPL-3.0</span><span>Local-first</span><span>120Hz Ready</span></div></div>
+    <div class="application-settings__field hd-update-card" data-update-card>
+    <div class="hd-update-card__row">
+    <div class="hd-update-card__info">
+    <span class="application-settings__label" data-settings-text="updateHeading"></span>
+    <p class="hd-update-card__status" data-update-status></p>
+    </div>
+    <button type="button" class="hd-update-card__btn" data-settings-action="checkUpdate" data-update-button></button>
+    </div>
+    <div class="hd-update-progress" data-update-progress hidden><div class="hd-update-progress__bar" data-update-progress-bar></div></div>
+    <p class="application-settings__description hd-update-card__note" data-settings-text="updateSafeNote"></p>
+    </div></div></div>
     <p class="application-settings__message" data-settings-message role="status" aria-live="polite"></p></section>`;
   host.replaceChildren(root);
   const $ = (selector) => root.querySelector(selector);
@@ -213,16 +302,7 @@ export function mountApplicationSettings(host, { bridge, onBack = () => {}, onLa
     });
   };
   const effective = (key) => (pending?.action === key ? pending.fields.value : confirmed[key]);
-  const interfaceScale = mountInterfaceScaleControl($("[data-interface-scale-control]"), {
-    onPreview: (value) => {
-      try {
-        return bridge?.applicationSettings?.("previewInterfaceScale", { value }) === true;
-      } catch {
-        return false;
-      }
-    },
-    onCommit: (value) => request("interfaceScale", { value }),
-  });
+  const interfaceScale = { sync() {}, cancel() {}, dispose() {} };
   function sync() {
     if (disposed) return;
     syncSettingsPending(root, state.revision >= 0 && (state.busy || !!pending));
@@ -231,6 +311,8 @@ export function mountApplicationSettings(host, { bridge, onBack = () => {}, onLa
     root.lang = language;
     root.dataset.settingsSection = section;
     root.querySelector("nav").setAttribute("aria-label", t.categories);
+    const themePicker = root.querySelector(".hd-theme-picker");
+    if (themePicker) themePicker.setAttribute("aria-label", t.appearance);
     root.querySelectorAll("[data-settings-text]").forEach((e) => {
       e.textContent = t[e.dataset.settingsText];
     });
@@ -246,6 +328,7 @@ export function mountApplicationSettings(host, { bridge, onBack = () => {}, onLa
       else button.removeAttribute("aria-current");
     });
     const busy = state.busy || !!pending || state.revision < 0;
+    syncTheme();
     interfaceScale.sync(effective("interfaceScale"), busy, t.interfaceScaleRatio);
     const dataPath = $('[data-settings-path="data"]');
     dataPath.textContent = dataPath.title = state.dataDirectory || "—";
@@ -277,6 +360,63 @@ export function mountApplicationSettings(host, { bridge, onBack = () => {}, onLa
     syncSettingsControlBusy(enableHpBtn, busy);
     syncSettingsControlBusy(disableHpBtn, busy);
     $("[data-autostart-description]").textContent = highPriority ? t.autostartHighPriorityDescription : t.autostartDescription;
+    const upd = state.update || { status: "idle", version: "", progress: 0 };
+    const updStatusEl = $("[data-update-status]");
+    const updBtn = $("[data-update-button]");
+    const updProgress = $("[data-update-progress]");
+    const updBar = $("[data-update-progress-bar]");
+    if (updStatusEl && updBtn && updProgress && updBar) {
+      const fmt = (tpl) => (tpl || "").replace("{version}", upd.version || "1.0.4").replace("{progress}", String(upd.progress ?? 0));
+      let statusText = t.updateIdle;
+      let btnLabel = t.updateCheck;
+      let btnAction = "checkUpdate";
+      let btnDisabled = busy;
+      let primary = false;
+      if (upd.status === "checking") {
+        statusText = t.updateChecking;
+        btnLabel = t.updateChecking;
+        btnDisabled = true;
+      } else if (upd.status === "current") {
+        statusText = fmt(t.updateCurrent);
+        btnLabel = t.updateRecheck;
+      } else if (upd.status === "available") {
+        statusText = fmt(t.updateAvailable);
+        btnLabel = t.updateDownload;
+        btnAction = "downloadUpdate";
+        primary = true;
+      } else if (upd.status === "downloading") {
+        statusText = fmt(t.updateDownloading);
+        btnLabel = `${upd.progress ?? 0}%`;
+        btnAction = "downloadUpdate";
+        btnDisabled = true;
+      } else if (upd.status === "ready") {
+        statusText = fmt(t.updateReady);
+        btnLabel = t.updateInstall;
+        btnAction = "installUpdate";
+        primary = true;
+      } else if (upd.status === "installing") {
+        statusText = t.updateInstalling;
+        btnLabel = t.updateInstall;
+        btnAction = "installUpdate";
+        btnDisabled = true;
+      } else if (upd.status === "incompatible") {
+        statusText = fmt(t.updateIncompatible);
+        btnLabel = t.updateRecheck;
+      } else if (upd.status === "error") {
+        const errCode = (state.error || "").toLowerCase().replaceAll("_", "-");
+        statusText = t[errorKeys[errCode]] || t.updateNetwork;
+        btnLabel = t.updateRecheck;
+      }
+      updStatusEl.textContent = statusText;
+      updStatusEl.classList.toggle("is-available", upd.status === "available" || upd.status === "ready");
+      updStatusEl.classList.toggle("is-error", upd.status === "error");
+      updBtn.textContent = btnLabel;
+      updBtn.dataset.settingsAction = btnAction;
+      updBtn.classList.toggle("is-primary", primary);
+      syncSettingsControlBusy(updBtn, btnDisabled);
+      updProgress.hidden = upd.status !== "downloading";
+      updBar.style.width = `${Math.max(0, Math.min(100, Number(upd.progress) || 0))}%`;
+    }
     const error = localError || state.error;
     const message = $("[data-settings-message]");
     const code = error.toLowerCase().replaceAll("_", "-");
@@ -353,9 +493,21 @@ export function mountApplicationSettings(host, { bridge, onBack = () => {}, onLa
     if (showFolderChange) $("[data-directory-notice]").closest(".application-settings__field").scrollIntoView?.({ block: "nearest" });
     return true;
   }
+  function syncTheme() {
+    if (disposed) return;
+    const current = theme?.getMode?.() || "dark";
+    root.querySelectorAll("[data-theme-mode]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.themeMode === current));
+    });
+  }
   const onClick = (event) => {
     const button = event.target.closest?.("button");
     if (!button || !root.contains(button) || button.closest("[hidden]")) return;
+    if (button.dataset.themeMode) {
+      theme?.setMode?.(button.dataset.themeMode);
+      syncTheme();
+      return;
+    }
     if (button.hasAttribute("data-settings-back")) {
       hide();
       onBack();
@@ -406,8 +558,9 @@ export function mountApplicationSettings(host, { bridge, onBack = () => {}, onLa
     handleMessage,
     hide,
     requestSnapshot,
-    downloadUpdate: () => false,
-    installUpdate: () => false,
+    syncTheme,
+    downloadUpdate: () => request("downloadUpdate"),
+    installUpdate: () => request("installUpdate"),
     logout: () => false,
     show(nextSection = "general") {
       if (disposed) return null;

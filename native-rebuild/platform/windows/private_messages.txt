@@ -63,9 +63,6 @@
 0x6e4        local     platform/windows/dynamic_island/island_window.cpp
 0x6e5        local     platform/windows/dynamic_island/island_window.cpp
 0x6f1        local     platform/windows/calendar/todo_sheet_window.cpp
-0x6f5        local     platform/windows/control_center/control_center_window.cpp
-0x6f6        local     platform/windows/control_center/control_center_window.cpp
-0x6f7        local     platform/windows/control_center/control_center_window.cpp
 0x7a1        local     platform/windows/dock/launchpad_window.cpp
 0x7a2        local     platform/windows/dock/launchpad_window.cpp
 0x7a5        local     platform/windows/dock/launchpad_window.cpp

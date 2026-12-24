@@ -185,7 +185,24 @@ bool IsWindowSubstantiallyVisible(HWND target, std::string_view source) {
     DeleteObject(visibleRgn);
     return visibleArea * 100 >= totalArea * 30;
 }
-bool MatchesTrayIconName(std::string_view source, std::wstring_view rawName) {
+bool HasQQNumericParenToken(std::wstring_view text) {
+    // NTQQ 9.9.x logged-in tray tooltips are often "<nickname>(<5..12-digit QQ number>)"
+    // without the literal letters "QQ" at the front.
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != L'(' && text[i] != L'（') continue;
+        const wchar_t close = text[i] == L'(' ? L')' : L'）';
+        std::size_t j = i + 1;
+        while (j < text.size() && text[j] >= L'0' && text[j] <= L'9') ++j;
+        const std::size_t digits = j - (i + 1);
+        if (digits >= 5 && digits <= 12 && j < text.size() && text[j] == close && i > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+}  // namespace
+
+bool MatchesTrayIconName(std::string_view source, std::wstring_view rawName, bool allowFallback) {
     auto isSpace = [](wchar_t c) {
         return c == L' ' || c == L'\t' || c == L'\r' || c == L'\n' || c == 0x00A0 || c == 0x200B || c == 0xFEFF;
     };
@@ -193,105 +210,245 @@ bool MatchesTrayIconName(std::string_view source, std::wstring_view rawName) {
     while (!rawName.empty() && isSpace(rawName.back())) rawName.remove_suffix(1);
     if (rawName.empty()) return false;
     const auto lower = Lower(rawName);
-    auto startsWithToken = [&](std::wstring_view prefix) {
-        if (lower.size() < prefix.size() || lower.compare(0, prefix.size(), prefix) != 0) return false;
-        if (lower.size() == prefix.size()) return true;
-        const wchar_t next = lower[prefix.size()];
-        return isSpace(next) || next == L'(' || next == L'（' || next == L':' || next == L'：' || next == L'-' || next == L'/';
+    auto isDelim = [&](wchar_t c) {
+        return isSpace(c) || c == L'(' || c == L'（' || c == L')' || c == L'）' ||
+               c == L':' || c == L'：' || c == L'-' || c == L'/' || c == L'_' ||
+               c == L'[' || c == L']' || c == L'【' || c == L'】';
+    };
+    auto startsWithToken = [&](std::wstring_view text, std::wstring_view prefix, bool allowDigitOrNt = false) {
+        if (text.size() < prefix.size() || text.compare(0, prefix.size(), prefix) != 0) return false;
+        if (text.size() == prefix.size()) return true;
+        const wchar_t next = text[prefix.size()];
+        if (isDelim(next)) return true;
+        if (allowDigitOrNt) {
+            if (next >= L'0' && next <= L'9') return true;
+            if (text.size() >= prefix.size() + 2 && text[prefix.size()] == L'n' && text[prefix.size() + 1] == L't') {
+                return text.size() == prefix.size() + 2 || isDelim(text[prefix.size() + 2]);
+            }
+        }
+        return false;
     };
     if (source == "wechat") {
         for (const auto* forbidden : {L"输入法", L"ime", L"keyboard", L"读书", L"企业微信", L"wecom", L"wxwork"})
             if (lower.find(forbidden) != std::wstring::npos) return false;
-        return startsWithToken(L"微信") || startsWithToken(L"wechat") || startsWithToken(L"weixin");
+        return startsWithToken(lower, L"微信") || startsWithToken(lower, L"wechat") || startsWithToken(lower, L"weixin");
     }
     if (source == "qq") {
-        for (const auto* forbidden : {L"音乐", L"music", L"浏览器", L"browser", L"输入法", L"拼音", L"五笔", L"游戏", L"game", L"影音", L"player"})
+        for (const auto* forbidden : {L"音乐", L"music", L"浏览器", L"browser", L"输入法", L"拼音", L"五笔",
+                                      L"游戏", L"game", L"影音", L"player", L"邮箱", L"mail", L"管家", L"安全"})
             if (lower.find(forbidden) != std::wstring::npos) return false;
-        return startsWithToken(L"qq");
+        if (startsWithToken(lower, L"qq", true) ||
+            lower.find(L"腾讯qq") != std::wstring::npos ||
+            lower.find(L"tencent qq") != std::wstring::npos ||
+            lower.find(L"ntqq") != std::wstring::npos ||
+            lower.find(L"【qq】") != std::wstring::npos ||
+            lower.find(L"(qq)") != std::wstring::npos ||
+            lower.find(L"（qq）") != std::wstring::npos) {
+            return true;
+        }
+        // Check each line of a multi-line tooltip (e.g. "<status>\nQQ：...").
+        std::size_t pos = 0;
+        while (pos < lower.size()) {
+            const auto nl = lower.find_first_of(L"\r\n", pos);
+            auto line = std::wstring_view(lower).substr(pos, nl == std::wstring::npos ? lower.size() - pos : nl - pos);
+            while (!line.empty() && isSpace(line.front())) line.remove_prefix(1);
+            if (startsWithToken(line, L"qq", true)) return true;
+            if (nl == std::wstring::npos) break;
+            pos = nl + 1;
+        }
+        if (allowFallback) {
+            const auto firstNl = rawName.find_first_of(L"\r\n");
+            const auto firstLine = rawName.substr(0, firstNl == std::wstring_view::npos ? rawName.size() : firstNl);
+            if (HasQQNumericParenToken(firstLine)) return true;
+        }
+        return false;
     }
     return false;
 }
-bool InvokeTrayNotificationIcon(std::string_view source) {
+
+namespace {
+// Query HKCU\Control Panel\NotifyIconSettings to learn whether QQ/WeChat is
+// promoted to the main taskbar (1) or sits inside the overflow flyout (0).
+// Returns: 1 = promoted, 0 = overflow, -1 = unknown. Cached 1.5s (0.1ms read).
+int QueryTrayPromotionState(std::string_view source) {
+    struct Entry { int state = -1; ULONGLONG checked = 0; };
+    static std::mutex cacheMutex;
+    static Entry qqCache, wechatCache;
+    const auto now = GetTickCount64();
+    {
+        std::lock_guard lock(cacheMutex);
+        const auto& e = source == "qq" ? qqCache : wechatCache;
+        if (e.checked && now - e.checked < 1500ULL) return e.state;
+    }
+    int found = -1;
+    HKEY root = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\NotifyIconSettings", 0, KEY_READ, &root) == ERROR_SUCCESS && root) {
+        DWORD index = 0;
+        wchar_t subName[128]{};
+        for (;;) {
+            DWORD nameLen = static_cast<DWORD>(std::size(subName));
+            if (RegEnumKeyExW(root, index++, subName, &nameLen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            HKEY sub = nullptr;
+            if (RegOpenKeyExW(root, subName, 0, KEY_READ, &sub) != ERROR_SUCCESS || !sub) continue;
+            wchar_t exe[512]{};
+            DWORD exeBytes = sizeof(exe);
+            if (RegGetValueW(sub, nullptr, L"ExecutablePath", RRF_RT_REG_SZ, nullptr, exe, &exeBytes) == ERROR_SUCCESS && exe[0]) {
+                const bool match = source == "qq" ? IsQQExecutablePath(exe) : IsWeChatExecutablePath(exe);
+                if (match) {
+                    DWORD promoted = 0;
+                    DWORD pBytes = sizeof(promoted);
+                    if (RegGetValueW(sub, nullptr, L"IsPromoted", RRF_RT_REG_DWORD, nullptr, &promoted, &pBytes) == ERROR_SUCCESS) {
+                        found = promoted ? 1 : 0;
+                    } else if (found < 0) {
+                        found = 0;
+                    }
+                    RegCloseKey(sub);
+                    if (found == 1) break;
+                    continue;
+                }
+            }
+            RegCloseKey(sub);
+        }
+        RegCloseKey(root);
+    }
+    {
+        std::lock_guard lock(cacheMutex);
+        auto& e = source == "qq" ? qqCache : wechatCache;
+        e.state = found;
+        e.checked = now;
+    }
+    return found;
+}
+
+struct TrayUiaSession {
+    Microsoft::WRL::ComPtr<IUIAutomation> automation;
+    Microsoft::WRL::ComPtr<IUIAutomationCondition> byNotifyId;
+    Microsoft::WRL::ComPtr<IUIAutomationCondition> bySystemTrayIcon;
+    Microsoft::WRL::ComPtr<IUIAutomationCacheRequest> cache;
+    Microsoft::WRL::ComPtr<IUIAutomationInvokePattern> cachedChevron;
+    HWND cachedTray = nullptr;
+
+    void Reset() {
+        cachedChevron.Reset();
+        cachedTray = nullptr;
+        cache.Reset();
+        bySystemTrayIcon.Reset();
+        byNotifyId.Reset();
+        automation.Reset();
+    }
+    bool EnsureReady() {
+        using Microsoft::WRL::ComPtr;
+        if (automation && byNotifyId && cache) return true;
+        Reset();
+        if (FAILED(CoCreateInstance(__uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&automation))) &&
+            FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&automation))))
+            return false;
+        ComPtr<IUIAutomation2> limits;
+        if (SUCCEEDED(automation.As(&limits)) && limits) {
+            limits->put_ConnectionTimeout(300);
+            limits->put_TransactionTimeout(450);
+        }
+        auto makeCond = [&](PROPERTYID prop, const wchar_t* text) -> ComPtr<IUIAutomationCondition> {
+            ComPtr<IUIAutomationCondition> cond;
+            VARIANT v{};
+            VariantInit(&v);
+            v.vt = VT_BSTR;
+            v.bstrVal = SysAllocString(text);
+            if (v.bstrVal) automation->CreatePropertyCondition(prop, v, &cond);
+            VariantClear(&v);
+            return cond;
+        };
+        byNotifyId = makeCond(UIA_AutomationIdPropertyId, L"NotifyItemIcon");
+        bySystemTrayIcon = makeCond(UIA_AutomationIdPropertyId, L"SystemTrayIcon");
+        if (!byNotifyId || FAILED(automation->CreateCacheRequest(&cache)) || !cache ||
+            FAILED(cache->AddProperty(UIA_NamePropertyId)) ||
+            FAILED(cache->AddPattern(UIA_InvokePatternId))) {
+            Reset();
+            return false;
+        }
+        return true;
+    }
+};
+
+bool InvokeTrayNotificationIconWithSession(TrayUiaSession& uia, std::string_view source) {
     using Microsoft::WRL::ComPtr;
     const auto started = GetTickCount64();
-    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    const bool needUninit = SUCCEEDED(init);
-    if (FAILED(init) && init != RPC_E_CHANGED_MODE) return false;
-    struct ComGuard { bool uninit; ~ComGuard() { if (uninit) CoUninitialize(); } } guard{needUninit};
-
-    ComPtr<IUIAutomation> automation;
-    if (FAILED(CoCreateInstance(__uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&automation))) &&
-        FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&automation))))
-        return false;
-    ComPtr<IUIAutomation2> limits;
-    if (SUCCEEDED(automation.As(&limits)) && limits) {
-        limits->put_ConnectionTimeout(350);
-        limits->put_TransactionTimeout(500);
-    }
+    if (!uia.EnsureReady()) return false;
 
     const HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
     if (!tray) return false;
-    std::vector<HWND> hosts;
-    for (HWND bridge = FindWindowExW(tray, nullptr, L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr);
-         bridge; bridge = FindWindowExW(tray, bridge, L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr)) {
-        hosts.push_back(bridge);
+    if (uia.cachedTray != tray) {
+        uia.cachedChevron.Reset();
+        uia.cachedTray = tray;
     }
-    hosts.push_back(tray);
+    std::vector<HWND> hosts;
+    EnumChildWindows(tray, [](HWND child, LPARAM data) -> BOOL {
+        wchar_t cls[96]{};
+        if (GetClassNameW(child, cls, static_cast<int>(std::size(cls))) > 0 &&
+            wcscmp(cls, L"Windows.UI.Composition.DesktopWindowContentBridge") == 0) {
+            reinterpret_cast<std::vector<HWND>*>(data)->push_back(child);
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&hosts));
+    if (hosts.empty()) hosts.push_back(tray);
 
-    auto makeStringCondition = [&](PROPERTYID prop, const wchar_t* text) -> ComPtr<IUIAutomationCondition> {
-        ComPtr<IUIAutomationCondition> cond;
-        VARIANT v{};
-        VariantInit(&v);
-        v.vt = VT_BSTR;
-        v.bstrVal = SysAllocString(text);
-        if (v.bstrVal) automation->CreatePropertyCondition(prop, v, &cond);
-        VariantClear(&v);
-        return cond;
+    struct ScanOutcome {
+        bool invoked = false;
+        int itemCount = 0;
     };
 
-    const auto byNotifyId = makeStringCondition(UIA_AutomationIdPropertyId, L"NotifyItemIcon");
-    if (!byNotifyId) return false;
-
-    ComPtr<IUIAutomationCacheRequest> cache;
-    if (FAILED(automation->CreateCacheRequest(&cache)) || !cache ||
-        FAILED(cache->AddProperty(UIA_NamePropertyId)) ||
-        FAILED(cache->AddPattern(UIA_InvokePatternId)))
-        return false;
-
-    auto tryInvokeInHost = [&](HWND host, const char* tag, ULONGLONG deadline) -> bool {
-        if (!host || GetTickCount64() >= deadline) return false;
+    auto tryInvokeInHost = [&](HWND host, const char* tag, ULONGLONG deadline) -> ScanOutcome {
+        ScanOutcome out;
+        if (!host || GetTickCount64() >= deadline) return out;
         ComPtr<IUIAutomationElement> root;
         ComPtr<IUIAutomationElementArray> items;
         int count = 0;
-        if (FAILED(automation->ElementFromHandle(host, &root)) || !root ||
-            FAILED(root->FindAllBuildCache(TreeScope_Descendants, byNotifyId.Get(), cache.Get(), &items)) || !items ||
+        if (FAILED(uia.automation->ElementFromHandle(host, &root)) || !root ||
+            FAILED(root->FindAllBuildCache(TreeScope_Descendants, uia.byNotifyId.Get(), uia.cache.Get(), &items)) || !items ||
             FAILED(items->get_Length(&count)))
-            return false;
+            return out;
+        out.itemCount = count;
+        if (count <= 0) return out;
+
+        struct Candidate {
+            std::wstring name;
+            ComPtr<IUIAutomationInvokePattern> invoke;
+        };
+        std::vector<Candidate> candidates;
+        candidates.reserve(static_cast<std::size_t>(count));
         for (int i = 0; i < count && GetTickCount64() < deadline; ++i) {
             ComPtr<IUIAutomationElement> item;
             if (FAILED(items->GetElement(i, &item)) || !item) continue;
             BSTR rawName = nullptr;
             if (FAILED(item->get_CachedName(&rawName)) || !rawName) continue;
-            const std::wstring name(rawName, SysStringLen(rawName));
+            std::wstring name(rawName, SysStringLen(rawName));
             SysFreeString(rawName);
-            if (!MatchesTrayIconName(source, name)) continue;
             ComPtr<IUIAutomationInvokePattern> invoke;
-            if (SUCCEEDED(item->GetCachedPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(&invoke))) && invoke) {
+            if (FAILED(item->GetCachedPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(&invoke))) || !invoke) continue;
+            if (MatchesTrayIconName(source, name, false)) {
                 if (SUCCEEDED(invoke->Invoke())) {
                     diag::Log("island-notifications", std::string(tag) + " source=" + std::string(source) +
-                        " elapsedMs=" + std::to_string(GetTickCount64() - started));
-                    return true;
+                        " pass=1 elapsedMs=" + std::to_string(GetTickCount64() - started));
+                    out.invoked = true;
+                    return out;
+                }
+            }
+            candidates.push_back({std::move(name), std::move(invoke)});
+        }
+        // Pass 2 (QQ only): NTQQ logged-in tooltip "<nickname>(<5..12-digit QQ number>)".
+        if (source == "qq") {
+            for (auto& c : candidates) {
+                if (!MatchesTrayIconName(source, c.name, true)) continue;
+                if (SUCCEEDED(c.invoke->Invoke())) {
+                    diag::Log("island-notifications", std::string(tag) + " source=qq pass=2 elapsedMs=" +
+                        std::to_string(GetTickCount64() - started));
+                    out.invoked = true;
+                    return out;
                 }
             }
         }
-        return false;
+        return out;
     };
-
-    // 1. Fast path: icon pinned directly on the visible taskbar notification area.
-    const ULONGLONG mainDeadline = started + 500;
-    for (HWND host : hosts) {
-        if (tryInvokeInHost(host, "open-app-tray", mainDeadline)) return true;
-    }
 
     auto findVisibleOverflow = []() -> HWND {
         for (const auto* cls : {L"TopLevelWindowForOverflowXamlIsland", L"NotifyIconOverflowWindow"}) {
@@ -300,72 +457,189 @@ bool InvokeTrayNotificationIcon(std::string_view source) {
         return nullptr;
     };
 
-    // 2. If the overflow flyout is already open, search it immediately.
+    // 0. If overflow flyout is already open, check it first (fastest path).
+    bool overflowAlreadyOpen = false;
     if (const HWND openOverflow = findVisibleOverflow()) {
-        if (tryInvokeInHost(openOverflow, "open-app-tray-overflow", started + 900)) return true;
+        if (tryInvokeInHost(openOverflow, "open-app-tray-overflow", started + 500).invoked) return true;
+        overflowAlreadyOpen = true;
     }
 
-    // 3. Otherwise, toggle the system tray overflow chevron ("Show hidden icons"),
-    //    invoke the hidden WeChat/QQ tray icon so Qt/Electron runs its native
-    //    wake + jump-to-unread-chat path, and close the flyout back if not found.
-    ComPtr<IUIAutomationInvokePattern> chevronInvoke;
+    // 1. Check NotifyIconSettings promotion state: if Promoted == 0 (Win11 default),
+    //    skip scanning the main taskbar bridges completely and jump straight to overflow.
+    const int promoted = QueryTrayPromotionState(source);
+    if (promoted != 0) {
+        const ULONGLONG mainDeadline = started + 350;
+        for (HWND host : hosts) {
+            if (tryInvokeInHost(host, "open-app-tray", mainDeadline).invoked) return true;
+        }
+    }
+
+    // If the user already had the overflow flyout open and step 0 didn't find
+    // the icon there, do NOT toggle the chevron (which would close the user's
+    // open flyout and spin for 850ms waiting for it to reopen).
+    if (overflowAlreadyOpen) {
+        diag::Log("island-notifications", "open-app-tray-miss source=" + std::string(source) +
+            " stage=already-open-overflow promoted=" + std::to_string(promoted) +
+            " elapsedMs=" + std::to_string(GetTickCount64() - started));
+        return false;
+    }
+
+    // 2. Open the overflow flyout using the cached Win11 chevron (or Win10 button).
     HWND win10Chevron = nullptr;
     if (const HWND notify = FindWindowExW(tray, nullptr, L"TrayNotifyWnd", nullptr)) {
         if (const HWND btn = FindWindowExW(notify, nullptr, L"Button", nullptr); btn && IsWindowVisible(btn))
             win10Chevron = btn;
     }
-    if (!win10Chevron) {
-        const auto bySystemTrayIcon = makeStringCondition(UIA_AutomationIdPropertyId, L"SystemTrayIcon");
-        if (bySystemTrayIcon) {
-            for (HWND host : hosts) {
-                if (!host || GetTickCount64() - started >= 600) break;
-                ComPtr<IUIAutomationElement> root;
-                ComPtr<IUIAutomationElementArray> items;
-                int count = 0;
-                if (FAILED(automation->ElementFromHandle(host, &root)) || !root ||
-                    FAILED(root->FindAllBuildCache(TreeScope_Descendants, bySystemTrayIcon.Get(), cache.Get(), &items)) || !items ||
-                    FAILED(items->get_Length(&count)))
-                    continue;
-                for (int i = 0; i < count; ++i) {
-                    ComPtr<IUIAutomationElement> item;
-                    if (FAILED(items->GetElement(i, &item)) || !item) continue;
-                    BSTR rawName = nullptr;
-                    if (FAILED(item->get_CachedName(&rawName)) || !rawName) continue;
-                    const std::wstring name(rawName, SysStringLen(rawName));
-                    SysFreeString(rawName);
-                    const auto lower = Lower(name);
-                    if (lower.find(L"显示隐藏的图标") == std::wstring::npos &&
-                        lower.find(L"show hidden icons") == std::wstring::npos &&
-                        lower.find(L"隐藏的图标") == std::wstring::npos) continue;
-                    ComPtr<IUIAutomationInvokePattern> inv;
-                    if (SUCCEEDED(item->GetCachedPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(&inv))) && inv) {
-                        chevronInvoke = std::move(inv);
-                        break;
-                    }
+
+    auto invokeChevron = [&]() -> bool {
+        if (win10Chevron) {
+            return SendMessageTimeoutW(win10Chevron, BM_CLICK, 0, 0, SMTO_ABORTIFHUNG, 400, nullptr) != 0;
+        }
+        if (uia.cachedChevron && SUCCEEDED(uia.cachedChevron->Invoke())) return true;
+        uia.cachedChevron.Reset();
+        if (!uia.bySystemTrayIcon) return false;
+        const ULONGLONG chevronDeadline = GetTickCount64() + 550;
+        for (HWND host : hosts) {
+            if (!host || GetTickCount64() >= chevronDeadline) break;
+            ComPtr<IUIAutomationElement> root;
+            ComPtr<IUIAutomationElementArray> items;
+            int count = 0;
+            if (FAILED(uia.automation->ElementFromHandle(host, &root)) || !root ||
+                FAILED(root->FindAllBuildCache(TreeScope_Descendants, uia.bySystemTrayIcon.Get(), uia.cache.Get(), &items)) || !items ||
+                FAILED(items->get_Length(&count)))
+                continue;
+            for (int i = 0; i < count; ++i) {
+                ComPtr<IUIAutomationElement> item;
+                if (FAILED(items->GetElement(i, &item)) || !item) continue;
+                BSTR rawName = nullptr;
+                if (FAILED(item->get_CachedName(&rawName)) || !rawName) continue;
+                const std::wstring name(rawName, SysStringLen(rawName));
+                SysFreeString(rawName);
+                const auto lower = Lower(name);
+                if (lower.find(L"显示隐藏的图标") == std::wstring::npos &&
+                    lower.find(L"show hidden icons") == std::wstring::npos &&
+                    lower.find(L"隐藏的图标") == std::wstring::npos) continue;
+                ComPtr<IUIAutomationInvokePattern> inv;
+                if (SUCCEEDED(item->GetCachedPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(&inv))) && inv) {
+                    uia.cachedChevron = inv;
+                    if (SUCCEEDED(inv->Invoke())) return true;
+                    uia.cachedChevron.Reset();
                 }
-                if (chevronInvoke) break;
             }
         }
-    }
+        return false;
+    };
 
-    const bool openedOverflow = win10Chevron
-        ? (SendMessageTimeoutW(win10Chevron, BM_CLICK, 0, 0, SMTO_ABORTIFHUNG, 400, nullptr) != 0)
-        : (chevronInvoke && SUCCEEDED(chevronInvoke->Invoke()));
-    if (!openedOverflow) return false;
-
-    const ULONGLONG overflowDeadline = GetTickCount64() + 650;
-    while (GetTickCount64() < overflowDeadline) {
-        if (const HWND overflow = findVisibleOverflow()) {
-            if (tryInvokeInHost(overflow, "open-app-tray-overflow", overflowDeadline)) return true;
+    auto findAnyOverflow = []() -> HWND {
+        for (const auto* cls : {L"TopLevelWindowForOverflowXamlIsland", L"NotifyIconOverflowWindow"}) {
+            if (const HWND w = FindWindowW(cls, nullptr)) return w;
         }
-        Sleep(30);
+        return nullptr;
+    };
+
+    // Keep the native overflow window completely invisible (alpha=0, click-through)
+    // while briefly opening it to invoke a tray-minimized WeChat/QQ icon so the user
+    // never sees the Windows system tray flash on screen.
+    constexpr wchar_t kCloakProp[] = L"Lume.TrayOverflow.Cloaked.v1";
+    struct SilentOverflowCloak {
+        const wchar_t* prop = nullptr;
+        HWND hwnd = nullptr;
+        LONG_PTR origEx = 0;
+        COLORREF origKey = 0;
+        BYTE origAlpha = 255;
+        DWORD origFlags = 0;
+        bool hadLayeredAttrs = false;
+        bool active = false;
+        void Attach(HWND w) {
+            if (active || !w || !IsWindow(w)) return;
+            SetLastError(ERROR_SUCCESS);
+            origEx = GetWindowLongPtrW(w, GWL_EXSTYLE);
+            if (!origEx && GetLastError() != ERROR_SUCCESS) return;
+            hadLayeredAttrs = (origEx & WS_EX_LAYERED) != 0 &&
+                GetLayeredWindowAttributes(w, &origKey, &origAlpha, &origFlags) != FALSE;
+            const LONG_PTR cloaked = origEx | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+            SetLastError(ERROR_SUCCESS);
+            if (!SetWindowLongPtrW(w, GWL_EXSTYLE, cloaked) && GetLastError() != ERROR_SUCCESS) return;
+            if (SetLayeredWindowAttributes(w, 0, 0, LWA_ALPHA)) {
+                if (prop) SetPropW(w, prop, reinterpret_cast<HANDLE>(static_cast<INT_PTR>(1)));
+                hwnd = w;
+                active = true;
+            } else {
+                if (hadLayeredAttrs) SetLayeredWindowAttributes(w, origKey, origAlpha, origFlags);
+                SetWindowLongPtrW(w, GWL_EXSTYLE, origEx);
+            }
+        }
+        void Release() {
+            if (!active) return;
+            active = false;
+            if (hwnd && IsWindow(hwnd)) {
+                if (prop) RemovePropW(hwnd, prop);
+                if (hadLayeredAttrs) {
+                    SetLayeredWindowAttributes(hwnd, origKey, origAlpha, origFlags);
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, origEx);
+                } else {
+                    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, origEx);
+                }
+            }
+            hwnd = nullptr;
+            hadLayeredAttrs = false;
+        }
+        ~SilentOverflowCloak() { Release(); }
+    };
+
+    SilentOverflowCloak cloak{kCloakProp};
+    if (const HWND hiddenOverflow = findAnyOverflow(); hiddenOverflow && !IsWindowVisible(hiddenOverflow)) {
+        cloak.Attach(hiddenOverflow);
     }
 
-    // Not found inside the overflow flyout: close it back cleanly.
-    if (findVisibleOverflow()) {
-        if (win10Chevron) SendMessageTimeoutW(win10Chevron, BM_CLICK, 0, 0, SMTO_ABORTIFHUNG, 300, nullptr);
-        else if (chevronInvoke) chevronInvoke->Invoke();
+    if (!invokeChevron()) {
+        diag::Log("island-notifications", "open-app-tray-miss source=" + std::string(source) +
+            " stage=chevron elapsedMs=" + std::to_string(GetTickCount64() - started));
+        return false;
     }
+
+    auto closeOverflowSilently = [&]() {
+        if (!findVisibleOverflow()) return;
+        if (win10Chevron) SendMessageTimeoutW(win10Chevron, BM_CLICK, 0, 0, SMTO_ABORTIFHUNG, 300, nullptr);
+        else if (uia.cachedChevron) uia.cachedChevron->Invoke();
+        const auto closeDeadline = GetTickCount64() + 260;
+        while (findVisibleOverflow() && GetTickCount64() < closeDeadline) Sleep(10);
+    };
+
+    const ULONGLONG overflowDeadline = GetTickCount64() + 850;
+    int lastCount = 0;
+    ULONGLONG populatedAt = 0;
+    bool invokedOk = false;
+    while (GetTickCount64() < overflowDeadline) {
+        if (!cloak.active) {
+            if (const HWND anyOv = findAnyOverflow()) cloak.Attach(anyOv);
+        }
+        if (const HWND overflow = findVisibleOverflow()) {
+            const auto outcome = tryInvokeInHost(overflow, "open-app-tray-overflow", overflowDeadline);
+            if (outcome.invoked) {
+                invokedOk = true;
+                break;
+            }
+            if (outcome.itemCount > 0) {
+                lastCount = outcome.itemCount;
+                if (!populatedAt) populatedAt = GetTickCount64();
+                else if (GetTickCount64() - populatedAt >= 120) break;
+            }
+        }
+        Sleep(10);
+    }
+
+    // Always close the cloaked overflow BEFORE restoring its original ex-style
+    // so it never flashes visible on screen, then leave it 100% normal for manual ^ clicks.
+    closeOverflowSilently();
+    cloak.Release();
+    if (invokedOk) return true;
+
+    diag::Log("island-notifications", "open-app-tray-miss source=" + std::string(source) +
+        " stage=overflow items=" + std::to_string(lastCount) +
+        " promoted=" + std::to_string(promoted) +
+        " elapsedMs=" + std::to_string(GetTickCount64() - started));
     return false;
 }
 bool ActivateTargetWindow(HWND window, std::string_view source) {
@@ -463,9 +737,6 @@ bool OpenInstalledApp(std::string_view source) {
         return SUCCEEDED(properties->InvokeVerb(defaultVerb));
     }
     return false;
-}
-std::string AccessName(Access access) {
-    return access == Access::Allowed ? "connected" : access == Access::Denied ? "denied" : "access-required";
 }
 std::wstring BoundedText(const winrt::hstring& value, std::size_t limit) {
     std::wstring result(value.c_str(), std::min<std::size_t>(value.size(), limit));
@@ -600,6 +871,146 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
     std::deque<std::string> failures;
     std::unordered_set<std::uint32_t> ignoredToastIds;
     std::deque<std::uint32_t> ignoredToastOrder;
+
+    struct OpenRequest {
+        std::string source;
+        NotificationOpenOrigin origin = NotificationOpenOrigin::Popup;
+        HWND preferredWindow = nullptr;
+        DWORD preferredPid = 0;
+    };
+    std::mutex openMutex;
+    std::condition_variable openCv;
+    std::deque<OpenRequest> openQueue;
+    std::thread openWorker;
+    bool openWorkerStarted = false;
+    bool openWorkerStopped = false;
+    ULONGLONG lastOpenEnqueuedQQ = 0, lastOpenEnqueuedWechat = 0;
+
+    void ExecuteOpenRequest(TrayUiaSession& uia, const OpenRequest& req) {
+        struct Search {
+            std::string_view source;
+            HWND preferredWindow = nullptr;
+            DWORD preferredPid = 0;
+            HWND bestVisibleWindow = nullptr;
+            int bestVisibleScore = -1;
+            HWND bestHiddenWindow = nullptr;
+            int bestHiddenScore = -1;
+            bool anyProcessRunning = false;
+        } search{req.source, req.preferredWindow, req.preferredPid};
+        EnumWindows([](HWND window, LPARAM data) -> BOOL {
+            auto& context = *reinterpret_cast<Search*>(data);
+            if (!IsWindow(window) || GetAncestor(window, GA_ROOT) != window) return TRUE;
+            if (!ApplicationWindow(window, context.source)) return TRUE;
+            context.anyProcessRunning = true;
+            if (!IsCandidateMainWindow(window, false)) return TRUE;
+            DWORD pid = 0;
+            GetWindowThreadProcessId(window, &pid);
+            int width = 0, height = 0;
+            WindowLogicalSize(window, width, height);
+            int score = std::min<int>((width * height) / 1000, 5000);
+            if (context.preferredPid && pid == context.preferredPid) score += 1000000;
+            if (context.preferredWindow && window == context.preferredWindow) score += 500000;
+            if (width >= 360 && height >= 360) score += 200000;
+            if (GetWindowTextLengthW(window) > 0) score += 10000;
+            if (IsWindowVisible(window) && !IsWindowCloaked(window)) {
+                if (!IsIconic(window)) score += 100000;
+                if (score > context.bestVisibleScore) {
+                    context.bestVisibleScore = score;
+                    context.bestVisibleWindow = window;
+                }
+            } else {
+                if (score > context.bestHiddenScore) {
+                    context.bestHiddenScore = score;
+                    context.bestHiddenWindow = window;
+                }
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&search));
+
+        // 1. If a main window is already visible (or minimized to taskbar, NOT hidden in tray),
+        //    restore/focus it directly without touching the tray overflow flyout.
+        if (search.bestVisibleWindow && ApplicationWindow(search.bestVisibleWindow, req.source)) {
+            ActivateTargetWindow(search.bestVisibleWindow, req.source);
+            return;
+        }
+
+        // 2. When WeChat/QQ is hidden in the system tray, wake via its native
+        //    tray icon (UIA Invoke) so Qt/Electron runs its own restore + input-surface
+        //    reactivation path. Never relaunch Weixin.exe/QQ.exe (which spawns a second
+        //    multi-account login window) and never call raw SW_SHOW (leaves unclickable).
+        if (search.bestHiddenWindow) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(search.bestHiddenWindow, &pid);
+            if (pid) AllowSetForegroundWindow(pid);
+        }
+        if (InvokeTrayNotificationIconWithSession(uia, req.source)) return;
+        // One quick reset + retry in case Explorer's XAML bridge was recycled.
+        uia.Reset();
+        if (InvokeTrayNotificationIconWithSession(uia, req.source)) return;
+
+        diag::Log("island-notifications", "open-app-no-window source=" + req.source +
+            " running=" + (search.anyProcessRunning ? "1" : "0"));
+        if (search.anyProcessRunning) return;
+        if (req.origin == NotificationOpenOrigin::History) OpenInstalledApp(req.source);
+    }
+
+    void RunOpenWorker() {
+        const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        const bool needUninit = SUCCEEDED(init);
+        TrayUiaSession uia;
+        for (;;) {
+            OpenRequest req;
+            {
+                std::unique_lock lock(openMutex);
+                openCv.wait(lock, [this] { return openWorkerStopped || !openQueue.empty(); });
+                if (openWorkerStopped) break;
+                req = std::move(openQueue.front());
+                openQueue.pop_front();
+            }
+            if (stopped.load()) break;
+            ExecuteOpenRequest(uia, req);
+        }
+        uia.Reset();
+        if (needUninit) CoUninitialize();
+    }
+
+    bool EnqueueOpenRequest(std::string_view source, NotificationOpenOrigin origin, HWND preferredWindow, DWORD preferredPid) {
+        std::lock_guard lock(openMutex);
+        if (openWorkerStopped || stopped.load()) return false;
+        const auto now = GetTickCount64();
+        auto& lastTick = source == "qq" ? lastOpenEnqueuedQQ : lastOpenEnqueuedWechat;
+        if (lastTick && now - lastTick < 350ULL) return true;
+        lastTick = now;
+        if (openQueue.size() >= 4) openQueue.pop_front();
+        openQueue.push_back({std::string(source), origin, preferredWindow, preferredPid});
+        if (!openWorkerStarted) {
+            openWorkerStarted = true;
+            try {
+                openWorker = std::thread([self = shared_from_this()] { self->RunOpenWorker(); });
+            } catch (...) {
+                openWorkerStarted = false;
+                openQueue.pop_back();
+                return false;
+            }
+        }
+        openCv.notify_one();
+        return true;
+    }
+
+    void StopOpenWorker() {
+        std::thread toJoin;
+        {
+            std::lock_guard lock(openMutex);
+            openWorkerStopped = true;
+            openQueue.clear();
+            toJoin = std::move(openWorker);
+        }
+        openCv.notify_all();
+        if (toJoin.joinable()) {
+            if (toJoin.get_id() == std::this_thread::get_id()) toJoin.detach();
+            else toJoin.join();
+        }
+    }
     void RememberIgnoredToast(std::uint32_t id) {
         if (!ignoredToastIds.insert(id).second) return;
         ignoredToastOrder.push_back(id);
@@ -750,8 +1161,7 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
         if (generation != expected) return;
         notificationEvents.clear(); removedNotificationIds.clear(); removedNotificationOrder.clear(); ClearSource("qq"); qqAttention = false; qqAccessAllowed = false;
         state.qqRealtime = false;
-        if (denied) { qqDenied = true; state.qq = "denied"; }
-        else if (state.qq != "requesting") state.qq = "access-required";
+        if (denied) qqDenied = true;
     }
     void ProcessEvents(UserNotificationListener const& listener, const NotificationReceiverOptions current,
                        std::uint64_t expected, QQNotificationDeduplicator& deduplicator) {
@@ -925,7 +1335,6 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
                         if (expected == generation) {
                             qqDenied = access == Access::Denied;
                             qqAccessAllowed = access == Access::Allowed;
-                            if (state.qq != "requesting" && access != Access::Allowed) state.qq = AccessName(access);
                         }
                         if (access != Access::Allowed) { ClearSource("qq"); notificationEvents.clear(); state.qqRealtime = false; }
                     }
@@ -1111,58 +1520,20 @@ bool IslandNotificationReceiver::OpenApp(std::string_view source, NotificationOp
         preferredWindow = source == "qq" ? impl_->lastQQWindow : impl_->lastWechatWindow;
         preferredPid = source == "qq" ? impl_->lastQQPid : impl_->lastWechatPid;
     }
-    struct Search {
-        std::string_view source;
-        HWND preferredWindow = nullptr;
-        DWORD preferredPid = 0;
-        HWND bestWindow = nullptr;
-        int bestScore = -1;
-        bool anyProcessRunning = false;
-    } search{source, preferredWindow, preferredPid, nullptr, -1, false};
-    EnumWindows([](HWND window, LPARAM data) -> BOOL {
-        auto& context = *reinterpret_cast<Search*>(data);
-        if (!IsWindow(window) || GetAncestor(window, GA_ROOT) != window) return TRUE;
-        if (!ApplicationWindow(window, context.source)) return TRUE;
-        context.anyProcessRunning = true;
-        if (!IsCandidateMainWindow(window, false)) return TRUE;
-        DWORD pid = 0;
-        GetWindowThreadProcessId(window, &pid);
-        int width = 0, height = 0;
-        WindowLogicalSize(window, width, height);
-        int score = std::min<int>((width * height) / 1000, 5000);
-        if (context.preferredPid && pid == context.preferredPid) score += 1000000;
-        if (context.preferredWindow && window == context.preferredWindow) score += 500000;
-        if (width >= 360 && height >= 360) score += 200000;
-        if (IsWindowVisible(window)) score += 50000;
-        if (GetWindowTextLengthW(window) > 0) score += 10000;
-        if (score > context.bestScore) {
-            context.bestScore = score;
-            context.bestWindow = window;
-        }
-        return TRUE;
-    }, reinterpret_cast<LPARAM>(&search));
-    if (search.bestWindow && ApplicationWindow(search.bestWindow, source)) {
-        // When WeChat/QQ is hidden in the system tray, invoke its native tray icon
-        // via UI Automation first so Qt/Electron runs its own restore/focus/render path
-        // instantaneously instead of stalling for several seconds on raw SW_SHOW.
-        if (!IsWindowVisible(search.bestWindow) || IsIconic(search.bestWindow)) {
-            DWORD pid = 0;
-            GetWindowThreadProcessId(search.bestWindow, &pid);
-            if (pid) AllowSetForegroundWindow(pid);
-            if (InvokeTrayNotificationIcon(source)) return true;
-        }
-        return ActivateTargetWindow(search.bestWindow, source);
+    // Fast-path synchronous focus ONLY if a main window is already visible & non-minimized.
+    // Anything requiring UIA tray invocation runs asynchronously on the reusable wake worker
+    // so the main UI thread never stalls for even 1ms.
+    if (preferredWindow && IsWindow(preferredWindow) && IsWindowVisible(preferredWindow) &&
+        !IsIconic(preferredWindow) && !IsWindowCloaked(preferredWindow) &&
+        ApplicationWindow(preferredWindow, source) && IsCandidateMainWindow(preferredWindow, true)) {
+        return ActivateTargetWindow(preferredWindow, source);
     }
-    if (InvokeTrayNotificationIcon(source)) return true;
-    diag::Log("island-notifications", "open-app-no-window source=" + std::string(source) +
-        " running=" + (search.anyProcessRunning ? "1" : "0"));
-    // Never launch a fresh executable while WeChat/QQ is already running, as Weixin 4.x
-    // opens a brand-new login screen instead of restoring the logged-in instance.
-    if (search.anyProcessRunning) return false;
-    return origin == NotificationOpenOrigin::History && OpenInstalledApp(source);
+    return impl_->EnqueueOpenRequest(source, origin, preferredWindow, preferredPid);
 }
 void IslandNotificationReceiver::Shutdown() {
-    if (!impl_ || !worker_.joinable()) return;
+    if (!impl_) return;
+    impl_->StopOpenWorker();
+    if (!worker_.joinable()) return;
     {
         std::lock_guard lock(impl_->mutex);
         impl_->stopped = true; ++impl_->generation; impl_->pending.clear(); impl_->state = {}; impl_->qqAttention = false;

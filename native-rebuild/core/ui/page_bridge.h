@@ -243,6 +243,13 @@ enum class PageCommand {
     DeviceBatteryPauseFullscreenOn, DeviceBatteryPauseFullscreenOff,
     DeviceBatteryPauseMaximizedOn, DeviceBatteryPauseMaximizedOff,
     DeviceBatteryScaleFirst, DeviceBatteryScaleLast = DeviceBatteryScaleFirst + 250,
+    DockTopmostOn, DockTopmostOff,
+    DockImeIndicatorOn, DockImeIndicatorOff,
+    DockClockOn, DockClockOff,
+    DockStartMenuLaunchpad, DockStartMenuWindows,
+    DockStatusNetworkOn, DockStatusNetworkOff,
+    DockStatusVolumeOn, DockStatusVolumeOff,
+    DockStatusBatteryOn, DockStatusBatteryOff,
 };
 
 // Only the exact, versioned page protocol is accepted; no normalization.

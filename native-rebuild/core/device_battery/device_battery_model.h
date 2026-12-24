@@ -168,6 +168,7 @@ private:
         std::uint64_t lastFreshTick = 0;
         std::uint64_t lastSeenTick = 0;
         std::uint64_t lastConnectEventTick = 0;
+        unsigned consecutiveMisses = 0;
         bool currentlyConnected = false;
         bool connectPopupPending = false;
         bool lowWarned = false;

@@ -1,4 +1,5 @@
 #include "platform/windows/taskbar/taskbar_watch.h"
+#include <wtsapi32.h>
 #include <cwchar>
 
 namespace lume::platform::windows {
@@ -18,18 +19,28 @@ bool TaskbarWatch::Start() {
                               WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, instance, this);
     if (!window_) return false;
     ChangeWindowMessageFilterEx(window_, taskbarCreated_, MSGFLT_ALLOW, nullptr);
+    WTSRegisterSessionNotification(window_, NOTIFY_FOR_THIS_SESSION);
     current_ = this;
     foreground_ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, EventProc,
                                   0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-    objects_ = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_LOCATIONCHANGE, nullptr, EventProc,
+    // Avoid global EVENT_OBJECT_LOCATIONCHANGE: it delivers every OBJID_CURSOR
+    // mouse-move event across the desktop. Runtime already polls every 1000ms.
+    objects_ = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_REORDER, nullptr, EventProc,
                                0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-    if (!foreground_ || !objects_) { Stop(); return false; }
+    stateObjects_ = SetWinEventHook(EVENT_OBJECT_STATECHANGE, EVENT_OBJECT_STATECHANGE, nullptr, EventProc,
+                                    0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    if (!foreground_ || !objects_ || !stateObjects_) { Stop(); return false; }
     return true;
 }
 void TaskbarWatch::Stop() {
     if (foreground_) { UnhookWinEvent(foreground_); foreground_ = nullptr; }
     if (objects_) { UnhookWinEvent(objects_); objects_ = nullptr; }
-    if (window_) { DestroyWindow(window_); window_ = nullptr; }
+    if (stateObjects_) { UnhookWinEvent(stateObjects_); stateObjects_ = nullptr; }
+    if (window_) {
+        WTSUnRegisterSessionNotification(window_);
+        DestroyWindow(window_);
+        window_ = nullptr;
+    }
     if (current_ == this) current_ = nullptr;
     change_ = Change::None;
 }
@@ -42,6 +53,13 @@ LRESULT CALLBACK TaskbarWatch::WindowProc(HWND window, UINT message, WPARAM w, L
     }
     if (self) {
         if (message == self->taskbarCreated_ || message == WM_DISPLAYCHANGE || message == WM_DWMCOMPOSITIONCHANGED)
+            self->change_ = Change::Environment;
+        else if (message == WM_WTSSESSION_CHANGE &&
+                 (w == WTS_SESSION_UNLOCK || w == WTS_SESSION_LOCK ||
+                  w == WTS_CONSOLE_CONNECT || w == WTS_REMOTE_CONNECT || w == WTS_SESSION_LOGON))
+            self->change_ = Change::Environment;
+        else if (message == WM_POWERBROADCAST &&
+                 (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND))
             self->change_ = Change::Environment;
         else if ((message == WM_THEMECHANGED || message == WM_SETTINGCHANGE) && self->change_ == Change::None)
             self->change_ = Change::Appearance;
@@ -56,13 +74,15 @@ void CALLBACK TaskbarWatch::EventProc(HWINEVENTHOOK, DWORD event, HWND window, L
     if (event == EVENT_SYSTEM_FOREGROUND) { changed(); return; }
     if (object != OBJID_WINDOW || !window) return;
     const auto root = GetAncestor(window, GA_ROOT);
-    if ((event == EVENT_OBJECT_LOCATIONCHANGE || event == EVENT_OBJECT_STATECHANGE) &&
+    if (event == EVENT_OBJECT_STATECHANGE &&
         (root ? root : window) == GetForegroundWindow()) {
         changed(); return;
     }
     wchar_t name[64]{};
     if (GetClassNameW(root ? root : window, name, 64) &&
-        (!wcscmp(name, L"Shell_TrayWnd") || !wcscmp(name, L"Shell_SecondaryTrayWnd")))
-        changed();
+        (!wcscmp(name, L"Shell_TrayWnd") || !wcscmp(name, L"Shell_SecondaryTrayWnd"))) {
+        if (event == EVENT_OBJECT_SHOW) current_->change_ = Change::Environment;
+        else changed();
+    }
 }
 }  // namespace lume::platform::windows

@@ -31,6 +31,9 @@ public:
     // Temporarily reveal the real notification area through the owning worker.
     // Saved preferences stay unchanged; normal hiding resumes after the lease.
     bool RevealForTray(unsigned milliseconds = 10000);
+    // Temporarily keep the native taskbar invisible while Windows Start Menu
+    // opens from HaloDesk Dock (only when taskbar hiding is already enabled).
+    bool SuppressForStartMenu(unsigned milliseconds = 3500);
     bool Shutdown();
     TaskbarRuntimeStatus Snapshot() const;
 private:

@@ -47,7 +47,7 @@ bool CountShellHostChildren(unsigned& count) {
     PROCESSENTRY32W entry{sizeof(entry)};
     if(Process32FirstW(snapshot,&entry))do {
         if(entry.th32ParentProcessID==GetCurrentProcessId()&&
-           _wcsicmp(entry.szExeFile,L"LumeIconHost.exe")==0)++count;
+           _wcsicmp(entry.szExeFile,L"HaloDeskIconHost.exe")==0)++count;
     }while(Process32NextW(snapshot,&entry));
     const auto error=GetLastError();CloseHandle(snapshot);
     return error==ERROR_NO_MORE_FILES;

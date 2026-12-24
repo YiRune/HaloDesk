@@ -35,33 +35,202 @@ bool ShellDesktop(HWND window, HWND host, DWORD shellPid) {
     return GetClassNameW(window, name, 32) &&
            (wcscmp(name, L"WorkerW") == 0 || wcscmp(name, L"Progman") == 0);
 }
-HWND ApplicationCeiling(HWND host) {
-    struct Search { HWND host, last; DWORD shellPid; bool desktop; } search{
-        host, nullptr, 0, desktop_level::DesktopForeground(host)};
-    GetWindowThreadProcessId(GetShellWindow(), &search.shellPid);
-    EnumWindows([](HWND window, LPARAM data) -> BOOL {
-        auto& result = *reinterpret_cast<Search*>(data);
-        if (result.desktop && window == result.host) return FALSE;
-        if (!IsWindowVisible(window) || IsIconic(window) ||
-            (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST) ||
-            OwnOverlay(window) || ShellDesktop(window, result.host, result.shellPid) ||
-            desktop_level::NotificationSink(window)) return TRUE;
-        RECT bounds{};
-        if (!GetWindowRect(window, &bounds) || IsRectEmpty(&bounds)) return TRUE;
-        DWORD cloaked = 0;
-        if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return TRUE;
-        // EnumWindows visits top to bottom. The lowest normal application
-        // (including its glass/owned popups) is the strict upper boundary.
-        result.last = window;
-        return TRUE;
-    }, reinterpret_cast<LPARAM>(&search));
-    return search.last;
-}
 // Ordinary applications cover a resident Dock through z-order, never SW_HIDE.
 // Only the shared foreground fullscreen/exclusive policy suppresses its monitor.
-bool FullscreenProtected(HWND bar) {
-    RECT area{};GetWindowRect(bar,&area);
-    return window_layer::enabled && (window_layer::balancedIdle || window_layer::Protected(area,window_layer::ReadContext()));
+bool TargetRect(HWND bar, const RECT* restBounds, RECT& out) {
+    if (restBounds && !IsRectEmpty(restBounds)) { out = *restBounds; return true; }
+    return bar && GetWindowRect(bar, &out) && !IsRectEmpty(&out);
+}
+bool TransientPopup(HWND window, LONG_PTR exStyle) {
+    if ((exStyle & WS_EX_TOOLWINDOW) && !(exStyle & WS_EX_APPWINDOW)) return true;
+    wchar_t name[64]{};
+    if (!GetClassNameW(window, name, 64)) return false;
+    for (const auto* popup : {
+        L"#32768",
+        L"SysShadow",
+        L"tooltips_class32",
+        L"LumeShellContextMenuOwner",
+        L"TopLevelWindowForOverflowXamlIsland",
+        L"NotifyIconOverflowWindow",
+        L"ControlCenterWindow",
+        L"Xaml_WindowedPopupClass",
+    }) {
+        if (wcscmp(name, popup) == 0) return true;
+    }
+    return false;
+}
+bool WindowBounds(HWND window, RECT& out) {
+    if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &out, sizeof(out))) &&
+        !IsRectEmpty(&out)) return true;
+    return GetWindowRect(window, &out) && !IsRectEmpty(&out);
+}
+bool OrdinaryWindowFrame(DWORD style) {
+    const bool hasWindowFrame = (style & WS_THICKFRAME) != 0 ||
+                                (style & WS_CAPTION) == WS_CAPTION;
+    return hasWindowFrame &&
+           (!(style & WS_POPUP) || ((style & WS_THICKFRAME) && (style & WS_MAXIMIZEBOX)));
+}
+bool IgnoredOverlayOrPopup(HWND window, LONG_PTR exStyle) {
+    if (((exStyle & WS_EX_TRANSPARENT) && (exStyle & (WS_EX_LAYERED | WS_EX_NOACTIVATE))) ||
+        TransientPopup(window, exStyle)) return true;
+    if (exStyle & WS_EX_LAYERED) {
+        BYTE alpha = 255;
+        DWORD flags = 0;
+        if (GetLayeredWindowAttributes(window, nullptr, &alpha, &flags) && (flags & LWA_ALPHA) && alpha < 220)
+            return true;
+    }
+    return false;
+}
+// Resolves the active foreground application window that governs unified Dock
+// occlusion and fullscreen protection. Desktop, shell surfaces, own overlays,
+// and passive transparent/popup windows do not occlude or fullscreen-block.
+HWND ResolveForegroundApp(HWND host, DWORD shellPid) {
+    if (desktop_level::DesktopForeground(host)) return nullptr;
+    HWND fg = GetForegroundWindow();
+    for (int hop = 0; fg && hop < 2; ++hop) {
+        if (!IsWindowVisible(fg) || IsIconic(fg)) return nullptr;
+        if (OwnOverlay(fg) || ShellDesktop(fg, host, shellPid) ||
+            desktop_level::NotificationSink(fg) || window_layer::ShellSurface(fg)) return nullptr;
+        DWORD cloaked = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return nullptr;
+        const LONG_PTR exStyle = GetWindowLongPtrW(fg, GWL_EXSTYLE);
+        if (!IgnoredOverlayOrPopup(fg, exStyle)) return fg;
+        const HWND owner = GetAncestor(fg, GA_ROOTOWNER);
+        if (!owner || owner == fg) return nullptr;
+        fg = owner;
+    }
+    return nullptr;
+}
+// Unified foreground-based borderless fullscreen detection: only the active
+// foreground application can fullscreen-block bottom-edge Dock summon, so
+// Alt+Tabbing from a borderless game to a smaller non-maximized window
+// immediately allows summoning the Dock.
+bool ForegroundBorderlessFullscreenOn(const RECT& area) {
+    const HMONITOR target = MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST);
+    if (!target) return false;
+    MONITORINFO info{sizeof(info)};
+    if (!GetMonitorInfoW(target, &info)) return false;
+    const RECT& mon = info.rcMonitor;
+    const HWND host = desktop_level::Host();
+    DWORD shellPid = 0;
+    GetWindowThreadProcessId(GetShellWindow(), &shellPid);
+    const HWND fg = ResolveForegroundApp(host, shellPid);
+    if (!fg) return false;
+    RECT bounds{};
+    if (!WindowBounds(fg, bounds)) return false;
+    const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(fg, GWL_STYLE));
+    const bool coversMon = bounds.left <= mon.left + 2 && bounds.top <= mon.top + 2 &&
+                           bounds.right >= mon.right - 2 && bounds.bottom >= mon.bottom - 2;
+    return !OrdinaryWindowFrame(style) && coversMon;
+}
+bool FullscreenProtected(HWND bar, const RECT* restBounds = nullptr) {
+    RECT area{};
+    if (!TargetRect(bar, restBounds, area)) GetWindowRect(bar, &area);
+    if (!window_layer::enabled) return false;
+    if (window_layer::balancedIdle) return true;
+    const auto ctx = window_layer::ReadContext();
+    if (window_layer::contextReader) {
+        if (ctx.allDisplays || ctx.exclusive) return true;
+        return !IsRectEmpty(&area) &&
+               std::any_of(ctx.fullscreen.begin(), ctx.fullscreen.end(),
+                           [&](const RECT& display) { return window_layer::Intersects(area, display); });
+    }
+    if (ctx.allDisplays || ctx.exclusive) return true;
+    return !IsRectEmpty(&area) && ForegroundBorderlessFullscreenOn(area);
+}
+bool WindowOverlapsDock(HWND window, const RECT& dockRect, HMONITOR target) {
+    RECT bounds{};
+    if (!WindowBounds(window, bounds)) return false;
+    RECT overlap{};
+    const bool realOverlap = IntersectRect(&overlap, &bounds, &dockRect) != FALSE &&
+                             (overlap.right - overlap.left) >= 8 &&
+                             (overlap.bottom - overlap.top) >= 8;
+    return realOverlap ||
+           (IsZoomed(window) && MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) == target);
+}
+bool AnyWindowObscuresDock(HWND bar, HWND host, const RECT* restBounds) {
+    RECT dockRect{};
+    if (!bar || !TargetRect(bar, restBounds, dockRect)) return false;
+    const HMONITOR target = MonitorFromRect(&dockRect, MONITOR_DEFAULTTONEAREST);
+    if (!target) return false;
+    struct Probe {
+        RECT dockRect{};
+        HMONITOR target = nullptr;
+        HWND host = nullptr;
+        DWORD shellPid = 0;
+        bool desktop = false;
+        bool obscured = false;
+    } probe{dockRect, target, host, 0, desktop_level::DesktopForeground(host), false};
+    GetWindowThreadProcessId(GetShellWindow(), &probe.shellPid);
+    EnumWindows([](HWND window, LPARAM data) -> BOOL {
+        auto& p = *reinterpret_cast<Probe*>(data);
+        if (p.desktop && window == p.host) return FALSE;
+        if (!IsWindowVisible(window) || IsIconic(window)) return TRUE;
+        if (OwnOverlay(window) || ShellDesktop(window, p.host, p.shellPid) ||
+            desktop_level::NotificationSink(window) || window_layer::ShellSurface(window)) return TRUE;
+        DWORD cloaked = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return TRUE;
+        const LONG_PTR exStyle = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        if (IgnoredOverlayOrPopup(window, exStyle)) return TRUE;
+        if (WindowOverlapsDock(window, p.dockRect, p.target)) {
+            p.obscured = true;
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&probe));
+    return probe.obscured;
+}
+struct DesktopScan {
+    bool overlapped = false;
+    HWND ceiling = nullptr;
+};
+DesktopScan ScanDesktop(HWND bar, HWND host, const RECT* restBounds, bool checkOverlap, bool checkCeiling) {
+    DesktopScan out{};
+    if (!checkOverlap && !checkCeiling) return out;
+    DWORD shellPid = 0;
+    GetWindowThreadProcessId(GetShellWindow(), &shellPid);
+    if (checkOverlap && bar) {
+        RECT dockRect{};
+        if (TargetRect(bar, restBounds, dockRect)) {
+            if (const HMONITOR target = MonitorFromRect(&dockRect, MONITOR_DEFAULTTONEAREST)) {
+                if (const HWND fg = ResolveForegroundApp(host, shellPid)) {
+                    if (WindowOverlapsDock(fg, dockRect, target)) {
+                        // Once covered by the foreground window, Place() hides the Dock
+                        // and does not need a desktop-layer ceiling.
+                        out.overlapped = true;
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    if (!checkCeiling) return out;
+    struct Search {
+        HWND host = nullptr;
+        DWORD shellPid = 0;
+        bool desktop = false;
+        HWND ceiling = nullptr;
+    } search{host, shellPid, desktop_level::DesktopForeground(host), nullptr};
+    EnumWindows([](HWND window, LPARAM data) -> BOOL {
+        auto& s = *reinterpret_cast<Search*>(data);
+        if (s.desktop && window == s.host) return FALSE;
+        if (!IsWindowVisible(window) || IsIconic(window)) return TRUE;
+        if (OwnOverlay(window) || ShellDesktop(window, s.host, s.shellPid) ||
+            desktop_level::NotificationSink(window)) return TRUE;
+        DWORD cloaked = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return TRUE;
+        if (!(GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
+            RECT bounds{};
+            if (GetWindowRect(window, &bounds) && !IsRectEmpty(&bounds)) {
+                // EnumWindows visits top to bottom. The lowest normal application
+                // (including its glass/owned popups) is the strict upper boundary.
+                s.ceiling = window;
+            }
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&search));
+    out.ceiling = search.ceiling;
+    return out;
 }
 constexpr UINT Flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
 HWND NextVisible(HWND window) {
@@ -90,9 +259,11 @@ void DockDesktopLayer::Start(HWND icons, HWND bar) {
     constexpr DWORD ranges[][2]{{EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND},
         {EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND},
         {EVENT_OBJECT_DESTROY, EVENT_OBJECT_REORDER},
-        {EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED}};
+        {EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED},
+        {EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND}};
     for (std::size_t i = 0; i < hooks_.size(); ++i)
         hooks_[i] = SetWinEventHook(ranges[i][0], ranges[i][1], nullptr, Event, 0, 0, WINEVENT_OUTOFCONTEXT);
+    UpdateLocationHook(GetForegroundWindow());
     // The normal path is event-driven, with no per-frame window enumeration.
     // Keep a bounded fallback only if Windows could not install every hook.
     fallback_ = std::find(hooks_.begin(), hooks_.end(), nullptr) != hooks_.end();
@@ -100,38 +271,152 @@ void DockDesktopLayer::Start(HWND icons, HWND bar) {
 }
 void DockDesktopLayer::Stop() {
     if (summoned_) Restore();
+    if (icons_) window_layer::SetAboveApplications(icons_, false);
+    if (bar_) window_layer::SetAboveApplications(bar_, false);
     for (auto& hook : hooks_) { if (hook) UnhookWinEvent(hook); hook = nullptr; }
-    if (icons_) KillTimer(icons_, FallbackTimer);
+    if (locationHook_) { UnhookWinEvent(locationHook_); locationHook_ = nullptr; }
+    locationPid_ = locationTid_ = 0;
+    if (icons_) {
+        KillTimer(icons_, FallbackTimer);
+        KillTimer(icons_, LocationTimer);
+    }
     watchers.erase(std::remove(watchers.begin(), watchers.end(), this), watchers.end());
     icons_ = bar_ = nullptr;
-    pending_ = covered_ = fallback_ = summoned_ = false;
+    restBounds_ = {};
+    hasRestBounds_ = false;
+    pending_ = locationPending_ = covered_ = fallback_ = summoned_ = false;
+}
+void DockDesktopLayer::SetRestBounds(const RECT& bounds) {
+    restBounds_ = bounds;
+    hasRestBounds_ = !IsRectEmpty(&bounds);
+}
+bool DockDesktopLayer::IsFullscreenProtected() const {
+    if (!bar_) return false;
+    const RECT* rest = hasRestBounds_ ? &restBounds_ : nullptr;
+    return FullscreenProtected(bar_, rest);
+}
+bool DockDesktopLayer::ShouldCover() const {
+    if (!bar_) return false;
+    if (window_layer::balancedIdle) return true;
+    const RECT* rest = hasRestBounds_ ? &restBounds_ : nullptr;
+    if (FullscreenProtected(bar_, rest)) return true;
+    return smartHide_ && ScanDesktop(bar_, desktop_level::Host(), rest, true, false).overlapped;
+}
+bool DockDesktopLayer::IsObscured() const {
+    if (!bar_) return false;
+    if (covered_ || ShouldCover()) return true;
+    const RECT* rest = hasRestBounds_ ? &restBounds_ : nullptr;
+    return AnyWindowObscuresDock(bar_, desktop_level::Host(), rest);
+}
+void DockDesktopLayer::SetSmartHide(bool enabled) {
+    if (smartHide_ == enabled) return;
+    smartHide_ = enabled;
+    UpdateLocationHook(GetForegroundWindow());
+    if (icons_ && bar_) Place();
+}
+// Scope EVENT_OBJECT_LOCATIONCHANGE to the active foreground window's thread
+// instead of (0, 0): a global location hook receives every OBJID_CURSOR mouse
+// move across the desktop and floods the UI thread queue (stalling WH_MOUSE_LL).
+void DockDesktopLayer::UpdateLocationHook(HWND foreground) {
+    if (!smartHide_ || summoned_ || !icons_ || !foreground) {
+        if (locationHook_) { UnhookWinEvent(locationHook_); locationHook_ = nullptr; }
+        locationPid_ = locationTid_ = 0;
+        return;
+    }
+    DWORD pid = 0;
+    const DWORD tid = GetWindowThreadProcessId(foreground, &pid);
+    if (!pid || !tid || pid == GetCurrentProcessId() ||
+        foreground == desktop_level::Host() || window_layer::ShellSurface(foreground)) {
+        if (locationHook_) { UnhookWinEvent(locationHook_); locationHook_ = nullptr; }
+        locationPid_ = locationTid_ = 0;
+        return;
+    }
+    if (locationHook_ && pid == locationPid_ && tid == locationTid_) return;
+    if (locationHook_) { UnhookWinEvent(locationHook_); locationHook_ = nullptr; }
+    locationHook_ = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr, Event,
+                                    pid, tid, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    locationPid_ = locationHook_ ? pid : 0;
+    locationTid_ = locationHook_ ? tid : 0;
 }
 void DockDesktopLayer::Request() {
+    if (locationPending_ && icons_) {
+        KillTimer(icons_, LocationTimer);
+        locationPending_ = false;
+    }
     if (!pending_ && icons_ && (covered_ || IsWindowVisible(icons_) || IsWindowVisible(bar_) || window_layer::WantsDesktop(icons_)))
         pending_ = PostMessageW(icons_, Message, 0, 0) != FALSE;
 }
+void DockDesktopLayer::RequestDebounced() {
+    if (pending_ || locationPending_ || !icons_) return;
+    if (!(covered_ || IsWindowVisible(icons_) || IsWindowVisible(bar_) || window_layer::WantsDesktop(icons_))) return;
+    locationPending_ = SetTimer(icons_, LocationTimer, LocationDebounceMs, nullptr) != 0;
+}
+void DockDesktopLayer::LocationTimerElapsed() {
+    if (icons_) KillTimer(icons_, LocationTimer);
+    locationPending_ = false;
+    Request();
+}
 void CALLBACK DockDesktopLayer::Event(HWINEVENTHOOK hook, DWORD event, HWND window, LONG object,
                                       LONG child, DWORD, DWORD) {
-    if (event >= EVENT_OBJECT_CREATE) {
+    if (event == EVENT_OBJECT_LOCATIONCHANGE) {
+        if (object != OBJID_WINDOW || child != CHILDID_SELF) return;
+        if (!window || !IsWindow(window) || window == GetDesktopWindow() || GetAncestor(window, GA_ROOT) != window) return;
+        if (!IsWindowVisible(window) || IsIconic(window) || window_layer::ShellSurface(window)) return;
+        if (OwnOverlay(window)) return;
+        bool hasTarget = false;
+        for (auto* watcher : watchers)
+            if (watcher->smartHide_ && !watcher->summoned_ && watcher->locationHook_ == hook) {
+                hasTarget = true;
+                break;
+            }
+        if (!hasTarget) return;
+        DWORD cloaked = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return;
+        for (auto* watcher : watchers)
+            if (watcher->smartHide_ && !watcher->summoned_ && watcher->locationHook_ == hook)
+                watcher->RequestDebounced();
+        return;
+    }
+    if (event == EVENT_SYSTEM_FOREGROUND) {
+        for (auto* watcher : watchers)
+            if (std::find(watcher->hooks_.begin(), watcher->hooks_.end(), hook) != watcher->hooks_.end())
+                watcher->UpdateLocationHook(window);
+        if (window && OwnOverlay(window)) {
+            // The launchpad (or a widget) taking the foreground does not move any
+            // application. A restack here enumerated every window mid-opening and
+            // cost the launchpad's first frames; the next real change still lands.
+            return;
+        }
+    } else if (event >= EVENT_OBJECT_CREATE) {
         if (object != OBJID_WINDOW || child != CHILDID_SELF) return;
         if (IsWindow(window) && window != GetDesktopWindow() && GetAncestor(window, GA_ROOT) != window) return;
         if (OwnOverlay(window)) return;  // our own placements cannot feed back
-    } else if (event == EVENT_SYSTEM_FOREGROUND && window && OwnOverlay(window)) {
-        // The launchpad (or a widget) taking the foreground does not move any
-        // application. A restack here enumerated every window mid-opening and
-        // cost the launchpad's first frames; the next real change still lands.
-        return;
+        if (event != EVENT_OBJECT_DESTROY && IsWindow(window) && window_layer::ShellSurface(window)) return;
     }
+    const bool highFreqObject = event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_HIDE || event == EVENT_OBJECT_REORDER;
     for (auto* watcher : watchers)
-        if (std::find(watcher->hooks_.begin(), watcher->hooks_.end(), hook) != watcher->hooks_.end())
-            watcher->Request();
+        if (std::find(watcher->hooks_.begin(), watcher->hooks_.end(), hook) != watcher->hooks_.end()) {
+            if (highFreqObject) watcher->RequestDebounced();
+            else watcher->Request();
+        }
 }
 void DockDesktopLayer::Place() {
     if (!icons_ || !bar_) return;
-    if (summoned_ && !summonFullscreenBypass_ && FullscreenProtected(bar_)) summoned_ = false;
+    if (summoned_ && !summonFullscreenBypass_ && FullscreenProtected(bar_, hasRestBounds_ ? &restBounds_ : nullptr)) {
+        Restore();
+        return;
+    }
     if (summoned_) {
         covered_ = false;
         KillTimer(icons_, FallbackTimer);
+        KillTimer(icons_, LocationTimer);
+        locationPending_ = false;
+        if (retractingBehindTaskbar_) {
+            desktop_level::KeepOwnedGlassBelow(bar_);
+            return;
+        }
+        window_layer::SetAboveApplications(icons_, true);
+        window_layer::SetAboveApplications(bar_, true);
         for (const HWND window : {bar_, icons_}) {
             desktop_level::PlacementScope placement(window);
             SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, Flags | SWP_SHOWWINDOW);
@@ -144,6 +429,8 @@ void DockDesktopLayer::Place() {
         // Dock needs neither its own recovery timer nor a desktop Z-order scan.
         KillTimer(icons_,FallbackTimer);
         covered_=true;
+        window_layer::SetAboveApplications(icons_, false);
+        window_layer::SetAboveApplications(bar_, false);
         window_layer::Apply(icons_);
         window_layer::Apply(bar_);
         return;
@@ -151,17 +438,23 @@ void DockDesktopLayer::Place() {
     window_layer::RestoreDesktop(icons_);
     // The bar follows the icon root, including its minimized state. Its
     // application ceiling and visibility are restored as the same pair below.
-    if (desktop_level::DesktopForeground() && !window_layer::Suppressed(icons_) && IsIconic(bar_))
-        ShowWindow(bar_, SW_SHOWNOACTIVATE);
-    if (const bool covered = FullscreenProtected(bar_); covered != covered_) {
+    if (desktop_level::DesktopForeground() && !window_layer::Suppressed(icons_)) {
+        if (IsIconic(icons_)) ShowWindow(icons_, SW_SHOWNOACTIVATE);
+        if (IsIconic(bar_)) ShowWindow(bar_, SW_SHOWNOACTIVATE);
+    }
+    const HWND host = desktop_level::Host();
+    const RECT* rest = hasRestBounds_ ? &restBounds_ : nullptr;
+    const bool fullscreen = window_layer::Suppressed(icons_) || FullscreenProtected(bar_, rest);
+    const DesktopScan scan = fullscreen ? DesktopScan{} : ScanDesktop(bar_, host, rest, smartHide_, true);
+    const bool covered = fullscreen || scan.overlapped;
+    if (covered != covered_) {
         covered_ = covered;
-        // Recheck while protected so a missed foreground event cannot leave it hidden.
+        // Recheck while protected or auto-hidden so a missed event cannot leave it stuck.
         if (covered_) SetTimer(icons_, FallbackTimer, 700, nullptr);
         else if (fallback_) SetTimer(icons_, FallbackTimer, 1500, nullptr);
         else KillTimer(icons_, FallbackTimer);
     }
-    const HWND host = desktop_level::Host();
-    const HWND ceiling = covered_ ? nullptr : ApplicationCeiling(host);
+    const HWND ceiling = covered_ ? nullptr : scan.ceiling;
     // Explorer destroys many child/IME HWNDs while navigating. A queued
     // destroy event no longer tells us whether its HWND was a top-level app.
     // Reconcile real changes, but never move an already-correct Dock pair:
@@ -238,6 +531,41 @@ void DockDesktopLayer::Place() {
     }
     desktop_level::KeepOwnedGlassBelow(bar_);
 }
+void DockDesktopLayer::PlaceBehindTaskbar() {
+    if (!icons_ || !bar_ || !summoned_) return;
+    const RECT* rest = hasRestBounds_ ? &restBounds_ : nullptr;
+    RECT dockRect{};
+    if (!TargetRect(bar_, rest, dockRect)) return;
+    const HMONITOR target = MonitorFromRect(&dockRect, MONITOR_DEFAULTTONEAREST);
+    if (!target) return;
+    struct FindTray { HMONITOR target; HWND tray; } search{target, nullptr};
+    EnumWindows([](HWND w, LPARAM data) -> BOOL {
+        auto& s = *reinterpret_cast<FindTray*>(data);
+        if (!IsWindowVisible(w)) return TRUE;
+        wchar_t cls[32]{};
+        if (!GetClassNameW(w, cls, 32) ||
+            (wcscmp(cls, L"Shell_TrayWnd") != 0 && wcscmp(cls, L"Shell_SecondaryTrayWnd") != 0))
+            return TRUE;
+        if (MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) == s.target) {
+            s.tray = w;
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&search));
+    if (!search.tray) return;
+    retractingBehindTaskbar_ = true;
+    // Tuck the retracting Dock directly under the resident taskbar (still above
+    // normal apps) so it slides smoothly behind taskbars of any height.
+    {
+        desktop_level::PlacementScope placement(icons_);
+        SetWindowPos(icons_, search.tray, 0, 0, 0, 0, Flags);
+    }
+    {
+        desktop_level::PlacementScope placement(bar_);
+        SetWindowPos(bar_, icons_, 0, 0, 0, 0, Flags);
+    }
+    desktop_level::KeepOwnedGlassBelow(bar_);
+}
 bool DockDesktopLayer::Summon(bool allowFullscreen) {
     if (!icons_ || !bar_) return false;
     if (allowFullscreen) {
@@ -246,13 +574,17 @@ bool DockDesktopLayer::Summon(bool allowFullscreen) {
             window_layer::SetFullscreenBypass(icons_, false);
             return false;
         }
-    } else if (FullscreenProtected(bar_)) {
+    } else if (FullscreenProtected(bar_, hasRestBounds_ ? &restBounds_ : nullptr)) {
         return false;
     }
     summonFullscreenBypass_ = allowFullscreen;
+    retractingBehindTaskbar_ = false;
     summoned_ = true;
     covered_ = false;
+    UpdateLocationHook(nullptr);
     KillTimer(icons_, FallbackTimer);
+    window_layer::SetAboveApplications(icons_, true);
+    window_layer::SetAboveApplications(bar_, true);
     bool ok = true;
     for (const HWND window : {bar_, icons_}) {
         desktop_level::PlacementScope placement(window);
@@ -264,11 +596,15 @@ bool DockDesktopLayer::Summon(bool allowFullscreen) {
 }
 void DockDesktopLayer::Restore() {
     summoned_ = false;
+    retractingBehindTaskbar_ = false;
     if (summonFullscreenBypass_) {
         if (bar_) window_layer::SetFullscreenBypass(bar_, false);
         if (icons_) window_layer::SetFullscreenBypass(icons_, false);
         summonFullscreenBypass_ = false;
     }
+    if (icons_) window_layer::SetAboveApplications(icons_, false);
+    if (bar_) window_layer::SetAboveApplications(bar_, false);
+    UpdateLocationHook(GetForegroundWindow());
     Place();
 }
 }  // namespace lume::platform::windows

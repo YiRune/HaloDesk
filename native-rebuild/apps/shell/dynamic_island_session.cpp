@@ -330,11 +330,13 @@ struct DynamicIslandSession::Impl {
         const auto index = found - reminderHistory.begin();
         auto row = std::move(*found);
         reminderHistory.erase(found);
+        const auto kind = row.kind;
         if (!SaveHistory()) {
             reminderHistory.insert(reminderHistory.begin() + index, std::move(row));
             return;
         }
         SyncHistory();
+        if ((kind == "wechat" || kind == "qq") && options.onAttentionCleared) options.onAttentionCleared(kind);
     }
     void AttachHistory(IslandWindow& target) {
         target.SetHistorySource(reminderHistoryView,
@@ -922,9 +924,18 @@ struct DynamicIslandSession::Impl {
             const auto source=message.source;
             if(IsNotificationAppVisibleOnScreen(source,message.processId))continue;
             diag::Log("island-notifications","received source="+source);
+            if(options.onAttention)options.onAttention(source,message.processId);
             if(message.title.empty())message.title=source=="qq"?(english?L"QQ notification":L"QQ 通知"):(english?L"WeChat alert":L"微信提醒");
             if(message.body.empty())message.body=source=="qq"?(receiverState.qq=="attention"?(english?L"QQ needs your attention. Click to open.":L"QQ 请求你的注意，轻点打开应用"):(english?L"New notification. Click to open QQ.":L"有新通知，轻点打开 QQ")):(english?L"WeChat needs your attention. Click to open.":L"微信请求你的注意，轻点打开应用");
-            QueueNotification({std::move(message.id),std::move(message.title),std::move(message.body),[this,source]{notificationReceiver.OpenApp(source);},source,source});
+            IslandNotification notice{std::move(message.id),std::move(message.title),std::move(message.body),
+                [this,source]{
+                    if(options.onAttentionCleared)options.onAttentionCleared(source);
+                    notificationReceiver.OpenApp(source);
+                },source,source};
+            notice.dismiss=[this,source]{
+                if(options.onAttentionCleared)options.onAttentionCleared(source);
+            };
+            QueueNotification(std::move(notice));
         }
         {
             std::deque<device_battery::BatteryEvent> batteryEvents;
@@ -1502,6 +1513,9 @@ bool DynamicIslandSession::SaveCountdownSettings(IslandCountdownSettings setting
     impl_->load=widget::LoadState::Loaded;impl_->Paint();impl_->Notify();return true;
 }
 void DynamicIslandSession::ReleasePreview(){impl_->ReleasePreview();}
+bool DynamicIslandSession::OpenNotificationApp(std::string_view source){
+    return !impl_->stopped && impl_->notificationReceiver.OpenApp(source, NotificationOpenOrigin::History);
+}
 bool DynamicIslandSession::Running()const{return impl_->window.Handle()!=nullptr;}
 bool DynamicIslandSession::AnalysisActive()const{return impl_->analysisVisible.load(std::memory_order_relaxed);}
 HWND DynamicIslandSession::Handle()const{return impl_->window.Handle();}

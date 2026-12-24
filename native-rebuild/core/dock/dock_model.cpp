@@ -219,6 +219,13 @@ bool Encode(const Preferences& value, std::string& output) {
         }
         if (!value.screenIdentity.empty()) text["screenIdentity"] = value.screenIdentity;
         if (!value.showNotificationArea) text["showNotificationArea"] = false;
+        if (!value.showStatusNetwork) text["showStatusNetwork"] = false;
+        if (!value.showStatusVolume) text["showStatusVolume"] = false;
+        if (!value.showStatusBattery) text["showStatusBattery"] = false;
+        if (!value.showImeIndicator) text["showImeIndicator"] = false;
+        if (!value.showClock) text["showClock"] = false;
+        if (value.startMenuUsesLaunchpad) text["startMenuUsesLaunchpad"] = true;
+        if (value.topmost) text["topmost"] = true;
         if (value.launchpadTransparent) text["launchpadTransparent"] = true;
         auto encoded = text.dump();
         if (encoded.size() > MaxPreferencesBytes) return false;
@@ -246,6 +253,13 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
         optional += json.contains("edge") ? 1 : 0;
         optional += json.contains("summonMode") ? 1 : 0;
         optional += json.contains("showNotificationArea") ? 1 : 0;
+        optional += json.contains("showStatusNetwork") ? 1 : 0;
+        optional += json.contains("showStatusVolume") ? 1 : 0;
+        optional += json.contains("showStatusBattery") ? 1 : 0;
+        optional += json.contains("showImeIndicator") ? 1 : 0;
+        optional += json.contains("showClock") ? 1 : 0;
+        optional += json.contains("startMenuUsesLaunchpad") ? 1 : 0;
+        optional += json.contains("topmost") ? 1 : 0;
         optional += json.contains("launchpadTransparent") ? 1 : 0;
         for (const auto* key : {"transparent", "acrylic", "reflection", "systemTray", "controlCenter", "showRunning", "runningPreview", "animation", "animateRestore", "animateLaunch", "animateClose", "launchpadEnabled", "summonEnabled", "summonShortcutCode", "iconScale", "position", "positionMode", "positionOffset", "bottomOffset", "iconSpacing","launchpadScale","launchpadIconScale",
                                 "screen", "screenIdentity", "lumeVisible", "lumePosition", "reflectionRatio", "reflectionTransparency"})
@@ -265,6 +279,34 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
         if (json.contains("showNotificationArea")) {
             if (!json.at("showNotificationArea").is_boolean()) return false;
             value.showNotificationArea = json.at("showNotificationArea").get<bool>();
+        }
+        if (json.contains("showStatusNetwork")) {
+            if (!json.at("showStatusNetwork").is_boolean()) return false;
+            value.showStatusNetwork = json.at("showStatusNetwork").get<bool>();
+        }
+        if (json.contains("showStatusVolume")) {
+            if (!json.at("showStatusVolume").is_boolean()) return false;
+            value.showStatusVolume = json.at("showStatusVolume").get<bool>();
+        }
+        if (json.contains("showStatusBattery")) {
+            if (!json.at("showStatusBattery").is_boolean()) return false;
+            value.showStatusBattery = json.at("showStatusBattery").get<bool>();
+        }
+        if (json.contains("showImeIndicator")) {
+            if (!json.at("showImeIndicator").is_boolean()) return false;
+            value.showImeIndicator = json.at("showImeIndicator").get<bool>();
+        }
+        if (json.contains("showClock")) {
+            if (!json.at("showClock").is_boolean()) return false;
+            value.showClock = json.at("showClock").get<bool>();
+        }
+        if (json.contains("startMenuUsesLaunchpad")) {
+            if (!json.at("startMenuUsesLaunchpad").is_boolean()) return false;
+            value.startMenuUsesLaunchpad = json.at("startMenuUsesLaunchpad").get<bool>();
+        }
+        if (json.contains("topmost")) {
+            if (!json.at("topmost").is_boolean()) return false;
+            value.topmost = json.at("topmost").get<bool>();
         }
         if (json.contains("launchpadTransparent")) {
             if (!json.at("launchpadTransparent").is_boolean()) return false;
@@ -546,6 +588,11 @@ void AppendWindows(std::vector<Item>& items, const std::vector<ProgramWindow>& w
         if (!window.handle) continue;
         Item item{Kind::Window, window.executable, window.title.empty() ? EntryName(window.executable) : window.title, false};
         item.window = window.handle;
+        const auto parsed = ParseTitleProgress(window.title);
+        if (parsed.value >= 0.f) {
+            item.progress = parsed.value;
+            item.progressState = parsed.state;
+        }
         items.push_back(std::move(item));
     }
 }
@@ -563,6 +610,17 @@ std::vector<Item> DockItemsFor(const Preferences& prefs, const std::vector<std::
         })) openApps.push_back({std::string(lumePath), "HaloDesk"});
     auto items = DockItems(prefs.pinned, targets, openApps, pathKey, prefs.lumeVisible, prefs.lumePosition, lumePath,
                            SystemTrayAvailable && prefs.controlCenter, prefs.showRunning, prefs.runningPreview);
+    for (auto& item : items) {
+        if (item.kind != Kind::Pinned && item.kind != Kind::Running) continue;
+        const auto key = pathKey(!item.runningProgram.empty() ? item.runningProgram :
+                                 !item.target.empty() ? item.target : item.path);
+        const auto found = std::find_if(openApps.begin(), openApps.end(),
+            [&](const auto& app) { return pathKey(app.executable) == key; });
+        if (found != openApps.end() && found->progress >= 0.f) {
+            item.progress = found->progress;
+            item.progressState = found->progressState;
+        }
+    }
     if (prefs.animation) {
         for (auto& item : items) {
             if (item.kind != Kind::Pinned && item.kind != Kind::Running && item.kind != Kind::Lume) continue;
@@ -604,12 +662,30 @@ std::vector<Item> DockItemsFor(const Preferences& prefs, const std::vector<std::
     if (prefs.showStartMenu)
         afterLaunchpad = items.insert(afterLaunchpad, {Kind::StartMenu, {}, "开始菜单"}) + 1;
     items.insert(afterLaunchpad, groups.begin(), groups.end());
-    if (prefs.showNotificationArea) {
+    const bool hasQuickCluster = prefs.showStatusNetwork || prefs.showStatusVolume || prefs.showStatusBattery;
+    const bool hasRightSystem = prefs.showNotificationArea || hasQuickCluster ||
+                                prefs.showImeIndicator || prefs.showClock;
+    if (hasRightSystem) {
         const auto center = std::find_if(items.begin(), items.end(), [](const Item& item) { return item.kind == Kind::SystemTray; });
-        if (center != items.end()) items.insert(center, {Kind::NotificationArea, {}, "系统托盘"});
-        else {
+        if (center != items.end()) {
+            // Windows 11 native logic: when any of Network / Volume / Battery is shown,
+            // that unified Quick Settings cluster replaces the standalone Control Center icon.
+            // Keep the standalone SystemTray icon only as a fallback when all three are hidden.
+            auto insertAt = hasQuickCluster ? items.erase(center) : center;
+            if (prefs.showNotificationArea) insertAt = items.insert(insertAt, {Kind::NotificationArea, {}, "系统托盘"}) + 1;
+            if (prefs.showStatusNetwork) insertAt = items.insert(insertAt, {Kind::Network, {}, "网络"}) + 1;
+            if (prefs.showStatusVolume) insertAt = items.insert(insertAt, {Kind::Volume, {}, "音量"}) + 1;
+            if (prefs.showStatusBattery) insertAt = items.insert(insertAt, {Kind::Battery, {}, "电量"}) + 1;
+            if (prefs.showImeIndicator) items.push_back({Kind::ImeIndicator, {}, "输入法"});
+            if (prefs.showClock) items.push_back({Kind::Clock, {}, "时间"});
+        } else {
             if (!items.empty() && items.back().kind != Kind::Separator) items.push_back({Kind::Separator, {}, {}});
-            items.push_back({Kind::NotificationArea, {}, "系统托盘"});
+            if (prefs.showNotificationArea) items.push_back({Kind::NotificationArea, {}, "系统托盘"});
+            if (prefs.showStatusNetwork) items.push_back({Kind::Network, {}, "网络"});
+            if (prefs.showStatusVolume) items.push_back({Kind::Volume, {}, "音量"});
+            if (prefs.showStatusBattery) items.push_back({Kind::Battery, {}, "电量"});
+            if (prefs.showImeIndicator) items.push_back({Kind::ImeIndicator, {}, "输入法"});
+            if (prefs.showClock) items.push_back({Kind::Clock, {}, "时间"});
         }
     }
     if (!items.empty() && items.front().kind == Kind::Separator) items.erase(items.begin());
@@ -617,12 +693,107 @@ std::vector<Item> DockItemsFor(const Preferences& prefs, const std::vector<std::
 }
 
 void KeepControlCenterLast(std::vector<Item>& items) {
-    const auto found = std::find_if(items.begin(), items.end(), [](const Item& item) { return item.kind == Kind::SystemTray; });
-    if (found == items.end() || found + 1 == items.end()) return;
-    const auto center = *found;
-    items.erase(found);
-    if (!items.empty() && items.back().kind != Kind::Separator) items.push_back({Kind::Separator, {}, {}, false});
-    items.push_back(center);
+    std::vector<Item> tail;
+    for (auto it = items.begin(); it != items.end();) {
+        if (IsSystemRightItem(it->kind)) {
+            tail.push_back(std::move(*it));
+            it = items.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (tail.empty()) return;
+    while (!items.empty() && items.back().kind == Kind::Separator) items.pop_back();
+    const auto rank = [](Kind kind) {
+        switch (kind) {
+        case Kind::NotificationArea: return 0;
+        case Kind::Network: return 1;
+        case Kind::Volume: return 2;
+        case Kind::Battery: return 3;
+        case Kind::SystemTray: return 4;
+        case Kind::ImeIndicator: return 5;
+        case Kind::Clock: return 6;
+        default: return 8;
+        }
+    };
+    std::stable_sort(tail.begin(), tail.end(), [&](const Item& a, const Item& b) {
+        return rank(a.kind) < rank(b.kind);
+    });
+    if (!items.empty()) items.push_back({Kind::Separator, {}, {}, false});
+    for (auto& item : tail) items.push_back(std::move(item));
+}
+
+TitleProgress ParseTitleProgress(std::string_view title) {
+    if (title.empty()) return {};
+    auto asciiLower = [](std::string_view s) {
+        std::string out;
+        out.reserve(s.size());
+        for (const char c : s) out.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c);
+        return out;
+    };
+    const auto lower = asciiLower(title);
+    auto hasAny = [&](std::initializer_list<std::string_view> terms) {
+        for (const auto term : terms)
+            if (lower.find(term) != std::string_view::npos) return true;
+        return false;
+    };
+    const bool explicitKeyword = hasAny({
+        "progress", "download", "downloading", "upload", "uploading", "copy", "copying",
+        "moving", "extract", "extracting", "install", "installing", "build", "building",
+        "compil", "render", "encoding", "complete", "completed", "done", "updating",
+        u8"已完成", u8"进度", u8"下载", u8"上传", u8"复制", u8"移动", u8"解压",
+        u8"压缩", u8"安装", u8"更新", u8"编译", u8"构建", u8"导出", u8"渲染", u8"完成"
+    });
+    for (std::size_t i = 0; i < title.size(); ++i) {
+        if (title[i] != '%') continue;
+        std::size_t end = i;
+        while (end > 0 && (title[end - 1] == ' ' || title[end - 1] == '\t')) --end;
+        std::size_t start = end;
+        bool seenDot = false;
+        while (start > 0) {
+            const char ch = title[start - 1];
+            if (ch >= '0' && ch <= '9') --start;
+            else if (ch == '.' && !seenDot && start < end) { seenDot = true; --start; }
+            else break;
+        }
+        if (start == end || title[start] == '.') continue;
+        // Reject tokens glued to letters (like "abc50%") or URL encoding ("%20").
+        if (start > 0) {
+            const unsigned char prev = static_cast<unsigned char>(title[start - 1]);
+            if ((prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z')) continue;
+        }
+        if (i + 1 < title.size()) {
+            const unsigned char next = static_cast<unsigned char>(title[i + 1]);
+            if ((next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') ||
+                (next >= '0' && next <= '9')) continue;
+        }
+        double value = 0.0;
+        try { value = std::stod(std::string(title.substr(start, end - start))); }
+        catch (...) { continue; }
+        if (value < 0.0 || value > 100.0) continue;
+        const bool bracketed = (start > 0 && (title[start - 1] == '[' || title[start - 1] == '(')) &&
+                               (i + 1 < title.size() && (title[i + 1] == ']' || title[i + 1] == ')'));
+        const bool leadingWithSep = (start == 0) &&
+                                    (i + 1 < title.size() && (title[i + 1] == '-' || title[i + 1] == '|' ||
+                                     (title[i + 1] == ' ' && i + 2 < title.size() && (title[i + 2] == '-' || title[i + 2] == '|'))));
+        const bool extreme = value <= 0.0 || value >= 100.0;
+        if (extreme && !explicitKeyword && !bracketed && !leadingWithSep) continue;
+        if (!extreme && !explicitKeyword && !bracketed && !leadingWithSep) {
+            const auto after = title.substr(i + 1);
+            const auto before = title.substr(0, start);
+            const bool hasDash = (i + 1 < title.size() &&
+                (title[i + 1] == ' ' || title[i + 1] == '-' || title[i + 1] == '|')) &&
+                (start == 0 || title[start - 1] == ' ' || title[start - 1] == '-' || title[start - 1] == '|');
+            const bool framed = (before.find('-') != std::string_view::npos || before.find('|') != std::string_view::npos ||
+                                 after.find('-') != std::string_view::npos || after.find('|') != std::string_view::npos);
+            if (!hasDash || !framed) continue;
+        }
+        ProgressState state = ProgressState::Normal;
+        if (hasAny({"error", "failed", "fail", u8"失败", u8"错误"})) state = ProgressState::Error;
+        else if (hasAny({"paused", "pause", u8"已暂停", u8"暂停"})) state = ProgressState::Paused;
+        return {static_cast<float>(value / 100.0), state};
+    }
+    return {};
 }
 
 Change Unpin(Preferences& value, std::string_view path, const TextKey& pathKey) {

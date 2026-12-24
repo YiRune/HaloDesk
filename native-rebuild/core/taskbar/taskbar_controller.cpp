@@ -16,6 +16,9 @@ Preferences Controller::Effective() const {
         if (!value.enabled) { value.enabled = true; value.transparentTaskbar = false; }
         value.autoHideTaskbar = !trayReveal_;
     }
+    if (startMenuSuppress_ && !trayReveal_ && value.enabled && value.autoHideTaskbar) {
+        value.hideBehavior = HideBehavior::FullyHidden;
+    }
     return value;
 }
 bool Controller::Fail(Error error) {
@@ -54,6 +57,11 @@ bool Controller::Apply(Preferences preferences) {
     const auto previous = record_.preferences;
     if (preferences.enabled != previous.enabled || preferences.autoHideTaskbar != previous.autoHideTaskbar ||
         preferences.hideBehavior != previous.hideBehavior) observingAutoHide_ = yieldedAutoHide_ = false;
+    if (preferences.enabled &&
+        (preferences.autoHideTaskbar != previous.autoHideTaskbar ||
+         (preferences.autoHideTaskbar && !previous.enabled) ||
+         (preferences.autoHideTaskbar && preferences.hideBehavior != previous.hideBehavior)))
+        autoHideRequested_ = true;
     if (preferences.enabled && preferences.transparentTaskbar &&
         (!previous.enabled || !previous.transparentTaskbar || preferences == previous))
         port_.ResetCoreFailure();
@@ -126,9 +134,58 @@ bool Controller::RestoreHiding() {
 }
 bool Controller::ApplyHiding(const Preferences& preferences) {
     hideApplied_ = false;
-    // With no hide request Windows is the owner, including when only transparency is enabled.
+    const bool directSystemAutoHide = !autoHideDemand_ && !trayReveal_ &&
+                                      preferences.hideBehavior == HideBehavior::AutoHide;
+    if (directSystemAutoHide) {
+        // Treat Windows' native taskbar auto-hide state (SHAppBarMessage) as the
+        // single source of truth so HaloDesk and Windows Settings never fight.
+        bool current = false;
+        auto error = port_.ReadAutoHide(current);
+        if (error != Error::None) return Fail(error);
+        const bool restoringOwnedDemand = suppressAutoHideSyncOnce_ && record_.ownsAutoHide;
+        const bool userRequested = autoHideRequested_ || restoringOwnedDemand;
+        autoHideRequested_ = false;
+        suppressAutoHideSyncOnce_ = false;
+        if (userRequested) {
+            if (current != preferences.autoHideTaskbar &&
+                (error = port_.SetAutoHide(preferences.autoHideTaskbar)) != Error::None)
+                return Fail(error);
+        } else if (record_.preferences.autoHideTaskbar != current) {
+            auto next = record_.preferences;
+            next.autoHideTaskbar = current;
+            auto updated = record_;
+            updated.preferences = next;
+            updated.ownsAutoHide = false;
+            if (!Save(std::move(updated))) return false;
+        }
+        if (record_.ownsAutoHide) {
+            auto next = record_;
+            next.ownsAutoHide = false;
+            if (!Save(std::move(next))) return false;
+        }
+        observingAutoHide_ = true;
+        yieldedAutoHide_ = false;
+        if (!ApplyVisibility(false)) return false;
+        hideApplied_ = true;
+        return true;
+    }
+    // Preserve pending user auto-hide intent across temporary trayReveal/demand;
+    // consume it once explicit FullyHidden behavior handles it directly.
+    const bool userRequested = !autoHideDemand_ && !trayReveal_ &&
+                               (autoHideRequested_ || suppressAutoHideSyncOnce_);
+    if (!autoHideDemand_ && !trayReveal_) {
+        autoHideRequested_ = false;
+        suppressAutoHideSyncOnce_ = false;
+    }
+    // Temporary demand / fully-hidden mode keeps reversible ownership.
     if (!preferences.autoHideTaskbar) {
         if (!RestoreHiding()) return false;
+        if (userRequested) {
+            bool current = false;
+            auto error = port_.ReadAutoHide(current);
+            if (error != Error::None) return Fail(error);
+            if (current && (error = port_.SetAutoHide(false)) != Error::None) return Fail(error);
+        }
         hideApplied_ = true;
         return true;
     }
@@ -136,10 +193,15 @@ bool Controller::ApplyHiding(const Preferences& preferences) {
     bool current = false;
     auto error = port_.ReadAutoHide(current);
     if (error != Error::None) return Fail(error);
-    if (!current && observingAutoHide_) {
+    if (!current && observingAutoHide_ && preferences.hideBehavior != HideBehavior::FullyHidden) {
         // The OS/user changed a previously confirmed state. Do not fight it on every tick.
-        if (record_.ownsAutoHide) {
-            auto next = record_; next.ownsAutoHide = false;
+        // In FullyHidden mode, Explorer restarts/unlocks can transiently report ABS_AUTOHIDE
+        // unset while spawning a new taskbar; keep enforcing full hiding until the user
+        // disables it or switches behavior.
+        if (record_.ownsAutoHide || (!autoHideDemand_ && !trayReveal_ && record_.preferences.autoHideTaskbar)) {
+            auto next = record_;
+            next.ownsAutoHide = false;
+            if (!autoHideDemand_ && !trayReveal_) next.preferences.autoHideTaskbar = false;
             if (!Save(std::move(next))) return false;
         }
         if (!RestoreHiding()) return false;
@@ -153,7 +215,9 @@ bool Controller::ApplyHiding(const Preferences& preferences) {
     if (current != preferences.autoHideTaskbar &&
         (error = port_.SetAutoHide(preferences.autoHideTaskbar)) != Error::None) return Fail(error);
     observingAutoHide_ = true;
-    if (!ApplyVisibility(preferences.autoHideTaskbar && preferences.hideBehavior == HideBehavior::FullyHidden))
+    const bool wantHidden = preferences.autoHideTaskbar && preferences.hideBehavior == HideBehavior::FullyHidden;
+    const bool cloakOnly = wantHidden && startMenuSuppress_ && record_.preferences.hideBehavior != HideBehavior::FullyHidden;
+    if (!ApplyVisibility(wantHidden, cloakOnly))
         return false;
     hideApplied_ = true;
     return true;
@@ -178,7 +242,7 @@ void Controller::RepairOrphans() {
     if (p.enabled && p.autoHideTaskbar && p.hideBehavior == HideBehavior::FullyHidden) return;
     if (record_.hiddenTaskbars.empty() && !orphansRepaired_) { port_.RepairHidden(); orphansRepaired_ = true; }
 }
-bool Controller::ApplyVisibility(bool fullyHidden) {
+bool Controller::ApplyVisibility(bool fullyHidden, bool cloakOnly) {
     if (!fullyHidden) {
         bool ok = true;
         for (std::size_t i = 0; i < record_.hiddenTaskbars.size();) {
@@ -212,7 +276,7 @@ bool Controller::ApplyVisibility(bool fullyHidden) {
     if (changed && !Save(std::move(next))) return false;
     orphansRepaired_ = false;  // Repair again when full hiding later ends.
     for (const auto& window : record_.hiddenTaskbars)
-        if ((error = port_.Hide(window)) != Error::None) return Fail(error);
+        if ((error = port_.Hide(window, cloakOnly)) != Error::None) return Fail(error);
     return true;
 }
 bool Controller::Tick() {

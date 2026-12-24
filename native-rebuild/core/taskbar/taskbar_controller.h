@@ -15,6 +15,7 @@ public:
     virtual Error SetAutoHide(bool) = 0;
     virtual Error ReadVisibility(std::vector<Visibility>&) { return Error::Unsupported; }
     virtual Error Hide(const Visibility&) { return Error::Unsupported; }
+    virtual Error Hide(const Visibility& target, bool /*cloakOnly*/) { return Hide(target); }
     virtual RestoreResult RestoreVisibility(const Visibility&) { return RestoreResult::Failed; }
     // Shows taskbars left fully hidden without a journal entry.
     virtual void RepairHidden() {}
@@ -40,9 +41,23 @@ public:
     // Another Lume surface may require the taskbar to stay
     // hidden. The demand is not persisted; the journal still restores the
     // user's original auto-hide state once neither owner needs it.
-    void SetAutoHideDemand(bool value) { autoHideDemand_ = value; }
+    void SetAutoHideDemand(bool value) {
+        if (autoHideDemand_ == value) return;
+        if (autoHideDemand_ && !value) suppressAutoHideSyncOnce_ = true;
+        autoHideDemand_ = value;
+        observingAutoHide_ = yieldedAutoHide_ = false;
+    }
     bool AutoHideDemand() const { return autoHideDemand_; }
-    void SetTrayReveal(bool value) { trayReveal_ = value; }
+    void SetTrayReveal(bool value) {
+        if (trayReveal_ && !value) suppressAutoHideSyncOnce_ = true;
+        trayReveal_ = value;
+    }
+    void SetStartMenuSuppress(bool value) {
+        if (startMenuSuppress_ == value) return;
+        if (startMenuSuppress_ && !value) suppressAutoHideSyncOnce_ = true;
+        startMenuSuppress_ = value;
+        observingAutoHide_ = yieldedAutoHide_ = false;
+    }
     bool Tick();
     // Read back/maintain hiding while a transparency failure is paused. Never
     // launches, stops or resets a core, and preserves the transparency error.
@@ -60,7 +75,7 @@ private:
     bool RestoreOwned();
     bool RestoreHiding();
     bool ApplyHiding(const Preferences&);
-    bool ApplyVisibility(bool fullyHidden);
+    bool ApplyVisibility(bool fullyHidden, bool cloakOnly = false);
     bool Fail(Error);
     Preferences Effective() const;
     RecordStore& store_;
@@ -75,8 +90,11 @@ private:
     bool initialCoreRecovery_ = false;
     bool hideApplied_ = false;
     bool observingAutoHide_ = false, yieldedAutoHide_ = false;
+    bool autoHideRequested_ = false;
+    bool suppressAutoHideSyncOnce_ = false;
     bool autoHideDemand_ = false;
     bool trayReveal_ = false;
+    bool startMenuSuppress_ = false;
     bool orphansRepaired_ = false;
 };
 }  // namespace lume::taskbar

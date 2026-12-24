@@ -2,9 +2,9 @@
 // the existing controllers. No commands, polling or persistent animation loop.
 const groups=[
   {selector:'.HomeModuleTabs',items:'.module-tab',selected:'.active',name:'main-navigation',paint:'.HomeModuleHighlight',duration:240},
-  {selector:'.settings-side-nav__links',items:'button[data-tab]',selected:'[aria-selected="true"]',name:'component-navigation',fill:'var(--beauty-accent)',duration:230},
-  {selector:'.application-settings__nav',items:'button[data-settings-section]',selected:'.active',name:'application-navigation',fill:'var(--beauty-accent)',duration:230},
-  {selector:'.island-appearance__segments',items:'button',selected:'[aria-pressed="true"]',name:'island-segment',fill:'var(--beauty-accent)',duration:210},
+  {selector:'.settings-side-nav__links',items:'button[data-tab]',selected:'[aria-selected="true"]',name:'component-navigation',fill:'var(--hd-accent-soft, rgba(56,189,248,.13))',duration:230},
+  {selector:'.application-settings__nav',items:'button[data-settings-section]',selected:'.active',name:'application-navigation',fill:'var(--hd-accent-soft, rgba(56,189,248,.13))',duration:230},
+  {selector:'.island-appearance__segments',items:'button',selected:'[aria-pressed="true"]',name:'island-segment',fill:'var(--hd-accent, #38bdf8)',duration:210},
   {selector:'.island-home__preview-stage-modes',items:'button',selected:'[aria-pressed="true"]',name:'island-preview',duration:210},
   {selector:'.MusicSidebar',items:'.MusicNavItem',selected:'.is-active',name:'music-navigation',duration:230},
   {selector:'.MusicPanelTabs',items:'button',selected:'[aria-pressed="true"]',name:'music-panel',duration:200},

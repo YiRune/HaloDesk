@@ -43,8 +43,15 @@ public:
     void Release() override { ++releases; }
     Error ReadAutoHide(bool& v) override { ++touches; v = autoHide; return Error::None; }
     Error SetAutoHide(bool v) override {
-        Record before; Check(files && Decode(files->data.at("taskbar.json"), before) && before.ownsAutoHide,
-                             "durable auto-hide recovery precedes system mutation");
+        Record before;
+        Check(files && Decode(files->data.at("taskbar.json"), before),
+              "taskbar journal readable before auto-hide mutation");
+        // Direct two-way sync in AutoHide mode intentionally does not journal
+        // ownsAutoHide; reversible ownership is required only when FullHidden/demand
+        // enables auto-hide on behalf of Lume.
+        if (v && before.preferences.hideBehavior == HideBehavior::FullyHidden) {
+            Check(before.ownsAutoHide, "durable auto-hide recovery precedes fully-hidden mutation");
+        }
         ++touches; ++writes; autoHide = v; return Error::None;
     }
     Error ReadVisibility(std::vector<Visibility>& out) override {
@@ -158,10 +165,10 @@ int main() {
         port.autoHide=false;
         Check(c.Tick() && c.Tick() && !port.autoHide && !c.Snapshot().effectiveAutoHide && !c.Journal().ownsAutoHide,
               "native change supersedes maintenance without repeated writes");
-        p.autoHideTaskbar=false; Check(c.Apply(p), "explicit hide request withdrawn");
+        p.autoHideTaskbar=false; Check(c.Apply(p) && !port.autoHide, "explicit hide request withdrawn");
         p.autoHideTaskbar=true;
-        Check(c.Apply(p) && port.autoHide && c.Journal().ownsAutoHide && c.Shutdown() && !port.autoHide,
-              "explicit re-enable takes ownership and restores only its own change");
+        Check(c.Apply(p) && port.autoHide && !c.Journal().ownsAutoHide && c.Shutdown() && port.autoHide,
+              "direct two-way auto-hide sync writes system state and preserves user choice on shutdown");
     }
     Files files; Port port; port.files = &files; RecordStore store(files);
     {
@@ -195,8 +202,8 @@ int main() {
         Check(c.Tick() && win11.starts == 2, "unexpected core exit triggers recovery and restart");
         p.transparentTaskbar = false;
         Check(c.Apply(p) && !win11.core && win11.autoHide, "disable transparency keeps requested auto-hide");
-        Check(c.Shutdown() && !win11.autoHide && c.Snapshot().preferences.enabled,
-              "shutdown restores system and preserves requested enable preference");
+        Check(c.Shutdown() && win11.autoHide && c.Snapshot().preferences.enabled,
+              "shutdown preserves user's native auto-hide choice and requested enable preference");
     }
     {
         Record abandoned; abandoned.ownsAutoHide = true; abandoned.originalAutoHide = false;
@@ -210,7 +217,10 @@ int main() {
         Files recoveryFiles; RecordStore recoveryStore(recoveryFiles);
         Port stalled; stalled.files = &recoveryFiles; stalled.mode = Mode::Windows11X64;
         Controller c(recoveryStore, "taskbar.json", stalled); Preferences on; on.enabled = true; on.autoHideTaskbar = true;
-        Check(c.Apply(on) && stalled.autoHide, "core failure fixture initially owns auto-hide");
+        on.hideBehavior = HideBehavior::FullyHidden;
+        Visibility vis; vis.window = 150; vis.process = 20; vis.processCreated = 30;
+        stalled.visibility = {vis};
+        Check(c.Apply(on) && stalled.autoHide && stalled.fullyHidden, "core failure fixture initially owns auto-hide");
         stalled.failRestore = true; on.enabled = false;
         Check(!c.Apply(on) && c.Journal().ownsCore && !c.Journal().ownsAutoHide && !stalled.autoHide,
               "failed core shutdown does not prevent independent auto-hide restoration");
@@ -350,6 +360,24 @@ int main() {
         exitFiles.failWrite = false;
         Check(controller.Shutdown(disabled) && exitStore.Load("taskbar.json").record.preferences == disabled &&
               !HasRecovery(exitStore.Load("taskbar.json").record), "explicit exit retry commits and recovers ownership");
+    }
+    {
+        // Exiting temporary TrayReveal in direct AutoHide mode must not overwrite
+        // a Windows auto-hide change made by the user while TrayReveal was active.
+        Files revealFiles; RecordStore revealStore(revealFiles); Port revealPort; revealPort.files = &revealFiles;
+        revealPort.autoHide = true;
+        Controller c(revealStore, "taskbar.json", revealPort);
+        Preferences p; p.enabled = true; p.transparentTaskbar = false;
+        p.autoHideTaskbar = true; p.hideBehavior = HideBehavior::AutoHide;
+        Check(c.Apply(p) && revealPort.autoHide, "direct AutoHide enabled");
+        c.SetTrayReveal(true);
+        Check(c.Tick(), "tray reveal active");
+        // User turns off auto-hide in Windows Settings while tray reveal is open.
+        revealPort.autoHide = false;
+        c.SetTrayReveal(false);
+        Check(c.Tick() && !revealPort.autoHide && !c.Snapshot().preferences.autoHideTaskbar,
+              "ending TrayReveal adopts Windows Settings auto-hide instead of overwriting it");
+        Check(c.Shutdown(), "tray reveal sync shutdown clean");
     }
     std::cout << "taskbar controller passed\n";
 }

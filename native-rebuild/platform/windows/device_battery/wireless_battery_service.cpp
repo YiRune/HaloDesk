@@ -189,10 +189,21 @@ struct WirelessBatteryService::Impl final : public ::IRefreshSink {
         SchedulePoll(delayMs);
     }
 
-    void SchedulePoll(std::uint32_t delayMs, bool force = false) {
-        const std::uint64_t target = GetTickCount64() + delayMs;
+    void SchedulePoll(std::uint32_t delayMs, bool force = false, bool hardwareArrival = false) {
+        const std::uint64_t now = GetTickCount64();
+        std::uint64_t target = now + delayMs;
         {
             std::lock_guard lock(scheduleMutex);
+            if (!force && lastPollCompletedTick > 0) {
+                // Genuine USB plug/unplug gets a short 3s cooldown; noisy HID activity
+                // and DBT_DEVNODES_CHANGED bursts respect a 20s/35s cooldown so sleeping
+                // peripherals never wake repeated 5s HID timeouts.
+                const std::uint64_t minCooldownMs = hardwareArrival
+                    ? 3000ULL
+                    : (lastPollDurationMs >= 2500ULL ? 35000ULL : 20000ULL);
+                const std::uint64_t earliest = lastPollCompletedTick + minCooldownMs;
+                if (target < earliest) target = earliest;
+            }
             if (!pendingScheduled || target < nextScheduledTick) {
                 pendingScheduled = true;
                 nextScheduledTick = target;
@@ -261,6 +272,7 @@ struct WirelessBatteryService::Impl final : public ::IRefreshSink {
     }
 
     std::vector<::DeviceStatus> PollWithRetry() {
+        const std::uint64_t firstStarted = GetTickCount64();
         std::vector<::DeviceStatus> first;
         try {
             first = ::PollAllDevices();
@@ -268,6 +280,7 @@ struct WirelessBatteryService::Impl final : public ::IRefreshSink {
             diag::Log("device-battery", "poll exception caught");
             return {};
         }
+        const std::uint64_t firstElapsed = GetTickCount64() - firstStarted;
 
         bool incomplete = first.empty();
         for (const auto& s : first) {
@@ -280,7 +293,10 @@ struct WirelessBatteryService::Impl final : public ::IRefreshSink {
         }
         const long prevCount = lastPolledCount.load();
         if (prevCount > 0 && static_cast<long>(first.size()) < prevCount) incomplete = true;
-        if (!incomplete || (first.empty() && prevCount == 0)) {
+        // If the first pass already hit a slow sleeping-device timeout (>= 2.5 s),
+        // an immediate retry 250 ms later just doubles the poll into ~10 s with no
+        // new data. Let the regular poll cadence pick it up once the device wakes.
+        if (!incomplete || firstElapsed >= 2500ULL || (first.empty() && prevCount == 0)) {
             lastPolledCount = static_cast<long>(first.size());
             return first;
         }
@@ -375,7 +391,16 @@ struct WirelessBatteryService::Impl final : public ::IRefreshSink {
             const std::uint64_t started = GetTickCount64();
             const auto rawDevices = ConvertDevices(PollWithRetry());
             const std::uint64_t finished = GetTickCount64();
-            lastPollCompletedTick = finished;
+            {
+                std::lock_guard lock(scheduleMutex);
+                lastPollCompletedTick = finished;
+                lastPollDurationMs = finished >= started ? (finished - started) : 0;
+                // Discard stale non-forced requests queued while this poll was running
+                // so a slow poll never immediately re-triggers itself with 0ms gap.
+                if (pendingScheduled && !forceScheduled && nextScheduledTick <= finished) {
+                    pendingScheduled = false;
+                }
+            }
 
             if (!running.load()) break;
 
@@ -481,10 +506,14 @@ struct WirelessBatteryService::Impl final : public ::IRefreshSink {
         if (!self) return DefWindowProcW(hwnd, msg, wParam, lParam);
 
         if (msg == WM_DEVICECHANGE) {
-            if (wParam == DBT_DEVICEARRIVAL || wParam == DBT_DEVICEREMOVECOMPLETE ||
-                wParam == DBT_DEVNODES_CHANGED) {
+            if (wParam == DBT_DEVICEARRIVAL || wParam == DBT_DEVICEREMOVECOMPLETE) {
                 if (self->hidListener) self->hidListener->DevicesChanged();
-                self->SchedulePoll(wParam == DBT_DEVICEARRIVAL ? 1500u : 800u);
+                self->SchedulePoll(wParam == DBT_DEVICEARRIVAL ? 1500u : 800u, false, true);
+            } else if (wParam == DBT_DEVNODES_CHANGED) {
+                // DBT_DEVNODES_CHANGED fires frequently for unrelated devices; only
+                // refresh listener handles and let cooldown-gated scheduling debounce it.
+                if (self->hidListener) self->hidListener->DevicesChanged();
+                self->SchedulePoll(4000u, false, false);
             }
             return TRUE;
         }
@@ -564,6 +593,7 @@ struct WirelessBatteryService::Impl final : public ::IRefreshSink {
     bool forceScheduled = false;
     std::uint64_t nextScheduledTick = 0;
     std::uint64_t lastPollCompletedTick = 0;
+    std::uint64_t lastPollDurationMs = 0;
     std::string activePauseReason;
 
     mutable std::mutex stateMutex;

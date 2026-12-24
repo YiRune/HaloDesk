@@ -1082,9 +1082,12 @@ struct LaunchpadWindow::Impl {
         const int w = std::min(px(compact ? 390.f : PreferredWidth*static_cast<float>(panelScale)/100), workWidth - px(40));
         const int h = std::min(px(compact ? 400.f : PreferredHeight*static_cast<float>(panelScale)/100), static_cast<int>(below - info.rcWork.top - gap));
         if (w < px(compact ? 280.f : 480.f) || h < px(compact ? 280.f : 320.f)) return false;
-        const int x = compact ? std::clamp(static_cast<int>((dockBounds.left + dockBounds.right - w) / 2),
-                                         static_cast<int>(info.rcWork.left) + px(12), static_cast<int>(info.rcWork.right) - w - px(12))
-                              : info.rcWork.left + (workWidth - w) / 2;
+        const bool hasHorizontalAnchor = dockBounds.right > dockBounds.left;
+        const int x = hasHorizontalAnchor
+            ? std::clamp(static_cast<int>((dockBounds.left + dockBounds.right - w) / 2),
+                         static_cast<int>(info.rcWork.left) + px(12),
+                         static_cast<int>(info.rcWork.right) - w - px(12))
+            : info.rcWork.left + (workWidth - w) / 2;
         const int y = std::max(static_cast<int>(info.rcWork.top) + gap, below - h);
         final = {x, y, x + w, y + h};
         width = static_cast<float>(w) * 96 / dpi;
@@ -1288,7 +1291,24 @@ struct LaunchpadWindow::Impl {
         presenceMoving = false;
         hover = -1;
         hoverKind = HitKind::None;
-        if (window && std::exchange(rewarm, false)) PostMessageW(window, RewarmMessage, 0, 0);
+        const bool shouldRewarm = window && std::exchange(rewarm, false);
+        if (shouldRewarm) {
+            PostMessageW(window, RewarmMessage, 0, 0);
+        } else {
+            // Release offscreen Launchpad frame buffers while hidden so idle RAM stays low.
+            surface.Release();
+            animationSurface.Release();
+            hitSurface.Release();
+            bitmap = {};
+            animationBitmap = {};
+            hitBitmap = {};
+            canvas.reset();
+            animationCanvas.reset();
+            animationSource.reset();
+            searchFrame.reset();
+            collectionBackground.reset();
+            collectionSharp.reset();
+        }
     }
     void Stop() {
         FinishDragDiagnostics("stopped");
@@ -1617,7 +1637,8 @@ struct LaunchpadWindow::Impl {
         auto traceSample = ScopeExit([this, traceStarted] {
             if (traceStarted) RecordDragSample(DragSample::Paint, ui_stall::Now() - traceStarted);
         });
-        if (!window || (!visible && !closing) || !canvas) return false;
+        if (!window || (!visible && !closing)) return false;
+        if (!canvas) canvas = std::make_unique<WidgetCanvas>();
         if (closing) return Compose(); // Async icon updates must not replace the frozen closing frame.
         // While the glass plays the opening, its content stays the picture taken at
         // Show: a re-render (an icon that finished loading, a hover) re-uploads the

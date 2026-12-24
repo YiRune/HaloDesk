@@ -559,6 +559,12 @@ std::wstring ShellShortcutFolder() {
     PWSTR local = nullptr;
     const auto result = SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local);
     struct FreeFolder { PWSTR value; ~FreeFolder() { CoTaskMemFree(value); } } freeFolder{local};
+    return SUCCEEDED(result) && local ? std::wstring(local) + L"\\HaloDesk\\shell-items" : std::wstring{};
+}
+std::wstring LegacyShellShortcutFolder() {
+    PWSTR local = nullptr;
+    const auto result = SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local);
+    struct FreeFolder { PWSTR value; ~FreeFolder() { CoTaskMemFree(value); } } freeFolder{local};
     return SUCCEEDED(result) && local ? std::wstring(local) + L"\\Lume\\shell-items" : std::wstring{};
 }
 
@@ -625,9 +631,13 @@ bool IsManagedShellLocationShortcut(const std::string& path) {
     std::wstring wide(static_cast<std::size_t>(units), L'\0');
     if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(), bytes, wide.data(), units) != units) return false;
     const auto folder = ShellShortcutFolder();
+    const auto legacy = LegacyShellShortcutFolder();
     const auto separator = wide.find_last_of(L"\\/");
-    return !folder.empty() && separator == folder.size() &&
-        CompareStringOrdinal(wide.data(), static_cast<int>(separator), folder.data(),
-            static_cast<int>(folder.size()), TRUE) == CSTR_EQUAL;
+    const auto matchesFolder = [&](const std::wstring& dir) {
+        return !dir.empty() && separator == dir.size() &&
+            CompareStringOrdinal(wide.data(), static_cast<int>(separator), dir.data(),
+                static_cast<int>(dir.size()), TRUE) == CSTR_EQUAL;
+    };
+    return matchesFolder(folder) || matchesFolder(legacy);
 }
 }

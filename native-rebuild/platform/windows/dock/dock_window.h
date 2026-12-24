@@ -29,6 +29,7 @@ struct DockAppearance {
     int iconSpacing = dock::DefaultIconSpacing;
     std::optional<DisplayMonitor> monitor;
     bool animation = false;
+    bool topmost = false;
 };
 struct DockSystemTrayStatus {
     std::wstring time;
@@ -37,6 +38,30 @@ struct DockSystemTrayStatus {
     std::wstring network;
     std::wstring volume;
     std::wstring input;
+    std::wstring imeBadge;
+    std::wstring inputTooltip;
+    std::wstring clockTooltip;
+    bool inputChinese = false;
+    bool capsLock = false;
+    bool lightTheme = false;
+    bool trayHasAttention = false;
+    std::wstring trayAttentionTooltip;
+    unsigned clockNotificationCount = 0;
+    bool networkConnected = false;
+    bool networkEthernet = false;
+    bool networkWifi = false;
+    int networkSignal = 0;
+    std::wstring networkTooltip;
+    bool audioAvailable = false;
+    bool audioMuted = false;
+    int audioVolume = 0;
+    bool volumeHudActive = false;
+    bool batteryAvailable = false;
+    bool batteryCharging = false;
+    bool batteryAc = false;
+    bool batteryPowerSaver = false;
+    int batteryPercent = 0;
+    std::wstring batteryTooltip;
     std::wstring bluetooth;
 };
 struct DockWindowPorts {
@@ -71,6 +96,10 @@ struct DockWindowPorts {
     bool publishSlots = true;
     // Queue an internal drop onto the bin. Completion arrives on the Dock UI thread.
     std::function<bool(const dock::Item& source, const dock::Item& bin)> recycleItem;
+    std::function<void()> workAreaChanged = {};
+    std::function<void(std::size_t index)> middleClick = {};
+    std::function<void(std::uint64_t handle)> closeWindow = {};
+    std::function<void(std::size_t index, int delta)> wheel = {};
 };
 // The Dock: a glass bar at desktop level, positioned in the primary work
 // area (bottom-centre by default), with a transparent icon layer above it so icons can magnify past the
@@ -83,7 +112,9 @@ public:
     // (BarHeight = IconSize + 2 * IconBottom) and Padding on each side.
     static constexpr float BarHeight = 100, Headroom = 72, IconSize = 58, Gap = 10, Padding = 24,
                            CornerRadius = 34, BottomMargin = 10, IconBottom = 21, MaxScale = 1.5f,
-                           ExtraWidth = 200, SystemTrayWidth = IconSize;  // control center: an icon tile
+                           ExtraWidth = 200, SystemTrayWidth = 34, NotificationWidth = 32,
+                           NetworkWidth = 30, VolumeWidth = 34, BatteryWidth = 56,
+                           ImeWidth = 66, ClockWidth = 88, StatusGap = 4, StatusZoneLeadGap = 14;
     // Magnification reaches two icons on each side and none beyond.
     static constexpr float Reach = 2.8f;
     static constexpr std::size_t None = static_cast<std::size_t>(-1);
@@ -96,11 +127,17 @@ public:
     bool Paint();
     bool SummonTemporarily(bool allowFullscreen = true);
     bool IsTemporarilySummoned() const;
+    bool IsAutoHidden() const;
+    bool IsObscured() const;
+    bool BusyInteracting() const;
+    // Keep the current icon magnification locked while a Dock context menu is open.
+    void SetContextMenuOpen(bool open);
     bool OwnsInputWindow(HWND window) const;
     void RestoreDesktopLayer();
     bool ContainsPreviewPoint(POINT screen) const;
     // Coalesce asynchronous icon completions into one queued redraw.
     void RequestPaint();
+    void SetTrayStatus(const DockSystemTrayStatus& status);
     HWND Handle() const;       // icon layer (input)
     HWND BarHandle() const;    // glass bar
     bool Visible() const;

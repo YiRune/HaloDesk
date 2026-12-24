@@ -4,6 +4,7 @@
 #include "platform/windows/local_settings_file_store.h"
 #include "platform/windows/diagnostics/runtime_log.h"
 #include <algorithm>
+#include <condition_variable>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -17,6 +18,40 @@ bool TrayInteractionActive() {
     if (!foreground || !GetClassNameW(foreground, name, 96)) return false;
     return wcscmp(name,L"Shell_TrayWnd")==0 || wcscmp(name,L"NotifyIconOverflowWindow")==0 ||
         wcscmp(name,L"TopLevelWindowForOverflowXamlIsland")==0;
+}
+bool StartMenuInteractionActive() {
+    const auto foreground = GetForegroundWindow();
+    if (!foreground) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(foreground, &pid);
+    if (!pid) return false;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return false;
+    wchar_t path[MAX_PATH]{};
+    DWORD size = MAX_PATH;
+    const bool ok = QueryFullProcessImageNameW(process, 0, path, &size) != FALSE;
+    CloseHandle(process);
+    if (!ok) return false;
+    const wchar_t* name = path;
+    for (const wchar_t* p = path; *p; ++p) if (*p == L'\\' || *p == L'/') name = p + 1;
+    return _wcsicmp(name, L"StartMenuExperienceHost.exe") == 0 ||
+           _wcsicmp(name, L"SearchHost.exe") == 0 ||
+           _wcsicmp(name, L"SearchApp.exe") == 0 ||
+           _wcsicmp(name, L"ShellExperienceHost.exe") == 0;
+}
+bool TaskbarSlidOutOnScreen() {
+    const HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!tray || !IsWindowVisible(tray)) return false;
+    RECT rc{};
+    if (!GetWindowRect(tray, &rc)) return false;
+    MONITORINFO mi{sizeof(mi)};
+    if (!GetMonitorInfoW(MonitorFromWindow(tray, MONITOR_DEFAULTTONEAREST), &mi)) return false;
+    RECT visible{};
+    if (!IntersectRect(&visible, &rc, &mi.rcMonitor)) return false;
+    const LONG visW = visible.right - visible.left;
+    const LONG visH = visible.bottom - visible.top;
+    // An auto-hidden taskbar leaves only a 2px edge sliver inside the monitor.
+    return std::min(visW, visH) >= 12;
 }
 bool Equal(const taskbar::Status& a, const taskbar::Status& b) {
     return a.preferences == b.preferences && a.mode == b.mode && a.error == b.error &&
@@ -80,13 +115,23 @@ struct TaskbarRuntime::Impl {
         }
         if (callback) callback();
     }
-    bool Start(std::optional<taskbar::Preferences> next, std::optional<bool> demand = {}, unsigned revealMs = 0) {
+    bool Start(std::optional<taskbar::Preferences> next, std::optional<bool> demand = {}, unsigned revealMs = 0,
+               unsigned startSuppressMs = 0) {
         std::lock_guard<std::mutex> operation(operationMutex);
         std::thread finished;
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (stopped || !controller || status.loaded == taskbar::LoadState::Failed) return false;
-            if (revealMs) revealUntil = GetTickCount64() + std::min(revealMs, 30000u);
+            const auto now = GetTickCount64();
+            if (revealMs) revealUntil = now + std::min(revealMs, 30000u);
+            if (startSuppressMs) {
+                const bool hidingEnabled = status.state.preferences.enabled && status.state.preferences.autoHideTaskbar;
+                if (!hidingEnabled && !status.state.autoHideDemand) return false;
+                startSuppressUntil = now + std::min(startSuppressMs, 15000u);
+                startSuppressGraceUntil = now + 900;
+                startSuppressReleaseDeadline = now + 2600;
+                startSuppressAck = false;
+            }
             if (status.worker) {
                 if (next) { pending = *next; accepted = *next; }
                 if (demand) pendingDemand = *demand;
@@ -100,7 +145,8 @@ struct TaskbarRuntime::Impl {
             std::lock_guard<std::mutex> lock(mutex);
             if (next) pending = *next;
             if (demand) demandValue = *demand; // No worker runs, so the mutex owns it.
-            if (!next && !demandValue && !revealUntil && !status.state.preferences.enabled && !status.state.pendingRecovery) return true;
+            if (!next && !demandValue && !revealUntil && !startSuppressUntil &&
+                !status.state.preferences.enabled && !status.state.pendingRecovery) return true;
             requestEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
             if (!requestEvent) { status.state.error = taskbar::Error::Watch; return false; }
             cancel = false; status.worker = true; status.applying = true;
@@ -112,6 +158,15 @@ struct TaskbarRuntime::Impl {
             }
             if (next) accepted = *next;
         }
+        return true;
+    }
+    bool SuppressForStartMenu(unsigned milliseconds) {
+        if (!milliseconds) return false;
+        if (!Start({}, {}, 0, milliseconds)) return false;
+        std::unique_lock<std::mutex> lock(mutex);
+        startSuppressCv.wait_for(lock, std::chrono::milliseconds(120), [&] {
+            return stopped || startSuppressAck || !startSuppressUntil;
+        });
         return true;
     }
     void CloseEvent() {
@@ -126,16 +181,33 @@ struct TaskbarRuntime::Impl {
         bool settle = false;
         for (;;) {
             std::optional<taskbar::Preferences> request;
-            bool stop = false, demand = false, reveal = false;
+            bool stop = false, demand = false, reveal = false, startSuppress = false;
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 stop = stopped; request = pending; pending.reset();
                 if (pendingDemand) { demandValue = *pendingDemand; pendingDemand.reset(); }
                 demand = demandValue;
-                if (revealUntil && GetTickCount64() >= revealUntil) {
-                    revealUntil = TrayInteractionActive() ? GetTickCount64() + 1000 : 0;
+                const auto now = GetTickCount64();
+                if (revealUntil && now >= revealUntil) {
+                    revealUntil = TrayInteractionActive() ? now + 1000 : 0;
                 }
                 reveal = revealUntil != 0;
+                const bool hidingPreferred = (status.state.preferences.enabled && status.state.preferences.autoHideTaskbar) || demand;
+                if (!reveal && hidingPreferred && StartMenuInteractionActive()) {
+                    // Also cover pressing the physical Win key / Notification Center in
+                    // auto-hide mode so Explorer does not expose the native taskbar.
+                    startSuppressUntil = std::max(startSuppressUntil, now + 400);
+                    startSuppressReleaseDeadline = std::max(startSuppressReleaseDeadline, now + 2200);
+                } else if (startSuppressUntil && now >= startSuppressGraceUntil) {
+                    // Keep the cloak on until Explorer finishes sliding the auto-hidden
+                    // taskbar back to its 2px edge sliver so restoring opacity never flashes.
+                    if (!TaskbarSlidOutOnScreen() || now >= startSuppressReleaseDeadline) {
+                        startSuppressUntil = 0;
+                    } else {
+                        startSuppressUntil = std::max(startSuppressUntil, now + 150);
+                    }
+                }
+                startSuppress = startSuppressUntil != 0;
                 ResetEvent(requestEvent);
                 if (!stop) cancel = false;
             }
@@ -145,6 +217,7 @@ struct TaskbarRuntime::Impl {
                 controller.reset(); port.reset();
                 std::lock_guard<std::mutex> lock(mutex);
                 shutdownOk = restored; status.applying = false;
+                startSuppressCv.notify_all();
                 return;
             }
             if (controller->AutoHideDemand() != demand) {
@@ -152,6 +225,7 @@ struct TaskbarRuntime::Impl {
                 failures = 0; settle = false;
             }
             controller->SetTrayReveal(reveal);
+            controller->SetStartMenuSuppress(startSuppress);
             const auto before = controller->Snapshot();
             const bool reloaded = before.error == taskbar::Error::CoreRestartRequired && port->CoreReloadResolved();
             if (reloaded) port->ResetCoreFailure();
@@ -181,6 +255,10 @@ struct TaskbarRuntime::Impl {
             const auto state = controller->Snapshot();
             {
                 std::lock_guard<std::mutex> lock(mutex);
+                if (startSuppress && !startSuppressAck) {
+                    startSuppressAck = true;
+                    startSuppressCv.notify_all();
+                }
                 if (stopped || pending || pendingDemand) continue;
                 accepted.reset(); // Settled failures remain failures; exit only flushes unfinished requests.
                 if ((!state.active || watchFailed) && !state.pendingRecovery) status.worker = false;
@@ -209,8 +287,7 @@ struct TaskbarRuntime::Impl {
                 if (state.running && state.mode == taskbar::Mode::Classic && state.preferences.enabled &&
                     state.preferences.transparentTaskbar)
                     due = GetTickCount64() + ClassicMaintainMs;
-                if (state.running && state.preferences.enabled && state.preferences.autoHideTaskbar &&
-                    state.preferences.hideBehavior == taskbar::HideBehavior::FullyHidden)
+                if (state.fullyHidden)
                     due = GetTickCount64() + ClassicMaintainMs;
                 // Periodic readback also covers an external change without a
                 // shell event, without retrying terminal transparency failures.
@@ -220,7 +297,7 @@ struct TaskbarRuntime::Impl {
                 }
             }
             bool repeat = false;
-            if (reveal) {
+            if (reveal || startSuppress) {
                 const auto checkAt = GetTickCount64() + 100;
                 if (!due || due > checkAt) due = checkAt;
             }
@@ -243,13 +320,23 @@ struct TaskbarRuntime::Impl {
                     // events themselves. Those events must not restart its
                     // backoff or turn the bounded retries into a tight loop.
                     // Framework and access failures require an explicit request.
+                    const bool hidingPreferred = (state.preferences.enabled && state.preferences.autoHideTaskbar) || demand;
+                    const bool startMenuNow = !reveal && hidingPreferred && StartMenuInteractionActive();
+                    const bool fullyHiddenActive = state.fullyHidden || startSuppress || startMenuNow ||
+                        (state.preferences.enabled && state.preferences.autoHideTaskbar &&
+                         state.preferences.hideBehavior == taskbar::HideBehavior::FullyHidden);
+                    if (startMenuNow && !startSuppress) {
+                        repeat = true;
+                        break;
+                    }
                     if (change != TaskbarWatch::Change::None &&
                         !taskbar::RequiresExplicitRetry(state.error) &&
                         (!failures || change == TaskbarWatch::Change::Environment)) {
                         if (change == TaskbarWatch::Change::Environment) failures = 0;
                         settle = false;
                         const auto after = GetTickCount64();
-                        if (!due || due > after + 50) due = after + 50;
+                        const auto delay = fullyHiddenActive ? 0ULL : 50ULL;
+                        if (!due || due > after + delay) due = after + delay;
                     }
                 } else {
                     Publish(false, taskbar::Error::Watch);
@@ -287,6 +374,11 @@ struct TaskbarRuntime::Impl {
     std::optional<bool> pendingDemand;
     bool demandValue = false;
     ULONGLONG revealUntil = 0;
+    ULONGLONG startSuppressUntil = 0;
+    ULONGLONG startSuppressGraceUntil = 0;
+    ULONGLONG startSuppressReleaseDeadline = 0;
+    bool startSuppressAck = false;
+    std::condition_variable startSuppressCv;
     std::thread worker;
     HANDLE requestEvent = nullptr;
     TaskbarRuntimeStatus status;
@@ -306,6 +398,7 @@ bool TaskbarRuntime::Restore() {
 }
 bool TaskbarRuntime::RequireAutoHide(bool value) { return impl_->Start({}, value); }
 bool TaskbarRuntime::RevealForTray(unsigned milliseconds) { return milliseconds && impl_->Start({}, {}, milliseconds); }
+bool TaskbarRuntime::SuppressForStartMenu(unsigned milliseconds) { return impl_->SuppressForStartMenu(milliseconds); }
 bool TaskbarRuntime::Shutdown() { return impl_->Shutdown(); }
 TaskbarRuntimeStatus TaskbarRuntime::Snapshot() const { return impl_->Snapshot(); }
 }  // namespace lume::platform::windows

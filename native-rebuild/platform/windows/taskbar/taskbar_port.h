@@ -14,6 +14,7 @@ public:
     taskbar::Error SetAutoHide(bool) override;
     taskbar::Error ReadVisibility(std::vector<taskbar::Visibility>&) override;
     taskbar::Error Hide(const taskbar::Visibility&) override;
+    taskbar::Error Hide(const taskbar::Visibility&, bool cloakOnly) override;
     taskbar::RestoreResult RestoreVisibility(const taskbar::Visibility&) override;
     void RepairHidden() override;
     taskbar::Error ReadClassic(std::vector<taskbar::Appearance>&) override;

@@ -33,7 +33,7 @@ bool Capture(HWND window, taskbar::Visibility& out) {
     }
     return true;
 }
-bool Hide(HWND window) {
+bool Hide(HWND window, bool hideWindow) {
     if (!IsWindow(window)) return false;
     const auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
     const auto hiddenStyle = style | WS_EX_LAYERED | WS_EX_TRANSPARENT;
@@ -44,6 +44,7 @@ bool Hide(HWND window) {
     if ((!GetLayeredWindowAttributes(window, &key, &alpha, &flags) || alpha != 0 || flags != LWA_ALPHA) &&
         !SetLayeredWindowAttributes(window, 0, 0, LWA_ALPHA)) return false;
     if (!LooksHidden(window)) return false;
+    if (!hideWindow) return true;
     // Opacity and click-through prevent edge activation from revealing or
     // intercepting the desktop even before Explorer handles this async request.
     return !IsWindowVisible(window) || ShowWindowAsync(window, SW_HIDE) != FALSE;
@@ -62,7 +63,14 @@ bool Restore(HWND window, const taskbar::Visibility& original) {
             flags != original.layeredFlags || ((flags & LWA_COLORKEY) && key != original.colorKey) ||
             ((flags & LWA_ALPHA) && alpha != original.alpha)) return false;
     }
-    if (!ShowWindowAsync(window, original.visible ? SW_SHOWNA : SW_HIDE)) return false;
+    const bool currentlyVisible = IsWindowVisible(window) != FALSE;
+    if (original.visible != currentlyVisible) {
+        if (!ShowWindowAsync(window, original.visible ? SW_SHOWNA : SW_HIDE)) return false;
+    }
+    if (original.visible && !currentlyVisible && (original.extendedStyle & WS_EX_TOPMOST)) {
+        SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+    }
     RemovePropW(window, OwnerMark);
     RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME);
     return true;

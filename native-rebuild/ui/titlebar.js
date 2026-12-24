@@ -10,7 +10,7 @@ const labels = {
     music: "音乐",
     wallpaper: "壁纸",
     minimize: "最小化",
-    maximize: "全屏",
+    maximize: "最大化",
     restore: "还原",
     close: "关闭",
   },
@@ -19,7 +19,7 @@ const labels = {
     music: "Music",
     wallpaper: "Wallpaper",
     minimize: "Minimize",
-    maximize: "Fullscreen",
+    maximize: "Maximize",
     restore: "Restore",
     close: "Close",
   },
@@ -48,6 +48,7 @@ export function mountTitlebar(host, bridge, unavailable = () => {}, callbacks = 
   let immersive = false;
   let hovered = false;
   let disposed = false;
+  let closeTimer = null;
   let language = "zh-CN";
   let surface = "panel";
   const listeners = [];
@@ -116,7 +117,25 @@ export function mountTitlebar(host, bridge, unavailable = () => {}, callbacks = 
       if (callbacks.onMusic) callbacks.onMusic();
       else unavailable(labels[language].music);
     } else if (button.dataset.window) {
-      bridge?.send?.("window", button.dataset.window);
+      if (button.dataset.window === "close") {
+        const reduced = win?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+        if (closeTimer) {
+          win.clearTimeout(closeTimer);
+          closeTimer = null;
+        }
+        if (!reduced && doc.documentElement) {
+          doc.documentElement.classList.remove("hd-window-opening");
+          doc.documentElement.classList.add("hd-window-closing");
+          closeTimer = win.setTimeout(() => {
+            closeTimer = null;
+            if (!disposed) bridge?.send?.("window", "close");
+          }, 95);
+        } else {
+          bridge?.send?.("window", "close");
+        }
+      } else {
+        bridge?.send?.("window", button.dataset.window);
+      }
     }
   });
   listen($(".lume-titlebar__drag"), "pointerdown", (event) => {
@@ -171,9 +190,19 @@ export function mountTitlebar(host, bridge, unavailable = () => {}, callbacks = 
       sync();
     },
     setAccountBusy() {},
+    cancelClose() {
+      if (closeTimer) {
+        win.clearTimeout(closeTimer);
+        closeTimer = null;
+      }
+    },
     dispose() {
       if (disposed) return;
       disposed = true;
+      if (closeTimer) {
+        win.clearTimeout(closeTimer);
+        closeTimer = null;
+      }
       listeners.forEach((remove) => remove());
       root.remove();
     },

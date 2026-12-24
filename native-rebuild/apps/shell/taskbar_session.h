@@ -15,9 +15,11 @@ public:
     bool Restore();
     bool Apply(taskbar::Preferences);
     bool RevealForTray();
+    bool SuppressForStartMenu();
     taskbar::Preferences Preferences() const;
     std::wstring State() const;
     bool Running() const;
+    bool FullyHidden() const;
     bool HasWork() const;
     bool HasRecovery() const;
     bool Shutdown();

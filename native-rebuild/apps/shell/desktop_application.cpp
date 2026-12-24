@@ -6,7 +6,6 @@
 #include "apps/shell/calendar_session.h"
 #include "platform/windows/music_desktop_controls.h"
 #include "platform/windows/calendar/todo_sheet_window.h"
-#include "platform/windows/control_center/control_center_window.h"
 #include "core/todo/todo_time.h"
 #include "apps/shell/performance_session.h"
 #include "apps/shell/device_battery_session.h"
@@ -308,6 +307,12 @@ struct DesktopApplication::State {
         value.onBatteryAlertsChanged=[this](const device_battery::AlertOptions& alerts){
             if(wirelessBattery)wirelessBattery->SetAlertOptions(alerts);
         };
+        value.onAttention=[this](const std::string& source,std::uint32_t pid){
+            if(!exiting)dock.NotifyAttention(source,pid);
+        };
+        value.onAttentionCleared=[this](const std::string& source){
+            if(!exiting)dock.ClearAttentionSource(source);
+        };
         value.weatherActive=[this](bool active){islandWeatherConsumer=active;SyncWeatherConsumers();};
         return value;
     }
@@ -433,13 +438,13 @@ struct DesktopApplication::State {
         dock(instance,[this]{auto value=this->options.dock;value.verification=this->options.verification;
                 value.animationScope=AnimationScope(this->options);
                 value.managerWindow=[this]{return window.Handle();};
-                value.batterySource.latest=[this]{return wirelessBattery?wirelessBattery->Latest():nullptr;};
-                value.batterySource.brandColors=[this]{return wirelessBattery&&wirelessBattery->GetPreferences().brandColors;};
-                value.batterySource.openSettings=[this]{if(!exiting)Open(ManagerPage::DeviceBattery);};
-                value.batterySource.refresh=[this]{if(!exiting&&!this->options.verification&&wirelessBattery)wirelessBattery->RefreshNow(120);};
+                value.presentManager=[this]{if(!exiting&&window.Handle())window.Present();};
+                value.taskbarFullyHidden=[this]{return taskbar.FullyHidden();};
+                value.suppressTaskbarForStartMenu=[this]{return taskbar.SuppressForStartMenu();};
+                value.openTrayApp=[this](std::string_view source){return !exiting&&dynamicIsland.OpenNotificationApp(source);};
                 if(!value.nowPlaying)value.nowPlaying=[this]{return NowPlayingCover();};return value;}(),
             Notifier(ManagerPage::Dock),
-            [this]{Open(ManagerPage::Home);},[this]{Open(ManagerPage::Dock);},[this]{return visible;}),
+            [this]{Open(ManagerPage::Home);},[this]{Open(ManagerPage::Dock);},[this]{return window.IsShown();}),
         systemMedia(),
         dynamicIsland(instance, IslandOptions()),
         desktopIcons(instance,this->options.desktopIconsPreferencesPath,
@@ -447,7 +452,10 @@ struct DesktopApplication::State {
             nullptr,this->options.verification&&this->options.verificationDesktopIcons?
                 this->options.verificationDesktopIcons:FindDesktopIconsTargets),
         taskbar(instance,TaskbarConfiguration(this->options),
-            Notifier(ManagerPage::Taskbar),
+            [this](std::wstring message,bool bringForward){
+                Notifier(ManagerPage::Taskbar)(std::move(message),bringForward);
+                if(!exiting)dock.Refresh();
+            },
             nullptr,this->options.verification?this->options.verificationTaskbar:TaskbarRuntime::PortFactory{}),
         applicationSettings(instance,SettingsOptions(this->options),
             [this](const std::wstring& message){
@@ -457,7 +465,7 @@ struct DesktopApplication::State {
                     SetGamePreferences(settings);
                 }
                 Post(message);
-                if(!exiting){const bool en=applicationSettings.Preferences().language=="en";dynamicIsland.SetEnglish(en);deviceBattery.SetEnglish(en);lume::platform::windows::TodoSheetWindow::SetEnglish(en);lume::platform::windows::ControlCenterWindow::SetEnglish(en);Wake();}
+                if(!exiting){const bool en=applicationSettings.Preferences().language=="en";dynamicIsland.SetEnglish(en);deviceBattery.SetEnglish(en);lume::platform::windows::TodoSheetWindow::SetEnglish(en);Wake();}
             },
             [](const application_settings::Preferences::PerformanceSettings&) { return true; }),
         appInstance(instance),
@@ -496,13 +504,6 @@ struct DesktopApplication::State {
             } else if(const auto command=ui::ParseApplicationSettingsPageJson(message)) {
                 if(command->action==ui::ApplicationSettingsAction::PreviewInterfaceScale) {
                     window.SetInterfaceScale(command->scalePercent);
-                    return;
-                }
-                if(!this->options.verification &&
-                   (command->action==ui::ApplicationSettingsAction::CheckUpdate ||
-                    command->action==ui::ApplicationSettingsAction::DownloadUpdate ||
-                    command->action==ui::ApplicationSettingsAction::InstallUpdate ||
-                    command->action==ui::ApplicationSettingsAction::UpdateReminders)) {
                     return;
                 }
                 if(const auto reply=applicationSettings.HandlePage(*command,window.Handle()))Post(*reply);
@@ -568,11 +569,17 @@ struct DesktopApplication::State {
         organizer.SetMaterialSelectionHandler(selectMaterial);
         dock.SetMaterialSelectionHandler(selectMaterial);
         dynamicIsland.SetMaterialSelectionHandler(selectMaterial);
-        window.ConfigureVisibility([this](bool visible){
-            dynamicIsland.SetToolsVisible(visible&&ready&&!exiting);
-            if(!visible)materialPermission.Cancel();
-            if(!visible)dynamicIsland.ReleasePreview();
-            if(visible && ready && !exiting) PostCurrentState();
+        window.ConfigureHideOnClose(!this->options.verification);
+        window.ConfigureVisibility([this](bool shown){
+            visible = shown;
+            dynamicIsland.SetToolsVisible(shown&&ready&&!exiting);
+            if(!shown){
+                materialPermission.Cancel();
+                dynamicIsland.ReleasePreview();
+                calendar.ForEach([](CalendarSession& session){session.CancelEditor();});
+            }
+            dock.Refresh();
+            if(shown && ready && !exiting) PostCurrentState();
         });
         ConfigureServiceLifecycle();
     }
@@ -614,6 +621,32 @@ struct DesktopApplication::State {
     // Run the 1 Hz SMTC-to-widget poll ONLY while at least one desktop music widget is enabled.
     inline static State* externalMusicOwner=nullptr;
     UINT_PTR externalMusicTimer=0;
+    UINT_PTR memoryTrimTimer=0;
+    ULONGLONG startedTick=0,lastMemoryTrimTick=0;
+    bool initialMemoryTrimDone=false;
+    static void TrimProcessWorkingSet() {
+        SetProcessWorkingSetSizeEx(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1), 0);
+    }
+    static void CALLBACK MemoryTrimTick(HWND,UINT,UINT_PTR,DWORD){
+        auto* self=externalMusicOwner;
+        if(!self||self->exiting||self->options.verification)return;
+        const ULONGLONG now=GetTickCount64();
+        if(!self->initialMemoryTrimDone){
+            if(now-self->startedTick>=15000){
+                self->initialMemoryTrimDone=true;
+                self->lastMemoryTrimTick=now;
+                TrimProcessWorkingSet();
+            }
+            return;
+        }
+        if(now-self->lastMemoryTrimTick<60000)return;
+        LASTINPUTINFO input{sizeof(input)};
+        if(!GetLastInputInfo(&input))return;
+        const DWORD idleMs=GetTickCount()-input.dwTime;
+        if(idleMs<30000)return;
+        self->lastMemoryTrimTick=now;
+        TrimProcessWorkingSet();
+    }
     void SyncExternalMusicTimer(){
         if(options.verification||exiting||!ran)return;
         const bool needed=MusicWidgetOnDesktop();
@@ -752,7 +785,7 @@ struct DesktopApplication::State {
         lifecycle.Add({"dock",40,start(dock),stop(dock),[this]{return dock.Running()||dock.Snapshot().enabled;}});
         lifecycle.Add({"island",50,[this]{
             const bool english=applicationSettings.Preferences().language=="en";
-            dynamicIsland.SetEnglish(english);TodoSheetWindow::SetEnglish(english);ControlCenterWindow::SetEnglish(english);dynamicIsland.Restore();
+            dynamicIsland.SetEnglish(english);TodoSheetWindow::SetEnglish(english);dynamicIsland.Restore();
         },stop(dynamicIsland),[this]{return dynamicIsland.Running();}});
         lifecycle.Add({"music-desktop",70,[this]{if(!options.musicDesktop.path.empty()){musicDesktop.Restore();RestoreMusicDesktopExtras();}},
             [this]{for(auto& extra:musicDesktopExtras)if(extra)extra->Shutdown();musicDesktop.Shutdown();return true;},[this]{return musicDesktop.Running();}});
@@ -1056,7 +1089,7 @@ struct DesktopApplication::State {
     void Open(ManagerPage page){
         if(exiting)return;
         navigation=page;
-        if(visible){window.Present();Navigate();}
+        if(window.Handle()){window.Present();Navigate();}
         else {opening=true;Wake();}
     }
     void CloseManager(){materialPermission.Cancel();calendar.ForEach([](CalendarSession& session){session.CancelEditor();});window.RequestClose();}
@@ -1064,7 +1097,7 @@ struct DesktopApplication::State {
         if(exiting)return;
         exiting=true;materialPermission.Cancel();reminders.Shutdown();calendar.ForEach([](CalendarSession& session){session.CancelEditor();});
         // WM_QUIT also unwinds a native editor, which reposts it to the page loop.
-        if(window.Handle())window.RequestClose();else {awaitingQuit=true;PostQuitMessage(0);}
+        if(window.Handle())window.ForceClose();else {awaitingQuit=true;PostQuitMessage(0);}
         Wake();
     }
     void Tray(TrayAction action){
@@ -1118,11 +1151,55 @@ struct DesktopApplication::State {
             taskbar.Apply(*next);Post(taskbar.State());Wake();
         }
     }
+    struct ExitGuard {
+        HANDLE cleanEvent=nullptr;
+        void Start(const std::filesystem::path& taskbarStateFile) {
+            const DWORD pid=GetCurrentProcessId();
+            SECURITY_ATTRIBUTES sa{}; sa.nLength=sizeof(sa); sa.bInheritHandle=TRUE;
+            cleanEvent=CreateEventW(&sa,TRUE,FALSE,nullptr);
+            if(!cleanEvent)return;
+            wchar_t selfPath[32768]{};
+            const DWORD len=GetModuleFileNameW(nullptr,selfPath,ARRAYSIZE(selfPath));
+            if(!len||len>=ARRAYSIZE(selfPath))return;
+            const auto helper=(std::filesystem::path(selfPath).parent_path()/L"HaloDeskIconHost.exe").wstring();
+            std::wstring cmd=L"\""+helper+L"\" --exit-guard-handle "+std::to_wstring(pid)+L" "+
+                std::to_wstring(reinterpret_cast<std::uintptr_t>(cleanEvent));
+            if(!taskbarStateFile.empty())cmd+=L" \""+taskbarStateFile.wstring()+L"\"";
+            SIZE_T attrSize=0;
+            InitializeProcThreadAttributeList(nullptr,1,0,&attrSize);
+            std::vector<unsigned char> attrBuf(attrSize);
+            auto* attrList=attrSize?reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data()):nullptr;
+            bool attrOk=attrList&&InitializeProcThreadAttributeList(attrList,1,0,&attrSize)&&
+                UpdateProcThreadAttribute(attrList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                          &cleanEvent,sizeof(cleanEvent),nullptr,nullptr);
+            if(!attrOk)return;
+            STARTUPINFOEXW si{};si.StartupInfo.cb=sizeof(si);
+            si.StartupInfo.dwFlags=STARTF_USESHOWWINDOW;si.StartupInfo.wShowWindow=SW_HIDE;
+            si.lpAttributeList=attrList;
+            PROCESS_INFORMATION pi{};
+            const DWORD flags=CREATE_NO_WINDOW|DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP|
+                EXTENDED_STARTUPINFO_PRESENT;
+            if(CreateProcessW(helper.c_str(),cmd.data(),nullptr,nullptr,TRUE,flags,
+                              nullptr,nullptr,&si.StartupInfo,&pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+            DeleteProcThreadAttributeList(attrList);
+        }
+        void MarkCleanExit() {
+            if(cleanEvent){SetEvent(cleanEvent);CloseHandle(cleanEvent);cleanEvent=nullptr;}
+        }
+        ~ExitGuard(){MarkCleanExit();}
+    };
     int Run(){
         if(ran)return 1;
         ran=true;thread=GetCurrentThreadId();MSG queue{};PeekMessageW(&queue,nullptr,WM_USER,WM_USER,PM_NOREMOVE);
+        ExitGuard exitGuard;
+        if(!options.verification)exitGuard.Start(options.taskbarPaths.stateFile);
         externalMusicOwner=this;
-        struct StopExternalMusic{State* owner;~StopExternalMusic(){if(owner->externalMusicTimer){KillTimer(nullptr,owner->externalMusicTimer);owner->externalMusicTimer=0;}externalMusicOwner=nullptr;}} stopExternalMusic{this};
+        startedTick=GetTickCount64();
+        struct StopExternalMusic{State* owner;~StopExternalMusic(){if(owner->externalMusicTimer){KillTimer(nullptr,owner->externalMusicTimer);owner->externalMusicTimer=0;}if(owner->memoryTrimTimer){KillTimer(nullptr,owner->memoryTrimTimer);owner->memoryTrimTimer=0;}externalMusicOwner=nullptr;}} stopExternalMusic{this};
+        if(!options.verification)memoryTrimTimer=SetTimer(nullptr,0,15000,&MemoryTrimTick);
         const auto initialized=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);if(FAILED(initialized))return 1;
         // Display permissions must be ready before any restored widget can show.
         lume::platform::windows::desktop_level::Watcher desktopLevel;
@@ -1163,10 +1240,11 @@ struct DesktopApplication::State {
         bool showManager=!options.startHidden||opening;
         do {
             if(showManager) {
-                opening=false;visible=true;ready=false;dock.Refresh();
+                opening=false;visible=false;ready=false;
                 window.SetInterfaceScale(applicationSettings.Preferences().interfaceScale);
                 result=window.Run(instance,[this](ui::PageCommand command){Dispatch(command);return std::wstring{};},options.verification,options.readyScript);
                 visible=false;ready=false;dynamicIsland.SetToolsVisible(false);dynamicIsland.ReleasePreview();calendar.ForEach([](CalendarSession& session){session.CancelEditor();});dock.Refresh();
+                if(!options.verification){lastMemoryTrimTick=GetTickCount64();TrimProcessWorkingSet();}
             }
             // WebView Run consumes its own WM_QUIT and releases all COM ownership.
             // Retain this same native composition until its final widget closes.

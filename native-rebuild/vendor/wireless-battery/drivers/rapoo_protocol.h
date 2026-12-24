@@ -7,7 +7,7 @@
 namespace Rapoo {
 
 enum class Connection { Unknown, Receiver, Bluetooth, Cable };
-enum class Profile { Nordic54L, LegacyVT3Pro };
+enum class Profile { Nordic54L, Nordic54LReport06, LegacyVT3Pro };
 
 struct Battery {
     int percent = -1;
@@ -21,7 +21,8 @@ inline bool DecodeBattery(const std::uint8_t* data, std::size_t size, Battery& o
     if (!data || !size) return false;
     Battery result;
     unsigned state = 0, percent = 0;
-    if (profile == Profile::Nordic54L && data[0] == 0x07) {
+    if ((profile == Profile::Nordic54L && data[0] == 0x07) ||
+        (profile == Profile::Nordic54LReport06 && (data[0] == 0x06 || data[0] == 0x07))) {
         // Nordic 54L: mode, DPI gear, X/Y DPI, battery state, percentage.
         if (size < 9 || (data[1] & 0x0F) > 2) return false;
         switch (data[1] & 0x0F) {

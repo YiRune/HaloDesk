@@ -195,7 +195,10 @@ struct NativeWidgetWindow::State {
                 }
             }
         }
-        const bool ok=Place(!prefs.placed)&&Paint();configuring=false;
+        // Nudge newly started widgets out from underneath already-visible siblings
+        // (e.g., saved coordinates hidden behind Organizer or Weather). Non-overlapping
+        // widgets stay at their exact saved position (0 px change).
+        const bool ok=Place(true)&&Paint();configuring=false;
         if(!ok){Stop();return false;}
         DesktopLevel(window);
         // Placement already falls back to a show without a z-order request; a
@@ -211,7 +214,7 @@ struct NativeWidgetWindow::State {
         stopping=true;PublishVisibility();moveAnchored=false;interacting=false;ClearSnapGuides();material.Detach();
         if(window){auto old=window;window=nullptr;KillTimer(old,TopologySettleTimer);if(GetCapture()==old)ReleaseCapture();DestroyWindow(old);}
         if(display){RemovePropW(display,lume::window_ids::DesktopCompanionOwnerProp);DestroyWindow(display);display=nullptr;}
-        surface.Release();displaySurface.Release();canvas.reset();bitmap={};hitBitmap={};hover=false;edgeHover=false;closeHover=false;pressed=false;stopping=false;
+        surface.Release();displaySurface.Release();canvas.reset();hover=false;edgeHover=false;closeHover=false;pressed=false;stopping=false;
     }
     // The click-through window that shows a hitShape widget's frames. It is
     // not owned (an owned window would stay above the widget): the desktop
@@ -296,9 +299,15 @@ struct NativeWidgetWindow::State {
         if(edges&widget_snap::Right)canvas->Line(w-1,inset,w-1,h-inset,0x0a84ff,.9f,2);
         if(edges&widget_snap::Top)canvas->Line(inset,1,w-inset,1,0x0a84ff,.9f,2);
         if(edges&widget_snap::Bottom)canvas->Line(inset,h-1,w-inset,h-1,0x0a84ff,.9f,2);
-        if(!canvas->Finish(bitmap))return false;
-        if(display)return PaintSplit(w,h);
-        const bool ok=surface.Present(window,bitmap);
+        const unsigned pw=canvas->SurfaceWidth(),ph=canvas->SurfaceHeight();
+        if(display){
+            void* target=displaySurface.LockTarget(pw,ph);
+            if(!target||!canvas->FinishTo(target,pw,ph))return false;
+            return PaintSplit(w,h);
+        }
+        void* target=surface.LockTarget(pw,ph);
+        if(!target||!canvas->FinishTo(target,pw,ph))return false;
+        const bool ok=surface.PresentLocked(window);
         if(ok)UpdateMaterial();
         return ok;
     }
@@ -307,11 +316,13 @@ struct NativeWidgetWindow::State {
     // redrawn when the layout changes rather than with every frame.
     bool PaintSplit(float w,float h){
         RECT r{};GetWindowRect(window,&r);const POINT at{r.left,r.top};
-        if(!displaySurface.Present(display,bitmap,&at))return false;
+        if(!displaySurface.PresentLocked(display,&at))return false;
         if(hitDirty){
             if(!canvas->Begin(w,h,dpi))return false;
             for(const auto& rect:ports.hitShape(w,h))canvas->Rounded(rect,0,0xffffff,1.f/255);
-            if(!canvas->Finish(hitBitmap)||!surface.Present(window,hitBitmap))return false;
+            const unsigned hpw=canvas->SurfaceWidth(),hph=canvas->SurfaceHeight();
+            void* hitTarget=surface.LockTarget(hpw,hph);
+            if(!hitTarget||!canvas->FinishTo(hitTarget,hpw,hph)||!surface.PresentLocked(window))return false;
             hitDirty=false;
         }
         SyncDisplay();
@@ -460,11 +471,12 @@ struct NativeWidgetWindow::State {
             case WM_ERASEBKGND:return 1;
             case WM_PAINT:{PAINTSTRUCT paint{};BeginPaint(hwnd,&paint);EndPaint(hwnd,&paint);return 0;}
             case WM_PRINTCLIENT:{
-                if(!s->bitmap.pixels.empty()){
-                    const auto& frame=s->bitmap;BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
-                    info.bmiHeader.biWidth=static_cast<LONG>(frame.width);info.bmiHeader.biHeight=-static_cast<LONG>(frame.height);
+                const auto& src=s->display?s->displaySurface:s->surface;
+                if(src.Pixels()&&src.Width()&&src.Height()){
+                    BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+                    info.bmiHeader.biWidth=static_cast<LONG>(src.Width());info.bmiHeader.biHeight=-static_cast<LONG>(src.Height());
                     info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;
-                    SetDIBitsToDevice(reinterpret_cast<HDC>(w),0,0,frame.width,frame.height,0,0,0,frame.height,frame.pixels.data(),&info,DIB_RGB_COLORS);
+                    SetDIBitsToDevice(reinterpret_cast<HDC>(w),0,0,src.Width(),src.Height(),0,0,0,src.Height(),src.Pixels(),&info,DIB_RGB_COLORS);
                 }return 0;
             }
             case WM_NCHITTEST:return s->Hit(l);
@@ -600,12 +612,12 @@ struct NativeWidgetWindow::State {
         return DefWindowProcW(hwnd,message,w,l);
     }
     HINSTANCE instance;std::wstring title;widget::Limits limits;WidgetWindowPorts ports;widget::Preferences prefs;
-    HWND window=nullptr;unsigned dpi=96;std::unique_ptr<WidgetCanvas> canvas;WidgetBitmap bitmap;WidgetMaterialRuntime material;
+    HWND window=nullptr;unsigned dpi=96;std::unique_ptr<WidgetCanvas> canvas;WidgetMaterialRuntime material;
     WidgetSnapController snap;unsigned remoteEdges=0;HWND remoteSource=nullptr;
     RECT moveOrigin{};POINT moveCursor{};bool moveAnchored=false,interacting=false;
     LayeredSurface surface;
     // hitShape widgets only: the display window, its surface and the hit mask.
-    HWND display=nullptr;LayeredSurface displaySurface;WidgetBitmap hitBitmap;bool hitDirty=true;
+    HWND display=nullptr;LayeredSurface displaySurface;bool hitDirty=true;
     bool configuring=false,stopping=false,hover=false,edgeHover=false,closeHover=false,pressed=false,menu=false,resizing=false,restoringTopology=false;
     bool placementFailed=false;
     bool visibilityKnown=false,contentVisible=false;

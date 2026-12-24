@@ -75,10 +75,10 @@ export function taskbarPage(state,tab='settings') {
   const row=(label,action,value)=>`<div class="setting-row"><label>${label}</label>${toggle(value,label,`taskbar-${action}`,busy)}</div>`;
   const body=tab==='settings'?
     settingsGroup(row(t('任务栏透明化','Taskbar transparency'),'transparent',p.transparentTaskbar))+
-    settingsGroup(row(t('自动隐藏任务栏','Automatically hide taskbar'),'autoHide',p.autoHideTaskbar)+
+    settingsGroup(row(t('自动隐藏任务栏（同步系统）','Automatically hide taskbar (synced with Windows)'),'autoHide',p.autoHideTaskbar)+
       `<div class="setting-row" data-taskbar-hide-behavior ${p.autoHideTaskbar?'':'hidden'}><label>${t('隐藏行为','Hiding behavior')}</label>${settingsSelect('taskbar-hide-behavior',t('隐藏行为','Hiding behavior'),p.hideBehavior,hideBehaviorOptions(),busy || !p.autoHideTaskbar)}</div>`)+
     `${settingsReset('taskbar-reset',busy)}`:
-    `<p>${t('自动隐藏：鼠标移到任务栏所在的屏幕边缘时显示。完全隐藏：鼠标移到边缘也不显示任务栏。','Auto-hide reveals the taskbar when the pointer reaches its screen edge. Completely hidden keeps it hidden at the edge as well.')}</p><p>${t('关闭此功能或退出 Lume 时，会恢复此功能修改前的任务栏设置；若恢复未完成，页面会显示实际错误。','Disabling the feature or exiting Lume restores the previous taskbar settings. Incomplete recovery is reported on this page.')}</p><p>${t('恢复默认会开启任务栏透明化、关闭自动隐藏，隐藏行为恢复为自动隐藏，并保留当前功能启用状态。','Restoring defaults turns transparency on and auto-hide off, resets hiding behavior to auto-hide, and keeps the current feature enable state.')}</p>`;
+    `<p>${t('自动隐藏：直接调用并与 Windows 系统“自动隐藏任务栏”开关双向同步，在系统或 HaloDesk 中任一处切换都会保持一致。完全隐藏：鼠标移到边缘也不显示任务栏，退出 HaloDesk 时自动恢复可见。','Auto-hide calls and stays synced with the native Windows auto-hide taskbar setting so both sides always match. Completely hidden keeps the taskbar hidden at the edge as well and restores visibility when HaloDesk exits.')}</p><p>${t('关闭此功能或退出 Lume 时，会恢复任务栏外观与完全隐藏前的可见性；系统级自动隐藏设置会保留你的当前选择。','Disabling the feature or exiting Lume restores taskbar appearance and visibility from complete hiding; the system auto-hide setting stays as you set it.')}</p><p>${t('恢复默认会开启任务栏透明化、关闭自动隐藏，隐藏行为恢复为自动隐藏，并保留当前功能启用状态。','Restoring defaults turns transparency on and auto-hide off, resets hiding behavior to auto-hide, and keeps the current feature enable state.')}</p>`;
   return settingsFrame({title:t('任务栏美化','Taskbar appearance'),description:t('让 Windows 10 和 Windows 11 的任务栏保持透明。','Keep the Windows 10 and Windows 11 taskbar transparent.'),
     tab,body,scope:'taskbar',status:taskbarStatus(state),error:state.taskbarStatus==='error',backLabel:t('返回桌面美化','Back to desktop styles')});
 }

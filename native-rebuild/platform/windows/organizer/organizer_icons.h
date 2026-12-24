@@ -38,6 +38,9 @@ public:
     // Explicit owner polling: two delayed recovery batches, then stop until
     // the wanted paths/DPI change. Successful icons are never re-extracted.
     bool RetryMissing();
+    // Forces re-extraction of specific dynamic icons (e.g. Recycle Bin empty/full)
+    // while retaining their previous pixels until the fresh bitmap arrives.
+    bool Invalidate(const std::vector<std::wstring>& paths);
     std::shared_ptr<const WidgetBitmap> Find(const std::wstring&)const;
     std::size_t CachedPaths()const;
     // Stop pending extraction and callbacks while keeping the bounded completed

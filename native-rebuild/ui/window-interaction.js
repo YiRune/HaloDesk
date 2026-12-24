@@ -1,4 +1,5 @@
 const blankSurfaceSelector = [
+  "#app",
   "#content",
   ".HomeRoot",
   ".ExperienceRoot",
@@ -14,7 +15,29 @@ const blankSurfaceSelector = [
   ".WallpaperLibraryLayout > .wallpaper-library-footer",
   ".SearchResultsLayout",
   ".SearchResultsHead",
+  ".hd-topbar",
+  ".hd-topbar__left",
+  ".hd-topbar__title",
+  ".hd-topbar__subtitle",
+  ".hd-sidebar",
+  ".hd-brand",
+  ".hd-brand__text",
+  ".hd-brand__name",
+  ".hd-brand__tag",
+  ".hd-content",
+  ".hd-hero",
+  ".hd-status-strip",
+  ".hd-section",
+  ".settings-side-nav",
+  ".hd-subbar",
+  ".hd-subbar__left",
+  ".settings-side-nav__title",
+  ".settings-side-nav__tabs",
+  ".application-settings__nav",
+  ".application-settings__title-row",
 ].join(", ");
+
+const dragHeaderSelector = ".hd-topbar, .settings-side-nav, .hd-subbar, .application-settings__nav, .hd-sidebar";
 
 const excludedSelector = [
   "button",
@@ -25,6 +48,7 @@ const excludedSelector = [
   "option",
   "label",
   "form",
+  ".ModuleSearch",
   "details",
   "summary",
   "video",
@@ -43,14 +67,16 @@ const excludedSelector = [
   ].map((role) => `[role~='${role}']`),
   ".lume-titlebar__controls",
   ".HomeModuleTabs",
-  ".ModuleSearch",
   ".HomeDots",
   ".HomeHoverOverlay",
   ".wallpaper-grid",
   ".wallpaper-card",
   ".CardGrid",
   ".Card",
-  ".settings",
+  ".settings-group",
+  ".settings-card",
+  ".settings-body",
+  ".application-settings__body",
   ".wallpaper-detail-media",
   ".wallpaper-detail-bar",
   ".wallpaper-info-sidebar",
@@ -67,6 +93,9 @@ export function isWindowDragTarget(target) {
   // Only the surface itself is blank; an arbitrary descendant is not.
   if (!target.matches(blankSurfaceSelector) || target.closest(excludedSelector)) return false;
 
+  // Header/subbar/sidebar drag bars stay draggable regardless of sibling scroll areas.
+  if (target.closest(dragHeaderSelector)) return true;
+
   // Native scrollbar events target their scroll container. Without pointer
   // coordinates, reserve the whole scrolling subtree for its own interaction.
   for (let element = target; element; element = element.parentElement) {
@@ -76,4 +105,11 @@ export function isWindowDragTarget(target) {
     }
   }
   return true;
+}
+
+export function isWindowMaximizeBarTarget(target) {
+  const view = target?.ownerDocument?.defaultView;
+  if (typeof view?.Element !== "function" || !(target instanceof view.Element)) return false;
+  if (!target.closest(".hd-topbar, .settings-side-nav, .hd-subbar, .application-settings__nav")) return false;
+  return !target.closest(excludedSelector);
 }

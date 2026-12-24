@@ -5,7 +5,7 @@
 namespace lume::platform::windows::taskbar_visibility {
 // The port validates Explorer identity and journals Capture before calling Hide.
 bool Capture(HWND, taskbar::Visibility&);
-bool Hide(HWND);
+bool Hide(HWND, bool hideWindow = true);
 bool Restore(HWND, const taskbar::Visibility&);
 // True when the window carries exactly the fully-hidden marks Hide() applies:
 // layered, click-through and zero alpha. Explorer never sets these itself.

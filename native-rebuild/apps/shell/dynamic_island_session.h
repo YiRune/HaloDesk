@@ -63,6 +63,8 @@ struct DynamicIslandSessionOptions {
     std::function<void()> openPerformanceSettings;
     std::function<void()> openDeviceBatterySettings;
     std::function<void(const device_battery::AlertOptions&)> onBatteryAlertsChanged;
+    std::function<void(const std::string& source, std::uint32_t pid)> onAttention;
+    std::function<void(const std::string& source)> onAttentionCleared;
     std::function<void(bool)> weatherActive;
     // Bundled Forest sample background; independent of the user's desktop.
     std::function<std::wstring()> previewWallpaper;
@@ -86,6 +88,7 @@ public:
     std::optional<std::wstring> HandleNotifications(std::wstring_view);
     std::wstring NotificationsState() const;
     void PollNotifications();
+    bool OpenNotificationApp(std::string_view source);
     bool UpdateRemindersEnabled() const;
     bool ShowUpdateNotice(const std::string& version);
     std::optional<std::wstring> HandleTools(std::wstring_view);

@@ -3,12 +3,49 @@
 #include "platform/windows/diagnostics/runtime_log.h"
 #include "vendor/nlohmann/json.hpp"
 #include <atomic>
+#include <cwchar>
+#include <iterator>
 
 namespace lume::shell {
 namespace {
 constexpr UINT Changed = WM_APP + 141;
 constexpr UINT RecoveryCheck = WM_APP + 142;
 constexpr UINT_PTR RecoveryTimer = 1;
+constexpr wchar_t SavedPromotedValue[] = L"LumeSavedIsPromoted";
+constexpr wchar_t UserManagedValue[] = L"LumeUserManaged";
+
+// Restore any legacy LumeSavedIsPromoted overrides written by earlier builds so
+// HaloDesk never alters the user's native Windows tray overflow settings.
+void RestoreSavedTrayPromotion() {
+    HKEY root = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\NotifyIconSettings", 0,
+                      KEY_READ | KEY_ENUMERATE_SUB_KEYS, &root) != ERROR_SUCCESS || !root) {
+        return;
+    }
+    DWORD index = 0;
+    wchar_t subName[128]{};
+    for (;;) {
+        DWORD nameLen = static_cast<DWORD>(std::size(subName));
+        if (RegEnumKeyExW(root, index++, subName, &nameLen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
+            break;
+        HKEY sub = nullptr;
+        if (RegOpenKeyExW(root, subName, 0, KEY_READ | KEY_SET_VALUE, &sub) != ERROR_SUCCESS || !sub) continue;
+        DWORD saved = 0, sBytes = sizeof(saved);
+        if (RegGetValueW(sub, nullptr, SavedPromotedValue, RRF_RT_REG_DWORD, nullptr, &saved, &sBytes) == ERROR_SUCCESS) {
+            if (saved == 2u) {
+                RegDeleteValueW(sub, L"IsPromoted");
+            } else if (saved == 0u || saved == 1u) {
+                RegSetValueExW(sub, L"IsPromoted", 0, REG_DWORD,
+                               reinterpret_cast<const BYTE*>(&saved), sizeof(saved));
+            }
+            RegDeleteValueW(sub, SavedPromotedValue);
+            platform::windows::diag::Log("taskbar", "restored tray icon promotion state");
+        }
+        RegDeleteValueW(sub, UserManagedValue);
+        RegCloseKey(sub);
+    }
+    RegCloseKey(root);
+}
 }
 struct TaskbarSession::Impl {
     Impl(HINSTANCE instance, platform::windows::TaskbarPaths paths, Notify changed,
@@ -17,6 +54,7 @@ struct TaskbarSession::Impl {
             if (window && !posted.exchange(true) && !PostMessageW(window, Changed, 0, 0)) posted = false;
         }, files, std::move(factory)) {
         requested = runtime.Snapshot().state.preferences;
+        if (systemRecovery) RestoreSavedTrayPromotion();
         WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.hInstance = instance;
         wc.lpfnWndProc = WindowProc; wc.lpszClassName = L"LumeTaskbarSession";
         if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return;
@@ -114,6 +152,13 @@ struct TaskbarSession::Impl {
     }
     void ArmRecovery(DWORD eventTime = 0, DWORD eventKind = 0) {
         namespace recovery = platform::windows::taskbar_desktop_recovery;
+        const HWND desktop = SuppressRecovery() ? nullptr : recovery::CurrentDesktop();
+        if (!desktop) {
+            if (trayHook) { UnhookWinEvent(trayHook); trayHook = nullptr; trayProcess = 0; }
+            if (window) KillTimer(window, RecoveryTimer);
+            desktopRecovery.Reset();
+            recoveryArmed = false; recoveryPosted = false; settledDesktop = nullptr; return;
+        }
         DWORD shell = 0;
         GetWindowThreadProcessId(GetShellWindow(), &shell);
         if (shell != trayProcess) {
@@ -121,12 +166,6 @@ struct TaskbarSession::Impl {
             trayProcess = shell;
             if (shell) trayHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
                 RecoveryEvent, shell, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-        }
-        const HWND desktop = SuppressRecovery() ? nullptr : recovery::CurrentDesktop();
-        if (!desktop) {
-            if (window) KillTimer(window, RecoveryTimer);
-            desktopRecovery.Reset();
-            recoveryArmed = false; recoveryPosted = false; settledDesktop = nullptr; return;
         }
         if (desktop != settledDesktop) {
             desktopRecovery.Reset();
@@ -217,9 +256,11 @@ TaskbarSession::~TaskbarSession() = default;
 bool TaskbarSession::Restore() { return impl_->window && !impl_->stopped && impl_->runtime.Restore(); }
 bool TaskbarSession::Apply(taskbar::Preferences p) { return impl_->Apply(p); }
 bool TaskbarSession::RevealForTray() { return impl_->window && !impl_->stopped && impl_->runtime.RevealForTray(); }
+bool TaskbarSession::SuppressForStartMenu() { return impl_->window && !impl_->stopped && impl_->runtime.SuppressForStartMenu(); }
 taskbar::Preferences TaskbarSession::Preferences() const { return impl_->requested; }
 std::wstring TaskbarSession::State() const { return impl_->State(); }
 bool TaskbarSession::Running() const { return impl_->runtime.Snapshot().state.running; }
+bool TaskbarSession::FullyHidden() const { return impl_->runtime.Snapshot().state.fullyHidden; }
 bool TaskbarSession::HasWork() const {
     const auto snapshot = impl_->runtime.Snapshot();
     return snapshot.applying || snapshot.worker || snapshot.state.pendingRecovery || snapshot.state.running;

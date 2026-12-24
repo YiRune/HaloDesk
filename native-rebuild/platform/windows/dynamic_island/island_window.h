@@ -48,6 +48,8 @@ struct IslandNotification {
     std::function<std::wstring()> voiceCaption{};
     // Invoked once when this capsule starts, including after waiting in the queue.
     std::function<void()> shown{};
+    // Invoked when the user explicitly dismisses/ignores this notification capsule.
+    std::function<void()> dismiss{};
     // Callers with their own retry policy may decline queueing behind another notice.
     bool requireImmediate = false;
 };

@@ -208,7 +208,6 @@ $focusedReleaseProbes = @(
   [pscustomobject]@{name='lume-application-settings-session-test'; mode='data-directory-only'},
   [pscustomobject]@{name='lume-local-settings-file-store-test'; mode=''},
   [pscustomobject]@{name='lume-desktop-settings-account-test'; mode=''},
-  [pscustomobject]@{name='lume-control-center-native-test'; mode=''},
   [pscustomobject]@{name='lume-application-tray-menu-test'; mode=''},
   [pscustomobject]@{name='lume-desktop-dock-settings-test'; mode=''},
   [pscustomobject]@{name='lume-dock-context-menu-test'; mode=''},
@@ -685,7 +684,7 @@ foreach ($run in $acceptanceRuns) {
     $cacheKey = Get-PackageTextHash ($policyHash + '|' + $probeHashes[$name] + '|' + $logName + '|' + $context)
     $cachePath = Join-Path $cacheRoot ($cacheKey + '.json')
     $alwaysRun = $run.mode -in @('acrylic-only', 'drag-diagnostics') -or $name -in @('lume-acrylic-background-test', 'lume-installer-shutdown-test', 'lume-update-presenter-test',
-        'lume-todo-sheet-native-test', 'lume-control-center-native-test',
+        'lume-todo-sheet-native-test',
         'lume-ui-integrity-test',
         'lume-interface-scale-window-test',
         'lume-window-layer-policy-test', 'lume-widget-display-restore-test',

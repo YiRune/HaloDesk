@@ -187,6 +187,11 @@ int main() {
     {
         Preferences manager;
         manager.showNotificationArea = false;
+        manager.showStatusNetwork = false;
+        manager.showStatusVolume = false;
+        manager.showStatusBattery = false;
+        manager.showImeIndicator = false;
+        manager.showClock = false;
         manager.showStartMenu = false;
         manager.controlCenter = false;
         manager.lumeVisible = false;
@@ -229,28 +234,69 @@ int main() {
         Check(Encode(tray, encoded) && Decode(encoded, reopened, key) && !reopened.controlCenter,
               "control center visibility survives save and restart");
         const auto trayOnly = DockItemsFor(reopened, {}, {}, key);
-        Check(trayOnly.size() == 5 && trayOnly.back().kind == Kind::NotificationArea &&
-              !Movable(trayOnly.back()), "disabling Control Center leaves an independent fixed tray icon");
+        Check(trayOnly.size() == 10 && trayOnly[4].kind == Kind::NotificationArea &&
+              trayOnly[5].kind == Kind::Network && trayOnly[6].kind == Kind::Volume &&
+              trayOnly[7].kind == Kind::Battery && trayOnly[8].kind == Kind::ImeIndicator &&
+              trayOnly.back().kind == Kind::Clock &&
+              !Movable(trayOnly[4]) && !Movable(trayOnly[6]) && !Movable(trayOnly.back()),
+              "disabling Control Center leaves independent fixed tray, status cluster, IME, and clock items");
         Preferences old;
         Check(Decode(R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[],"systemTray":false})", old, key) && old.controlCenter &&
-              DockItemsFor(old, {}, {}, key).back().kind == Kind::SystemTray,
-              "files from before the control center show it at the right end");
+              old.showStatusNetwork && old.showStatusVolume && old.showStatusBattery &&
+              old.showImeIndicator && old.showClock && !old.startMenuUsesLaunchpad &&
+              DockItemsFor(old, {}, {}, key).back().kind == Kind::Clock,
+              "files from before the new status bar items default them on with clock at far right and Windows Start default");
         const auto both = DockItemsFor(old, {}, {}, key);
-        Check(both.size() == 6 && both[3].kind == Kind::Separator && both[4].kind == Kind::NotificationArea &&
-              both[5].kind == Kind::SystemTray, "older preferences show the two separate system icons by default");
+        Check(both.size() == 10 && both[3].kind == Kind::Separator && both[4].kind == Kind::NotificationArea &&
+              both[5].kind == Kind::Network && both[6].kind == Kind::Volume && both[7].kind == Kind::Battery &&
+              both[8].kind == Kind::ImeIndicator && both[9].kind == Kind::Clock,
+              "unified Quick Settings cluster replaces standalone Control Center icon when Network/Volume/Battery is shown");
         old.showNotificationArea = false;
         Check(Encode(old, encoded) && Decode(encoded, reopened, key) && !reopened.showNotificationArea && reopened.controlCenter &&
-              DockItemsFor(reopened, {}, {}, key).size() == 5, "the tray can be hidden across restarts without hiding Control Center");
-        // Minimized-window thumbnails are appended later; the control center moves back to the end.
+              DockItemsFor(reopened, {}, {}, key).size() == 9, "the tray can be hidden across restarts while keeping Quick Settings");
+        old.showStatusNetwork = false;
+        old.showStatusVolume = false;
+        old.showStatusBattery = false;
+        old.showImeIndicator = false;
+        old.showClock = false;
+        old.startMenuUsesLaunchpad = true;
+        Check(Encode(old, encoded) && Decode(encoded, reopened, key) && !reopened.showStatusNetwork &&
+              !reopened.showStatusVolume && !reopened.showStatusBattery && !reopened.showImeIndicator &&
+              !reopened.showClock && reopened.startMenuUsesLaunchpad,
+              "status utilities, IME, clock and start button action round-trip cleanly");
+        Check(DockItemsFor(reopened, {}, {}, key).back().kind == Kind::SystemTray,
+              "when all three Quick Settings indicators are disabled, standalone Control Center icon remains as fallback");
+        // Minimized-window thumbnails are appended later; all right-end utilities stay at the far right in order.
+        old.showImeIndicator = old.showClock = true;
+        old.showStatusVolume = true;
         auto withWindows = DockItemsFor(old, {}, {}, key);
         withWindows.push_back({Kind::Window, "C:/Apps/a.exe", "A", false});
         KeepControlCenterLast(withWindows);
-        Check(withWindows.back().kind == Kind::SystemTray && withWindows[withWindows.size() - 2].kind == Kind::Separator,
-              "control center stays last after window thumbnails");
+        Check(withWindows.back().kind == Kind::Clock &&
+              withWindows[withWindows.size() - 2].kind == Kind::ImeIndicator &&
+              withWindows[withWindows.size() - 3].kind == Kind::Volume &&
+              withWindows[withWindows.size() - 4].kind == Kind::Separator,
+              "status utilities, IME and clock stay last after window thumbnails without duplicate Control Center icon");
+        const auto p1 = ParseTitleProgress(u8"已完成 42% - 正在复制文件");
+        Check(std::abs(p1.value - 0.42f) < 0.001f && p1.state == ProgressState::Normal, "Explorer copy title parses progress");
+        const auto p2 = ParseTitleProgress("[68.5%] Building HaloDesk");
+        Check(std::abs(p2.value - 0.685f) < 0.001f && p2.state == ProgressState::Normal, "bracketed build title parses progress");
+        const auto p3 = ParseTitleProgress(u8"下载已暂停 30%");
+        Check(std::abs(p3.value - 0.30f) < 0.001f && p3.state == ProgressState::Paused, "paused download title sets paused state");
+        const auto p4 = ParseTitleProgress(u8"解压失败 15%");
+        Check(std::abs(p4.value - 0.15f) < 0.001f && p4.state == ProgressState::Error, "error title sets error state");
+        Check(ParseTitleProgress("100% Free Coupons!").value < 0.f, "ignores marketing 100% title");
+        Check(ParseTitleProgress("Save 50% today").value < 0.f, "ignores prose discount title");
+        Check(ParseTitleProgress("file%20name.txt").value < 0.f, "ignores URL percent encoding");
     }
     {
         Preferences visibility;
         visibility.showNotificationArea = false;
+        visibility.showStatusNetwork = false;
+        visibility.showStatusVolume = false;
+        visibility.showStatusBattery = false;
+        visibility.showImeIndicator = false;
+        visibility.showClock = false;
         visibility.showStartMenu = false;
         Check(visibility.showRunning, "the separate running section is on by default");
         std::string encoded;
@@ -273,6 +319,11 @@ int main() {
     {
         Preferences visibility;
         visibility.showNotificationArea = false;
+        visibility.showStatusNetwork = false;
+        visibility.showStatusVolume = false;
+        visibility.showStatusBattery = false;
+        visibility.showImeIndicator = false;
+        visibility.showClock = false;
         visibility.controlCenter = false;
         visibility.showStartMenu = false;
         visibility.pinned = {pinned[0], "C:\\Users\\a\\Desktop\\WeGame.lnk", pinned[1]};
@@ -446,8 +497,21 @@ int main() {
         lume::ui::ParsePageCommand(L"v1|dock|launchpadIconScale|121")==PageCommand::Invalid,"launchpad numeric commands enforce separate bounds");
     Check(lume::ui::ParsePageCommand(L"v1|dock|systemTray|true")==PageCommand::DockSystemTrayOn&&
           lume::ui::ParsePageCommand(L"v1|dock|systemTray|false")==PageCommand::DockSystemTrayOff&&
-          lume::ui::ParsePageCommand(L"v1|dock|systemTray|True")==PageCommand::Invalid,
-          "system tray setting uses the exact persisted preference protocol");
+          lume::ui::ParsePageCommand(L"v1|dock|systemTray|True")==PageCommand::Invalid&&
+          lume::ui::ParsePageCommand(L"v1|dock|showImeIndicator|true")==PageCommand::DockImeIndicatorOn&&
+          lume::ui::ParsePageCommand(L"v1|dock|showImeIndicator|false")==PageCommand::DockImeIndicatorOff&&
+          lume::ui::ParsePageCommand(L"v1|dock|showClock|true")==PageCommand::DockClockOn&&
+          lume::ui::ParsePageCommand(L"v1|dock|showClock|false")==PageCommand::DockClockOff&&
+          lume::ui::ParsePageCommand(L"v1|dock|showStatusNetwork|true")==PageCommand::DockStatusNetworkOn&&
+          lume::ui::ParsePageCommand(L"v1|dock|showStatusNetwork|false")==PageCommand::DockStatusNetworkOff&&
+          lume::ui::ParsePageCommand(L"v1|dock|showStatusVolume|true")==PageCommand::DockStatusVolumeOn&&
+          lume::ui::ParsePageCommand(L"v1|dock|showStatusVolume|false")==PageCommand::DockStatusVolumeOff&&
+          lume::ui::ParsePageCommand(L"v1|dock|showStatusBattery|true")==PageCommand::DockStatusBatteryOn&&
+          lume::ui::ParsePageCommand(L"v1|dock|showStatusBattery|false")==PageCommand::DockStatusBatteryOff&&
+          lume::ui::ParsePageCommand(L"v1|dock|startMenuAction|launchpad")==PageCommand::DockStartMenuLaunchpad&&
+          lume::ui::ParsePageCommand(L"v1|dock|startMenuAction|windows")==PageCommand::DockStartMenuWindows&&
+          lume::ui::ParsePageCommand(L"v1|dock|startMenuAction|other")==PageCommand::Invalid,
+          "system tray, IME, clock and start button settings use exact persisted preference protocol");
 
     {
         Preferences grouped;

@@ -31,11 +31,12 @@ import {mountIslandNotifications,syncIslandNotifications} from './island-notific
 import {mountIslandTools} from './island-tools.js';
 import {mountGlassSettings} from './glass-settings.js';
 import { modules, widgets, localizedItem } from "./catalog.js";
-import { isWindowDragTarget } from "./window-interaction.js";
+import { isWindowDragTarget, isWindowMaximizeBarTarget } from "./window-interaction.js";
 import {createMusicDesktop,musicDesktopPage,syncMusicDesktopSettings} from './music-desktop.js';
 import { mountApplicationSettings } from "./application-settings.js";
 import { createNoticeController } from "./notice.js";
 import { setLanguage, t } from "./localization.js";
+import { createThemeController } from "./halodesk-theme.js";
 
 const bridge = createBridge();
 let state = initialState(),
@@ -43,10 +44,51 @@ let state = initialState(),
   unavailableTitle = "",
   tab = "settings",
   applicationSettingsSection = "general",
+  workspaceTab = "overview",
+  widgetFilter = "all",
+  lastRenderedView = "",
+  lastRenderedTab = "",
+  windowAnimTimer = 0,
   initialized = false;
 const content = document.querySelector("#content"),
   app = document.querySelector("#app"),
   notice = document.querySelector("#notice");
+const mountResizeHandles = () => {
+  if (!app || app.querySelector(".hd-resize-handles")) return;
+  const wrap = document.createElement("div");
+  wrap.className = "hd-resize-handles";
+  wrap.setAttribute("aria-hidden", "true");
+  for (const edge of ["n", "s", "e", "w", "nw", "ne", "sw", "se"]) {
+    const handle = document.createElement("div");
+    handle.dataset.resizeEdge = edge;
+    wrap.appendChild(handle);
+  }
+  wrap.addEventListener("pointerdown", (event) => {
+    const edge = event.target?.dataset?.resizeEdge;
+    if (event.button !== 0 || !edge || state.fullscreen) return;
+    if (bridge.resize(edge)) event.preventDefault();
+  });
+  app.appendChild(wrap);
+};
+mountResizeHandles();
+const triggerWindowOpenAnimation = () => {
+  const rootEl = document.documentElement;
+  if (!rootEl) return;
+  clearTimeout(windowAnimTimer);
+  rootEl.classList.remove("hd-window-closing", "hd-window-opening");
+  if (window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) return;
+  void rootEl.offsetWidth;
+  rootEl.classList.add("hd-window-opening");
+  windowAnimTimer = setTimeout(() => rootEl.classList.remove("hd-window-opening"), 200);
+};
+const theme = createThemeController({
+  doc: document,
+  win: window,
+  onChange: () => {
+    applicationSettings.syncTheme?.();
+    if (initialized && ["home", "desktopBeauty", "widgets", "search"].includes(state.view)) render();
+  },
+});
 const interactionMotion = mountInteractionMotion(app);
 const notices = createNoticeController(notice);
 const visibilityCleanup = createVisibilityCleanup(
@@ -137,6 +179,7 @@ const titlebar = mountTitlebar(
 );
 const applicationSettings = mountApplicationSettings(content, {
   bridge,
+  theme,
   onBack: () => dispatch({ type: "back" }),
   onLanguage: (language) => {
     setLanguage(language);
@@ -196,11 +239,14 @@ function render() {
       applicationSettings.show(applicationSettingsSection);
       break;
     case "home":
+      workspaceTab = "overview";
+      content.innerHTML = catalog({ ...state, musicDesktop: musicDesktopState }, false, { workspaceTab, themeResolved: theme.getResolved() });
+      break;
     case "desktopBeauty":
-      content.innerHTML = catalog(state, false);
+      content.innerHTML = catalog({ ...state, musicDesktop: musicDesktopState }, false, { workspaceTab, themeResolved: theme.getResolved() });
       break;
     case "widgets":
-      content.innerHTML = catalog({ ...state, musicDesktop: musicDesktopState }, true);
+      content.innerHTML = catalog({ ...state, musicDesktop: musicDesktopState }, true, { widgetFilter, themeResolved: theme.getResolved() });
       break;
     case "dynamicIsland":
       content.innerHTML = componentSettings.render(state.view, { ...state, ...islandTools.getState() }, tab);
@@ -209,7 +255,7 @@ function render() {
       content.innerHTML = musicDesktopPage(musicDesktopState, tab);
       break;
     case "search":
-      content.innerHTML = search({ ...state, musicDesktop: musicDesktopState });
+      content.innerHTML = search({ ...state, musicDesktop: musicDesktopState }, { themeResolved: theme.getResolved() });
       break;
     default: {
       const page = componentSettings.render(state.view, state, tab);
@@ -217,6 +263,17 @@ function render() {
       const item = [...modules, ...widgets].find(item => item.title === unavailableTitle);
       content.innerHTML = unavailablePage(item ? localizedItem(item).title
         : unavailableTitle === "此功能" ? t("此功能", "This feature") : unavailableTitle);
+    }
+  }
+  const viewChanged = initialized && (state.view !== lastRenderedView || (state.view === "desktopBeauty" && workspaceTab !== lastRenderedTab));
+  lastRenderedView = state.view;
+  lastRenderedTab = state.view === "desktopBeauty" ? workspaceTab : tab;
+  if (viewChanged && !window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) {
+    const target = state.view === "applicationSettings" ? app.querySelector(".application-settings") : content.firstElementChild;
+    if (target) {
+      target.classList.remove("hd-view-enter");
+      void target.offsetWidth;
+      target.classList.add("hd-view-enter");
     }
   }
   componentSettings.syncScopes(['dock', 'dynamicIsland', ...(state.view === 'weather' ? ['weather'] : [])], state);
@@ -256,7 +313,26 @@ content.addEventListener("click", (event) => {
   const button = event.target.closest("button");
   if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') return;
   notices.dismiss();
-  if (button.dataset.view) {
+  if (button.dataset.workspace) {
+    workspaceTab = button.dataset.workspace === "beauty" ? "beauty" : "overview";
+    tab = "settings";
+    if (state.view === "desktopBeauty") render();
+    else dispatch({ type: "navigate", view: "desktopBeauty" });
+  } else if (button.dataset.widgetFilter) {
+    widgetFilter = button.dataset.widgetFilter === "enabled" ? "enabled" : "all";
+    render();
+  } else if (button.dataset.action === "toggle-settings-info") {
+    const panel = content.querySelector("[data-settings-info]");
+    if (panel) {
+      const open = panel.hidden;
+      panel.hidden = !open;
+      button.setAttribute("aria-expanded", String(open));
+    }
+  } else if (button.dataset.action === "toggle-theme") {
+    theme.toggle();
+  } else if (button.dataset.action === "open-app-settings") {
+    showApplicationSettings("general");
+  } else if (button.dataset.view) {
     tab = button.dataset.view === "todayTodo" ? "todo" : button.dataset.view === "dock" ? "dock" : "settings";
     dispatch({ type: "navigate", view: button.dataset.view });
   } else if (button.dataset.action === "back") {
@@ -313,6 +389,13 @@ content.addEventListener("click", (event) => {
     if (state.dock.summonEnabled && mode !== state.dock.summonMode) request('dock', 'summonMode', mode);
   } else if (button.dataset.dockMaterial) {
     if (button.dataset.dockMaterial !== state.dock.material) request('dock', 'material', button.dataset.dockMaterial);
+  } else if (button.dataset.dockStartAction) {
+    if ((state.dock.showStartMenu ?? true) && ['launchpad', 'windows'].includes(button.dataset.dockStartAction) &&
+        button.dataset.dockStartAction !== (state.dock.startMenuAction ?? 'windows'))
+      request('dock', 'startMenuAction', button.dataset.dockStartAction);
+  } else if (button.dataset.dockLayer) {
+    const topmost = button.dataset.dockLayer === 'above';
+    if (['desktop', 'above'].includes(button.dataset.dockLayer) && topmost !== !!state.dock.topmost) request('dock', 'topmost', topmost);
   } else if (button.dataset.dockLaunchpadTheme) {
     if (button.dataset.dockLaunchpadTheme !== (state.dock.launchpadTheme ?? 'dark')) request('dock', 'launchpadTheme', button.dataset.dockLaunchpadTheme);
   } else if (button.dataset.dockPosition) {
@@ -331,10 +414,14 @@ content.addEventListener("click", (event) => {
     if (state.view === 'dynamicIsland' && tab === 'notifications') sendIslandNotificationCommand({ version: 1, scope: 'island-notifications', action: 'snapshot' });
   }
 });
-content.addEventListener("pointerdown", (event) => {
+app.addEventListener("pointerdown", (event) => {
   if (event.button !== 0 || !isWindowDragTarget(event.target)) return;
   if (bridge.send("window", "drag")) event.preventDefault();
 }, true);
+app.addEventListener("dblclick", (event) => {
+  if (!isWindowMaximizeBarTarget(event.target)) return;
+  if (bridge.send("window", "maximize")) event.preventDefault();
+});
 content.addEventListener("input", (event) => {
   if (event.target.matches('[data-island-hover-delay]')) {
     if (event.target.disabled || event.target.getAttribute('aria-disabled') === 'true') syncIslandControls(content, state);
@@ -406,6 +493,14 @@ const unsubscribe = bridge.subscribe((message) => {
   } else if (message.type === "visibility") {
     state = reduce(state, { type: "host", message });
     updateVisibility();
+    if (message.visible && message.present) {
+      titlebar.cancelClose?.();
+      triggerWindowOpenAnimation();
+    } else if (!message.visible) {
+      titlebar.cancelClose?.();
+      clearTimeout(windowAnimTimer);
+      document.documentElement?.classList.remove("hd-window-closing", "hd-window-opening");
+    }
     if (!message.visible && state.visible === false && state.visibilityGeneration === message.generation)
       visibilityCleanup.acknowledge(message.generation);
   } else dispatch({ type: "host", message });
@@ -425,6 +520,7 @@ window.addEventListener("beforeunload", () => {
   unmountRanges();
   dockSummonShortcut.dispose();
   clockTimer.dispose();
+  theme.dispose();
   applicationSettings.dispose();
   titlebar.dispose();
   unsubscribe();

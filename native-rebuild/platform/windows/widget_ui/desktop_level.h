@@ -158,11 +158,13 @@ inline bool OwnDesktopInteraction(HWND window) {
     return false;
 }
 inline bool IsDesktopInteractionForeground(HWND window,HWND host) {
-    // Widget menus and the launchpad keep an existing desktop interaction
-    // without bringing back applications that Explorer covered with Win+D.
-    // They can also open while an application covers the desktop.
+    // Widget menus, the launchpad, and Windows Shell surfaces (taskbar,
+    // system tray overflow, desktop context menus) keep an existing desktop
+    // interaction without bringing back applications that Explorer covered
+    // with Win+D. They can also open while an application covers the desktop.
     return IsDesktopForegroundWindow(window,host)||
-        (host&&foregroundDesktop==host&&OwnDesktopInteraction(window));
+        (host&&foregroundDesktop==host&&
+         (OwnDesktopInteraction(window)||shell_surface::ShellSurface(window)));
 }
 inline bool DesktopForeground(HWND host = Host()) {
     const HWND foreground = GetForegroundWindow();

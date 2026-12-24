@@ -11,20 +11,30 @@ export function settingsFrame({title,description,tab,body,status='',error=false,
   const pages=navigationPages??(island?[
     ['home',t('首页','Home')],['todo',t('待办','To-do')],['notifications',t('通知','Notifications')],['tools',t('工具','Tools')],['settings',t('设置','Settings')],['details',t('详情','Details')]
   ]:[...extraPages,['settings',t('设置','Settings')],['details',t('详情','Details')]]);
-  const navigation=`<aside class="settings-side-nav" aria-label="${h(title)}">
-    <button type="button" class="settings-side-nav__back settings-side-nav__back--titlebar" data-action="back" aria-label="${h(backLabel)}" title="${h(backLabel)}">${titlebarBackIcon}</button>
-    <h1 class="settings-side-nav__title">${h(title)}</h1>
-    <nav class="settings-side-nav__links" role="tablist" aria-label="${h(title)}">
-      ${pages.map(([key,label,icon=key])=>
+  // Hide standalone "Details" tab in the visible bar — expose description inline via the Info toggle instead.
+  const visiblePages=pages.filter(([key])=>key!=='details');
+  const singlePage=visiblePages.length<=1&&tab!=='details';
+  const showInfoToggle=Boolean(description)&&tab!=='details';
+  const infoPanel=showInfoToggle?`<div class="hd-settings-info" data-settings-info hidden>${h(description)}</div>`:'';
+  const tabsHtml=singlePage?'':`<nav class="settings-side-nav__links" role="tablist" aria-label="${h(title)}">
+      ${visiblePages.map(([key,label,icon=key])=>
         `<button type="button" role="tab" aria-label="${h(label)}" title="${h(label)}" aria-selected="${tab===key}" data-tab="${key}">${lumeIcon(icon,{selected:tab===key})}<span class="settings-side-nav__label">${h(label)}</span></button>`).join('')}
-    </nav>
-  </aside>`;
+    </nav>`;
+  const infoButton=showInfoToggle?`<button type="button" class="hd-info-pill" data-action="toggle-settings-info" aria-expanded="false" title="${t('功能说明','About')}">${t('说明','About')}</button>`:'';
+  const navigation=`<header class="settings-side-nav hd-subbar" aria-label="${h(title)}">
+    <div class="hd-subbar__left">
+      <button type="button" class="settings-side-nav__back settings-side-nav__back--titlebar" data-action="back" aria-label="${h(backLabel)}" title="${h(backLabel)}">${titlebarBackIcon}</button>
+      <h1 class="settings-side-nav__title">${h(title)}</h1>
+      ${infoButton}
+    </div>
+    ${tabsHtml}
+  </header>`;
   const regionLabel=navigationPages?` ${pages.find(([key])=>key===tab)?.[1]||''}`:tab==='settings'?t('设置',' settings'):tab==='home'?t('主页',' home'):tab==='todo'?t('待办',' to-dos'):tab==='notifications'?t('通知',' notifications'):t('详情',' details');
   // The settings tab of a kind with several widgets starts with their switch;
   // the page controller fills it in from the state.
-  const heading=(pageTitle!==undefined||['settings','details'].includes(tab)?`<h1 class="settings-component-title">${h(pageTitle??title)}</h1>`:'')+
+  const heading=(pageTitle!==undefined&&pageTitle!==title?`<h1 class="settings-component-title">${h(pageTitle)}</h1>`:'')+
     (tab==='settings'&&instanceScopes.includes(scope)?settingsInstances(scope):'');
-  return `<div class="settings settings--sidebar${island?' settings--island':''}" data-settings-scope="${h(scope)}" aria-label="${h(title)}">${navigation}<div class="settings-card"><div class="settings-body" role="region" aria-label="${h(title)}${regionLabel}">${heading}${body}</div><p role="${error?'alert':'status'}" class="status ${error?'error':''}" ${status?'':'hidden'}>${h(status)}</p></div></div>`;
+  return `<div class="settings settings--sidebar${singlePage?' settings--single':''}${island?' settings--island':''}" data-settings-scope="${h(scope)}" aria-label="${h(title)}">${navigation}<div class="settings-card"><div class="settings-body" role="region" aria-label="${h(title)}${regionLabel}">${infoPanel}${heading}${body}</div><p role="${error?'alert':'status'}" class="status ${error?'error':''}" ${status?'':'hidden'}>${h(status)}</p></div></div>`;
 }
 
 // A row whose button shows a colour and opens the native colour picker:

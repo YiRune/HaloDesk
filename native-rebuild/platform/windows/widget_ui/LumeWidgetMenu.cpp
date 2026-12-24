@@ -1275,14 +1275,14 @@ UINT LumeWidgetMenu::ShowOrganizerSystemItem(HWND owner, POINT position)
     return ShowPopup(owner, position, MenuKind::Root, 0, 0, 100, false, &items, {});
 }
 
-UINT LumeWidgetMenu::ShowItems(HWND owner, POINT position, const std::vector<Action>& actions, bool compact, Scope scope)
+UINT LumeWidgetMenu::ShowItems(HWND owner, POINT position, const std::vector<Action>& actions, bool compact, Scope scope, bool centerAbove)
 {
     if (actions.empty()) return 0;
     std::vector<MenuItem> items;
     for (const auto& action : actions)
         items.push_back({action.label, action.command, MenuKind::Root, MenuIcon::None,
             action.label.empty() && !action.command, false, action.enabled});
-    return ShowPopup(owner, position, MenuKind::Root, 0, 0, 100, false, &items, {}, 0, 0, compact, scope);
+    return ShowPopup(owner, position, MenuKind::Root, 0, 0, 100, false, &items, {}, 0, 0, compact, scope, {}, -1, centerAbove);
 }
 
 UINT LumeWidgetMenu::ShowNotes(HWND owner, POINT position, bool frosted, bool locked, bool acrylic)
@@ -1382,6 +1382,37 @@ UINT LumeWidgetMenu::ShowDockRunningItem(HWND owner, POINT anchorCenterTop, cons
         items.push_back({ L"关闭窗口", 24, MenuKind::Root, MenuIcon::Close });
     return ShowPopup(owner, anchorCenterTop, MenuKind::Root, 0, 0, 100, false, &items, {}, 0, 0,
                      false, Scope::Desktop, {}, -1, true);
+}
+
+UINT LumeWidgetMenu::ShowStartQuickMenu(HWND owner, POINT anchorCenterTop)
+{
+    std::vector<MenuItem> items {
+        { L"安装的应用", 101, MenuKind::Root, MenuIcon::None },
+        { L"电源选项", 102, MenuKind::Root, MenuIcon::None },
+        { L"事件查看器", 103, MenuKind::Root, MenuIcon::None },
+        { L"系统", 104, MenuKind::Root, MenuIcon::None },
+        { L"设备管理器", 105, MenuKind::Root, MenuIcon::None },
+        { L"网络连接", 106, MenuKind::Root, MenuIcon::None },
+        { L"磁盘管理", 107, MenuKind::Root, MenuIcon::None },
+        { L"计算机管理", 108, MenuKind::Root, MenuIcon::None },
+        { L"终端", 109, MenuKind::Root, MenuIcon::None },
+        { L"终端 (管理员)", 110, MenuKind::Root, MenuIcon::None },
+        { L"", 0, MenuKind::Root, MenuIcon::None, true },
+        { L"任务管理器", 111, MenuKind::Root, MenuIcon::None },
+        { L"设置", 112, MenuKind::Root, MenuIcon::None },
+        { L"文件资源管理器", 113, MenuKind::Root, MenuIcon::None },
+        { L"搜索", 114, MenuKind::Root, MenuIcon::None },
+        { L"运行", 115, MenuKind::Root, MenuIcon::None },
+        { L"", 0, MenuKind::Root, MenuIcon::None, true },
+        { L"锁定", 116, MenuKind::Root, MenuIcon::None },
+        { L"睡眠", 117, MenuKind::Root, MenuIcon::None },
+        { L"重启", 118, MenuKind::Root, MenuIcon::None },
+        { L"关机", 119, MenuKind::Root, MenuIcon::None },
+        { L"", 0, MenuKind::Root, MenuIcon::None, true },
+        { L"显示桌面", 120, MenuKind::Root, MenuIcon::None }
+    };
+    return ShowPopup(owner, anchorCenterTop, MenuKind::Root, 0, 0, 100, false, &items, {}, 0, 0,
+                     true, Scope::Application, {}, -1, true);
 }
 
 UINT LumeWidgetMenu::ShowLaunchpadAdd(HWND owner, POINT position)

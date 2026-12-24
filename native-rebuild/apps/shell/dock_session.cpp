@@ -1,13 +1,13 @@
 #include <winsock2.h>
 #include <iptypes.h>
 #include "apps/shell/dock_session.h"
-#include "platform/windows/control_center/control_center_window.h"
 #include "platform/windows/control_center/system_controls.h"
 #include "platform/windows/diagnostics/runtime_log.h"
 #include "platform/windows/dock/dock_sources.h"
 #include "platform/windows/dock/dock_summon_edge.h"
 #include "platform/windows/shell_location.h"
 #include "platform/windows/dock/dock_window.h"
+#include "platform/windows/lume_window_ids.h"
 #include "platform/windows/dock/launchpad_window.h"
 #include "platform/windows/local_settings_file_store.h"
 #include "platform/windows/organizer/organizer_icon_client.h"
@@ -30,9 +30,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cwctype>
 #include <filesystem>
 #include <future>
@@ -46,12 +49,21 @@ namespace lume::shell {
 using namespace platform::windows;
 namespace {
 std::atomic_bool openingNotificationArea = false;
+std::atomic_bool togglingQuickSettings = false;
 constexpr UINT IconsUpdated = WM_APP + 0x7b1, RecycleDropped = WM_APP + 0x7b5, SummonedDockDismissed = WM_APP + 0x7b6;
-constexpr UINT EdgeSummonRequested = WM_APP + 0x7b7;
+constexpr UINT EdgeSummonRequested = WM_APP + 0x7b7, EdgeSummonCancelled = WM_APP + 0x7b8;
+constexpr UINT SystemNotificationsUpdated = WM_APP + 0x7ba, TelemetryUpdated = WM_APP + 0x7bb;
 constexpr UINT_PTR SettleTimer = 0x7b2, PollTimer = 0x7b3, PrepareTimer = 0x7b4;
 constexpr UINT_PTR EdgeSummonTimer = 0x7b8;
 constexpr UINT_PTR MotionTimer = 0x7b9;
-constexpr UINT EdgeSummonDwellMs = 150;
+constexpr UINT_PTR SmartHideTimer = 0x7ba;
+constexpr UINT_PTR StatusTimer = 0x7bb;
+constexpr UINT_PTR NotificationFollowupTimer = 0x7bc;
+constexpr UINT_PTR VolumeHudTimer = 0x7bd;
+constexpr UINT EdgeSummonDwellMs = 75;
+constexpr UINT SmartHidePollMs = 160;
+constexpr UINT StatusPollMs = 300;
+constexpr ULONGLONG SmartHideLeaveMs = 180;
 constexpr int SummonHotkeyId = 0x7b6;
 // LumeWidgetMenu command codes for the Dock menus.
 enum Command : UINT {
@@ -137,8 +149,87 @@ bool SameItems(const std::vector<dock::Item>& a, const std::vector<dock::Item>& 
         return x.kind == y.kind && x.path == y.path && x.name == y.name && x.running == y.running &&
                x.target == y.target && x.runningProgram == y.runningProgram &&
                x.orderIndex == y.orderIndex && x.previewPaths == y.previewPaths && x.window == y.window &&
-               x.animationWindows == y.animationWindows && x.collectionPrograms == y.collectionPrograms;
+               x.animationWindows == y.animationWindows && x.collectionPrograms == y.collectionPrograms &&
+               x.attention == y.attention && std::abs(x.progress - y.progress) < 0.005f &&
+               x.progressState == y.progressState;
     });
+}
+DockSystemTrayStatus ReadLiveTrayStatus(HWND targetForeground) {
+    DockSystemTrayStatus status;
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    wchar_t timeBuf[32]{};
+    wchar_t timeFmt[8]{};
+    if (GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_ITIME, timeFmt, ARRAYSIZE(timeFmt)) > 0 && timeFmt[0] == L'0') {
+        const int hour12 = (now.wHour % 12) == 0 ? 12 : (now.wHour % 12);
+        swprintf_s(timeBuf, L"%d:%02d", hour12, now.wMinute);
+    } else {
+        swprintf_s(timeBuf, L"%02d:%02d", now.wHour, now.wMinute);
+    }
+    static constexpr const wchar_t* shortDays[] = {
+        L"周日", L"周一", L"周二", L"周三", L"周四", L"周五", L"周六"
+    };
+    static constexpr const wchar_t* weekdays[] = {
+        L"星期日", L"星期一", L"星期二", L"星期三", L"星期四", L"星期五", L"星期六"
+    };
+    const wchar_t* shortDay = now.wDayOfWeek < 7 ? shortDays[now.wDayOfWeek] : L"";
+    const wchar_t* weekday = now.wDayOfWeek < 7 ? weekdays[now.wDayOfWeek] : L"";
+    wchar_t dateBuf[32]{};
+    swprintf_s(dateBuf, L"%d/%d %s", now.wMonth, now.wDay, shortDay);
+    wchar_t tipBuf[96]{};
+    swprintf_s(tipBuf, L"%04d/%d/%d %s", now.wYear, now.wMonth, now.wDay, weekday);
+    status.time = timeBuf;
+    status.date = dateBuf;
+    status.clockTooltip = tipBuf;
+    const auto ime = dock_sources::ReadForegroundImeStatus(targetForeground);
+    status.input = ime.shortLabel;
+    status.imeBadge = ime.imeBadge;
+    status.inputChinese = ime.isChinese;
+    status.capsLock = ime.capsLock;
+    if (ime.capsLock) {
+        status.inputTooltip = ime.fullLabel.empty()
+            ? L"大写锁定 (A)"
+            : (L"大写锁定 · " + ime.fullLabel);
+    } else {
+        status.inputTooltip = ime.fullLabel.empty() ? L"输入法" : ime.fullLabel;
+    }
+    return status;
+}
+std::string LowerAsciiCopy(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (const char c : text) out.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c);
+    return out;
+}
+std::string StemLower(std::string_view path) {
+    const auto slash = path.find_last_of("\\/");
+    auto file = slash == std::string_view::npos ? path : path.substr(slash + 1);
+    const auto dot = file.find_last_of('.');
+    if (dot != std::string_view::npos) file = file.substr(0, dot);
+    return LowerAsciiCopy(file);
+}
+bool MatchesAttentionSourceName(std::string_view stemOrName, std::string_view source) {
+    const auto lower = LowerAsciiCopy(stemOrName);
+    if (source == "qq") return lower == "qq" || lower == "ntqq";
+    if (source == "wechat") return lower == "wechat" || lower == "weixin" || stemOrName == u8"微信";
+    return false;
+}
+bool ItemMatchesAttentionSource(const dock::Item& item, std::string_view source) {
+    if (!item.runningProgram.empty() && MatchesAttentionSourceName(StemLower(item.runningProgram), source)) return true;
+    if (!item.target.empty() && MatchesAttentionSourceName(StemLower(item.target), source)) return true;
+    if (!item.path.empty() && MatchesAttentionSourceName(StemLower(item.path), source)) return true;
+    if (!item.name.empty() && MatchesAttentionSourceName(item.name, source)) return true;
+    return false;
+}
+bool OwnIgnoredForeground(HWND hwnd) {
+    if (!hwnd) return true;
+    wchar_t cls[64]{};
+    if (!GetClassNameW(hwnd, cls, ARRAYSIZE(cls))) return false;
+    return wcscmp(cls, lume::window_ids::DockIconsClass) == 0 ||
+           wcscmp(cls, lume::window_ids::DockBarClass) == 0 ||
+           wcscmp(cls, lume::window_ids::WidgetMenuClass) == 0 ||
+           wcscmp(cls, lume::window_ids::TrayClass) == 0 ||
+           wcscmp(cls, L"ControlCenterWindow") == 0;
 }
 bool CurrentDesktopAcceptsInput() {
     const HDESK input = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
@@ -158,10 +249,30 @@ bool ExplorerTaskbarAt(POINT point) {
     wchar_t name[32]{};
     if (!GetClassNameW(tray, name, 32) ||
         (wcscmp(name, L"Shell_TrayWnd") && wcscmp(name, L"Shell_SecondaryTrayWnd"))) return false;
+    const auto exStyle = GetWindowLongPtrW(tray, GWL_EXSTYLE);
+    if ((exStyle & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) == (WS_EX_LAYERED | WS_EX_TRANSPARENT)) {
+        COLORREF key = 0; BYTE alpha = 255; DWORD flags = 0;
+        if (GetLayeredWindowAttributes(tray, &key, &alpha, &flags) && (flags & LWA_ALPHA) && alpha == 0)
+            return false;
+    }
     DWORD shellPid = 0, trayPid = 0;
     GetWindowThreadProcessId(GetShellWindow(), &shellPid);
     GetWindowThreadProcessId(tray, &trayPid);
-    return shellPid && trayPid == shellPid;
+    if (!shellPid || trayPid != shellPid) return false;
+    // When Windows native auto-hide taskbar is retracted, Shell_TrayWnd keeps a
+    // 2px edge strip on screen (e.g. y=1438..1440). Treat only a visibly expanded
+    // taskbar (> 8px inside the monitor) as blocking bottom-edge Dock summon.
+    RECT trayRect{};
+    MONITORINFO mon{sizeof(mon)};
+    if (GetWindowRect(tray, &trayRect) &&
+        GetMonitorInfoW(MonitorFromWindow(tray, MONITOR_DEFAULTTONEAREST), &mon)) {
+        RECT visiblePart{};
+        if (!IntersectRect(&visiblePart, &trayRect, &mon.rcMonitor)) return false;
+        const LONG visW = visiblePart.right - visiblePart.left;
+        const LONG visH = visiblePart.bottom - visiblePart.top;
+        if (std::min(visW, visH) <= 8) return false;
+    }
+    return true;
 }
 }  // namespace
 
@@ -209,22 +320,320 @@ struct DockSession::Impl {
     unsigned restoreAttempts = 0, motionAttempts = 0;
     std::future<bool> motionStart;
     std::vector<std::string> launchpadDesktop;
+    std::map<std::string, ULONGLONG> attentionApps;
+    std::map<std::string, ULONGLONG> attentionSources;
+    std::set<std::uint64_t> attentionWindows;
+    dock_sources::SystemNotificationWatcher systemNotifications;
+    ULONGLONG lastNotificationWakeAt = 0;
+    unsigned notificationFollowups = 0;
+    dock_sources::LiveAudioStatus liveAudio;
+    dock_sources::LiveBatteryStatus liveBattery;
+    dock_sources::LiveNetworkStatus liveNetwork;
+    dock_sources::TrayAppPresence liveTrayPresence;
+    bool liveTrayPresenceReady = false;
+    bool liveLightTheme = false;
+    bool volumeHudActive = false;
+    bool hasUnmanagedTrayAttention = false;
+    std::wstring unmanagedTrayAttentionTooltip;
+    ULONGLONG audioCheckedAt = 0, batteryCheckedAt = 0, networkCheckedAt = 0, themeCheckedAt = 0;
+
+    struct TelemetryShared {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool stop = false;
+        bool paused = false;
+        bool wakeNow = false;
+        bool pendingMuteToggle = false;
+        int pendingVolumeDelta = 0;
+        bool wantAudio = true;
+        bool wantBattery = true;
+        bool wantNetwork = true;
+        HWND target = nullptr;
+        dock_sources::LiveAudioStatus audio;
+        dock_sources::LiveBatteryStatus battery;
+        dock_sources::LiveNetworkStatus network;
+        dock_sources::TrayAppPresence trayPresence;
+        bool lightTheme = false;
+        bool recycleBinEmpty = true;
+        bool recycleBinReady = false;
+        bool ready = false;
+        bool batteryChanged = false;
+        bool trayChanged = false;
+        bool recycleBinChanged = false;
+    };
+    std::shared_ptr<TelemetryShared> telemetryState;
+    std::thread telemetryThread;
+
+    void StartTelemetryWorker() {
+        if (options.verification || !helper) return;
+        StopTelemetryWorker();
+        auto state = std::make_shared<TelemetryShared>();
+        state->target = helper;
+        state->paused = gameIdle;
+        state->wantAudio = prefs.showStatusVolume;
+        state->wantBattery = prefs.showStatusBattery;
+        state->wantNetwork = prefs.showStatusNetwork;
+        telemetryState = state;
+        try {
+            telemetryThread = std::thread([state] {
+                const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                const bool needUninit = SUCCEEDED(hr);
+                ULONGLONG lastTheme = 0, lastAudio = 0, lastBattery = 0, lastNetwork = 0, lastTray = 0, lastRecycle = 0;
+                for (;;) {
+                    bool wantAudio = true, wantBattery = true, wantNetwork = true;
+                    bool forceWake = false;
+                    bool doMuteToggle = false;
+                    int volumeDelta = 0;
+                    HWND target = nullptr;
+                    {
+                        std::unique_lock lock(state->mutex);
+                        if (state->stop) break;
+                        const bool hasCommand = state->pendingMuteToggle || state->pendingVolumeDelta != 0;
+                        if (state->paused && !hasCommand) {
+                            state->cv.wait(lock, [&] {
+                                return state->stop || !state->paused || state->pendingMuteToggle || state->pendingVolumeDelta != 0;
+                            });
+                            if (state->stop) break;
+                            forceWake = true;
+                        } else if (lastTheme != 0 && !hasCommand) {
+                            state->cv.wait_for(lock, std::chrono::milliseconds(1000), [&] {
+                                return state->stop || state->paused || state->wakeNow ||
+                                       state->pendingMuteToggle || state->pendingVolumeDelta != 0;
+                            });
+                            if (state->stop) break;
+                            if (state->paused && !state->pendingMuteToggle && state->pendingVolumeDelta == 0) continue;
+                        }
+                        forceWake |= state->wakeNow;
+                        state->wakeNow = false;
+                        doMuteToggle = std::exchange(state->pendingMuteToggle, false);
+                        volumeDelta = std::exchange(state->pendingVolumeDelta, 0);
+                        wantAudio = state->wantAudio;
+                        wantBattery = state->wantBattery;
+                        wantNetwork = state->wantNetwork;
+                        target = state->target;
+                    }
+                    const auto now = GetTickCount64();
+                    bool anyChanged = false;
+                    bool batteryAvailChanged = false;
+                    bool trayChanged = false;
+
+                    // Process user audio commands FIRST on this single MTA worker so the UI STA
+                    // thread never calls MMDeviceEnumerator/IAudioEndpointVolume synchronously.
+                    dock_sources::LiveAudioStatus nextAudio;
+                    bool doAudio = false;
+                    if (volumeDelta != 0) {
+                        if (const auto updated = dock_sources::AdjustLiveVolume(volumeDelta)) {
+                            nextAudio = *updated;
+                            doAudio = true;
+                            lastAudio = now;
+                        }
+                    }
+                    if (doMuteToggle) {
+                        if (const auto updated = dock_sources::ToggleLiveMute()) {
+                            nextAudio = *updated;
+                            doAudio = true;
+                            lastAudio = now;
+                        }
+                    }
+                    // If this wakeup was purely an immediate audio command, push the confirmed
+                    // audio state back right away without waiting behind slow network/battery polls.
+                    if (doAudio && !forceWake && lastTheme != 0) {
+                        bool pushed = false;
+                        {
+                            std::lock_guard lock(state->mutex);
+                            if (state->stop) break;
+                            state->audio = nextAudio;
+                            pushed = true;
+                        }
+                        if (pushed && target && IsWindow(target)) PostMessageW(target, TelemetryUpdated, 0, 0);
+                        continue;
+                    }
+
+                    bool nextLight = false;
+                    bool doTheme = forceWake || !lastTheme || now - lastTheme >= 2000ULL;
+                    if (doTheme) { nextLight = dock_sources::SystemUsesLightTheme(); lastTheme = now; }
+
+                    if (!doAudio && wantAudio && (forceWake || !lastAudio || now - lastAudio >= 1000ULL)) {
+                        nextAudio = dock_sources::ReadLiveAudio();
+                        doAudio = true;
+                        lastAudio = now;
+                    }
+
+                    dock_sources::LiveBatteryStatus nextBattery;
+                    bool doBattery = wantBattery && (forceWake || !lastBattery || now - lastBattery >= 3000ULL);
+                    if (doBattery) { nextBattery = dock_sources::ReadLiveBattery(); lastBattery = now; }
+
+                    dock_sources::LiveNetworkStatus nextNetwork;
+                    bool doNetwork = wantNetwork && (forceWake || !lastNetwork || now - lastNetwork >= 6000ULL);
+                    if (doNetwork) { nextNetwork = dock_sources::ReadLiveNetwork(); lastNetwork = now; }
+
+                    dock_sources::TrayAppPresence nextTray;
+                    bool doTray = forceWake || !lastTray || now - lastTray >= 3000ULL;
+                    if (doTray) { nextTray = dock_sources::ReadTrayAppPresence(); lastTray = now; }
+
+                    bool nextRecycleEmpty = true;
+                    bool doRecycle = forceWake || !lastRecycle || now - lastRecycle >= 2500ULL;
+                    if (doRecycle) { nextRecycleEmpty = dock_sources::IsRecycleBinEmpty(); lastRecycle = now; }
+
+                    {
+                        std::lock_guard lock(state->mutex);
+                        if (state->stop) break;
+                        if (!state->ready) { state->ready = true; anyChanged = true; }
+                        if (doRecycle) {
+                            if (state->recycleBinReady && state->recycleBinEmpty != nextRecycleEmpty) {
+                                state->recycleBinChanged = true;
+                                anyChanged = true;
+                            }
+                            state->recycleBinEmpty = nextRecycleEmpty;
+                            state->recycleBinReady = true;
+                        }
+                        if (doTheme && state->lightTheme != nextLight) { state->lightTheme = nextLight; anyChanged = true; }
+                        if (doAudio && (state->audio.available != nextAudio.available ||
+                                        state->audio.muted != nextAudio.muted ||
+                                        state->audio.volume != nextAudio.volume)) {
+                            state->audio = nextAudio;
+                            anyChanged = true;
+                        }
+                        if (doBattery) {
+                            if (state->battery.available != nextBattery.available) batteryAvailChanged = true;
+                            if (batteryAvailChanged || state->battery.charging != nextBattery.charging ||
+                                state->battery.acOnline != nextBattery.acOnline ||
+                                state->battery.percent != nextBattery.percent ||
+                                state->battery.remainingMinutes != nextBattery.remainingMinutes) {
+                                state->battery = nextBattery;
+                                anyChanged = true;
+                            }
+                        }
+                        if (doNetwork && (state->network.connected != nextNetwork.connected ||
+                                          state->network.ethernet != nextNetwork.ethernet ||
+                                          state->network.wifi != nextNetwork.wifi ||
+                                          state->network.signal != nextNetwork.signal ||
+                                          state->network.label != nextNetwork.label)) {
+                            state->network = std::move(nextNetwork);
+                            anyChanged = true;
+                        }
+                        if (doTray && (state->trayPresence.wechat != nextTray.wechat ||
+                                       state->trayPresence.qq != nextTray.qq)) {
+                            state->trayPresence = nextTray;
+                            trayChanged = true;
+                            anyChanged = true;
+                        }
+                        if (batteryAvailChanged) state->batteryChanged = true;
+                        if (trayChanged) state->trayChanged = true;
+                    }
+                    if (anyChanged && target && IsWindow(target)) {
+                        PostMessageW(target, TelemetryUpdated, 0, 0);
+                    }
+                }
+                dock_sources::ResetLiveAudioCache();
+                if (needUninit) CoUninitialize();
+            });
+        } catch (...) {
+            telemetryState.reset();
+        }
+    }
+    void SyncTelemetryOptions(bool wake = false) {
+        if (!telemetryState) return;
+        {
+            std::lock_guard lock(telemetryState->mutex);
+            telemetryState->paused = gameIdle;
+            telemetryState->wantAudio = prefs.showStatusVolume;
+            telemetryState->wantBattery = prefs.showStatusBattery;
+            telemetryState->wantNetwork = prefs.showStatusNetwork;
+            if (wake) telemetryState->wakeNow = true;
+        }
+        telemetryState->cv.notify_one();
+    }
+    void StopTelemetryWorker() {
+        if (telemetryState) {
+            {
+                std::lock_guard lock(telemetryState->mutex);
+                telemetryState->stop = true;
+                telemetryState->target = nullptr;
+            }
+            telemetryState->cv.notify_all();
+        }
+        if (telemetryThread.joinable()) telemetryThread.join();
+        telemetryState.reset();
+    }
+    void RefreshRecycleBinIcons() {
+        std::vector<std::wstring> recyclePaths;
+        std::set<std::wstring> seen;
+        auto consider = [&](const std::string& path) {
+            if (path.empty() || !RecycleBinItem(path)) return;
+            const auto wide = OrganizerWide(path);
+            if (!wide.empty() && seen.insert(wide).second) recyclePaths.push_back(wide);
+        };
+        for (const auto& path : launchpadDesktop) consider(path);
+        for (const auto& path : prefs.added) consider(path);
+        for (const auto& path : prefs.pinned) consider(path);
+        for (const auto& path : targets) consider(path);
+        if (seen.insert(std::wstring(RecycleBinLocation)).second)
+            recyclePaths.emplace_back(RecycleBinLocation);
+        if (!recyclePaths.empty()) icons.Invalidate(recyclePaths);
+    }
+    void PullTelemetrySnapshot() {
+        if (!telemetryState) return;
+        bool needRefresh = false;
+        bool needRecycleIcons = false;
+        {
+            std::lock_guard lock(telemetryState->mutex);
+            if (!telemetryState->ready) return;
+            liveLightTheme = telemetryState->lightTheme;
+            liveAudio = telemetryState->audio;
+            liveBattery = telemetryState->battery;
+            liveNetwork = telemetryState->network;
+            liveTrayPresence = telemetryState->trayPresence;
+            liveTrayPresenceReady = true;
+            needRefresh = telemetryState->batteryChanged || telemetryState->trayChanged;
+            needRecycleIcons = telemetryState->recycleBinChanged;
+            telemetryState->batteryChanged = false;
+            telemetryState->trayChanged = false;
+            telemetryState->recycleBinChanged = false;
+        }
+        UpdateTrayStatus();
+        if (needRecycleIcons) RefreshRecycleBinIcons();
+        if (needRefresh && helper) SetTimer(helper, SettleTimer, 20, nullptr);
+    }
     HWND helper = nullptr;
-    HWINEVENTHOOK hook = nullptr, minimizeHook = nullptr;
-    HHOOK summonMouseHook = nullptr;
-    bool summonCapturing = false, summoned = false, summonHotkeyRegistered = false;
-    DockSummonEdge summonEdge;
+    HWND shellHookWindow = nullptr;
+    UINT shellHookMessage = 0;
+    HWND lastExternalForeground = nullptr;
+    struct MouseHookState {
+        std::mutex mutex;
+        HWND helper = nullptr;
+        bool wantsEdge = false, summoned = false, resetEdge = false, cancelPending = false, taskbarHidden = false;
+        dock::Edge edge = dock::Edge::Bottom;
+        std::shared_ptr<const std::vector<DisplayMonitor>> projected;
+        std::shared_ptr<const std::vector<RECT>> dockSpans;
+        std::optional<POINT> resetCursor;
+    };
+    struct MouseHookStartSync {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool ready = false;
+        bool ok = false;
+        bool cancelled = false;
+        bool exited = false;
+        DWORD tid = 0;
+    };
+    std::shared_ptr<MouseHookState> mouseState = std::make_shared<MouseHookState>();
+    std::shared_ptr<MouseHookStartSync> mouseSync;
+    std::thread mouseThread;
+    std::atomic<DWORD> mouseThreadId{0};
+    std::atomic_bool mouseHookOk{false};
+    static inline thread_local std::shared_ptr<MouseHookState> hookState;
+    static inline thread_local DockSummonEdge hookEdge;
+    static inline thread_local HHOOK hookHandle = nullptr;
+    static inline thread_local std::optional<std::size_t> hookPendingSlot;
+    HWINEVENTHOOK hook = nullptr, minimizeHook = nullptr, foregroundHook = nullptr;
+    bool summonCapturing = false, summoned = false, smartSummoned = false, summonHotkeyRegistered = false, lastSyncedTaskbarHidden = false;
     std::optional<std::size_t> pendingEdgeSummon;
-    ULONGLONG edgeSummonAt = 0;
+    ULONGLONG edgeSummonAt = 0, smartLeaveAt = 0;
     // Cover of the music playing elsewhere, polled at most once a second.
     std::optional<NowPlaying> playing;
     ULONGLONG playingCheckedAt = 0;
     DockSystemTrayStatus trayStatus;
-    lume::platform::windows::ControlCenterWindow controlCenter;
-    lume::platform::windows::ControlCenterWindow::Material ControlCenterLook() const {
-        using M = lume::platform::windows::ControlCenterWindow::Material;
-        return prefs.transparent ? M::None : prefs.acrylic ? M::Acrylic : prefs.frosted ? M::Frosted : M::Liquid;
-    }
     unsigned iconPixels = 0;
     OrganizerIconCache icons;
     enum class Artwork { Launchpad, ControlCenter, SystemTray, Count };
@@ -262,7 +671,7 @@ struct DockSession::Impl {
                 if (IsLumePath(target) && options.managerWindow) {
                     const HWND window = options.managerWindow();
                     std::vector<dock::ProgramWindow> result;
-                    if (window && IsWindowVisible(window))
+                    if (window && IsWindow(window) && (!managerVisible || managerVisible()) && IsWindowVisible(window))
                         result.push_back({target, "HaloDesk", reinterpret_cast<std::uint64_t>(window), IsIconic(window) != FALSE});
                     return result;
                 }
@@ -270,10 +679,23 @@ struct DockSession::Impl {
             },
             [this](std::uint64_t handle) {
                 EndSummon();
+                const HWND managerHwnd = options.managerWindow ? options.managerWindow() : nullptr;
+                if (managerHwnd && reinterpret_cast<HWND>(handle) == managerHwnd && options.presentManager) {
+                    options.presentManager();
+                    return;
+                }
                 dock_sources::FocusWindow(handle);
             },
             [this] { return trayStatus; }, slot == 0,
-            [](const dock::Item&, const dock::Item&) { return false; }};
+            [](const dock::Item&, const dock::Item&) { return false; },
+            [this] {
+                if (!helper || stopped) return;
+                checkedScreens = 0;
+                SetTimer(helper, SettleTimer, 50, nullptr);
+            },
+            [this,slot](std::size_t index) { activeSlot=slot; MiddleActivate(ResolveDockItem(index)); },
+            [this](std::uint64_t handle) { ClosePreviewWindow(handle); },
+            [this,slot](std::size_t index, int delta) { activeSlot=slot; HandleWheel(ResolveDockItem(index), delta); }};
     }
     std::vector<DisplayMonitor> ReadScreens() const {
         return options.monitors ? options.monitors() : ConnectedDisplayMonitors();
@@ -544,6 +966,7 @@ struct DockSession::Impl {
         look.bottomOffset = value.bottomOffset;
         look.edge = value.edge;
         look.iconSpacing = value.iconSpacing;
+        look.topmost = value.topmost;
         return look;
     }
     static void ResetLook(dock::Preferences& value) {
@@ -554,7 +977,14 @@ struct DockSession::Impl {
         value.animation = false;
         value.animateRestore = value.animateLaunch = value.animateClose = true;
         value.animationDuration = dock::DefaultAnimationDurationMs;
+        value.showNotificationArea = true;
+        value.showStatusNetwork = true;
+        value.showStatusVolume = true;
+        value.showStatusBattery = true;
+        value.showImeIndicator = true;
+        value.showClock = true;
         value.showStartMenu = true;
+        value.startMenuUsesLaunchpad = false;
         value.launchpadEnabled = true;
         value.edge = dock::Edge::Bottom;
         value.screen = -1;
@@ -569,6 +999,7 @@ struct DockSession::Impl {
         value.launchpadIconScale=dock::DefaultLaunchpadIconScale;
         value.launchpadMaximized = false;
         value.launchpadTransparent = false;
+        value.topmost = false;
         value.lumeVisible = true;
         value.lumePosition = 0;
     }
@@ -578,6 +1009,8 @@ struct DockSession::Impl {
         for(const auto& item:items)
             if(item.kind!=dock::Kind::Launchpad&&item.kind!=dock::Kind::Separator&&item.kind!=dock::Kind::Collection&&
                item.kind!=dock::Kind::SystemTray&&item.kind!=dock::Kind::StartMenu&&item.kind!=dock::Kind::NotificationArea&&
+               item.kind!=dock::Kind::Network&&item.kind!=dock::Kind::Volume&&item.kind!=dock::Kind::Battery&&
+               item.kind!=dock::Kind::ImeIndicator&&item.kind!=dock::Kind::Clock&&
                !icons.Find(OrganizerWide(item.kind==dock::Kind::Lume?lumePath:item.path)))++missingIcons;
         const auto& inventory = screens;
         int selected = prefs.screen < 0 ? Primary(inventory) : SelectedScreen(inventory);
@@ -596,6 +1029,13 @@ struct DockSession::Impl {
             {"reflectionRatio", prefs.reflectionRatio}, {"reflectionTransparency", prefs.reflectionTransparency},
             {"systemTray", dock::SystemTrayAvailable && prefs.controlCenter},
             {"showNotificationArea", prefs.showNotificationArea},
+            {"showStatusNetwork", prefs.showStatusNetwork},
+            {"showStatusVolume", prefs.showStatusVolume},
+            {"showStatusBattery", prefs.showStatusBattery},
+            {"showImeIndicator", prefs.showImeIndicator},
+            {"showClock", prefs.showClock},
+            {"startMenuAction", prefs.startMenuUsesLaunchpad ? "launchpad" : "windows"},
+            {"topmost", prefs.topmost},
             {"summonEnabled",prefs.summonEnabled}, {"summonShortcutCode",prefs.summonShortcutCode},
             {"summonMode",dock::SummonModeName(prefs.summonMode)},
             {"summonHotkeyRegistered",summonHotkeyRegistered},
@@ -704,6 +1144,13 @@ struct DockSession::Impl {
     }
     bool Refresh(bool force = false) {
         if (!ready) return false;
+        if (!summoned) {
+            for (std::size_t slot = 0; slot < projected.size() && slot < docks.size(); ++slot) {
+                if (docks[slot]->IsTemporarilySummoned() && !docks[slot]->IsAutoHidden()) {
+                    docks[slot]->RestoreDesktopLayer();
+                }
+            }
+        }
         if (gameIdle && !force && !summoned) return true;
         bool inventoryChanged = false;
         const auto now = GetTickCount64();
@@ -725,24 +1172,155 @@ struct DockSession::Impl {
         }), running.end());
         // The right side represents open apps independently of pinned shortcuts
         // and collections on the left.
+        const HWND managerHwnd = options.managerWindow ? options.managerWindow() : nullptr;
         const bool managerOpen = managerVisible && managerVisible();
-        if (managerOpen && options.managerWindow && !lumePath.empty())
-            running.push_back({lumePath, "HaloDesk", false, reinterpret_cast<std::uint64_t>(options.managerWindow())});
-        auto next = dock::DockItemsFor(prefs, targets, running, pathKey, lumePath, managerOpen, collectionTargets);
-        for (auto& item : next)
+        if (managerOpen && managerHwnd && IsWindow(managerHwnd) && !lumePath.empty()) {
+            const auto handle = reinterpret_cast<std::uint64_t>(managerHwnd);
+            running.push_back({lumePath, "HaloDesk", false, handle, {handle}});
+        }
+        auto effectivePrefs = prefs;
+        if (effectivePrefs.showStatusBattery && !options.verification) {
+            if (!batteryCheckedAt) {
+                // Fast Win32 GetSystemPowerStatus (<0.05ms) for initial laptop/desktop detection.
+                liveBattery = dock_sources::ReadLiveBattery();
+                batteryCheckedAt = now;
+            }
+            if (!liveBattery.available) effectivePrefs.showStatusBattery = false;
+        }
+        auto next = dock::DockItemsFor(effectivePrefs, targets, running, pathKey, lumePath, managerOpen, collectionTargets);
+        PruneAttention();
+        for (const char* source : {"wechat", "qq"}) {
+            if (attentionSources.count(source) && dock_sources::IsAppVisibleOnScreen(source)) {
+                attentionSources.erase(source);
+                for (auto it = attentionApps.begin(); it != attentionApps.end();) {
+                    if (MatchesAttentionSourceName(StemLower(it->first), source)) it = attentionApps.erase(it);
+                    else ++it;
+                }
+            }
+        }
+        const bool wechatTrayRunning = !options.verification && liveTrayPresenceReady && liveTrayPresence.wechat;
+        const bool qqTrayRunning = !options.verification && liveTrayPresenceReady && liveTrayPresence.qq;
+        auto coveredBySet = [&](const std::set<std::string>& keys, const std::set<std::string>& sources,
+                                const std::string& key, const dock::Item* candidate) -> bool {
+            if (!key.empty() && keys.count(key)) return true;
+            if (!key.empty()) {
+                const auto stem = StemLower(key);
+                for (const auto& src : sources) {
+                    if (MatchesAttentionSourceName(stem, src)) return true;
+                }
+            }
+            if (candidate) {
+                for (const auto& src : sources) {
+                    if (ItemMatchesAttentionSource(*candidate, src)) return true;
+                }
+            }
+            return false;
+        };
+        std::set<std::string> dockOwnedKeys, dockOwnedSources;
+        std::set<std::uint64_t> dockOwnedWindows;
+
+        // Pass 1 (Dock Main Area Priority): deduplicate across Pinned/Running/Window
+        // so each alerting app displays at most 1 crisp top-right red dot.
+        for (auto& item : next) {
             if (item.kind == dock::Kind::Lume) item.running = managerOpen;
+            if (item.kind == dock::Kind::Pinned && !item.running) {
+                if ((wechatTrayRunning && ItemMatchesAttentionSource(item, "wechat")) ||
+                    (qqTrayRunning && ItemMatchesAttentionSource(item, "qq"))) {
+                    item.running = true;
+                }
+            }
+            if (item.kind == dock::Kind::Window && attentionWindows.count(item.window)) {
+                const auto key = pathKey(item.path);
+                if (!coveredBySet(dockOwnedKeys, dockOwnedSources, key, &item)) {
+                    item.attention = true;
+                    dockOwnedWindows.insert(item.window);
+                    if (!key.empty()) dockOwnedKeys.insert(key);
+                }
+            } else if (item.kind == dock::Kind::Pinned || item.kind == dock::Kind::Running) {
+                const auto primaryKey = pathKey(!item.runningProgram.empty() ? item.runningProgram :
+                                                !item.target.empty() ? item.target : item.path);
+                const auto altKey = item.kind == dock::Kind::Pinned && !item.path.empty() ? pathKey(item.path) : std::string{};
+                if (coveredBySet(dockOwnedKeys, dockOwnedSources, primaryKey, &item) ||
+                    (!altKey.empty() && coveredBySet(dockOwnedKeys, dockOwnedSources, altKey, &item))) {
+                    continue;
+                }
+                bool matched = false;
+                if (!primaryKey.empty() && attentionApps.count(primaryKey)) matched = true;
+                else if (!altKey.empty() && attentionApps.count(altKey)) matched = true;
+                for (const auto& [source, _] : attentionSources) {
+                    if (ItemMatchesAttentionSource(item, source)) {
+                        matched = true;
+                        dockOwnedSources.insert(source);
+                    }
+                }
+                if (matched) {
+                    item.attention = true;
+                    if (!primaryKey.empty()) dockOwnedKeys.insert(primaryKey);
+                    if (!altKey.empty()) dockOwnedKeys.insert(altKey);
+                }
+            }
+        }
+
+        // Pass 2 (Chevron ^ Fallback): only light up ^ if an alerting app is NOT on the Dock.
+        const bool prevUnmanaged = hasUnmanagedTrayAttention;
+        const std::wstring prevUnmanagedTip = unmanagedTrayAttentionTooltip;
+        bool unmanagedWechat = false, unmanagedQq = false, unmanagedOther = false;
+        auto isOwnedAnywhere = [&](const std::string& key, const std::string& source) -> bool {
+            if (!source.empty() && dockOwnedSources.count(source)) return true;
+            if (!key.empty()) {
+                if (dockOwnedKeys.count(key)) return true;
+                const auto stem = StemLower(key);
+                for (const auto& src : dockOwnedSources)
+                    if (MatchesAttentionSourceName(stem, src)) return true;
+            }
+            return false;
+        };
+        for (const auto& [source, _] : attentionSources) {
+            if (isOwnedAnywhere({}, source)) continue;
+            if (source == "wechat") unmanagedWechat = true;
+            else if (source == "qq") unmanagedQq = true;
+            else unmanagedOther = true;
+        }
+        for (const auto& [appKey, _] : attentionApps) {
+            if (isOwnedAnywhere(appKey, {})) continue;
+            const auto stem = StemLower(appKey);
+            if (MatchesAttentionSourceName(stem, "wechat")) unmanagedWechat = true;
+            else if (MatchesAttentionSourceName(stem, "qq")) unmanagedQq = true;
+            else unmanagedOther = true;
+        }
+        for (const auto hwndVal : attentionWindows) {
+            if (dockOwnedWindows.count(hwndVal)) continue;
+            DWORD pid = 0;
+            if (IsWindow(reinterpret_cast<HWND>(hwndVal)))
+                GetWindowThreadProcessId(reinterpret_cast<HWND>(hwndVal), &pid);
+            const auto exe = pid ? dock_sources::ExecutablePathForPid(pid) : std::wstring{};
+            const auto appKey = exe.empty() ? std::string{} : pathKey(OrganizerUtf8(exe));
+            if (!appKey.empty() && isOwnedAnywhere(appKey, {})) continue;
+            unmanagedOther = true;
+        }
+        hasUnmanagedTrayAttention = unmanagedWechat || unmanagedQq || unmanagedOther;
+        if (unmanagedWechat && unmanagedQq) unmanagedTrayAttentionTooltip = L"微信 / QQ 有新消息";
+        else if (unmanagedWechat) unmanagedTrayAttentionTooltip = L"微信有新消息";
+        else if (unmanagedQq) unmanagedTrayAttentionTooltip = L"QQ 有新消息";
+        else if (hasUnmanagedTrayAttention) unmanagedTrayAttentionTooltip = L"系统托盘中有应用请求关注";
+        else unmanagedTrayAttentionTooltip.clear();
+
         // Explorer can hide one of the two layered Dock windows while
         // restarting its desktop host. Keep refreshing in that state so the
         // Dock re-shows and restacks instead of waiting for a process restart.
+        const bool taskbarHiddenNow = options.taskbarFullyHidden && options.taskbarFullyHidden();
         if (!force && !moved && SameItems(next, items) && std::all_of(docks.begin(), docks.begin() + projected.size(),
                 [](const auto& window) { return window->LayersVisible(); })) {
+            if (hasUnmanagedTrayAttention != prevUnmanaged || unmanagedTrayAttentionTooltip != prevUnmanagedTip)
+                UpdateTrayStatus();
+            if (taskbarHiddenNow != lastSyncedTaskbarHidden) SyncMouseHookState(true, true);
             if (inventoryChanged && notify) notify(State(), false);
             return true;
         }
         items = std::move(next);
         if (moved) {
             EndSummon();
-            controlCenter.Close(); collectionPopup.Hide(); launchpad.Hide();
+            control_center::CloseNativeQuickSettings(); collectionPopup.Hide(); launchpad.Hide();
             activeSlot = 0;
         }
         while (docks.size() < desired.size()) docks.push_back(std::make_unique<DockWindow>(instance, Ports(docks.size())));
@@ -758,48 +1336,172 @@ struct DockSession::Impl {
             }
         }
         UpdateIcons();
-        if (prefs.controlCenter) {
-            controlCenter.SetBatterySource(options.batterySource);
-            controlCenter.Prewarm(instance, ActiveDock().Handle(), ControlCenterLook());
-        }
+        UpdateTrayStatus();
+        SyncMouseHookState();
         if (inventoryChanged && !applying && notify) notify(State(), false);
         return true;
     }
+    bool WantsSmartEdgeReveal() const {
+        return ready && helper && !stopped && !summonCapturing && prefs.enabled && prefs.topmost;
+    }
     bool WantsEdgeSummon() const {
-        return ready && helper && !stopped && !gameIdle && !summonCapturing && prefs.enabled && prefs.summonEnabled &&
-            prefs.summonMode == dock::SummonMode::Edge;
+        return WantsSmartEdgeReveal() ||
+            (ready && helper && !stopped && !gameIdle && !summonCapturing && prefs.enabled && prefs.summonEnabled &&
+             prefs.summonMode == dock::SummonMode::Edge);
+    }
+    void SyncMouseHookState(bool resetEdge = false, bool cancelPending = false) {
+        if (!mouseState) return;
+        const bool taskbarHidden = options.taskbarFullyHidden && options.taskbarFullyHidden();
+        lastSyncedTaskbarHidden = taskbarHidden;
+        std::optional<POINT> cursor;
+        if (resetEdge) {
+            POINT pt{};
+            if (GetCursorPos(&pt)) cursor = pt;
+        }
+        auto nextScreens = std::make_shared<std::vector<DisplayMonitor>>(projected);
+        auto nextSpans = std::make_shared<std::vector<RECT>>();
+        nextSpans->reserve(projected.size());
+        for (std::size_t slot = 0; slot < projected.size(); ++slot)
+            nextSpans->push_back(slot < docks.size() ? docks[slot]->ScreenBounds() : RECT{});
+        std::lock_guard<std::mutex> lock(mouseState->mutex);
+        mouseState->helper = helper;
+        mouseState->wantsEdge = WantsEdgeSummon();
+        mouseState->summoned = summoned;
+        mouseState->taskbarHidden = taskbarHidden;
+        mouseState->edge = prefs.edge;
+        mouseState->projected = std::move(nextScreens);
+        mouseState->dockSpans = std::move(nextSpans);
+        if (resetEdge) { mouseState->resetEdge = true; mouseState->resetCursor = cursor; }
+        if (cancelPending) mouseState->cancelPending = true;
     }
     bool EnsureSummonMouseHook() {
-        if (!summonMouseHook)
-            summonMouseHook = SetWindowsHookExW(WH_MOUSE_LL, SummonMouse, GetModuleHandleW(nullptr), 0);
-        return summonMouseHook != nullptr;
+        SyncMouseHookState();
+        if (mouseThread.joinable()) {
+            if (mouseHookOk.load()) return true;
+            bool exited = false;
+            if (mouseSync) {
+                std::lock_guard<std::mutex> lock(mouseSync->mutex);
+                exited = mouseSync->exited;
+            }
+            if (!exited) return false;
+            mouseThread.join();
+            mouseSync.reset();
+            mouseThreadId.store(0);
+        }
+        auto sync = std::make_shared<MouseHookStartSync>();
+        mouseSync = sync;
+        mouseHookOk.store(false);
+        mouseThreadId.store(0);
+        auto state = mouseState;
+        std::atomic<DWORD>* outTid = &mouseThreadId;
+        std::atomic_bool* outOk = &mouseHookOk;
+        mouseThread = std::thread([state, sync, outTid, outOk] {
+            MSG init{};
+            PeekMessageW(&init, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+            const DWORD tid = GetCurrentThreadId();
+            bool cancelledEarly = false;
+            {
+                std::lock_guard<std::mutex> lock(sync->mutex);
+                sync->tid = tid;
+                outTid->store(tid);
+                cancelledEarly = sync->cancelled;
+                if (cancelledEarly) {
+                    sync->ok = false;
+                    sync->ready = true;
+                    sync->exited = true;
+                }
+            }
+            if (cancelledEarly) {
+                outTid->store(0);
+                sync->cv.notify_all();
+                return;
+            }
+            hookState = state;
+            hookPendingSlot.reset();
+            hookHandle = SetWindowsHookExW(WH_MOUSE_LL, SummonMouse, GetModuleHandleW(nullptr), 0);
+            const bool installed = hookHandle != nullptr;
+            bool shouldRun = false;
+            {
+                std::lock_guard<std::mutex> lock(sync->mutex);
+                sync->ok = installed && !sync->cancelled;
+                outOk->store(sync->ok);
+                sync->ready = true;
+                shouldRun = sync->ok;
+            }
+            sync->cv.notify_all();
+            if (shouldRun) {
+                MSG msg{};
+                while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            if (hookHandle) {
+                UnhookWindowsHookEx(hookHandle);
+                hookHandle = nullptr;
+            }
+            hookPendingSlot.reset();
+            hookState.reset();
+            outOk->store(false);
+            outTid->store(0);
+            {
+                std::lock_guard<std::mutex> lock(sync->mutex);
+                sync->exited = true;
+            }
+            sync->cv.notify_all();
+        });
+        std::unique_lock<std::mutex> lock(sync->mutex);
+        sync->cv.wait_for(lock, std::chrono::milliseconds(1500), [&] { return sync->ready; });
+        return mouseHookOk.load();
     }
     void ReleaseSummonMouseHook() {
-        if (summonMouseHook) { UnhookWindowsHookEx(summonMouseHook); summonMouseHook = nullptr; }
+        if (mouseState) {
+            std::lock_guard<std::mutex> lock(mouseState->mutex);
+            mouseState->helper = nullptr;
+            mouseState->wantsEdge = false;
+            mouseState->summoned = false;
+        }
+        if (mouseSync) {
+            DWORD tid = 0;
+            {
+                std::lock_guard<std::mutex> lock(mouseSync->mutex);
+                mouseSync->cancelled = true;
+                tid = mouseSync->tid;
+            }
+            if (tid) PostThreadMessageW(tid, WM_QUIT, 0, 0);
+        } else if (const DWORD tid = mouseThreadId.load()) {
+            PostThreadMessageW(tid, WM_QUIT, 0, 0);
+        }
+        if (mouseThread.joinable()) mouseThread.join();
+        mouseSync.reset();
+        mouseThreadId.store(0);
+        mouseHookOk.store(false);
     }
     void CancelEdgeSummon() {
         if (edgeSummonAt && helper) KillTimer(helper, EdgeSummonTimer);
         edgeSummonAt = 0;
         pendingEdgeSummon.reset();
+        SyncMouseHookState(false, true);
     }
     void ResetSummonEdge() {
         CancelEdgeSummon();
-        if (!WantsEdgeSummon()) return;
-        POINT cursor{};
-        summonEdge.Reset(GetCursorPos(&cursor) ? std::optional<POINT>{cursor} : std::nullopt, projected, prefs.edge);
+        if (!WantsEdgeSummon()) { SyncMouseHookState(); return; }
+        SyncMouseHookState(true, true);
     }
     void UpdateSummonTriggers(bool resetEdge = false) {
         if (summonHotkeyRegistered && helper) UnregisterHotKey(helper, SummonHotkeyId);
         summonHotkeyRegistered = false;
         const auto code = prefs.summonShortcutCode;
-        if (!prefs.enabled || !prefs.summonEnabled || (prefs.summonMode == dock::SummonMode::Shortcut && !code)) EndSummon();
+        if (!prefs.enabled || (!prefs.topmost && (!prefs.summonEnabled || (prefs.summonMode == dock::SummonMode::Shortcut && !code)))) EndSummon();
         if (WantsEdgeSummon()) {
-            if (resetEdge || !summonMouseHook) ResetSummonEdge();
+            if (resetEdge || !mouseThread.joinable()) ResetSummonEdge();
+            else SyncMouseHookState();
             EnsureSummonMouseHook();
-            return;
+        } else {
+            CancelEdgeSummon();
+            if (!summoned) ReleaseSummonMouseHook();
+            else SyncMouseHookState();
         }
-        CancelEdgeSummon();
-        if (!summoned) ReleaseSummonMouseHook();
         if (!helper || !ready || !prefs.enabled || !prefs.summonEnabled || !code || summonCapturing ||
             prefs.summonMode != dock::SummonMode::Shortcut) return;
         const unsigned encoded = code / 256;
@@ -810,25 +1512,82 @@ struct DockSession::Impl {
         if (encoded & 8) modifiers |= MOD_WIN;
         summonHotkeyRegistered = RegisterHotKey(helper, SummonHotkeyId, modifiers, code % 256) != FALSE;
     }
+    void StopSmartHidePoll() {
+        if (helper) KillTimer(helper, SmartHideTimer);
+        smartSummoned = false;
+        smartLeaveAt = 0;
+    }
+    bool CursorNearSummonedDock(POINT cursor) const {
+        if (summonedSlot >= docks.size() || summonedSlot >= projected.size()) return false;
+        if (HitSummonedDock(cursor) || docks[summonedSlot]->ContainsPreviewPoint(cursor)) return true;
+        RECT zone = docks[summonedSlot]->ScreenBounds();
+        if (IsRectEmpty(&zone)) return false;
+        const auto& screen = projected[summonedSlot].bounds;
+        constexpr LONG margin = 10, headroom = 18;
+        switch (prefs.edge) {
+        case dock::Edge::Top:
+            zone.top = screen.top; zone.bottom += headroom; zone.left -= margin; zone.right += margin; break;
+        case dock::Edge::Left:
+            zone.left = screen.left; zone.right += headroom; zone.top -= margin; zone.bottom += margin; break;
+        case dock::Edge::Right:
+            zone.right = screen.right; zone.left -= headroom; zone.top -= margin; zone.bottom += margin; break;
+        default:
+            zone.bottom = screen.bottom; zone.top -= headroom; zone.left -= margin; zone.right += margin; break;
+        }
+        return PtInRect(&zone, cursor) != FALSE;
+    }
+    void PollSmartHide() {
+        if (!smartSummoned || !summoned || summonedSlot >= docks.size()) {
+            StopSmartHidePoll();
+            return;
+        }
+        if (!docks[summonedSlot]->IsTemporarilySummoned()) {
+            EndSummon();
+            return;
+        }
+        if (docks[summonedSlot]->BusyInteracting() || pendingMenu.has_value() || launchpad.Visible() ||
+            collectionPopup.Visible() ||
+            control_center::IsQuickSettingsOpen()) {
+            smartLeaveAt = 0;
+            return;
+        }
+        POINT cursor{};
+        if (!GetCursorPos(&cursor) || CursorNearSummonedDock(cursor)) {
+            smartLeaveAt = 0;
+            return;
+        }
+        const auto now = GetTickCount64();
+        if (!smartLeaveAt) { smartLeaveAt = now; return; }
+        if (now - smartLeaveAt >= SmartHideLeaveMs) EndSummon();
+    }
     void EndSummon() {
         CancelEdgeSummon();
+        StopSmartHidePoll();
         const bool wasSummoned = summoned;
         summoned = false;
+        SyncMouseHookState(false, true);
         if (!WantsEdgeSummon()) ReleaseSummonMouseHook();
-        if (wasSummoned) docks[summonedSlot]->RestoreDesktopLayer();
+        if (wasSummoned && summonedSlot < docks.size()) docks[summonedSlot]->RestoreDesktopLayer();
     }
-    void RaiseDock(std::size_t slot, bool allowFullscreen) {
+    void RaiseDock(std::size_t slot, bool allowFullscreen, bool smartAutoHide = false) {
         if (slot >= projected.size() || !docks[slot]->SummonTemporarily(allowFullscreen)) return;
         if (!EnsureSummonMouseHook()) { docks[slot]->RestoreDesktopLayer(); return; }
         activeSlot = summonedSlot = slot;
         summoned = true;
+        smartSummoned = smartAutoHide;
+        smartLeaveAt = 0;
+        SyncMouseHookState();
+        if (smartAutoHide && helper) SetTimer(helper, SmartHideTimer, SmartHidePollMs, nullptr);
     }
     void BeginShortcutSummon() {
         if (stopped || summonCapturing || !prefs.enabled || !prefs.summonEnabled ||
             prefs.summonMode != dock::SummonMode::Shortcut || !prefs.summonShortcutCode || !summonHotkeyRegistered) return;
         if (summoned) {
+            if (summonedSlot < docks.size() && docks[summonedSlot]->IsTemporarilySummoned()) {
+                EndSummon();
+                return;
+            }
             EndSummon();
-            return;
         }
         POINT cursor{};
         if (GetCursorPos(&cursor)) for (std::size_t slot = 0; slot < projected.size(); ++slot)
@@ -842,9 +1601,13 @@ struct DockSession::Impl {
         if (!dwellElapsed && edgeSummonAt) return;
         const auto slot = *pendingEdgeSummon;
         POINT cursor{};
-        if (!WantsEdgeSummon() || slot >= projected.size() ||
-            !GetCursorPos(&cursor) || !DockSummonEdge::AtEdge(cursor, projected[slot], prefs.edge) ||
-            !CurrentDesktopAcceptsInput() || ExplorerTaskbarAt(cursor) ||
+        const RECT dockSpan = slot < docks.size() ? docks[slot]->ScreenBounds() : RECT{};
+        const bool nativeHidden = options.taskbarFullyHidden && options.taskbarFullyHidden();
+        const bool occupied = !nativeHidden && slot < projected.size() && DockSummonEdge::Occupied(projected[slot], prefs.edge);
+        const LONG reboundTolerance = occupied ? 0 : 6;
+        if (!WantsEdgeSummon() || slot >= projected.size() || !GetCursorPos(&cursor) ||
+            !DockSummonEdge::AtSeam(cursor, projected[slot], prefs.edge, &dockSpan, nativeHidden, reboundTolerance) ||
+            !CurrentDesktopAcceptsInput() || (!occupied && !nativeHidden && ExplorerTaskbarAt(cursor)) ||
             (summoned && docks[summonedSlot]->IsTemporarilySummoned())) {
             CancelEdgeSummon();
             return;
@@ -852,45 +1615,317 @@ struct DockSession::Impl {
         for (const auto button : {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2}) {
             if (GetAsyncKeyState(button) < 0) { CancelEdgeSummon(); return; }
         }
-        if (!dwellElapsed && DockSummonEdge::Occupied(projected[slot], prefs.edge)) {
+        if (!dwellElapsed && occupied) {
             edgeSummonAt = GetTickCount64() + EdgeSummonDwellMs;
             if (!SetTimer(helper, EdgeSummonTimer, EdgeSummonDwellMs, nullptr)) CancelEdgeSummon();
             return;
         }
         CancelEdgeSummon();
+        const bool explicitEdge = prefs.summonEnabled && prefs.summonMode == dock::SummonMode::Edge;
+        if (!explicitEdge && !docks[slot]->IsAutoHidden() && !docks[slot]->IsObscured()) return;
         summoned = false;
-        RaiseDock(slot, false);
+        RaiseDock(slot, false, WantsSmartEdgeReveal());
     }
     bool HitSummonedDock(POINT point) const {
+        if (pendingMenu.has_value()) return true;
         // The icon window includes transparent room for enlarged icons. Use
         // the actual hit so a click through this area dismisses the Dock.
         const HWND hit = GetAncestor(WindowFromPoint(point), GA_ROOT);
-        return hit && (docks[summonedSlot]->OwnsInputWindow(hit) ||
-                       hit == launchpad.Handle() || hit == launchpad.SearchHandle() ||
-                       hit == collectionPopup.Handle() || hit == controlCenter.Handle());
+        if (!hit) return false;
+        if (docks[summonedSlot]->OwnsInputWindow(hit) ||
+            hit == launchpad.Handle() || hit == launchpad.SearchHandle() ||
+            hit == collectionPopup.Handle()) return true;
+        RECT qsRect{};
+        if (control_center::QuickSettingsRect(qsRect) && PtInRect(&qsRect, point) != FALSE) return true;
+        wchar_t cls[64]{};
+        return GetClassNameW(hit, cls, 64) &&
+            (wcscmp(cls, L"#32768") == 0 || wcscmp(cls, L"LumeShellContextMenuOwner") == 0 ||
+             wcscmp(cls, L"ControlCenterWindow") == 0);
     }
+    // Runs on its own dedicated thread with zero blocking OS calls (no
+    // WindowFromPoint / EnumWindows / DWM RPC), so a busy UI thread can never
+    // stall WH_MOUSE_LL or cause the cursor to freeze/teleport.
     static LRESULT CALLBACK SummonMouse(int code, WPARAM message, LPARAM data) {
-        auto* self = current;
-        const bool click = message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN ||
-                           message == WM_MBUTTONDOWN || message == WM_XBUTTONDOWN;
-        if (code == HC_ACTION && self && self->helper) {
+        if (code == HC_ACTION && hookState) {
             const auto& mouse = *reinterpret_cast<const MSLLHOOKSTRUCT*>(data);
-            if (message == WM_MOUSEMOVE && self->WantsEdgeSummon()) {
-                if (const auto slot = self->pendingEdgeSummon;
-                    slot && (*slot >= self->projected.size() ||
-                        !DockSummonEdge::AtEdge(mouse.pt, self->projected[*slot], self->prefs.edge)))
-                    self->CancelEdgeSummon();
-                const auto slot = self->summonEdge.Move(mouse.pt, self->projected, self->prefs.edge);
-                if (slot && !self->pendingEdgeSummon &&
-                    (!self->summoned || !self->docks[self->summonedSlot]->IsTemporarilySummoned()) &&
-                    PostMessageW(self->helper, EdgeSummonRequested, 0, 0)) self->pendingEdgeSummon = slot;
-            } else if (click && self->summoned && !self->HitSummonedDock(mouse.pt)) {
-                PostMessageW(self->helper, SummonedDockDismissed, 0, 0);
-            } else if (click && self->pendingEdgeSummon) {
-                self->CancelEdgeSummon();
+            const bool click = message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN ||
+                               message == WM_MBUTTONDOWN || message == WM_XBUTTONDOWN;
+            if (message == WM_MOUSEMOVE || click) {
+                HWND helper = nullptr;
+                bool wantsEdge = false, summoned = false, doReset = false, taskbarHidden = false;
+                dock::Edge edge = dock::Edge::Bottom;
+                std::shared_ptr<const std::vector<DisplayMonitor>> projected;
+                std::shared_ptr<const std::vector<RECT>> dockSpans;
+                std::optional<POINT> resetCursor;
+                {
+                    std::lock_guard<std::mutex> lock(hookState->mutex);
+                    helper = hookState->helper;
+                    wantsEdge = hookState->wantsEdge;
+                    summoned = hookState->summoned;
+                    taskbarHidden = hookState->taskbarHidden;
+                    edge = hookState->edge;
+                    projected = hookState->projected;
+                    dockSpans = hookState->dockSpans;
+                    if (hookState->resetEdge) {
+                        doReset = true;
+                        resetCursor = hookState->resetCursor;
+                        hookState->resetEdge = false;
+                    }
+                    if (hookState->cancelPending) {
+                        hookPendingSlot.reset();
+                        hookState->cancelPending = false;
+                    }
+                }
+                if (doReset && projected) {
+                    hookPendingSlot.reset();
+                    hookEdge.Reset(resetCursor, *projected, edge, dockSpans.get(), taskbarHidden);
+                }
+                if (helper && projected) {
+                    if (message == WM_MOUSEMOVE && wantsEdge) {
+                        if (hookPendingSlot) {
+                            const bool validSlot = *hookPendingSlot < projected->size();
+                            const RECT* span = (validSlot && dockSpans && *hookPendingSlot < dockSpans->size())
+                                ? &(*dockSpans)[*hookPendingSlot] : nullptr;
+                            if (!validSlot || !DockSummonEdge::AtSeam(mouse.pt, (*projected)[*hookPendingSlot], edge, span, taskbarHidden))
+                                hookPendingSlot.reset();
+                        }
+                        const auto slot = hookEdge.Move(mouse.pt, *projected, edge, dockSpans.get(), taskbarHidden);
+                        if (slot && !summoned && !hookPendingSlot &&
+                            PostMessageW(helper, EdgeSummonRequested, static_cast<WPARAM>(*slot), 0))
+                            hookPendingSlot = slot;
+                    } else if (click && summoned) {
+                        PostMessageW(helper, SummonedDockDismissed,
+                                     static_cast<WPARAM>(static_cast<std::uint32_t>(mouse.pt.x)),
+                                     static_cast<LPARAM>(static_cast<std::uint32_t>(mouse.pt.y)));
+                    } else if (click && hookPendingSlot) {
+                        hookPendingSlot.reset();
+                        PostMessageW(helper, EdgeSummonCancelled, 0, 0);
+                    }
+                }
             }
         }
-        return CallNextHookEx(self ? self->summonMouseHook : nullptr, code, message, data);
+        return CallNextHookEx(hookHandle, code, message, data);
+    }
+    void ClearAllTrayAttention() {
+        if (attentionSources.empty() && attentionApps.empty() && attentionWindows.empty()) return;
+        attentionSources.clear();
+        attentionApps.clear();
+        attentionWindows.clear();
+        UpdateTrayStatus();
+        if (helper) SetTimer(helper, SettleTimer, 15, nullptr);
+    }
+    void UpdateTrayStatus() {
+        if (!ready || (gameIdle && !summoned)) return;
+        if (const HWND fg = GetForegroundWindow(); fg && !OwnIgnoredForeground(fg))
+            lastExternalForeground = fg;
+        trayStatus = ReadLiveTrayStatus(lastExternalForeground);
+        PruneAttention();
+        bool autoCleared = false;
+        for (const char* source : {"wechat", "qq"}) {
+            if (attentionSources.count(source) && dock_sources::IsAppVisibleOnScreen(source)) {
+                attentionSources.erase(source);
+                for (auto it = attentionApps.begin(); it != attentionApps.end();) {
+                    if (MatchesAttentionSourceName(StemLower(it->first), source)) it = attentionApps.erase(it);
+                    else ++it;
+                }
+                autoCleared = true;
+            }
+        }
+        if (attentionSources.empty() && attentionApps.empty() && attentionWindows.empty()) {
+            hasUnmanagedTrayAttention = false;
+            unmanagedTrayAttentionTooltip.clear();
+        }
+        trayStatus.trayHasAttention = hasUnmanagedTrayAttention;
+        trayStatus.trayAttentionTooltip = unmanagedTrayAttentionTooltip;
+        trayStatus.clockNotificationCount = prefs.showClock ? systemNotifications.Count() : 0u;
+        // All potentially blocking telemetry (audio COM, WLAN/adapters, battery, tray presence,
+        // theme registry) is polled asynchronously on TelemetryWorker so the UI thread stays 0ms-blocked.
+        trayStatus.lightTheme = liveLightTheme;
+        trayStatus.audioAvailable = liveAudio.available;
+        trayStatus.audioMuted = liveAudio.muted;
+        trayStatus.audioVolume = liveAudio.volume;
+        trayStatus.volumeHudActive = volumeHudActive;
+        trayStatus.batteryAvailable = liveBattery.available;
+        trayStatus.batteryCharging = liveBattery.charging;
+        trayStatus.batteryAc = liveBattery.acOnline;
+        trayStatus.batteryPowerSaver = liveBattery.powerSaver;
+        trayStatus.batteryPercent = liveBattery.percent;
+        if (liveBattery.available) {
+            std::wstring tip = L"电池 " + std::to_wstring(liveBattery.percent) + L"%";
+            if (liveBattery.charging) tip += L" · 正在充电";
+            else if (liveBattery.acOnline) tip += L" · 已接通电源";
+            else if (liveBattery.remainingMinutes > 0) {
+                const int hrs = liveBattery.remainingMinutes / 60;
+                const int mins = liveBattery.remainingMinutes % 60;
+                tip += L" · 预计可用 ";
+                if (hrs > 0) tip += std::to_wstring(hrs) + L" 小时 ";
+                tip += std::to_wstring(mins) + L" 分钟";
+            }
+            trayStatus.batteryTooltip = std::move(tip);
+        }
+        trayStatus.networkConnected = liveNetwork.connected;
+        trayStatus.networkEthernet = liveNetwork.ethernet;
+        trayStatus.networkWifi = liveNetwork.wifi;
+        trayStatus.networkSignal = liveNetwork.signal;
+        trayStatus.networkTooltip = liveNetwork.label.empty()
+            ? L"网络 · 点击选择 Wi-Fi"
+            : (liveNetwork.label + (liveNetwork.wifi && liveNetwork.connected
+                ? (L" · 信号 " + std::to_wstring(liveNetwork.signal) + L"% · 点击切换")
+                : L" · 点击管理网络"));
+        for (std::size_t slot = 0; slot < projected.size(); ++slot)
+            docks[slot]->SetTrayStatus(trayStatus);
+        if (autoCleared && helper) SetTimer(helper, SettleTimer, 15, nullptr);
+    }
+    void PruneAttention() {
+        constexpr ULONGLONG kAttentionTtlMs = 15ULL * 60ULL * 1000ULL;
+        const auto now = GetTickCount64();
+        for (auto it = attentionWindows.begin(); it != attentionWindows.end();) {
+            if (!IsWindow(reinterpret_cast<HWND>(*it))) it = attentionWindows.erase(it);
+            else ++it;
+        }
+        // Keep tray-minimized apps (QQ/WeChat) lit until the user opens them or TTL expires.
+        for (auto it = attentionApps.begin(); it != attentionApps.end();) {
+            if (now >= it->second && now - it->second > kAttentionTtlMs) it = attentionApps.erase(it);
+            else ++it;
+        }
+        for (auto it = attentionSources.begin(); it != attentionSources.end();) {
+            if (now >= it->second && now - it->second > kAttentionTtlMs) it = attentionSources.erase(it);
+            else ++it;
+        }
+    }
+    void ClearAttentionForItem(const dock::Item& item) {
+        bool changed = false;
+        if (item.window) changed |= attentionWindows.erase(item.window) > 0;
+        for (const auto* p : {&item.runningProgram, &item.target, &item.path}) {
+            if (!p->empty()) changed |= attentionApps.erase(pathKey(*p)) > 0;
+        }
+        for (const char* source : {"qq", "wechat"}) {
+            if (ItemMatchesAttentionSource(item, source)) changed |= attentionSources.erase(source) > 0;
+        }
+        if (changed) {
+            UpdateTrayStatus();
+            if (helper) SetTimer(helper, SettleTimer, 15, nullptr);
+        }
+    }
+    void ClearAttentionForWindow(HWND hwnd) {
+        if (!hwnd) return;
+        bool changed = attentionWindows.erase(reinterpret_cast<std::uint64_t>(hwnd)) > 0;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        const auto exe = dock_sources::ExecutablePathForPid(pid);
+        if (!exe.empty()) {
+            const auto utf8 = OrganizerUtf8(exe);
+            const auto key = pathKey(utf8);
+            if (!key.empty()) changed |= attentionApps.erase(key) > 0;
+            const auto stem = StemLower(utf8);
+            if (MatchesAttentionSourceName(stem, "qq")) changed |= attentionSources.erase("qq") > 0;
+            if (MatchesAttentionSourceName(stem, "wechat")) changed |= attentionSources.erase("wechat") > 0;
+        }
+        if (changed) {
+            UpdateTrayStatus();
+            if (helper) SetTimer(helper, SettleTimer, 15, nullptr);
+        }
+    }
+    void MarkAttentionWindow(HWND hwnd) {
+        if (!hwnd || !IsWindow(hwnd)) return;
+        if (hwnd == GetForegroundWindow() && !IsIconic(hwnd)) return;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (!pid || pid == GetCurrentProcessId()) return;
+        const auto now = GetTickCount64();
+        attentionWindows.insert(reinterpret_cast<std::uint64_t>(hwnd));
+        const auto exe = dock_sources::ExecutablePathForPid(pid);
+        if (!exe.empty()) {
+            const auto utf8 = OrganizerUtf8(exe);
+            const auto key = pathKey(utf8);
+            if (!key.empty()) attentionApps[key] = now;
+            const auto stem = StemLower(utf8);
+            if (MatchesAttentionSourceName(stem, "qq")) attentionSources["qq"] = now;
+            if (MatchesAttentionSourceName(stem, "wechat")) attentionSources["wechat"] = now;
+        }
+        UpdateTrayStatus();
+        if (helper) SetTimer(helper, SettleTimer, 15, nullptr);
+    }
+    void NotifyAttention(const std::string& source, std::uint32_t pid) {
+        if (stopped || !ready || source.empty()) return;
+        const auto now = GetTickCount64();
+        attentionSources[source] = now;
+        if (pid) {
+            const auto exe = dock_sources::ExecutablePathForPid(pid);
+            if (!exe.empty()) {
+                const auto key = pathKey(OrganizerUtf8(exe));
+                if (!key.empty()) attentionApps[key] = now;
+            }
+        }
+        diag::Log("dock-attention", "notify source=" + source + " pid=" + std::to_string(pid));
+        UpdateTrayStatus();
+        if (helper) SetTimer(helper, SettleTimer, 10, nullptr);
+    }
+    void ClearAttentionSource(const std::string& source) {
+        if (stopped || !ready || source.empty()) return;
+        bool changed = attentionSources.erase(source) > 0;
+        for (auto it = attentionApps.begin(); it != attentionApps.end();) {
+            if (MatchesAttentionSourceName(StemLower(it->first), source)) {
+                it = attentionApps.erase(it);
+                changed = true;
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = attentionWindows.begin(); it != attentionWindows.end();) {
+            const HWND hwnd = reinterpret_cast<HWND>(*it);
+            DWORD pid = 0;
+            if (IsWindow(hwnd)) GetWindowThreadProcessId(hwnd, &pid);
+            const auto exe = pid ? dock_sources::ExecutablePathForPid(pid) : std::wstring{};
+            if (!exe.empty() && MatchesAttentionSourceName(StemLower(OrganizerUtf8(exe)), source)) {
+                it = attentionWindows.erase(it);
+                changed = true;
+            } else {
+                ++it;
+            }
+        }
+        if (changed) {
+            diag::Log("dock-attention", "cleared source=" + source);
+            UpdateTrayStatus();
+            if (helper) SetTimer(helper, SettleTimer, 15, nullptr);
+        }
+    }
+    static LRESULT CALLBACK ShellHookProc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
+        auto* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (message == WM_NCCREATE) {
+            self = static_cast<Impl*>(reinterpret_cast<CREATESTRUCTW*>(l)->lpCreateParams);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        }
+        if (self && self->shellHookMessage && message == self->shellHookMessage) {
+            if (w == HSHELL_FLASH) self->MarkAttentionWindow(reinterpret_cast<HWND>(l));
+            else if (w == HSHELL_WINDOWACTIVATED || w == HSHELL_RUDEAPPACTIVATED)
+                self->ClearAttentionForWindow(reinterpret_cast<HWND>(l));
+        }
+        return DefWindowProcW(hwnd, message, w, l);
+    }
+    void CreateShellHook() {
+        if (shellHookWindow || options.verification) return;
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.hInstance = instance;
+        wc.lpfnWndProc = ShellHookProc;
+        wc.lpszClassName = L"LumeDockShellHook";
+        if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return;
+        shellHookMessage = RegisterWindowMessageW(L"SHELLHOOK");
+        if (!shellHookMessage) return;
+        // RegisterShellHookWindow requires a top-level popup window, never HWND_MESSAGE.
+        shellHookWindow = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"",
+                                          WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, instance, this);
+        if (!shellHookWindow || !RegisterShellHookWindow(shellHookWindow)) {
+            if (shellHookWindow) { DestroyWindow(shellHookWindow); shellHookWindow = nullptr; }
+        }
+    }
+    void DestroyShellHook() {
+        if (shellHookWindow) {
+            DeregisterShellHookWindow(shellHookWindow);
+            DestroyWindow(shellHookWindow);
+            shellHookWindow = nullptr;
+        }
     }
     bool CreateHelper() {
         if (helper) return true;
@@ -908,14 +1943,37 @@ struct DockSession::Impl {
         // Minimized windows join and leave the Dock promptly.
         minimizeHook = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, WindowEvent, 0, 0,
                                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, ForegroundEvent, 0, 0,
+                                         WINEVENT_OUTOFCONTEXT);
+        CreateShellHook();
+        if (!options.verification) {
+            systemNotifications.Start(helper, SystemNotificationsUpdated);
+            systemNotifications.SetPaused(gameIdle || !prefs.showClock);
+            StartTelemetryWorker();
+        }
         if (!gameIdle) {
             SetTimer(helper, PollTimer, 3000, nullptr);
             SetTimer(helper, PrepareTimer, 2500, nullptr);
+            SetTimer(helper, StatusTimer, StatusPollMs, nullptr);
         }
         return true;
     }
+    void ReleaseMenuHover() {
+        for (auto& dock : docks) dock->SetContextMenuOpen(false);
+    }
+    struct MenuHoverGuard {
+        Impl* self;
+        explicit MenuHoverGuard(Impl* s) : self(s) {
+            if (self && self->activeSlot < self->docks.size())
+                self->docks[self->activeSlot]->SetContextMenuOpen(true);
+        }
+        ~MenuHoverGuard() {
+            if (self) self->ReleaseMenuHover();
+        }
+    };
     void DestroyHelper(bool keepIcons = false) {
         pendingMenu.reset();
+        ReleaseMenuHover();
         pendingRecycle.reset();
         if (summonHotkeyRegistered && helper) UnregisterHotKey(helper, SummonHotkeyId);
         summonHotkeyRegistered = false;
@@ -924,6 +1982,15 @@ struct DockSession::Impl {
         CancelEdgeSummon();
         if (hook) { UnhookWinEvent(hook); hook = nullptr; }
         if (minimizeHook) { UnhookWinEvent(minimizeHook); minimizeHook = nullptr; }
+        if (foregroundHook) { UnhookWinEvent(foregroundHook); foregroundHook = nullptr; }
+        DestroyShellHook();
+        StopTelemetryWorker();
+        systemNotifications.Stop();
+        attentionApps.clear();
+        attentionSources.clear();
+        attentionWindows.clear();
+        hasUnmanagedTrayAttention = false;
+        unmanagedTrayAttentionTooltip.clear();
         // Turning the Dock off must release workers, hooks and windows, but
         // completed icons remain useful for its next first paint. A full
         // shutdown still clears the cache.
@@ -933,6 +2000,21 @@ struct DockSession::Impl {
         iconNotificationPending=std::make_shared<std::atomic_bool>(false);
         if (helper) { DestroyWindow(helper); helper = nullptr; }
         if (current == this) current = nullptr;
+    }
+    static void CALLBACK ForegroundEvent(HWINEVENTHOOK, DWORD, HWND window, LONG, LONG, DWORD, DWORD) {
+        if (!current || current->stopped || !current->helper || !window) return;
+        if (!OwnIgnoredForeground(window)) {
+            current->lastExternalForeground = window;
+            current->ClearAttentionForWindow(window);
+            if (!current->gameIdle) {
+                SetTimer(current->helper, StatusTimer, 40, nullptr);
+                const auto now = GetTickCount64();
+                if (current->prefs.showClock && now - current->lastNotificationWakeAt >= 350) {
+                    current->lastNotificationWakeAt = now;
+                    current->systemNotifications.Wake();
+                }
+            }
+        }
     }
     static void CALLBACK WindowEvent(HWINEVENTHOOK, DWORD event, HWND window, LONG object, LONG child, DWORD, DWORD) {
         if (!current || current->gameIdle || !current->helper || object != OBJID_WINDOW || child != CHILDID_SELF || !window) return;
@@ -967,9 +2049,23 @@ struct DockSession::Impl {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
         }
         if (self && message == WM_HOTKEY && w == SummonHotkeyId) { self->BeginShortcutSummon(); return 0; }
-        if (self && message == EdgeSummonRequested) { self->BeginEdgeSummon(false); return 0; }
+        if (self && message == EdgeSummonRequested) {
+            const auto slot = static_cast<std::size_t>(w);
+            if (slot < self->projected.size()) {
+                self->pendingEdgeSummon = slot;
+                self->BeginEdgeSummon(false);
+            }
+            return 0;
+        }
+        if (self && message == EdgeSummonCancelled) { self->CancelEdgeSummon(); return 0; }
         if (self && message == WM_TIMER && w == EdgeSummonTimer) { self->BeginEdgeSummon(true); return 0; }
-        if (self && message == SummonedDockDismissed) { self->EndSummon(); return 0; }
+        if (self && message == WM_TIMER && w == SmartHideTimer) { self->PollSmartHide(); return 0; }
+        if (self && message == SummonedDockDismissed) {
+            const POINT pt{static_cast<LONG>(static_cast<std::uint32_t>(w)),
+                           static_cast<LONG>(static_cast<std::uint32_t>(l))};
+            if (self->summoned && !self->HitSummonedDock(pt)) self->EndSummon();
+            return 0;
+        }
         if (self && message == DockShellMenuResultMessage) {
             if (l >= 0 && l <= static_cast<LPARAM>(DockShellMenuAction::Reveal))
                 self->FinishDockShellMenu(w, static_cast<DockShellMenuAction>(l));
@@ -984,10 +2080,35 @@ struct DockSession::Impl {
             for (std::size_t slot = 0; slot < self->projected.size(); ++slot) self->docks[slot]->RequestPaint();
             self->launchpad.Invalidate(); self->collectionPopup.Invalidate(); return 0;
         }
+        if (self && message == SystemNotificationsUpdated) {
+            self->UpdateTrayStatus();
+            return 0;
+        }
+        if (self && message == TelemetryUpdated) {
+            self->PullTelemetrySnapshot();
+            return 0;
+        }
+        if (self && message == WM_TIMER && w == NotificationFollowupTimer) {
+            self->systemNotifications.Wake();
+            if (self->notificationFollowups > 0) --self->notificationFollowups;
+            if (self->notificationFollowups == 0) KillTimer(hwnd, NotificationFollowupTimer);
+            return 0;
+        }
+        if (self && message == WM_TIMER && w == VolumeHudTimer) {
+            KillTimer(hwnd, VolumeHudTimer);
+            self->volumeHudActive = false;
+            self->UpdateTrayStatus();
+            return 0;
+        }
+        if (self && message == WM_TIMER && w == StatusTimer) {
+            self->UpdateTrayStatus();
+            SetTimer(hwnd, StatusTimer, StatusPollMs, nullptr);
+            return 0;
+        }
         if (self && message == WM_TIMER && w == PrepareTimer) {
             KillTimer(hwnd, PrepareTimer);
             if (!self->gameIdle && self->Running() && self->prefs.launchpadEnabled) {
-                self->launchpad.Prepare(self->ActiveDock().ScreenBounds(), self->prefs.frosted, self->prefs.edge, self->prefs.transparent, self->prefs.acrylic);
+                self->launchpad.Prepare(self->LaunchpadAnchorBounds(), self->prefs.frosted, self->prefs.edge, self->prefs.transparent, self->prefs.acrylic);
                 self->UpdateIcons();
             }
             return 0;
@@ -1045,7 +2166,10 @@ struct DockSession::Impl {
     }
     minimize_animation::Preferences MotionSettings(const dock::Preferences& value) const {
         minimize_animation::Preferences motion;
-        motion.enabled = value.enabled && value.animation && !gameIdle;
+        // Keep the zero-idle-cost minimize hook armed even while a game is in
+        // front so minimizing the game shrinks into HaloDesk Dock instead of
+        // falling back to the native Windows taskbar.
+        motion.enabled = value.enabled && value.animation;
         motion.dockOnly = true;
         motion.durationMs = value.animationDuration;
         motion.restore = value.animateRestore;
@@ -1104,17 +2228,27 @@ struct DockSession::Impl {
             KillTimer(helper,PollTimer);
             KillTimer(helper,SettleTimer);
             KillTimer(helper,PrepareTimer);
+            KillTimer(helper,StatusTimer);
+            KillTimer(helper,NotificationFollowupTimer);
+            KillTimer(helper,VolumeHudTimer);
+            volumeHudActive = false;
+            notificationFollowups = 0;
+            systemNotifications.SetPaused(true);
+            SyncTelemetryOptions(false);
             launchpad.Hide();
             collectionPopup.Hide();
             playing.reset(); playingCheckedAt=0;
         } else {
+            systemNotifications.SetPaused(!prefs.showClock);
+            SyncTelemetryOptions(true);
             SetTimer(helper,PollTimer,3000,nullptr);
             SetTimer(helper,PrepareTimer,2500,nullptr);
+            SetTimer(helper,StatusTimer,StatusPollMs,nullptr);
+            UpdateTrayStatus();
             Refresh(true);
         }
-        if (prefs.summonMode == dock::SummonMode::Edge) UpdateSummonTriggers(true);
-        if (!idle && prefs.animation) { motionAttempts = 0; BeginMotionStart(); }
-        else animation.Configure(MotionSettings(prefs));
+        if (prefs.summonMode == dock::SummonMode::Edge || prefs.topmost) UpdateSummonTriggers(true);
+        if (!idle && prefs.animation && !animation.Snapshot().running) { motionAttempts = 0; BeginMotionStart(); }
     }
     void CancelRestore() {
         if (!restoreTimer) return;
@@ -1168,7 +2302,7 @@ struct DockSession::Impl {
         if (next.edge != prefs.edge) {
             collectionPopup.Hide();
             launchpad.Hide();
-            controlCenter.Close();
+            control_center::CloseNativeQuickSettings();
         }
         prefs = next;
         ResolveTargets();
@@ -1190,6 +2324,8 @@ struct DockSession::Impl {
             next.summonEnabled != previous.summonEnabled;
         if (summonEdgeChanged && (next.summonMode == dock::SummonMode::Edge || previous.summonMode == dock::SummonMode::Edge)) EndSummon();
         UpdateSummonTriggers(summonEdgeChanged);
+        systemNotifications.SetPaused(gameIdle || !prefs.showClock);
+        SyncTelemetryOptions(true);
         load = "loaded";
         error.clear();
         applying = false;
@@ -1198,21 +2334,41 @@ struct DockSession::Impl {
     }
     void Changed(bool saved) { if (notify) notify(State(saved, saved), !saved); }
     void Update(dock::Preferences next) { const bool saved = Apply(std::move(next)); Changed(saved); }
+    RECT LaunchpadAnchorBounds() const {
+        const RECT dockRect = ActiveDock().ScreenBounds();
+        for (std::size_t n = 0; n < items.size(); ++n) {
+            if (items[n].kind == dock::Kind::Launchpad) {
+                const RECT icon = ActiveDock().IconBounds(n);
+                if (icon.right > icon.left && icon.bottom > icon.top) {
+                    if (dock::Vertical(prefs.edge)) {
+                        return {dockRect.left, icon.top, dockRect.right, icon.bottom};
+                    }
+                    return {icon.left, dockRect.top, icon.right, dockRect.bottom};
+                }
+                break;
+            }
+        }
+        return dockRect;
+    }
     bool ToggleLaunchpad() {
         if (!prefs.launchpadEnabled || !ActiveDock().Visible()) return false;
         collectionPopup.Hide();
         if (launchpad.Visible()) { launchpad.Hide(); return true; }
-        if (launchpad.Show(ActiveDock().ScreenBounds(), prefs.frosted, prefs.edge, prefs.transparent, prefs.acrylic)) return true;
+        SyncTelemetryOptions(true);
+        if (launchpad.Show(LaunchpadAnchorBounds(), prefs.frosted, prefs.edge, prefs.transparent, prefs.acrylic)) return true;
         error = "launchpad"; Changed(false);
         return false;
     }
     void OpenWindowsStart(bool quickLinks) {
         launchpad.Hide();
-        controlCenter.Close();
+        control_center::CloseNativeQuickSettings();
         EndSummon();
         if (GetAsyncKeyState(VK_LWIN) < 0 || GetAsyncKeyState(VK_RWIN) < 0 ||
             GetAsyncKeyState(VK_CONTROL) < 0 || GetAsyncKeyState(VK_MENU) < 0 ||
             GetAsyncKeyState(VK_SHIFT) < 0 || (quickLinks && GetAsyncKeyState('X') < 0)) return;
+        if (!quickLinks && !options.verification && options.suppressTaskbarForStartMenu) {
+            options.suppressTaskbarForStartMenu();
+        }
         // Explorer owns both Start (Win) and the Start button context menu (Win+X).
         INPUT input[4]{};
         const UINT count = quickLinks ? 4u : 2u;
@@ -1234,7 +2390,8 @@ struct DockSession::Impl {
     }
     void OpenNotificationArea(std::size_t index) {
         launchpad.Hide();
-        controlCenter.Close();
+        control_center::CloseNativeQuickSettings();
+        ClearAllTrayAttention();
         const auto icon = ActiveDock().IconBounds(index);
         if (IsRectEmpty(&icon)) return;
         const auto bounds = ActiveDock().ScreenBounds();
@@ -1265,29 +2422,170 @@ struct DockSession::Impl {
             diag::Log("dock-notification-area", "Unable to start Explorer request");
         }
     }
+    void ActivateManager(bool openIfClosed) {
+        const HWND managerHwnd = options.managerWindow ? options.managerWindow() : nullptr;
+        const bool managerOpen = managerVisible && managerVisible();
+        if (managerOpen && managerHwnd && IsWindow(managerHwnd)) {
+            const HWND foreground = GetForegroundWindow();
+            const bool inFront = !IsIconic(managerHwnd) &&
+                (foreground == managerHwnd || (!foreground && GetActiveWindow() == managerHwnd));
+            if (inFront) {
+                PostMessageW(managerHwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+                return;
+            }
+            if (options.presentManager) {
+                options.presentManager();
+                return;
+            }
+            if (dock_sources::FocusWindow(reinterpret_cast<std::uint64_t>(managerHwnd))) return;
+        }
+        if ((openIfClosed || !options.managerWindow) && openManager) openManager();
+    }
+    void OpenImeMenu(std::size_t index, POINT fallbackPoint) {
+        if (stopped || !ready || options.verification) return;
+        const auto methods = dock_sources::ListInputMethods(lastExternalForeground);
+        const RECT iconRect = ActiveDock().IconBounds(index);
+        const RECT dockRect = ActiveDock().ScreenBounds();
+        POINT anchor = fallbackPoint;
+        if (iconRect.right > iconRect.left && iconRect.bottom > iconRect.top) {
+            anchor.x = (iconRect.left + iconRect.right) / 2;
+            anchor.y = prefs.edge == dock::Edge::Bottom
+                ? (dockRect.bottom > dockRect.top ? std::min(iconRect.top, dockRect.top) : iconRect.top)
+                : iconRect.top;
+        }
+        std::vector<LumeWidgetMenu::Action> actions;
+        if (!trayStatus.imeBadge.empty()) {
+            actions.push_back({trayStatus.inputChinese ? L"切换为英文输入 (英)" : L"切换为中文输入 (中)", 1});
+        }
+        actions.push_back({trayStatus.capsLock ? L"关闭大写锁定 (A → a)" : L"开启大写锁定 (a → A)", 4});
+        actions.push_back({L"", 0});
+        constexpr UINT kMethodBase = 100;
+        for (std::size_t idx = 0; idx < methods.size() && idx < 20; ++idx) {
+            actions.push_back({(methods[idx].active ? L"✓  " : L"    ") + methods[idx].label,
+                               kMethodBase + static_cast<UINT>(idx)});
+        }
+        if (!methods.empty()) actions.push_back({L"", 0});
+        actions.push_back({L"切换键盘布局 (Win+Space)", 2});
+        actions.push_back({L"输入法与语言设置", 3});
+        UINT command = 0;
+        {
+            MenuHoverGuard guard(this);
+            command = Menu([&] {
+                return LumeWidgetMenu::ShowItems(ActiveDock().Handle(), anchor, actions, true,
+                                                 LumeWidgetMenu::Scope::Application, true);
+            });
+        }
+        if (stopped || !ready || !command) return;
+        if (command == 1) {
+            dock_sources::ToggleForegroundIme(lastExternalForeground);
+            if (helper) SetTimer(helper, StatusTimer, 100, nullptr);
+        } else if (command == 2) {
+            dock_sources::SwitchKeyboardLayout(lastExternalForeground);
+            if (helper) SetTimer(helper, StatusTimer, 150, nullptr);
+        } else if (command == 3) {
+            ShellExecuteW(nullptr, L"open", L"ms-settings:regionlanguage", nullptr, nullptr, SW_SHOWNORMAL);
+        } else if (command == 4) {
+            dock_sources::ToggleCapsLock();
+            if (helper) SetTimer(helper, StatusTimer, 60, nullptr);
+        } else if (command >= kMethodBase && command < kMethodBase + methods.size()) {
+            dock_sources::ActivateInputMethod(methods[command - kMethodBase], lastExternalForeground);
+            if (helper) SetTimer(helper, StatusTimer, 120, nullptr);
+        }
+    }
     void Activate(std::size_t index) {
         if (index >= items.size()) return;
         const auto item = items[index];
+        if (item.attention) ClearAttentionForItem(item);
         if (item.kind != dock::Kind::Collection) collectionPopup.Hide();
         switch (item.kind) {
         case dock::Kind::Collection: ShowCollection(item.path.substr(11)); return;
         case dock::Kind::NotificationArea: OpenNotificationArea(index); return;
+        case dock::Kind::Network:
+        case dock::Kind::Volume:
+        case dock::Kind::Battery:
         case dock::Kind::SystemTray: {
             launchpad.Hide();
-            auto anchor = ActiveDock().IconBounds(index);
+            if (options.verification) return;
+            // Anchor Windows native Quick Settings directly over the unified
+            // [Wi-Fi + Volume + Battery] cluster (or fallback ControlCenter icon).
+            RECT anchor = ActiveDock().IconBounds(index);
+            if (item.kind == dock::Kind::Network || item.kind == dock::Kind::Volume || item.kind == dock::Kind::Battery) {
+                for (std::size_t n = 0; n < items.size(); ++n) {
+                    const auto k = items[n].kind;
+                    if (k != dock::Kind::Network && k != dock::Kind::Volume && k != dock::Kind::Battery) continue;
+                    const RECT r = ActiveDock().IconBounds(n);
+                    if (!IsRectEmpty(&r)) UnionRect(&anchor, &anchor, &r);
+                }
+            }
             const auto bounds = ActiveDock().ScreenBounds();
-            if (dock::Vertical(prefs.edge)) { anchor.left = bounds.left; anchor.right = bounds.right; }
-            else { anchor.top = bounds.top; anchor.bottom = bounds.bottom; }
-            controlCenter.SetBatterySource(options.batterySource);
-            controlCenter.Toggle(instance, ActiveDock().Handle(), anchor, ControlCenterLook(), prefs.edge);
+            using Placement = control_center::TrayPlacement;
+            auto placement = Placement::Above;
+            switch (prefs.edge) {
+            case dock::Edge::Bottom:
+                anchor.top = bounds.top; anchor.bottom = bounds.bottom; placement = Placement::Above; break;
+            case dock::Edge::Top:
+                anchor.top = bounds.top; anchor.bottom = bounds.bottom; placement = Placement::Below; break;
+            case dock::Edge::Left:
+                anchor.left = bounds.left; anchor.right = bounds.right; placement = Placement::Right; break;
+            case dock::Edge::Right:
+                anchor.left = bounds.left; anchor.right = bounds.right; placement = Placement::Left; break;
+            }
+            if (options.suppressTaskbarForStartMenu) options.suppressTaskbarForStartMenu();
+            if (togglingQuickSettings.exchange(true)) return;
+            try {
+                std::thread([anchor, placement] {
+                    try { control_center::ToggleNativeQuickSettings(anchor, placement); }
+                    catch (...) { diag::Log("native-quick-settings", "Toggle request failed"); }
+                    togglingQuickSettings = false;
+                }).detach();
+            } catch (...) {
+                togglingQuickSettings = false;
+            }
             return;
         }
         case dock::Kind::Launchpad: ToggleLaunchpad(); return;
-        case dock::Kind::StartMenu: OpenWindowsStart(false); return;
+        case dock::Kind::StartMenu:
+            if (prefs.startMenuUsesLaunchpad && prefs.launchpadEnabled) ToggleLaunchpad();
+            else OpenWindowsStart(false);
+            return;
+        case dock::Kind::ImeIndicator:
+            if (!options.verification) {
+                POINT cursor{};
+                GetCursorPos(&cursor);
+                const RECT rect = ActiveDock().IconBounds(index);
+                const bool onRightHalf = dock::Vertical(prefs.edge)
+                    ? cursor.y >= (rect.top + rect.bottom) / 2
+                    : cursor.x >= (rect.left + rect.right) / 2;
+                if (trayStatus.capsLock && (trayStatus.imeBadge.empty() || onRightHalf)) {
+                    dock_sources::ToggleCapsLock();
+                    if (helper) SetTimer(helper, StatusTimer, 60, nullptr);
+                } else if (!trayStatus.imeBadge.empty() && onRightHalf) {
+                    dock_sources::ToggleForegroundIme(lastExternalForeground);
+                    if (helper) SetTimer(helper, StatusTimer, 100, nullptr);
+                } else {
+                    OpenImeMenu(index, cursor);
+                }
+            }
+            return;
+        case dock::Kind::Clock:
+            if (!options.verification) {
+                launchpad.Hide();
+                control_center::CloseNativeQuickSettings();
+                EndSummon();
+                if (options.suppressTaskbarForStartMenu) options.suppressTaskbarForStartMenu();
+                dock_sources::SendWinChord('N');
+                systemNotifications.Wake();
+                if (helper) {
+                    notificationFollowups = 4;
+                    SetTimer(helper, NotificationFollowupTimer, 600, nullptr);
+                }
+            }
+            return;
         case dock::Kind::Lume:
             launchpad.Hide();
             ActiveDock().RecordAppClick(index, lumePath);
-            if (openManager) openManager();
+            ActivateManager(true);
+            SetTimer(helper, SettleTimer, 600, nullptr);
             return;
         case dock::Kind::Pinned: {
             launchpad.Hide();
@@ -1295,8 +2593,19 @@ struct DockSession::Impl {
                 item.orderIndex < targets.size() ? targets[item.orderIndex] : item.path;
             ActiveDock().RecordAppClick(index, target);
             if (!dock_sources::ActivateProgram(target,prefs.animation)) {
-                if (dock_sources::IsWindowsSettings(target)) OpenOrganizerTarget(L"ms-settings:");
-                else OpenDesktopApplication(OrganizerWide(item.path));
+                const char* traySource = ItemMatchesAttentionSource(item, "wechat") ? "wechat"
+                    : ItemMatchesAttentionSource(item, "qq") ? "qq" : nullptr;
+                const bool trayRunning = traySource && (liveTrayPresenceReady
+                    ? (std::string_view(traySource) == "wechat" ? liveTrayPresence.wechat : liveTrayPresence.qq)
+                    : dock_sources::IsTrayAppRunning(traySource));
+                if (traySource && !options.verification && options.openTrayApp && trayRunning) {
+                    if (options.suppressTaskbarForStartMenu) options.suppressTaskbarForStartMenu();
+                    options.openTrayApp(traySource);
+                } else if (dock_sources::IsWindowsSettings(target)) {
+                    OpenOrganizerTarget(L"ms-settings:");
+                } else {
+                    OpenDesktopApplication(OrganizerWide(item.path));
+                }
             }
             SetTimer(helper, SettleTimer, 600, nullptr);
             return;
@@ -1306,7 +2615,7 @@ struct DockSession::Impl {
             ActiveDock().RecordAppClick(index, item.path);
             // A running entry only switches windows. A stale entry or a focus
             // refusal must never start another instance.
-            if (IsLumePath(item.path)) { if (openManager) openManager(); }
+            if (IsLumePath(item.path)) ActivateManager(false);
             else dock_sources::ActivateProgram(item.path,prefs.animation);
             SetTimer(helper, SettleTimer, 600, nullptr);
             return;
@@ -1319,6 +2628,86 @@ struct DockSession::Impl {
         case dock::Kind::Separator: return;
         }
     }
+    void ClosePreviewWindow(std::uint64_t handle) {
+        if (stopped || !ready || !handle) return;
+        const HWND hwnd = reinterpret_cast<HWND>(handle);
+        if (IsWindow(hwnd)) PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        if (helper) SetTimer(helper, SettleTimer, 220, nullptr);
+    }
+    void QueueAudioCommand(bool toggleMute, int volumeDelta) {
+        if (!telemetryState) return;
+        {
+            std::lock_guard lock(telemetryState->mutex);
+            if (toggleMute) telemetryState->pendingMuteToggle = !telemetryState->pendingMuteToggle;
+            if (volumeDelta != 0) {
+                telemetryState->pendingVolumeDelta = std::clamp(telemetryState->pendingVolumeDelta + volumeDelta, -100, 100);
+            }
+        }
+        telemetryState->cv.notify_one();
+    }
+    void HandleWheel(std::size_t index, int delta) {
+        if (stopped || !ready || options.verification || index >= items.size() || delta == 0) return;
+        if (items[index].kind != dock::Kind::Volume) return;
+        const int step = delta > 0 ? 4 : -4;
+        if (liveAudio.available) {
+            liveAudio.volume = std::clamp(liveAudio.volume + step, 0, 100);
+            if (liveAudio.volume > 0 && liveAudio.muted && step > 0) liveAudio.muted = false;
+            else if (liveAudio.volume == 0 && !liveAudio.muted && step < 0) liveAudio.muted = true;
+            volumeHudActive = true;
+            if (helper) SetTimer(helper, VolumeHudTimer, 1100, nullptr);
+            UpdateTrayStatus();
+        }
+        QueueAudioCommand(false, step);
+    }
+    void MiddleActivate(std::size_t index) {
+        if (stopped || !ready || index >= items.size()) return;
+        const auto item = items[index];
+        switch (item.kind) {
+        case dock::Kind::Volume:
+            if (!options.verification) {
+                if (liveAudio.available) {
+                    liveAudio.muted = !liveAudio.muted;
+                    volumeHudActive = true;
+                    if (helper) SetTimer(helper, VolumeHudTimer, 1100, nullptr);
+                    UpdateTrayStatus();
+                }
+                QueueAudioCommand(true, 0);
+            }
+            return;
+        case dock::Kind::Pinned: {
+            launchpad.Hide();
+            const auto target = !item.runningProgram.empty() ? item.runningProgram :
+                item.orderIndex < targets.size() ? targets[item.orderIndex] : item.path;
+            const char* traySource = ItemMatchesAttentionSource(item, "wechat") ? "wechat"
+                : ItemMatchesAttentionSource(item, "qq") ? "qq" : nullptr;
+            const bool trayRunning = traySource && (liveTrayPresenceReady
+                ? (std::string_view(traySource) == "wechat" ? liveTrayPresence.wechat : liveTrayPresence.qq)
+                : dock_sources::IsTrayAppRunning(traySource));
+            if (traySource && !options.verification && options.openTrayApp && trayRunning) {
+                if (options.suppressTaskbarForStartMenu) options.suppressTaskbarForStartMenu();
+                options.openTrayApp(traySource);
+            } else if (dock_sources::IsWindowsSettings(target)) {
+                OpenOrganizerTarget(L"ms-settings:");
+            } else {
+                // Middle-click opens a new window/instance directly (browsers, terminals, Explorer).
+                OpenDesktopApplication(OrganizerWide(item.path));
+            }
+            if (helper) SetTimer(helper, SettleTimer, 500, nullptr);
+            return;
+        }
+        case dock::Kind::Running:
+            launchpad.Hide();
+            if (IsLumePath(item.path)) ActivateManager(true);
+            else if (!item.path.empty()) OpenDesktopApplication(OrganizerWide(item.path));
+            if (helper) SetTimer(helper, SettleTimer, 500, nullptr);
+            return;
+        case dock::Kind::Window:
+            if (item.window) ClosePreviewWindow(item.window);
+            return;
+        default:
+            return;
+        }
+    }
     // A Dock icon dropped on the Recycle Bin leaves the Dock, like Unpin.
     void Discard(const dock::Item& item) {
         if (stopped || !ready) return;
@@ -1327,8 +2716,15 @@ struct DockSession::Impl {
         else if (item.kind == dock::Kind::Lume) { next.lumeVisible = false; Update(next); }
         else if (item.kind == dock::Kind::Pinned && !item.path.empty() &&
                  dock::Unpin(next, item.path, pathKey) == dock::Change::Changed) Update(next);
-        else if (item.kind == dock::Kind::Running && !item.path.empty() && !IsLumePath(item.path))
-            dock_sources::CloseProgram(item.path);
+        else if (item.kind == dock::Kind::Running && !item.path.empty()) {
+            if (IsLumePath(item.path)) {
+                if (const HWND managerHwnd = options.managerWindow ? options.managerWindow() : nullptr;
+                    managerHwnd && IsWindow(managerHwnd))
+                    PostMessageW(managerHwnd, WM_CLOSE, 0, 0);
+            } else {
+                dock_sources::CloseProgram(item.path);
+            }
+        }
     }
     // Answered on every drag movement, so the shortcut lookup is cached per path.
     bool RecycleBinItem(const std::string& path) {
@@ -1376,6 +2772,8 @@ struct DockSession::Impl {
         const auto owner = std::find_if(docks.begin(), docks.end(), [&](const auto& dock) { return dock->Handle() == request.owner; });
         if (owner != docks.end()) (*owner)->CompleteRecycle(request.bin, !recycled.empty());
         if (recycled.empty()) return;
+        RefreshRecycleBinIcons();
+        SyncTelemetryOptions(true);
         auto next = prefs;
         const auto desktop = dock_sources::DesktopPaths();
         bool changed = false;
@@ -1457,7 +2855,7 @@ struct DockSession::Impl {
         if (pinned) add(A::Unpin);
         else if (item.kind == K::Running && !item.path.empty()) {
             add(A::Pin);
-            if (!IsLumePath(item.path)) add(A::CloseWindow);
+            if (!IsLumePath(item.path) || options.managerWindow) add(A::CloseWindow);
         }
         return menu;
     }
@@ -1514,10 +2912,13 @@ struct DockSession::Impl {
         if (!root) return;
         constexpr UINT base = 0x8100;
         UINT command = 0;
-        if (AppendDockShellMenu(root, menu.options, base)) {
-            SetForegroundWindow(menu.owner);
-            command = TrackPopupMenuEx(root, TPM_RETURNCMD | TPM_RIGHTBUTTON, menu.point.x, menu.point.y, menu.owner, nullptr);
-            if (IsWindow(menu.owner)) PostMessageW(menu.owner, WM_NULL, 0, 0);
+        {
+            MenuHoverGuard guard(this);
+            if (AppendDockShellMenu(root, menu.options, base)) {
+                SetForegroundWindow(menu.owner);
+                command = TrackPopupMenuEx(root, TPM_RETURNCMD | TPM_RIGHTBUTTON, menu.point.x, menu.point.y, menu.owner, nullptr);
+                if (IsWindow(menu.owner)) PostMessageW(menu.owner, WM_NULL, 0, 0);
+            }
         }
         DestroyMenu(root);
         if (command >= base && command <= base + static_cast<UINT>(MenuAction::Reveal))
@@ -1531,27 +2932,215 @@ struct DockSession::Impl {
             menu.options.actions |= DockShellMenuBit(MenuAction::Open);
             LocalIconMenu(std::move(menu));
         } else {
+            ReleaseMenuHover();
             ExecuteIconMenu(menu, action);
         }
+    }
+    void ExecuteStartQuickCommand(UINT command) {
+        auto launch = [](const wchar_t* verb, const wchar_t* file, const wchar_t* params = nullptr) -> bool {
+            return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, verb, file, params, nullptr, SW_SHOWNORMAL)) > 32;
+        };
+        auto sendWinChord = [](WORD vk) {
+            INPUT input[4]{};
+            input[0].type = INPUT_KEYBOARD; input[0].ki.wVk = VK_LWIN; input[0].ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+            input[1].type = INPUT_KEYBOARD; input[1].ki.wVk = vk;
+            input[2].type = INPUT_KEYBOARD; input[2].ki.wVk = vk; input[2].ki.dwFlags = KEYEVENTF_KEYUP;
+            input[3].type = INPUT_KEYBOARD; input[3].ki.wVk = VK_LWIN; input[3].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
+            SendInput(4, input, sizeof(INPUT));
+        };
+        switch (command) {
+        case 101: launch(L"open", L"ms-settings:appsfeatures"); break;
+        case 102: launch(L"open", L"ms-settings:powersleep"); break;
+        case 103: launch(L"open", L"eventvwr.msc"); break;
+        case 104: launch(L"open", L"ms-settings:about"); break;
+        case 105: launch(L"open", L"devmgmt.msc"); break;
+        case 106: launch(L"open", L"ms-settings:network"); break;
+        case 107: launch(L"open", L"diskmgmt.msc"); break;
+        case 108: launch(L"open", L"compmgmt.msc"); break;
+        case 109:
+            if (!launch(L"open", L"wt.exe")) launch(L"open", L"powershell.exe");
+            break;
+        case 110:
+            if (!launch(L"runas", L"wt.exe")) launch(L"runas", L"powershell.exe");
+            break;
+        case 111: launch(L"open", L"taskmgr.exe"); break;
+        case 112: launch(L"open", L"ms-settings:"); break;
+        case 113: launch(L"open", L"explorer.exe"); break;
+        case 114: sendWinChord('S'); break;
+        case 115: launch(L"open", L"explorer.exe", L"shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"); break;
+        case 116: LockWorkStation(); break;
+        case 117: {
+            using SetSuspendStateFn = BOOLEAN (WINAPI*)(BOOLEAN, BOOLEAN, BOOLEAN);
+            bool suspended = false;
+            if (HMODULE powr = LoadLibraryW(L"powrprof.dll")) {
+                if (auto fn = reinterpret_cast<SetSuspendStateFn>(GetProcAddress(powr, "SetSuspendState"))) {
+                    suspended = fn(FALSE, FALSE, FALSE) != FALSE;
+                }
+                FreeLibrary(powr);
+            }
+            if (!suspended) launch(L"open", L"rundll32.exe", L"powrprof.dll,SetSuspendState 0,1,0");
+            break;
+        }
+        case 118: launch(L"open", L"shutdown.exe", L"/r /t 0"); break;
+        case 119: launch(L"open", L"shutdown.exe", L"/s /t 0"); break;
+        case 120: sendWinChord('D'); break;
+        default: break;
+        }
+    }
+    void OpenStartQuickMenu(std::size_t index, POINT point) {
+        collectionPopup.Hide();
+        launchpad.Hide();
+        control_center::CloseNativeQuickSettings();
+        if (options.verification && options.sendStartInput) {
+            OpenWindowsStart(true);
+            return;
+        }
+        const RECT iconRect = ActiveDock().IconBounds(index);
+        const RECT dockRect = ActiveDock().ScreenBounds();
+        POINT anchor = point;
+        if (iconRect.right > iconRect.left && iconRect.bottom > iconRect.top) {
+            anchor.x = (iconRect.left + iconRect.right) / 2;
+            anchor.y = prefs.edge == dock::Edge::Bottom
+                ? (dockRect.bottom > dockRect.top ? std::min(iconRect.top, dockRect.top) : iconRect.top)
+                : iconRect.top;
+        }
+        UINT command = 0;
+        {
+            MenuHoverGuard guard(this);
+            command = Menu([&] {
+                return LumeWidgetMenu::ShowStartQuickMenu(ActiveDock().Handle(), anchor);
+            });
+        }
+        if (stopped || !ready || !command) return;
+        EndSummon();
+        ExecuteStartQuickCommand(command);
     }
     void DockMenu(std::size_t index, POINT point) {
         if (stopped || !ready) return;
         // The modal menu pumps timers/settings updates, which may replace items.
         // Keep the clicked item's value alive until its command is handled.
         const auto item = index < items.size() ? std::optional<dock::Item>{items[index]} : std::nullopt;
-        pendingMenu.reset();
-        if (item && item->kind == dock::Kind::SystemTray) controlCenter.Close();
+        if (pendingMenu) {
+            pendingMenu.reset();
+            ReleaseMenuHover();
+        }
+        if (item && item->kind == dock::Kind::SystemTray) control_center::CloseNativeQuickSettings();
         if (item && item->kind == dock::Kind::StartMenu) {
-            collectionPopup.Hide();
-            OpenWindowsStart(true);
+            OpenStartQuickMenu(index, point);
+            return;
+        }
+        if (item && item->kind == dock::Kind::ImeIndicator) {
+            OpenImeMenu(index, point);
+            return;
+        }
+        if (item && item->kind == dock::Kind::NotificationArea && trayStatus.trayHasAttention) {
+            const RECT iconRect = ActiveDock().IconBounds(index);
+            const RECT dockRect = ActiveDock().ScreenBounds();
+            POINT anchor = point;
+            if (iconRect.right > iconRect.left && iconRect.bottom > iconRect.top) {
+                anchor.x = (iconRect.left + iconRect.right) / 2;
+                anchor.y = prefs.edge == dock::Edge::Bottom
+                    ? (dockRect.bottom > dockRect.top ? std::min(iconRect.top, dockRect.top) : iconRect.top)
+                    : iconRect.top;
+            }
+            UINT command = 0;
+            {
+                MenuHoverGuard guard(this);
+                command = Menu([&] {
+                    return LumeWidgetMenu::ShowItems(ActiveDock().Handle(), anchor, {
+                        {L"展开系统托盘", 1},
+                        {L"清除托盘提醒红点", 2},
+                        {L"Dock 设置", 3},
+                    }, true, LumeWidgetMenu::Scope::Application, true);
+                });
+            }
+            if (stopped || !ready || !command) return;
+            if (command == 1) OpenNotificationArea(index);
+            else if (command == 2) ClearAllTrayAttention();
+            else if (command == 3 && openSettings) openSettings();
+            return;
+        }
+        if (item && (item->kind == dock::Kind::Network || item->kind == dock::Kind::Volume || item->kind == dock::Kind::Battery)) {
+            const RECT iconRect = ActiveDock().IconBounds(index);
+            const RECT dockRect = ActiveDock().ScreenBounds();
+            POINT anchor = point;
+            if (iconRect.right > iconRect.left && iconRect.bottom > iconRect.top) {
+                anchor.x = (iconRect.left + iconRect.right) / 2;
+                anchor.y = prefs.edge == dock::Edge::Bottom
+                    ? (dockRect.bottom > dockRect.top ? std::min(iconRect.top, dockRect.top) : iconRect.top)
+                    : iconRect.top;
+            }
+            std::vector<LumeWidgetMenu::Action> actions;
+            if (item->kind == dock::Kind::Network) {
+                actions = {{L"切换 Wi-Fi 网络", 1}, {L"网络和 Internet 设置", 2}, {L"Dock 设置", 4}};
+            } else if (item->kind == dock::Kind::Volume) {
+                actions = {{liveAudio.muted ? L"取消静音" : L"静音", 1}, {L"声音设置", 2}, {L"音量合成器", 3}, {L"Dock 设置", 4}};
+            } else {
+                actions = {{L"电源和电池设置", 2}, {L"打开控制中心", 1}, {L"Dock 设置", 4}};
+            }
+            UINT command = 0;
+            {
+                MenuHoverGuard guard(this);
+                command = Menu([&] {
+                    return LumeWidgetMenu::ShowItems(ActiveDock().Handle(), anchor, actions, true,
+                                                     LumeWidgetMenu::Scope::Application, true);
+                });
+            }
+            if (stopped || !ready || !command) return;
+            if (command == 4 && openSettings) { openSettings(); return; }
+            if (item->kind == dock::Kind::Network) {
+                if (command == 1) Activate(index);
+                else if (command == 2) ShellExecuteW(nullptr, L"open", L"ms-settings:network", nullptr, nullptr, SW_SHOWNORMAL);
+            } else if (item->kind == dock::Kind::Volume) {
+                if (command == 1) MiddleActivate(index);
+                else if (command == 2) ShellExecuteW(nullptr, L"open", L"ms-settings:sound", nullptr, nullptr, SW_SHOWNORMAL);
+                else if (command == 3) ShellExecuteW(nullptr, L"open", L"ms-settings:apps-volume", nullptr, nullptr, SW_SHOWNORMAL);
+            } else {
+                if (command == 1) Activate(index);
+                else if (command == 2) ShellExecuteW(nullptr, L"open", L"ms-settings:powersleep", nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            return;
+        }
+        if (item && item->kind == dock::Kind::Clock) {
+            const RECT iconRect = ActiveDock().IconBounds(index);
+            const RECT dockRect = ActiveDock().ScreenBounds();
+            POINT anchor = point;
+            if (iconRect.right > iconRect.left && iconRect.bottom > iconRect.top) {
+                anchor.x = (iconRect.left + iconRect.right) / 2;
+                anchor.y = prefs.edge == dock::Edge::Bottom
+                    ? (dockRect.bottom > dockRect.top ? std::min(iconRect.top, dockRect.top) : iconRect.top)
+                    : iconRect.top;
+            }
+            UINT command = 0;
+            {
+                MenuHoverGuard guard(this);
+                command = Menu([&] {
+                    return LumeWidgetMenu::ShowItems(ActiveDock().Handle(), anchor, {
+                        {L"打开通知中心 (Win+N)", 1},
+                        {L"日期和时间设置", 2},
+                        {L"显示桌面 (Win+D)", 3},
+                        {L"Dock 设置", 4},
+                    }, true, LumeWidgetMenu::Scope::Application, true);
+                });
+            }
+            if (stopped || !ready || !command) return;
+            EndSummon();
+            if (command == 1) dock_sources::SendWinChord('N');
+            else if (command == 2) ShellExecuteW(nullptr, L"open", L"ms-settings:dateandtime", nullptr, nullptr, SW_SHOWNORMAL);
+            else if (command == 3) dock_sources::SendWinChord('D');
+            else if (command == 4 && openSettings) openSettings();
             return;
         }
         if (!item || item->kind == dock::Kind::Separator || item->kind == dock::Kind::Launchpad ||
             item->kind == dock::Kind::SystemTray || item->kind == dock::Kind::NotificationArea) {
-            const UINT command = Menu([&] {
-                return LumeWidgetMenu::ShowDock(ActiveDock().Handle(), point, prefs.frosted, prefs.transparent,
-                                                prefs.showStartMenu, true, prefs.acrylic);
-            });
+            UINT command = 0;
+            {
+                MenuHoverGuard guard(this);
+                command = Menu([&] {
+                    return LumeWidgetMenu::ShowDock(ActiveDock().Handle(), point, prefs.frosted, prefs.transparent,
+                                                    prefs.showStartMenu, true, prefs.acrylic);
+                });
+            }
             ApplyDockMenuCommand(command, std::nullopt);
             return;
         }
@@ -1559,7 +3148,9 @@ struct DockSession::Impl {
             std::wstring appName = OrganizerWide(item->name);
             if (appName.empty() && !item->path.empty()) appName = OrganizerWide(dock::EntryName(item->path));
             const bool isLume = !item->path.empty() && IsLumePath(item->path);
-            const bool canClose = (item->kind == dock::Kind::Running && !item->path.empty() && !isLume) ||
+            const HWND managerHwnd = options.managerWindow ? options.managerWindow() : nullptr;
+            const bool canClose = (item->kind == dock::Kind::Running && !item->path.empty() &&
+                                   (!isLume || (managerHwnd && IsWindow(managerHwnd)))) ||
                                   (item->kind == dock::Kind::Window && item->window != 0);
             const auto iconBitmap = !item->path.empty() ? icons.Find(OrganizerWide(item->path)) : nullptr;
             const RECT iconRect = ActiveDock().IconBounds(index);
@@ -1569,19 +3160,27 @@ struct DockSession::Impl {
                 anchor.x = (iconRect.left + iconRect.right) / 2;
                 anchor.y = dockRect.bottom > dockRect.top ? std::min(iconRect.top, dockRect.top) : iconRect.top;
             }
-            const UINT command = Menu([&] {
-                return LumeWidgetMenu::ShowDockRunningItem(
-                    ActiveDock().Handle(), anchor, appName, canClose,
-                    iconBitmap ? iconBitmap->pixels.data() : nullptr,
-                    iconBitmap ? iconBitmap->width : 0,
-                    iconBitmap ? iconBitmap->height : 0);
-            });
-            if (command == LumeWidgetMenu::ActivateRunningItem) {
-                const auto key = dock::MotionKey(*item);
-                const auto found = std::find_if(items.begin(), items.end(), [&](const auto& entry) {
-                    return dock::MotionKey(entry) == key;
+            UINT command = 0;
+            {
+                MenuHoverGuard guard(this);
+                command = Menu([&] {
+                    return LumeWidgetMenu::ShowDockRunningItem(
+                        ActiveDock().Handle(), anchor, appName, canClose,
+                        iconBitmap ? iconBitmap->pixels.data() : nullptr,
+                        iconBitmap ? iconBitmap->width : 0,
+                        iconBitmap ? iconBitmap->height : 0);
                 });
-                if (found != items.end()) Activate(static_cast<std::size_t>(found - items.begin()));
+            }
+            if (command == LumeWidgetMenu::ActivateRunningItem) {
+                if (isLume && options.presentManager && managerVisible && managerVisible()) {
+                    options.presentManager();
+                } else {
+                    const auto key = dock::MotionKey(*item);
+                    const auto found = std::find_if(items.begin(), items.end(), [&](const auto& entry) {
+                        return dock::MotionKey(entry) == key;
+                    });
+                    if (found != items.end()) Activate(static_cast<std::size_t>(found - items.begin()));
+                }
             } else {
                 ApplyDockMenuCommand(command, item);
             }
@@ -1594,6 +3193,7 @@ struct DockSession::Impl {
             PendingMenu menu{nextMenuToken, owner, point, *item, IconMenuOptions(*item, !path.empty())};
             if (!path.empty() && helper) {
                 pendingMenu = menu;
+                ActiveDock().SetContextMenuOpen(true);
                 const auto submit = options.shellContextMenu ? options.shellContextMenu : ShowDockShellContextMenu;
                 if (submit(owner, point, path, menu.options, helper, menu.token)) return;
                 FinishDockShellMenu(menu.token, MenuAction::Unavailable);
@@ -1602,14 +3202,22 @@ struct DockSession::Impl {
             }
             return;
         }
-        if (item->kind == dock::Kind::Collection) { CollectionMenu(item->path.substr(11), ActiveDock().Handle(), point); return; }
+        if (item->kind == dock::Kind::Collection) {
+            MenuHoverGuard guard(this);
+            CollectionMenu(item->path.substr(11), ActiveDock().Handle(), point);
+            return;
+        }
         const bool onDock = item->kind == dock::Kind::Pinned || item->kind == dock::Kind::Lume;
-        const UINT command = Menu([&] {
-            return LumeWidgetMenu::ShowDockItem(ActiveDock().Handle(), point, onDock, false, false,
-                                                true, prefs.frosted, prefs.transparent,
-                                                item->kind == dock::Kind::Running && !IsLumePath(item->path),
-                                                prefs.showStartMenu, true, prefs.acrylic);
-        });
+        UINT command = 0;
+        {
+            MenuHoverGuard guard(this);
+            command = Menu([&] {
+                return LumeWidgetMenu::ShowDockItem(ActiveDock().Handle(), point, onDock, false, false,
+                                                    true, prefs.frosted, prefs.transparent,
+                                                    item->kind == dock::Kind::Running && !IsLumePath(item->path),
+                                                    prefs.showStartMenu, true, prefs.acrylic);
+            });
+        }
         ApplyDockMenuCommand(command, item);
     }
     void ApplyDockMenuCommand(UINT command, const std::optional<dock::Item>& item) {
@@ -1638,9 +3246,17 @@ struct DockSession::Impl {
             }
             break;
         case CloseWindow:
-            if (item && item->kind == dock::Kind::Running && !IsLumePath(item->path)) dock_sources::CloseProgram(item->path);
-            else if (item && item->kind == dock::Kind::Window && item->window)
+            if (item && item->kind == dock::Kind::Running) {
+                if (IsLumePath(item->path)) {
+                    if (const HWND managerHwnd = options.managerWindow ? options.managerWindow() : nullptr;
+                        managerHwnd && IsWindow(managerHwnd))
+                        PostMessageW(managerHwnd, WM_CLOSE, 0, 0);
+                } else {
+                    dock_sources::CloseProgram(item->path);
+                }
+            } else if (item && item->kind == dock::Kind::Window && item->window) {
                 PostMessageW(reinterpret_cast<HWND>(item->window), WM_CLOSE, 0, 0);
+            }
             SetTimer(helper, SettleTimer, 600, nullptr);
             break;
         case Liquid: next.acrylic = false; next.frosted = false; next.transparent = false; Update(next); break;
@@ -2003,6 +3619,20 @@ struct DockSession::Impl {
             case PageCommand::DockSystemTrayOff: next.controlCenter = false; break;
             case PageCommand::DockNotificationAreaOn: next.showNotificationArea = true; break;
             case PageCommand::DockNotificationAreaOff: next.showNotificationArea = false; break;
+            case PageCommand::DockStatusNetworkOn: next.showStatusNetwork = true; break;
+            case PageCommand::DockStatusNetworkOff: next.showStatusNetwork = false; break;
+            case PageCommand::DockStatusVolumeOn: next.showStatusVolume = true; break;
+            case PageCommand::DockStatusVolumeOff: next.showStatusVolume = false; break;
+            case PageCommand::DockStatusBatteryOn: next.showStatusBattery = true; break;
+            case PageCommand::DockStatusBatteryOff: next.showStatusBattery = false; break;
+            case PageCommand::DockImeIndicatorOn: next.showImeIndicator = true; break;
+            case PageCommand::DockImeIndicatorOff: next.showImeIndicator = false; break;
+            case PageCommand::DockClockOn: next.showClock = true; break;
+            case PageCommand::DockClockOff: next.showClock = false; break;
+            case PageCommand::DockStartMenuLaunchpad: next.startMenuUsesLaunchpad = true; break;
+            case PageCommand::DockStartMenuWindows: next.startMenuUsesLaunchpad = false; break;
+            case PageCommand::DockTopmostOn: next.topmost = true; break;
+            case PageCommand::DockTopmostOff: next.topmost = false; break;
             case PageCommand::DockSummonEnable: next.summonEnabled = true; break;
             case PageCommand::DockSummonDisable: next.summonEnabled = false; break;
             case PageCommand::DockSummonShortcutMode: next.summonMode = dock::SummonMode::Shortcut; break;
@@ -2030,6 +3660,7 @@ struct DockSession::Impl {
     void Shutdown() {
         if (stopped) return;
         stopped = true;
+        control_center::ShutdownNativeControls();
         CancelRestore();
         FinishMotionStart();
         animation.Stop();
@@ -2054,6 +3685,8 @@ bool DockSession::Running() const { return impl_->Running(); }
 HWND DockSession::Handle() const { return impl_->ActiveDock().Handle(); }
 void DockSession::SetGameIdle(bool idle) { impl_->SetGameIdle(idle); }
 void DockSession::Refresh() { impl_->Refresh(); }
+void DockSession::NotifyAttention(const std::string& source, std::uint32_t pid) { impl_->NotifyAttention(source, pid); }
+void DockSession::ClearAttentionSource(const std::string& source) { impl_->ClearAttentionSource(source); }
 bool DockSession::ToggleLaunchpad() { return impl_->ToggleLaunchpad(); }
 const dock::Preferences& DockSession::Snapshot() const { return impl_->prefs; }
 void DockSession::Shutdown() { impl_->Shutdown(); }

@@ -307,8 +307,8 @@ void RunningAreaScenario() {
     }) == 1, "disabled running area removes running items and retains only the control-center separator");
     Check(std::count_if(hidden.begin(), hidden.end(), [](const auto& item) { return item.kind == dock::Kind::Pinned; }) == 2 &&
           std::count_if(hidden.begin(), hidden.end(), [](const auto& item) { return item.kind == dock::Kind::Lume; }) == 1 &&
-          hidden.front().kind == dock::Kind::Launchpad && hidden.back().kind == dock::Kind::SystemTray,
-          "fixed applications, fixed Lume, launchpad and control center stay visible");
+          hidden.front().kind == dock::Kind::Launchpad && hidden.back().kind == dock::Kind::Clock,
+          "fixed applications, fixed Lume, launchpad, control center, IME and clock stay visible");
     Check(disabled.value("visibleItems", std::size_t{0}) == hidden.size() &&
           initial.value("visibleItems", std::size_t{0}) > hidden.size(),
           "real Dock item projection removes the manager running entry immediately");
@@ -334,6 +334,20 @@ void RunningAreaScenario() {
           "the tray setting hides only the tray, not Control Center");
     const auto trayOn = session.HandlePage(ui::ParsePageCommand(L"v1|dock|showNotificationArea|true"));
     Check(trayOn && nlohmann::json::parse(*trayOn).value("showNotificationArea", false), "restore the separate tray icon");
+    const auto imeOff = session.HandlePage(ui::ParsePageCommand(L"v1|dock|showImeIndicator|false"));
+    Check(imeOff && !nlohmann::json::parse(*imeOff).value("showImeIndicator", true), "hide IME indicator independently");
+    const auto imeOn = session.HandlePage(ui::ParsePageCommand(L"v1|dock|showImeIndicator|true"));
+    Check(imeOn && nlohmann::json::parse(*imeOn).value("showImeIndicator", false), "restore IME indicator");
+    const auto clockOff = session.HandlePage(ui::ParsePageCommand(L"v1|dock|showClock|false"));
+    Check(clockOff && !nlohmann::json::parse(*clockOff).value("showClock", true), "hide clock independently");
+    const auto clockOn = session.HandlePage(ui::ParsePageCommand(L"v1|dock|showClock|true"));
+    Check(clockOn && nlohmann::json::parse(*clockOn).value("showClock", false), "restore clock");
+    const auto startWin = session.HandlePage(ui::ParsePageCommand(L"v1|dock|startMenuAction|windows"));
+    Check(startWin && nlohmann::json::parse(*startWin).value("startMenuAction", "") == "windows" &&
+          !session.Snapshot().startMenuUsesLaunchpad, "start button action switches to Windows Start");
+    const auto startPad = session.HandlePage(ui::ParsePageCommand(L"v1|dock|startMenuAction|launchpad"));
+    Check(startPad && nlohmann::json::parse(*startPad).value("startMenuAction", "") == "launchpad" &&
+          session.Snapshot().startMenuUsesLaunchpad, "start button action switches back to Launchpad");
 
     const auto stored = files.values["running-area.json"];
     files.failWrites = true;
@@ -374,10 +388,10 @@ void SummonEdgeScenario() {
     Check(edge.Move({-400, 859}, monitors, Edge::Bottom) == std::size_t{1},
           "the work-area boundary above a taskbar selects the negative-coordinate monitor");
     Check(!edge.Move({10, 856}, monitors, Edge::Bottom), "crossing aligned work-area edges does not resummon");
-    Check(DockSummonEdge::AtEdge({10, 856}, primary, Edge::Bottom) &&
-          !DockSummonEdge::AtEdge({10, 855}, primary, Edge::Bottom) &&
+    Check(DockSummonEdge::AtEdge({10, 848}, primary, Edge::Bottom) &&
+          !DockSummonEdge::AtEdge({10, 847}, primary, Edge::Bottom) &&
           !DockSummonEdge::AtEdge({10, 860}, primary, Edge::Bottom),
-          "moving into the taskbar or past the narrow trigger cancels a pending dwell");
+          "moving into the taskbar or past the trigger band cancels a pending dwell");
     const DisplayMonitor clearPrimary{primary.device, primary.bounds, primary.bounds, true};
     const DisplayMonitor clearSecondary{secondary.device, secondary.bounds, secondary.bounds, false};
     const std::vector<DisplayMonitor> clearMonitors{clearPrimary, clearSecondary};
@@ -414,6 +428,17 @@ void SummonEdgeScenario() {
               DockSummonEdge::AtEdge(sample.atEdge, inset, sample.side),
               "occupied top, left and right require a point inside the work area");
     }
+    // Fully hidden taskbar: work area may still reserve a taskbar strip, yet
+    // bottom-edge summon must trigger on the physical monitor edge.
+    const std::vector<RECT> dockSpans{{400, 800, 1000, 860}};
+    edge.Reset(POINT{500, 500}, primaryOnly, Edge::Bottom, &dockSpans, true);
+    Check(!edge.Move({500, 859}, primaryOnly, Edge::Bottom, &dockSpans, true),
+          "hidden taskbar does not falsely trigger at stale work-area bottom");
+    Check(edge.Move({100, 899}, primaryOnly, Edge::Bottom, &dockSpans, true) == std::size_t{0},
+          "hidden taskbar triggers across the full physical bottom edge");
+    Check(DockSummonEdge::AtSeam({100, 895}, primary, Edge::Bottom, &dockSpans[0], true, 6) &&
+          !DockSummonEdge::AtSeam({100, 890}, primary, Edge::Bottom, &dockSpans[0], true, 6),
+          "edge confirmation tolerates small rebound without expanding into the screen");
 }
 void DisplayScenario() {
     using namespace lume::platform::windows;
@@ -602,8 +627,8 @@ void ShellMenuScenario() {
     DockSession session(module, std::move(options), {}, {}, [&] { ++settings; }, {}, &files);
     Check(session.Restore() && session.Running(), "restore Dock with Shell menu service");
     const auto items = lume::dock::DockItemsFor(prefs, prefs.pinned, {}, dock_sources::PathKey);
-    Check(items.front().kind == Kind::Launchpad && items.back().kind == Kind::SystemTray,
-          "fixture contains both built-in Dock controls");
+    Check(items.front().kind == Kind::Launchpad && items.back().kind == Kind::Clock,
+          "fixture contains built-in Dock controls");
     const auto click = [&](std::size_t index, bool fallback = false) {
         const auto slot = DockWindow::Slot(items, index);
         const auto at = At(session, slot.x + slot.width / 2, 50);
@@ -1175,10 +1200,137 @@ void DragGhostProbe(bool acrylic = false) {
     std::filesystem::remove_all(traceFolder);
     CoUninitialize();
 }
+void ManagerCompatScenario() {
+    using namespace lume;
+    Check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "initialize COM for manager compat");
+    Files files;
+    lume::dock::Preferences prefs;
+    prefs.enabled = prefs.transparent = true;
+    prefs.lumeVisible = true;
+    prefs.lumePosition = 0;
+    prefs.showRunning = true;
+    Check(lume::dock::Encode(prefs, files.values["manager-compat.json"]), "encode manager-compat fixture");
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.lpszClassName = L"LumeManagerCompatTestWindow";
+    RegisterClassExW(&wc);
+    const DWORD style = WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+    HWND manager = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, L"HaloDesk", style,
+        120, 120, 900, 620, nullptr, nullptr, wc.hInstance, nullptr);
+    Check(manager != nullptr, "create real manager-style window");
+    ShowWindow(manager, SW_SHOWNORMAL);
+    SetForegroundWindow(manager);
+    SetActiveWindow(manager);
+    Pump(120);
+    const auto isFront = [&] { return GetForegroundWindow() == manager || GetActiveWindow() == manager; };
+    Check(IsWindowVisible(manager) && !IsIconic(manager) && isFront(),
+          "manager window starts visible and foreground");
+
+    bool hiddenByClose = false;
+    unsigned openCalls = 0, presentCalls = 0;
+    shell::DockSessionOptions options{"manager-compat.json", true};
+    options.managerWindow = [&] { return manager; };
+    options.presentManager = [&] {
+        ++presentCalls;
+        hiddenByClose = false;
+        ShowWindow(manager, IsIconic(manager) ? SW_RESTORE : SW_SHOW);
+        SetForegroundWindow(manager);
+        SetActiveWindow(manager);
+    };
+    const auto isShown = [&] { return manager && !hiddenByClose && IsWindowVisible(manager) != FALSE; };
+    DockSession session(wc.hInstance, std::move(options), {}, [&] { ++openCalls; }, {}, isShown, &files);
+    Check(session.Restore() && session.Running(), "restore Dock for manager compat");
+    Pump(250);
+
+    wchar_t module[32768]{};
+    GetModuleFileNameW(nullptr, module, 32768);
+    const auto lumePath = lume::platform::windows::OrganizerUtf8(module);
+    const auto itemsNow = [&] {
+        return lume::dock::DockItemsFor(session.Snapshot(), {}, {},
+            lume::platform::windows::dock_sources::PathKey, lumePath, isShown());
+    };
+    const auto clickKind = [&](dock::Kind kind) {
+        const auto items = itemsNow();
+        const auto it = std::find_if(items.begin(), items.end(), [&](const auto& item) {
+            return item.kind == kind &&
+                (kind != dock::Kind::Running ||
+                 lume::platform::windows::dock_sources::PathKey(item.path) ==
+                 lume::platform::windows::dock_sources::PathKey(lumePath));
+        });
+        Check(it != items.end(), "target manager icon present on Dock");
+        const auto slot = DockWindow::Slot(items, static_cast<std::size_t>(it - items.begin()));
+        const auto pt = At(session, slot.x + slot.width / 2, 50);
+        SendMessageW(session.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, pt);
+        SendMessageW(session.Handle(), WM_LBUTTONUP, 0, pt);
+    };
+
+    // 1. Foreground manager: clicking Running area minimizes it and keeps it in the Running area.
+    const auto initialCount = nlohmann::json::parse(session.State()).value("visibleItems", std::size_t{0});
+    SetForegroundWindow(manager);
+    SetActiveWindow(manager);
+    Pump(80);
+    clickKind(dock::Kind::Running);
+    Pump(250);
+    Check(IsIconic(manager) && isShown(), "clicking Running HaloDesk minimizes foreground window while keeping it shown");
+    session.Refresh();
+    Pump(120);
+    Check(nlohmann::json::parse(session.State()).value("visibleItems", std::size_t{0}) == initialCount,
+          "minimized HaloDesk remains in Dock running area");
+    Check(openCalls == 0 && presentCalls == 0, "minimizing via Dock does not reset to Home");
+
+    // 2. Minimized manager: clicking Running area restores it via presentManager without resetting to Home.
+    clickKind(dock::Kind::Running);
+    Pump(250);
+    Check(!IsIconic(manager) && isFront(), "clicking Running HaloDesk restores minimized window");
+    Check(presentCalls == 1 && openCalls == 0, "restore uses presentManager and preserves current page");
+
+    // 3. Minimizing directly from the settings window (SC_MINIMIZE) keeps HaloDesk in the Running area.
+    PostMessageW(manager, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+    Pump(250);
+    Check(IsIconic(manager) && isShown(), "titlebar SC_MINIMIZE minimizes window while keeping IsShown true");
+    session.Refresh();
+    Pump(120);
+    Check(nlohmann::json::parse(session.State()).value("visibleItems", std::size_t{0}) == initialCount,
+          "titlebar-minimized HaloDesk remains in Dock running area");
+
+    // 4. Clicking pinned Lume restores minimized window; clicking again while foreground minimizes it.
+    clickKind(dock::Kind::Lume);
+    Pump(250);
+    Check(!IsIconic(manager) && isFront() && presentCalls == 2 && openCalls == 0,
+          "pinned Lume restores minimized manager without resetting page");
+    clickKind(dock::Kind::Lume);
+    Pump(250);
+    Check(IsIconic(manager) && isShown(), "pinned Lume minimizes foreground manager");
+
+    // 5. Closing to tray hides window, removes HaloDesk from Running area, and pinned Lume opens Home.
+    hiddenByClose = true;
+    ShowWindow(manager, SW_HIDE);
+    session.Refresh();
+    SendMessageW(session.Handle(), WM_MOUSELEAVE, 0, 0);
+    Pump(450);
+    Check(!isShown(), "hidden-by-close window is not shown");
+    const auto closedCount = nlohmann::json::parse(session.State()).value("visibleItems", std::size_t{0});
+    Check(closedCount < initialCount, "closing to tray removes HaloDesk from Dock running area");
+    clickKind(dock::Kind::Lume);
+    Pump(150);
+    Check(openCalls == 1, "clicking pinned Lume when closed opens Home");
+
+    session.Shutdown();
+    DestroyWindow(manager);
+    CoUninitialize();
+}
 }  // namespace
 int wmain(int argc, wchar_t** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (argc > 1 && wcscmp(argv[1], L"--manager-compat-scenario") == 0) {
+        ManagerCompatScenario();
+        std::puts("PASS isolated Dock and manager window minimize/restore/close compatibility");
+        return 0;
+    }
     if (argc > 1 && wcscmp(argv[1], L"--toggle-latency-scenario") == 0) {
         ToggleLatencyProbe();
         std::puts("PASS isolated real Dock repeated toggle latency and first-frame icons");
@@ -1214,7 +1366,9 @@ int wmain(int argc, wchar_t** argv) {
     const bool toggleOnly = argc > 1 && wcscmp(argv[1], L"--toggle-latency") == 0;
     const bool animationToggleOnly = argc > 1 && wcscmp(argv[1], L"--toggle-animation-latency") == 0;
     const bool recoveryOnly = argc > 1 && wcscmp(argv[1], L"--startup-recovery") == 0;
-    auto command = std::wstring(L"\"") + executable + (animationToggleOnly ? L"\" --toggle-animation-latency-scenario" :
+    const bool managerCompatOnly = argc > 1 && wcscmp(argv[1], L"--manager-compat") == 0;
+    auto command = std::wstring(L"\"") + executable + (managerCompatOnly ? L"\" --manager-compat-scenario" :
+        animationToggleOnly ? L"\" --toggle-animation-latency-scenario" :
         toggleOnly ? L"\" --toggle-latency-scenario" :
         recoveryOnly ? L"\" --startup-recovery-scenario" :
         diagnosticOnly ? L"\" --drag-diagnostics-scenario" : L"\" --scenario");

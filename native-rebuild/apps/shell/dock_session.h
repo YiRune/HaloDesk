@@ -7,7 +7,6 @@
 #include "platform/windows/display_monitors.h"
 #include "platform/windows/minimize_animation/minimize_animation_runtime.h"
 #include "platform/windows/organizer/dock_shell_menu.h"
-#include "platform/windows/control_center/control_center_window.h"
 #include <windows.h>
 #include <functional>
 #include <memory>
@@ -26,11 +25,14 @@ struct DockSessionOptions {
     std::function<std::optional<NowPlaying>()> nowPlaying;
     std::function<std::vector<platform::windows::DisplayMonitor>()> monitors;
     std::function<HWND()> managerWindow;
+    std::function<void()> presentManager;
     platform::windows::MinimizeAnimationScope animationScope;
     std::function<bool(HWND, POINT, const std::wstring&, platform::windows::DockShellMenuOptions, HWND, UINT_PTR)> shellContextMenu;
     std::function<UINT(UINT, INPUT*, int)> sendStartInput;
     std::function<void(POINT)> openNotificationAreaForTest;
-    platform::windows::ControlCenterBatterySource batterySource;
+    std::function<bool()> taskbarFullyHidden;
+    std::function<bool()> suppressTaskbarForStartMenu;
+    std::function<bool(std::string_view)> openTrayApp;
 };
 // The Dock bar and its launchpad: pinned and running programs, the Lume
 // manager, and a searchable grid of desktop items plus user-added paths.
@@ -49,6 +51,8 @@ public:
     HWND Handle() const;
     // Re-reads running programs and the manager state (Lume's dot).
     void Refresh();
+    void NotifyAttention(const std::string& source, std::uint32_t pid = 0);
+    void ClearAttentionSource(const std::string& source);
     void SetGameIdle(bool idle);
     // Opens or closes the launchpad; false when the Dock is not running.
     bool ToggleLaunchpad();

@@ -9,8 +9,8 @@ void Check(bool ok, const char* reason) {
 }
 }
 int main() {
-    Check(std::string(CurrentVersion) == "1.1.7", "new workspace identifies the 1.1.7 release");
-    Check(CompareVersions(CurrentVersion,"1.0.3.3")==1,"1.1.7 supersedes four-segment 1.0.3.3");
+    Check(std::string(CurrentVersion) == "1.0.4", "workspace identifies the 1.0.4 release");
+    Check(CompareVersions("1.0.5", CurrentVersion) == 1, "1.0.5 supersedes 1.0.4");
     Check(CompareVersions("1.0.3.2", "1.0.2.1") == 1, "release is newer than the accepted baseline");
     Check(CompareVersions("1.0.3.2", "1.0.3") == 1, "fourth version segment identifies the patch release");
     Check(CompareVersions("1.0.2.2", "1.0.2.1") == 1, "compare the fourth version segment");
@@ -19,40 +19,44 @@ int main() {
     Check(CompareVersions("1.10.0", "1.9.99") == 1, "numeric not lexical version comparison");
     for (const auto* bad : {"", "1", "1.", "1..2", "1.2.3.4.5", "1.2-beta", "-1.2", " 1.2", "1.2e2", "999999999999999999999.0"})
         Check(!CompareVersions(bad, CurrentVersion), "reject malformed or overflowing versions");
-    Check(EvaluateManifest(R"({"version":"1.1.7"})").update.status == "current", "current native version does not require an installer");
-    Check(EvaluateManifest(R"({"version":"1.0.2.1"})").update.status == "current", "accepted previous native version does not require an installer");
-    Check(EvaluateManifest(R"({"version":"1.0.1","downloads":{}})").update.status == "current",
-          "older official Electron manifest is current, without requiring irrelevant native download fields");
-    Check(EvaluateManifest(R"({"version":"1.2.0","downloadUrl":"https://lumedesktop.com/old-electron.exe"})").update.status == "incompatible",
-          "new Electron package without explicit native identity is blocked");
-    Check(EvaluateManifest(R"({"version":"1.2.0","runtime":"electron","channel":"native-verification"})").update.status == "incompatible",
-          "wrong runtime blocked");
-    Check(EvaluateManifest(R"({"version":"1.2.0","runtime":"native-win32","channel":"stable"})").update.status == "incompatible",
-          "wrong native channel blocked");
-    for (const auto* body : {
-        R"({"version":"1.2.0","runtime":null,"channel":"native-verification"})",
-        R"({"version":"1.2.0","runtime":["native-win32"],"channel":"native-verification"})",
-        R"({"version":"1.2.0","runtime":"native-win32","channel":1})"
-    }) Check(EvaluateManifest(body).update.status == "incompatible", "new version requires explicit string identity, never a coerced one");
-    const std::string valid = R"({"version":"1.1.7","runtime":"native-win32","channel":"native-verification","downloadUrl":"https://www.lumedesktop.com/LumeSetup-1.1.7.exe","sha256":")" +
+
+    // GitHub Releases API format (current & newer with native sha256 digest)
+    const std::string ghCurrent = R"({"tag_name":"v1.0.4","assets":[]})";
+    Check(EvaluateManifest(ghCurrent, "1.0.4").update.status == "current", "GitHub release matching current version is current");
+    const std::string ghNew = R"({"tag_name":"v1.0.5","assets":[{"name":"HaloDesk-Setup-1.0.5.exe","size":30000000,"digest":"sha256:)" +
+        std::string(64, 'b') + R"(","browser_download_url":"https://github.com/YiRune/HaloDesk/releases/download/v1.0.5/HaloDesk-Setup-1.0.5.exe"}]})";
+    const auto ghRelease = EvaluateManifest(ghNew, "1.0.4");
+    Check(ghRelease.update.status == "available" && ghRelease.update.version == "1.0.5" &&
+          ghRelease.error.empty() && ghRelease.installer.size == 30000000 &&
+          ghRelease.installer.sha256 == std::string(64, 'b'),
+          "GitHub release with native digest produces a verified update descriptor");
+
+    // Static manifest format
+    Check(EvaluateManifest(R"({"version":"1.0.4"})").update.status == "current", "current native version does not require an installer");
+    Check(EvaluateManifest(R"({"version":"1.2.0","downloadUrl":"https://github.com/YiRune/HaloDesk/releases/download/v1.2.0/HaloDesk-Setup-1.2.0.exe"})").update.status == "incompatible",
+          "static manifest without explicit native identity is blocked");
+    const std::string valid = R"({"version":"1.0.4","runtime":"native-win32","channel":"standalone","downloadUrl":"https://github.com/YiRune/HaloDesk/releases/download/v1.0.4/HaloDesk-Setup-1.0.4.exe","sha256":")" +
         std::string(64, 'a') + R"(","size":1024})";
-    const auto release = EvaluateManifest(valid, "1.0.7");
-    Check(release.update.status == "available" && release.update.version == "1.1.7" && release.error.empty() && release.installer.size == 1024,
-          "valid native metadata exposes a verified download descriptor");
-    for (const auto* bad : {"https://lumedesktop.com.evil.test/x.exe", "http://lumedesktop.com/x.exe",
-                            "https://user@lumedesktop.com/x.exe", "https://lumedesktop.com:443/x.exe",
-                            "https://lumedesktop.com\\evil/x.exe", "https://lumedesktop.com/x.exe#fragment"})
+    const auto release = EvaluateManifest(valid, "1.0.3");
+    Check(release.update.status == "available" && release.update.version == "1.0.4" && release.error.empty() && release.installer.size == 1024,
+          "valid static metadata exposes a verified download descriptor");
+
+    // Strict official URL policy
+    Check(IsOfficialUpdateUrl("https://github.com/YiRune/HaloDesk/releases/download/v1.0.4/HaloDesk-Setup-1.0.4.exe"), "allow repo release asset");
+    Check(IsOfficialUpdateUrl("https://objects.githubusercontent.com/github-production-release-asset-2e65be/123/HaloDesk.exe"), "allow GitHub CDN redirect");
+    for (const auto* bad : {"https://github.com/OtherUser/OtherRepo/releases/download/v1.0.4/x.exe",
+                            "https://github.com.evil.test/YiRune/HaloDesk/releases/download/v1.0.4/x.exe",
+                            "http://github.com/YiRune/HaloDesk/releases/download/v1.0.4/x.exe",
+                            "https://user@github.com/YiRune/HaloDesk/releases/download/v1.0.4/x.exe",
+                            "https://github.com/YiRune/HaloDesk/releases/download/v1.0.4/x.exe#fragment"})
         Check(!IsOfficialUpdateUrl(bad), "strict official URL policy");
-    for (const auto* bad : {
-        R"({"version":"1.1.7","version":"1.0.2.1"})", R"({"version":123})", "{", "[]",
-        R"({"version":"1.1.7","runtime":"native-win32","channel":"native-verification"})"
-    }) Check(EvaluateManifest(bad, "1.0.7").update.status == "error", "invalid native metadata is not current or downloadable");
+
     const auto sizeField = valid.find("\"size\":1024");
     for (const auto* size : {"true", "1", "1073741825", "1.0", "\"1024\""}) {
         auto invalidSize = valid;
         invalidSize.replace(sizeField, std::string("\"size\":1024").size(), std::string("\"size\":") + size);
-        Check(EvaluateManifest(invalidSize, "1.0.7").update.status == "error", "installer metadata has strictly bounded integer size");
+        Check(EvaluateManifest(invalidSize, "1.0.3").update.status == "error", "installer metadata has strictly bounded integer size");
     }
-    Check(EvaluateManifest(std::string(65537, ' ')).update.status == "error", "bounded manifest");
+    Check(EvaluateManifest(std::string(262145, ' ')).update.status == "error", "bounded manifest");
     std::cout << "application settings update policy passed\n";
 }

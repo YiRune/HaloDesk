@@ -90,7 +90,7 @@ test('dock state reducer tracks saving, results and errors',()=>{
   let state=reduce(initialState(),{type:'request',scope:'dock',key:'enabled',value:true});
   assert.equal(state.dockStatus,'saving');
   state=reduce(state,{type:'host',message:snapshot({enabled:true,running:true,pinned:2,result:'applied',saved:true,loadStatus:'loaded'})});
-  assert.equal(state.dockStatus,'saved');assert.deepEqual(state.dock,{screen:1,screenCount:1,enabled:true,running:true,material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,showRunning:true,runningPreview:false,animation:false,animateRestore:true,animateLaunch:true,animateClose:true,animationDuration:400,showStartMenu:true,launchpadEnabled:true,edge:'bottom',systemTray:false,showNotificationArea:true,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,iconScale:100,position:50,positionMode:'center',positionOffset:0,bottomOffset:0,iconSpacing:10,launchpadScale:100,launchpadIconScale:100,pinned:2,added:0});
+  assert.equal(state.dockStatus,'saved');assert.deepEqual(state.dock,{screen:1,screenCount:1,enabled:true,running:true,material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,showRunning:true,runningPreview:false,animation:false,animateRestore:true,animateLaunch:true,animateClose:true,animationDuration:400,showStartMenu:true,startMenuAction:'windows',launchpadEnabled:true,edge:'bottom',systemTray:false,showNotificationArea:true,showStatusNetwork:true,showStatusVolume:true,showStatusBattery:true,showImeIndicator:true,showClock:true,topmost:false,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,iconScale:100,position:50,positionMode:'center',positionOffset:0,bottomOffset:0,iconSpacing:10,launchpadScale:100,launchpadIconScale:100,launchpadTheme:'dark',pinned:2,added:0});
   state=reduce(state,{type:'host',message:snapshot({error:'limit'})});
   assert.equal(state.dockStatus,'error');assert.match(dockStatus(state),/上限/);
   assert.equal(reduce(initialState(),{type:'unavailable',scope:'all'}).dockStatus,'unavailable');
@@ -146,6 +146,43 @@ test('Dock system tray uses independent confirmed settings and a boolean wire co
   assert.deepEqual(sent,['v1|dock|showNotificationArea|true','v1|dock|showNotificationArea|false']);
 });
 
+test('Dock IME indicator, clock and start button action validate and render in both languages',()=>{
+  const sent=[],bridge=createBridge({postMessage:value=>sent.push(value)});
+  assert.equal(bridge.send('dock','showImeIndicator',false),true);
+  assert.equal(bridge.send('dock','showClock',false),true);
+  assert.equal(bridge.send('dock','showStatusNetwork',false),true);
+  assert.equal(bridge.send('dock','showStatusVolume',false),true);
+  assert.equal(bridge.send('dock','showStatusBattery',false),true);
+  assert.equal(bridge.send('dock','startMenuAction','windows'),true);
+  assert.equal(bridge.send('dock','startMenuAction','launchpad'),true);
+  assert.equal(bridge.send('dock','startMenuAction','invalid'),false);
+  assert.equal(bridge.send('dock','showImeIndicator','false'),false);
+  assert.equal(bridge.send('dock','showStatusVolume','false'),false);
+  assert.deepEqual(sent,['v1|dock|showImeIndicator|false','v1|dock|showClock|false','v1|dock|showStatusNetwork|false','v1|dock|showStatusVolume|false','v1|dock|showStatusBattery|false','v1|dock|startMenuAction|windows','v1|dock|startMenuAction|launchpad']);
+  const message=snapshot({showImeIndicator:false,showClock:true,showStatusNetwork:false,showStatusVolume:true,showStatusBattery:false,startMenuAction:'windows',result:'applied',saved:true,loadStatus:'loaded'});
+  assert.equal(validHostMessage(message),true);
+  assert.equal(validDockState(snapshot({startMenuAction:'other'})),false);
+  assert.equal(validDockState(snapshot({showImeIndicator:1})),false);
+  assert.equal(validDockState(snapshot({showClock:'yes'})),false);
+  assert.equal(validDockState(snapshot({showStatusNetwork:'no'})),false);
+  assert.equal(validDockState(snapshot({showStatusVolume:0})),false);
+  assert.equal(validDockState(snapshot({showStatusBattery:null})),false);
+  const state=reduce(initialState(),{type:'host',message});
+  try {
+    for(const language of ['zh-CN','en']){
+      setLanguage(language);
+      const html=dockPage(state,'settings');
+      assert.match(html,/data-action="dock-show-ime-indicator"/);
+      assert.match(html,/data-action="dock-show-clock"/);
+      assert.match(html,/data-action="dock-show-status-network"/);
+      assert.match(html,/data-action="dock-show-status-volume"/);
+      assert.match(html,/data-action="dock-show-status-battery"/);
+      assert.match(html,/data-dock-start-action="windows" aria-pressed="true"/);
+      assert.match(html,/data-dock-start-action="launchpad" aria-pressed="false"/);
+    }
+  } finally {setLanguage('zh-CN');}
+});
+
 test('Dock running-area changes wait for acknowledgement, preserve failures and reset on confirmation',()=>{
   let state=reduce(initialState(),{type:'host',message:snapshot({showRunning:true,reflection:true,systemTray:true})});
   state=reduce(state,{type:'request',scope:'dock',key:'showRunning',value:false});
@@ -174,7 +211,7 @@ test('Dock running-area switch is localized and follows busy state',()=>{
       setLanguage(language);
       const html=dockPage(state,'settings');
       const material=html.indexOf('id="dock-material"'),running=html.indexOf('data-action="dock-show-running"'),reset=html.indexOf('data-action="dock-reset"');
-      assert.ok(material>=0&&material<running&&running<reset);
+      assert.ok(running>=0&&running<material&&material<reset);
       const control=html.match(/<button[^>]*data-action="dock-show-running"[^>]*>/)?.[0]||'';
       assert.match(control,/aria-checked="true"/);
       assert.match(control,language==='en'?/aria-label="Running apps"/:/aria-label="运行区"/);
@@ -182,8 +219,7 @@ test('Dock running-area switch is localized and follows busy state',()=>{
       for(const dockStatus of ['loading','saving'])
         assert.match(dockPage({...state,dockStatus},'settings'),/<button[^>]*data-action="dock-show-running"[^>]*disabled/);
       assert.match(dockPage({...state,dock:{...state.dock,showRunning:false}},'settings'),/<button[^>]*aria-checked="false"[^>]*data-action="dock-show-running"/);
-      for(const tab of ['dock','control-center','details'])
-        assert.doesNotMatch(dockPage(state,tab),/data-action="dock-show-running"/);
+      assert.doesNotMatch(dockPage(state,'details'),/data-action="dock-show-running"/);
     }
   } finally {setLanguage('zh-CN');}
 });
@@ -193,12 +229,12 @@ test('Dock settings place control center after running apps and omit launchpad c
   const settings=dockPage(state,'settings');
   assert.match(settings,/data-settings-scope="dock"/);
   assert.match(settings,/id="dock-material"/);
-  assert.equal([...settings.matchAll(/class="settings-group__body"/g)].length,5);
-  assert.doesNotMatch(settings,/data-action="dock-reflection"/);
+  assert.equal([...settings.matchAll(/class="settings-group__body"/g)].length,8);
+  assert.match(settings,/data-action="dock-reflection"/);
   for(const value of ['liquid-glass','frosted-glass','none'])
     assert.ok(settings.includes(`data-dock-material="${value}" aria-pressed="${value==='frosted-glass'}"`));
   assert.match(settings,/data-action="dock-reset"/);
-  assert.doesNotMatch(settings,/id="dock-icon-scale"|data-dock-summary/);
+  assert.doesNotMatch(settings,/data-dock-summary/);
   const runAt=settings.indexOf('data-action="dock-show-running"'),centerAt=settings.indexOf('data-action="dock-system-tray"');
   const summonAt=settings.indexOf('data-action="dock-summon-enabled"');
   assert.ok(runAt>=0&&runAt<centerAt&&centerAt<summonAt,'control center follows the running-area setting');
@@ -212,8 +248,8 @@ test('Dock settings place control center after running apps and omit launchpad c
   assert.match(dock,/data-action="dock-reflection"/);
   assert.match(dock,/id="dock-reflection-ratio"[^>]+value="50"[^>]+disabled/);
   assert.match(dock,/id="dock-reflection-transparency"[^>]+value="50"[^>]+disabled/);
-  assert.doesNotMatch(dock,/id="dock-material"|data-action="dock-reset"|id="dock-launchpad-scale"/);
-  assert.match(settings,/id="dock-material"[\s\S]*data-action="dock-launchpad-enabled"[\s\S]*id="dock-launchpad-scale"[\s\S]*id="dock-launchpad-icon-scale"[\s\S]*id="dock-screen-label"/);
+  assert.match(dock,/id="dock-icon-scale"[\s\S]*id="dock-screen-label"[\s\S]*id="dock-material"[\s\S]*data-action="dock-launchpad-enabled"[\s\S]*id="dock-launchpad-scale"[\s\S]*id="dock-launchpad-icon-scale"[\s\S]*data-action="dock-reset"/);
+  assert.match(settings,/id="dock-screen-label"[\s\S]*id="dock-material"[\s\S]*data-action="dock-launchpad-enabled"[\s\S]*id="dock-launchpad-scale"[\s\S]*id="dock-launchpad-icon-scale"/);
   assert.equal(dockPage(state,'launchpad'),settings);
   assert.equal(validDockState(snapshot({launchpadEnabled:0})),false);
   assert.equal(reduce(initialState(),{type:'host',message:snapshot({launchpadEnabled:false})}).dock.launchpadEnabled,false);
@@ -223,27 +259,16 @@ test('Dock settings place control center after running apps and omit launchpad c
   assert.match(dockPage(state,'details'),/应用显示桌面上的图标/);
 });
 
-test('Dock sidebar has distinct localized navigation and the generated icon family',()=>{
+test('Dock settings flatten into a single page with inline info toggle',()=>{
   const state={...initialState(),dockStatus:'idle'};
   try {
     for(const language of ['zh-CN','en']){
       setLanguage(language);
-      for(const tab of ['dock','settings','details']){
-        const html=dockPage(state,tab);
-        const nav=html.match(/<nav[^>]*role="tablist"[^>]*>([\s\S]*?)<\/nav>/)?.[1]||'';
-        assert.deepEqual([...nav.matchAll(/data-tab="([^"]+)"/g)].map(match=>match[1]),
-          ['dock','settings','details']);
-        assert.deepEqual([...nav.matchAll(/aria-selected="true" data-tab="([^"]+)"/g)].map(match=>match[1]),[tab]);
-        for(const [key,icon] of [['dock','dock'],['settings','settings']]){
-          const button=nav.match(new RegExp(`<button[^>]*data-tab="${key}"[^>]*>([\\s\\S]*?)<\\/button>`))?.[1]||'';
-          assert.match(button,new RegExp(`${icon}-${tab===key?'selected':'default'}-24\\.png`));
-          assert.match(button,/-48\.png 2x, [^"]+-72\.png 3x/);
-        }
-        assert.match(nav,/data-tab="settings"[^>]*>[\s\S]*settings-(?:default|selected)-24\.png[\s\S]*data-tab="details"/,
-          'the existing settings gear remains immediately above Details');
-        assert.doesNotMatch(nav,/data-tab="launchpad"/);
-        assert.doesNotMatch(nav,language==='en'?/Control center/:/控制中心/);
-      }
+      const html=dockPage(state,'dock');
+      assert.match(html,/settings--single/);
+      assert.match(html,/data-action="toggle-settings-info"/);
+      assert.doesNotMatch(html,/<nav[^>]*role="tablist"/);
+      assert.doesNotMatch(html,/data-tab="launchpad"/);
     }
   } finally {setLanguage('zh-CN');}
 });

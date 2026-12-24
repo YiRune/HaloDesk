@@ -9,6 +9,8 @@ class DockDesktopLayer final {
 public:
     static constexpr UINT Message = WM_APP + 0x7c2;
     static constexpr UINT_PTR FallbackTimer = 0x7c2;
+    static constexpr UINT_PTR LocationTimer = 0x7c5;
+    static constexpr UINT LocationDebounceMs = 60;
     DockDesktopLayer() = default;
     DockDesktopLayer(const DockDesktopLayer&) = delete;
     DockDesktopLayer& operator=(const DockDesktopLayer&) = delete;
@@ -16,19 +18,35 @@ public:
     void Start(HWND icons, HWND bar);
     void Stop();
     void Place();
+    void SetSmartHide(bool enabled);
+    void SetRestBounds(const RECT& bounds);
+    bool ShouldCover() const;
+    bool IsObscured() const;
+    bool IsFullscreenProtected() const;
+    void PlaceBehindTaskbar();
     bool Summon(bool allowFullscreen = true);
     void Restore();
     void Consumed() { pending_ = false; }
-    // True only during shared foreground fullscreen/exclusive protection.
-    // Ordinary maximized/background windows just cover the resident Dock.
+    void LocationTimerElapsed();
+    // True during shared foreground fullscreen/exclusive protection, or when
+    // smart auto-hide steps aside for an overlapping application window.
+    bool SmartHide() const { return smartHide_; }
     bool Summoned() const { return summoned_; }
     bool FullscreenBypass() const { return summoned_ && summonFullscreenBypass_; }
     bool Covered() const { return covered_; }
 private:
     void Request();
+    void RequestDebounced();
+    void UpdateLocationHook(HWND foreground);
     static void CALLBACK Event(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
     HWND icons_ = nullptr, bar_ = nullptr;
-    std::array<HWINEVENTHOOK, 4> hooks_{};
-    bool pending_ = false, covered_ = false, fallback_ = false, summoned_ = false, summonFullscreenBypass_ = false;
+    std::array<HWINEVENTHOOK, 5> hooks_{};
+    HWINEVENTHOOK locationHook_ = nullptr;
+    DWORD locationPid_ = 0, locationTid_ = 0;
+    RECT restBounds_{};
+    bool hasRestBounds_ = false;
+    bool pending_ = false, locationPending_ = false, covered_ = false, fallback_ = false, summoned_ = false, summonFullscreenBypass_ = false;
+    bool retractingBehindTaskbar_ = false;
+    bool smartHide_ = false;
 };
 }  // namespace lume::platform::windows

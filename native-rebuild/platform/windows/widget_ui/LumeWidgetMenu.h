@@ -42,6 +42,9 @@ public:
                                     bool canClose,
                                     const std::uint32_t* iconPixels = nullptr,
                                     unsigned iconWidth = 0, unsigned iconHeight = 0);
+    // Start button right-click Quick Links menu, anchored to the Dock Start icon
+    // instead of popping over the native Windows taskbar.
+    static UINT ShowStartQuickMenu(HWND owner, POINT anchorCenterTop);
     // Launchpad add button: a single "add files" entry plus "new collection",
     // followed by a small file/folder choice for the add entry.
     static UINT ShowLaunchpadAdd(HWND owner, POINT position);
@@ -54,7 +57,7 @@ public:
 	enum class Scope { Desktop, Application };
 	// Compact text-only layout for short menus such as the application tray.
 	static UINT ShowItems(HWND owner, POINT position, const std::vector<Action>& items, bool compact = false,
-		Scope scope = Scope::Desktop);
+		Scope scope = Scope::Desktop, bool centerAbove = false);
 	static UINT ShowScreenshotPin(HWND owner, POINT position);
 	// Audio spectrum: 30 + style index, IDM_LUME_WIDGET_SIZE_FIRST.. for 50..300%,
 	// shared position commands, then 11 settings, 12 lock and 1 close.

@@ -157,7 +157,7 @@ export function mountTodoBoards(root,{bridge,notify=()=>{}}={}){
     const overdue=!task.completed&&task.date&&task.date<today();
     const span=task.days>1&&task.endDate?`${dayLabel(task.date,today())} – ${dayLabel(task.endDate,today())}`:dayLabel(task.date,today());
     const when=[span,task.allDay?t('全天','All day'):task.time].filter(Boolean).join(' ');
-    return `<article class="tb-card${task.completed?' is-done':''}${overdue?' is-overdue':''}" data-tb-card="${h(task.id)}" draggable="${data.writable}" style="--tc:${COLOR_RGB[task.color]||'rgba(255,255,255,.34)'}">
+    return `<article class="tb-card${task.completed?' is-done':''}${overdue?' is-overdue':''}" data-tb-card="${h(task.id)}" draggable="${data.writable}" style="--tc:${COLOR_RGB[task.color]||'var(--tb-default-color, rgba(255,255,255,.34))'}">
       <button type="button" class="tb-check" data-tb-toggle="${h(task.id)}" role="checkbox" aria-checked="${task.completed}" aria-label="${h(task.completed?t('标记为未完成','Mark as not done'):t('完成','Complete'))} ${h(task.title)}" ${data.writable?'':'disabled'}>${icon.check}</button>
       <button type="button" class="tb-card__body" data-tb-edit="${h(task.id)}">
         <span class="tb-card__title">${h(task.title)}</span>
@@ -214,7 +214,7 @@ export function mountTodoBoards(root,{bridge,notify=()=>{}}={}){
     for(let index=0;index<42;index++){
       const day=index-offset+1,key=toKey(new Date(year,month-1,day)),outside=day<1||day>days;
       const list=byDay.get(key)||[],open=list.filter(task=>!task.completed);
-      const dots=open.slice(0,3).map(task=>`<i style="--c:${COLOR_RGB[task.color]||'#8e9bff'}"></i>`).join('')||(list.length?'<i style="--c:rgba(255,255,255,.3)"></i>':'');
+      const dots=open.slice(0,3).map(task=>`<i style="--c:${COLOR_RGB[task.color]||'#8e9bff'}"></i>`).join('')||(list.length?'<i style="--c:var(--tb-default-color, rgba(255,255,255,.3))"></i>':'');
       cells+=`<button type="button" class="tb-day${outside?' is-outside':''}${key===today()?' is-today':''}${key===s.selected?' is-selected':''}" data-tb-day="${key}" data-tb-drop-day="${key}" aria-label="${h(dayLabel(key,today()))}${list.length?` · ${list.length}`:''}" aria-pressed="${key===s.selected}"><span>${new Date(year,month-1,day).getDate()}</span><span class="tb-day__dots">${dots}</span></button>`;
     }
     const list=(byDay.get(s.selected)||[]).slice().sort((a,b)=>Number(a.completed)-Number(b.completed)||(a.time||'99').localeCompare(b.time||'99'));

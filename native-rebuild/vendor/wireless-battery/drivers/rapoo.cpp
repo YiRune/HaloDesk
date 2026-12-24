@@ -55,7 +55,18 @@ const Model kModels[] = {
     { 0x1200, 0x1200, L"Rapoo VT9 Air" },
 };
 
-const Model* FindModel(USHORT pid) {
+// MLOONG (名龙星球, VID A8A4) Nordic nRF54L mice share the exact same 19-byte
+// passive status frame on FF00:0002, using report ID 0x06 instead of 0x07.
+const Model kMloongModels[] = {
+    { 0x1001, 0x1002, L"MLOONG MX302 Pro" },
+};
+
+const Model* FindModel(USHORT vid, USHORT pid) {
+    if (vid == 0xA8A4) {
+        for (const auto& model : kMloongModels)
+            if (pid == model.cable || pid == model.receiver) return &model;
+        return nullptr;
+    }
     for (const auto& model : kModels)
         if (pid == model.cable || pid == model.receiver) return &model;
     return nullptr;
@@ -116,12 +127,14 @@ bool ReadBattery(std::unique_ptr<HidDev>& slot, const HidColl& c, Rapoo::Battery
 
 void PollRapoo(PollContext& ctx) {
     std::set<std::wstring> present;
-    for (auto [vid, pid] : ctx.Products(0x24AE)) {
-        for (const HidColl* c : ctx.Find(vid, pid, [pid](const HidColl& c) {
+    for (USHORT targetVid : { (USHORT)0x24AE, (USHORT)0xA8A4 })
+    for (auto [vid, pid] : ctx.Products(targetVid)) {
+        for (const HidColl* c : ctx.Find(vid, pid, [vid, pid](const HidColl& c) {
                  // The other vendor collections are for configuration/firmware, not battery.
-                 return c.page() == 0xFF00 && c.usage() == 0x0002 &&
-                        (c.inLen() == 16 || c.inLen() == 19 || (c.inLen() == 13 && (pid == 0x1417 || pid == 0x1214)) ||
-                         (c.inLen() == 7 && IsLegacyVT3Pro(pid)));
+                 if (c.page() != 0xFF00 || c.usage() != 0x0002) return false;
+                 if (vid == 0xA8A4) return c.inLen() == 16 || c.inLen() == 19;
+                 return c.inLen() == 16 || c.inLen() == 19 || (c.inLen() == 13 && (pid == 0x1417 || pid == 0x1214)) ||
+                        (c.inLen() == 7 && IsLegacyVT3Pro(pid));
              })) {
             present.insert(c->path);
             auto& slot = g_rapoo[c->path];
@@ -134,18 +147,20 @@ void PollRapoo(PollContext& ctx) {
                 }
             }
             Rapoo::Battery battery;
-            auto profile = c->inLen() == 7 ? Rapoo::Profile::LegacyVT3Pro : Rapoo::Profile::Nordic54L;
+            auto profile = vid == 0xA8A4 ? Rapoo::Profile::Nordic54LReport06
+                         : c->inLen() == 7 ? Rapoo::Profile::LegacyVT3Pro : Rapoo::Profile::Nordic54L;
             if (!ReadBattery(slot, *c, battery, profile, fresh)) continue;
 
-            const Model* model = FindModel(battery.mousePid ? battery.mousePid : pid);
+            const Model* model = FindModel(vid, battery.mousePid ? battery.mousePid : pid);
             USHORT identity = model ? (model->cable ? model->cable : model->receiver)
                                     : (battery.mousePid ? battery.mousePid : pid);
             DeviceStatus s;
-            s.key = L"rapoo:" + Hex4(identity);
+            s.key = (vid == 0xA8A4 ? L"mloong:" : L"rapoo:") + Hex4(identity);
             s.name = model ? model->name : HidProduct(*c);
             // No confirmed cable PID for the 1244 receiver; keep its own identity/key.
-            if (pid == 0x1244) s.name = L"Rapoo VT3 Pro Max";
-            if (s.name.empty() || s.name == L"Rapoo Gaming Device") s.name = L"Rapoo wireless mouse";
+            if (vid == 0x24AE && pid == 0x1244) s.name = L"Rapoo VT3 Pro Max";
+            if (s.name.empty() || s.name == L"Rapoo Gaming Device")
+                s.name = vid == 0xA8A4 ? L"MLOONG wireless mouse" : L"Rapoo wireless mouse";
             s.kind = DeviceKind::Mouse;
             if (battery.connection == Rapoo::Connection::Cable ||
                 (battery.connection == Rapoo::Connection::Unknown && model && pid == model->cable))

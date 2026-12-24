@@ -164,6 +164,24 @@ struct OrganizerIconCache::Impl {
         }
         return SetPaths(paths,std::move(callback),size);
     }
+    bool Invalidate(const std::vector<std::wstring>& targets){
+        if(targets.empty())return true;
+        std::vector<std::wstring> paths;Notify callback;unsigned size=0;bool anyActive=false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for(const auto& path:targets){
+                if(auto it=cache.find(path);it!=cache.end()){
+                    it->second.requestedSize=0;
+                    it->second.retryAfter=0;
+                }
+                attempts.erase(path);
+                if(wanted.count(path))anyActive=true;
+            }
+            if(!anyActive||wanted.empty())return true;
+            paths.assign(wanted.begin(),wanted.end());callback=notify;size=requestedSize;
+        }
+        return SetPaths(paths,std::move(callback),size);
+    }
     void Suspend(){
         cancelled=true;
         if(worker.joinable())worker.join();
@@ -194,6 +212,7 @@ OrganizerIconCache::OrganizerIconCache(Loader loader,bool keepRecent,std::size_t
 OrganizerIconCache::~OrganizerIconCache()=default;
 bool OrganizerIconCache::SetPaths(const std::vector<std::wstring>& paths,Notify notify,unsigned pixelSize){return impl_->SetPaths(paths,std::move(notify),pixelSize);}
 bool OrganizerIconCache::RetryMissing(){return impl_->RetryMissing();}
+bool OrganizerIconCache::Invalidate(const std::vector<std::wstring>& paths){return impl_->Invalidate(paths);}
 std::shared_ptr<const WidgetBitmap> OrganizerIconCache::Find(const std::wstring& path)const{return impl_->Find(path);}
 std::size_t OrganizerIconCache::CachedPaths()const{std::lock_guard<std::mutex> lock(impl_->mutex);return impl_->cache.size();}
 void OrganizerIconCache::Suspend(){impl_->Suspend();}

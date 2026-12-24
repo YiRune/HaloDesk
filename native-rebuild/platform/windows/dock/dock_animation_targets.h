@@ -20,6 +20,8 @@ struct Targets {
     DWORD clickTime;
     ULONGLONG clickProgram, clickWindow;
     Destination clickDestination;
+    LONG hidden;
+    RECT fallbackRect;
 };
 inline std::wstring Mapping(HMONITOR monitor, DWORD owner) {
     MONITORINFOEXW info{};
@@ -66,6 +68,8 @@ public:
         table_->bar = bar_ = source.bar;
         table_->icons = source.icons;
         table_->edge = source.edge;
+        table_->hidden = source.hidden;
+        table_->fallbackRect = source.fallbackRect;
         table_->count = std::clamp(source.count, 0L, Capacity);
         std::copy_n(source.slots, table_->count, table_->slots);
         InterlockedIncrement(&table_->sequence);
@@ -103,6 +107,8 @@ inline bool VisibleTarget(const Targets& table, HMONITOR monitor, DWORD owner,
         const HWND icons = static_cast<HWND>(LongToHandle(table.icons));
         std::vector<dock_slots::Slot> running, groups, direct;
         const LONG edge = table.edge;
+        const bool hidden = table.hidden != 0;
+        const RECT fallbackRect = table.fallbackRect;
         for (LONG i = 0, count = std::clamp(table.count, 0L, Capacity); i < count; ++i) {
             const auto slot = table.slots[i];
             if ((slot.kind == CollectionWindow && window && slot.key == window) ||
@@ -112,12 +118,18 @@ inline bool VisibleTarget(const Targets& table, HMONITOR monitor, DWORD owner,
         }
         MemoryBarrier();
         if (before != table.sequence) continue;
-        if ((running.empty() && groups.empty() && direct.empty()) || edge < 0 || edge > 3) return false;
+        if (edge < 0 || edge > 3) return false;
+        const bool hasSpecific = !running.empty() || !groups.empty() || !direct.empty();
+        if (!hasSpecific && (!minimizing || IsRectEmpty(&fallbackRect))) return false;
         DWORD iconPid = 0, barPid = 0;
         GetWindowThreadProcessId(icons, &iconPid);
         GetWindowThreadProcessId(bar, &barPid);
-        if (iconPid != owner || barPid != owner || !IsWindowVisible(icons) || IsIconic(icons) ||
-            !IsWindowVisible(bar) || IsIconic(bar)) return false;
+        if (iconPid != owner || barPid != owner || IsIconic(icons) || IsIconic(bar)) return false;
+        const bool dockVisible = IsWindowVisible(icons) && IsWindowVisible(bar);
+        // While minimizing a maximized/fullscreen/game window, a smart-hidden
+        // Dock is covered until the minimize completes. Shrink straight to its
+        // rest slot on this monitor instead of falling back to the native taskbar.
+        if (!dockVisible && !(minimizing && hidden)) return false;
         // A visible running tile owns both directions, including program-only matches.
         for (auto* candidates : {&running, &direct, &groups}) {
             std::stable_sort(candidates->begin(), candidates->end(), [](const auto& a, const auto& b) { return a.kind < b.kind; });
@@ -125,15 +137,27 @@ inline bool VisibleTarget(const Targets& table, HMONITOR monitor, DWORD owner,
                 const RECT rect{match.left, match.top, match.right, match.bottom};
                 if (IsRectEmpty(&rect)) continue;
                 const POINT center{(rect.left + rect.right)/2, (rect.top + rect.bottom)/2};
+                if (MonitorFromPoint(center, MONITOR_DEFAULTTONULL) != monitor) continue;
+                if (minimizing && hidden) {
+                    result = {rect, edge};
+                    return true;
+                }
                 const HWND hit = GetAncestor(WindowFromPhysicalPoint(center), GA_ROOT);
                 // A normal desktop-layer Dock is behind the window being minimized.
                 // Its own window (or an owned shadow) can cover the landing point.
                 const bool leaving = minimizing && hit &&
                     (hit == source || GetAncestor(hit, GA_ROOTOWNER) == source);
-                if ((hit == icons || hit == bar || leaving) && MonitorFromPoint(center, MONITOR_DEFAULTTONULL) == monitor) {
+                if (hit == icons || hit == bar || leaving) {
                     result = {rect, edge};
                     return true;
                 }
+            }
+        }
+        if (minimizing && !IsRectEmpty(&fallbackRect)) {
+            const POINT center{(fallbackRect.left + fallbackRect.right)/2, (fallbackRect.top + fallbackRect.bottom)/2};
+            if (MonitorFromPoint(center, MONITOR_DEFAULTTONULL) == monitor) {
+                result = {fallbackRect, edge};
+                return true;
             }
         }
         return false;

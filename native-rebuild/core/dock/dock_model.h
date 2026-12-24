@@ -66,11 +66,18 @@ struct Preferences {
     bool systemTray = false;   // retired status strip; kept only so old files round-trip
     bool controlCenter = true; // Lume control center at the right edge
     bool showNotificationArea = true;
+    bool showStatusNetwork = true;
+    bool showStatusVolume = true;
+    bool showStatusBattery = true;
+    bool showImeIndicator = true;
+    bool showClock = true;
+    bool topmost = false;       // float above normal windows; step back for fullscreen/maximized
     bool showRunning = true;   // separate running-app section; pinned running state is retained
     bool runningPreview = false;
     bool animation = false, animateRestore = true, animateLaunch = true, animateClose = true;
     int animationDuration = DefaultAnimationDurationMs;
     bool showStartMenu = true;
+    bool startMenuUsesLaunchpad = false;
     bool launchpadEnabled = true;
     Edge edge = Edge::Bottom;
     int screen = -1;
@@ -129,12 +136,28 @@ std::vector<Entry> Filter(const std::vector<Entry>&, std::string_view query, con
 int PageCount(std::size_t items);
 std::vector<Entry> PageItems(const std::vector<Entry>&, int page);
 
-enum class Kind { Launchpad, Lume, Pinned, Running, Separator, Collection, Window, SystemTray, StartMenu, NotificationArea };
+enum class Kind { Launchpad, Lume, Pinned, Running, Separator, Collection, Window, SystemTray, StartMenu, NotificationArea, Network, Volume, Battery, ImeIndicator, Clock };
+enum class ProgressState { None, Normal, Paused, Error };
+struct TitleProgress {
+    float value = -1.f;  // -1 = none, 0..1 = determinate
+    ProgressState state = ProgressState::None;
+};
+// Zero-injection progress parser for window titles (browsers, Explorer copy/move,
+// archivers, installers, IDM, launchers, build terminals).
+TitleProgress ParseTitleProgress(std::string_view title);
+constexpr bool IsSystemRightItem(Kind kind) {
+    return kind == Kind::NotificationArea ||
+           kind == Kind::Network || kind == Kind::Volume ||
+           kind == Kind::Battery || kind == Kind::SystemTray ||
+           kind == Kind::ImeIndicator || kind == Kind::Clock;
+}
 struct RunningApp {
     std::string executable, name;
     bool asWindows = false;  // shown as its window thumbnails instead of a running icon
     std::uint64_t frontWindow = 0;
     std::vector<std::uint64_t> windows;
+    float progress = -1.f;
+    ProgressState progressState = ProgressState::None;
 };
 // A program window shown at the end of the Dock as a live thumbnail: every
 // window of a program that is not pinned, and minimized windows of pinned ones.
@@ -159,6 +182,10 @@ struct Item {
     std::string runningProgram;
     std::vector<std::uint64_t> animationWindows;
     std::vector<std::string> collectionPrograms;  // resolved targets, including apps that have not started yet
+    // Runtime-only attention/progress indicators (never persisted).
+    bool attention = false;
+    float progress = -1.f;
+    ProgressState progressState = ProgressState::None;
 };
 // Items the user can drag to a new place, and drag off the Dock to remove.
 bool Movable(const Item&);

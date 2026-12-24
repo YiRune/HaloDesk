@@ -36,6 +36,7 @@ bool IsWeChatExecutablePath(std::wstring_view path);
 bool IsNotificationAppForeground(std::string_view source);
 bool IsNotificationAppVisibleOnScreen(std::string_view source, DWORD preferredPid = 0);
 bool MatchesInstalledNotificationApp(std::string_view source, std::wstring_view identity, std::wstring_view target);
+bool MatchesTrayIconName(std::string_view source, std::wstring_view rawName, bool allowFallback = false);
 enum class QQNotificationAccess { Unspecified, Allowed, Denied, Unavailable };
 enum class QQNotificationChannel { Disabled, System, Attention, AccessRequired, Denied, Unavailable };
 enum class NotificationOpenOrigin { Popup, History };

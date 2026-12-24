@@ -87,12 +87,19 @@ export function validDockState(message) {
   const keys=['version','type','enabled','running','material','reflection','systemTray',
     'iconScale','position','bottomOffset','iconSpacing','pinned','added',
     'materialStatus','loadStatus','error','result','saved'];
-  const optional=['screen','screenCount','screenNames','reflectionRatio','reflectionTransparency','showRunning','runningPreview','animation','animateRestore','animateLaunch','animateClose','animationDuration','showStartMenu','launchpadEnabled','edge','showNotificationArea','summonEnabled','summonMode','summonShortcutCode','summonHotkeyRegistered','visibleItems','layersVisible','missingIcons','iconCachePaths','launchpadScale','launchpadIconScale','launchpadMaximized','launchpadTheme','launchpadRemoved','positionMode','positionOffset'];
+  const optional=['screen','screenCount','screenNames','reflectionRatio','reflectionTransparency','showRunning','runningPreview','animation','animateRestore','animateLaunch','animateClose','animationDuration','showStartMenu','startMenuAction','launchpadEnabled','edge','showNotificationArea','showStatusNetwork','showStatusVolume','showStatusBattery','showImeIndicator','showClock','topmost','summonEnabled','summonMode','summonShortcutCode','summonHotkeyRegistered','visibleItems','layersVisible','missingIcons','iconCachePaths','launchpadScale','launchpadIconScale','launchpadMaximized','launchpadTheme','launchpadRemoved','positionMode','positionOffset'];
   return !!message&&typeof message==='object'&&!Array.isArray(message)&&
     keys.every(key=>Object.hasOwn(message,key))&&Object.keys(message).every(key=>keys.includes(key)||optional.includes(key))&&
     message.version===1&&message.type==='dock-state'&&
     ['enabled','running','saved','reflection','systemTray'].every(key=>typeof message[key]==='boolean')&&
     (!Object.hasOwn(message,'showNotificationArea')||typeof message.showNotificationArea==='boolean')&&
+    (!Object.hasOwn(message,'showStatusNetwork')||typeof message.showStatusNetwork==='boolean')&&
+    (!Object.hasOwn(message,'showStatusVolume')||typeof message.showStatusVolume==='boolean')&&
+    (!Object.hasOwn(message,'showStatusBattery')||typeof message.showStatusBattery==='boolean')&&
+    (!Object.hasOwn(message,'showImeIndicator')||typeof message.showImeIndicator==='boolean')&&
+    (!Object.hasOwn(message,'showClock')||typeof message.showClock==='boolean')&&
+    (!Object.hasOwn(message,'startMenuAction')||['launchpad','windows'].includes(message.startMenuAction))&&
+    (!Object.hasOwn(message,'topmost')||typeof message.topmost==='boolean')&&
     (message.screen===undefined||inRange(message.screen,0,64))&&
     (message.screenCount===undefined||inRange(message.screenCount,0,64))&&
     (!Object.hasOwn(message,'screenNames')||validScreenNames(message.screenNames,message.screenCount))&&
@@ -272,7 +279,7 @@ export function dockPage(state,tab='dock') {
   const edge=state.dock.edge??'bottom';
   const [positionLabel,firstOffset,lastOffset]=positionLabels(edge);
   const positionOptions=[['center',t('居中','Center')],['left',firstOffset],['right',lastOffset]];
-  const body=tab==='dock'?
+  const mainBody=
     appearance(`<div class="setting-row">${rangeControl('dock-icon-scale',t('图标大小','Icon size'),state.dock.iconScale,50,120,'%',disabled)}</div>`+
     `<div class="setting-row">${rangeControl('dock-icon-spacing',t('图标间距','Icon spacing'),state.dock.iconSpacing??10,4,24,' px',disabled)}</div>`)+
     settingsGroup(`<div class="setting-row"><label for="dock-edge">${t('Dock栏位置','Dock position')}</label><select id="dock-edge" aria-label="${t('Dock栏位置','Dock position')}" ${disabled?'disabled':''}>${dockEdges().map(([value,label])=>`<option value="${value}" ${edge===value?'selected':''}>${label}</option>`).join('')}</select></div>`+
@@ -280,36 +287,46 @@ export function dockPage(state,tab='dock') {
       `<button type="button" data-dock-position="${value}" aria-pressed="${positionMode===value}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div></div>`+
     `<div class="setting-row" data-dock-position-offset-row${positionMode==='center'?' hidden':''}>${rangeControl('dock-position-offset',t('偏移量','Offset'),state.dock.positionOffset??0,0,50,'%',disabled)}</div>`+
     `<div class="setting-row">${rangeControl('dock-bottom-offset',edgeOffsetLabel(edge),state.dock.bottomOffset??0,0,160,' px',disabled)}</div>`,t('位置','Position'))+
-    settingsGroup(`<div class="setting-row"><label>${reflectionLabel}</label>${toggle(state.dock.reflection,reflectionLabel,'dock-reflection',disabled)}</div>`+
-    `<div class="setting-row">${rangeControl('dock-reflection-ratio',t('倒影比例','Reflection ratio'),state.dock.reflectionRatio??dockReflectionDefaults.reflectionRatio,0,100,'%',reflectionDisabled)}</div>`+
-    `<div class="setting-row">${rangeControl('dock-reflection-transparency',t('透明度比例','Transparency'),state.dock.reflectionTransparency??dockReflectionDefaults.reflectionTransparency,0,100,'%',reflectionDisabled)}</div>`,reflectionLabel):
-    tab==='settings'?
+    settingsGroup(`<div class="setting-row dock-display-row"><span id="dock-screen-label">${t('显示策略','Display policy')}</span><div class="island-appearance__segments" role="group" aria-labelledby="dock-screen-label" data-dock-screens="${state.dock.screenCount??1}">${screenButtons(state.dock,disabled)}</div></div>`+
+    settingsScreenName(state.dock)+
+    `<p data-dock-screen-unavailable ${disconnected(state.dock)?'':'hidden'}>${t('所选屏幕未连接，暂在主屏显示','The selected screen is disconnected. Showing on the primary screen for now.')}</p>`+
+    `<div class="setting-row dock-display-row"><span id="dock-layer-label">${t('显示层级','Display layer')}</span><div class="island-appearance__segments" role="group" aria-labelledby="dock-layer-label">${[['desktop',t('桌面层','Desktop layer')],['above',t('智能隐藏','Auto-hide')]].map(([value,label])=>
+      `<button type="button" data-dock-layer="${value}" aria-pressed="${(state.dock.topmost?'above':'desktop')===value}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div></div>`+
+    `<div class="setting-row"><label>${t('开始菜单','Start menu')}</label>${toggle(state.dock.showStartMenu??true,t('开始菜单','Start menu'),'dock-show-start-menu',disabled)}</div>`+
+    `<div class="setting-row dock-display-row" data-dock-start-action-row${state.dock.showStartMenu===false?' hidden':''}><span id="dock-start-action-label">${t('开始按钮行为','Start button action')}</span><div class="island-appearance__segments" role="group" aria-labelledby="dock-start-action-label">${[['windows',t('系统开始','Windows Start')],['launchpad',t('应用启动台','Apps')]].map(([value,label])=>
+      `<button type="button" data-dock-start-action="${value}" aria-pressed="${(state.dock.startMenuAction??'windows')===value}" ${disabled||state.dock.showStartMenu===false?'disabled':''}>${label}</button>`).join('')}</div></div>`+
+    `<div class="setting-row"><label>${t('运行区','Running apps')}</label>${toggle(state.dock.showRunning??true,t('运行区','Running apps'),'dock-show-running',disabled)}</div>`+
+    `<div class="setting-row dock-display-row" data-dock-running-style${state.dock.showRunning===false?' hidden':''}><span id="dock-running-style-label">${t('显示方式','Display style')}</span><div class="island-appearance__segments" role="group" aria-labelledby="dock-running-style-label">${[[false,t('图标','Icon')],[true,t('预览','Preview')]].map(([preview,label])=>
+      `<button type="button" data-dock-running-preview="${preview}" aria-pressed="${preview===(state.dock.runningPreview??false)}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div></div>`+
+    (systemTrayAvailable?`<div class="setting-row"><label>${t('控制中心','Control center')}</label>${toggle(state.dock.systemTray,t('控制中心','Control center'),'dock-system-tray',disabled)}</div>`:'')+
+    `<div class="setting-row"><label>${t('系统托盘','System tray')}</label>${toggle(state.dock.showNotificationArea??true,t('系统托盘','System tray'),'dock-show-notification-area',disabled)}</div>`+
+    `<div class="setting-row"><label>${t('状态栏网络（Wi-Fi/以太网）','Status network (Wi-Fi/Ethernet)')}</label>${toggle(state.dock.showStatusNetwork??true,t('状态栏网络','Status network'),'dock-show-status-network',disabled)}</div>`+
+    `<div class="setting-row"><label>${t('状态栏音量（滚轮调节）','Status volume (scroll wheel)')}</label>${toggle(state.dock.showStatusVolume??true,t('状态栏音量','Status volume'),'dock-show-status-volume',disabled)}</div>`+
+    `<div class="setting-row"><label>${t('状态栏电池百分比','Status battery')}</label>${toggle(state.dock.showStatusBattery??true,t('状态栏电池百分比','Status battery'),'dock-show-status-battery',disabled)}</div>`+
+    `<div class="setting-row"><label>${t('输入法指示','IME indicator')}</label>${toggle(state.dock.showImeIndicator??true,t('输入法指示','IME indicator'),'dock-show-ime-indicator',disabled)}</div>`+
+    `<div class="setting-row"><label>${t('时间与通知中心','Clock & notifications')}</label>${toggle(state.dock.showClock??true,t('时间与通知中心','Clock & notifications'),'dock-show-clock',disabled)}</div>`,t('显示','Display'))+
     settingsGroup(`<div class="setting-row dock-material-row"><span class="setting-row__label" id="dock-material-label">${materialLabel}</span><div class="island-appearance__segments" id="dock-material" role="group" aria-labelledby="dock-material-label">${materials().map(([value,label])=>
       `<button type="button" data-dock-material="${value}" aria-pressed="${state.dock.material===value}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div></div>`,t('材质','Material'))+
     glassSettingsSection('dock')+
+    settingsGroup(`<div class="setting-row"><label>${reflectionLabel}</label>${toggle(state.dock.reflection,reflectionLabel,'dock-reflection',disabled)}</div>`+
+    `<div class="setting-row">${rangeControl('dock-reflection-ratio',t('倒影比例','Reflection ratio'),state.dock.reflectionRatio??dockReflectionDefaults.reflectionRatio,0,100,'%',reflectionDisabled)}</div>`+
+    `<div class="setting-row">${rangeControl('dock-reflection-transparency',t('透明度比例','Transparency'),state.dock.reflectionTransparency??dockReflectionDefaults.reflectionTransparency,0,100,'%',reflectionDisabled)}</div>`,reflectionLabel)+
     animationGroup(state.dock,disabled)+
     settingsGroup(`<div class="setting-row"><label>${launchpadLabel}</label>${toggle(launchpadEnabled,launchpadLabel,'dock-launchpad-enabled',disabled)}</div>`+
     `<div class="setting-row dock-display-row"><span id="dock-launchpad-theme-label">${t('应用主题','Apps theme')}</span><div class="island-appearance__segments" id="dock-launchpad-theme" role="group" aria-labelledby="dock-launchpad-theme-label">${[['dark',t('深色','Dark')],['transparent',t('透明','Transparent')]].map(([value,label])=>
       `<button type="button" data-dock-launchpad-theme="${value}" aria-pressed="${(state.dock.launchpadTheme??'dark')===value}" ${launchpadDisabled?'disabled':''}>${label}</button>`).join('')}</div></div>`+
     `<div class="setting-row">${rangeControl('dock-launchpad-scale',t('应用面板大小','Apps size'),state.dock.launchpadScale??100,60,140,'%',launchpadDisabled)}</div>`+
     `<div class="setting-row">${rangeControl('dock-launchpad-icon-scale',t('应用图标大小','Apps icon size'),state.dock.launchpadIconScale??100,50,120,'%',launchpadDisabled)}</div>`,t('应用','Apps'))+
-    settingsGroup(`<div class="setting-row dock-display-row"><span id="dock-screen-label">${t('显示策略','Display policy')}</span><div class="island-appearance__segments" role="group" aria-labelledby="dock-screen-label" data-dock-screens="${state.dock.screenCount??1}">${screenButtons(state.dock,disabled)}</div></div>`+
-    settingsScreenName(state.dock)+
-    `<p data-dock-screen-unavailable ${disconnected(state.dock)?'':'hidden'}>${t('所选屏幕未连接，暂在主屏显示','The selected screen is disconnected. Showing on the primary screen for now.')}</p>`+
-    `<div class="setting-row"><label>${t('开始菜单','Start menu')}</label>${toggle(state.dock.showStartMenu??true,t('开始菜单','Start menu'),'dock-show-start-menu',disabled)}</div>`+
-    `<div class="setting-row"><label>${t('运行区','Running apps')}</label>${toggle(state.dock.showRunning??true,t('运行区','Running apps'),'dock-show-running',disabled)}</div>`+
-    `<div class="setting-row dock-display-row" data-dock-running-style${state.dock.showRunning===false?' hidden':''}><span id="dock-running-style-label">${t('显示方式','Display style')}</span><div class="island-appearance__segments" role="group" aria-labelledby="dock-running-style-label">${[[false,t('图标','Icon')],[true,t('预览','Preview')]].map(([preview,label])=>
-      `<button type="button" data-dock-running-preview="${preview}" aria-pressed="${preview===(state.dock.runningPreview??false)}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div></div>`+
-    (systemTrayAvailable?`<div class="setting-row"><label>${t('控制中心','Control center')}</label>${toggle(state.dock.systemTray,t('控制中心','Control center'),'dock-system-tray',disabled)}</div>`:'')+
-    `<div class="setting-row"><label>${t('系统托盘','System tray')}</label>${toggle(state.dock.showNotificationArea??true,t('系统托盘','System tray'),'dock-show-notification-area',disabled)}</div>`,t('显示','Display'))+
     settingsGroup(`<div class="setting-row"><label>${t('启用唤出','Enable summon')}</label>${toggle(state.dock.summonEnabled,t('Dock 栏唤出','Summon Dock'),'dock-summon-enabled',disabled)}</div>`+
     summonShortcutRow(state),t('Dock 栏唤出','Summon Dock'))+
-    settingsReset('dock-reset',disabled,{currentStyle:true}):
+    settingsReset('dock-reset',disabled,{currentStyle:true});
+  const body=tab==='details'?
     `<div class="settings-details"><h3>${t('功能说明','About the Dock')}</h3>`+
-    `<p>${t('应用显示桌面上的图标（桌面本身不变），可以搜索，也可以用“添加”加入文件和文件夹。将运行区图标拖过分隔线，松开即可固定到应用区的对应位置。也可以右键固定或移除图标。','Apps shows your desktop icons (the desktop itself is unchanged); search them or use Add for files and folders. Drag a running app across the divider and drop it where you want to pin it. You can also right-click to pin or unpin.')}</p></div>`;
-  return settingsFrame({title,description,tab,body,status:dockStatus(state),error:state.dockStatus==='error',
+    `<p>${t('应用显示桌面上的图标（桌面本身不变），可以搜索，也可以用“添加”加入文件和文件夹。将运行区图标拖过分隔线，松开即可固定到应用区的对应位置。也可以右键固定或移除图标。','Apps shows your desktop icons (the desktop itself is unchanged); search them or use Add for files and folders. Drag a running app across the divider and drop it where you want to pin it. You can also right-click to pin or unpin.')}</p></div>`:
+    mainBody;
+  return settingsFrame({title,description,tab:tab==='details'?'details':'settings',body,status:dockStatus(state),error:state.dockStatus==='error',
     scope:'dock',backLabel:t('返回桌面美化','Back to desktop styles'),
-    pageTitle:title,navigationPages:[['dock',t('Dock','Dock')],['settings',t('设置','Settings')],['details',t('详情','Details')]]});
+    pageTitle:title,navigationPages:[['settings',t('设置','Settings')],['details',t('详情','Details')]]});
 }
 
 export function syncDockControls(root,state) {
@@ -321,6 +338,11 @@ export function syncDockControls(root,state) {
   });
   root.querySelectorAll('[data-dock-material]').forEach(button=>{
     button.setAttribute('aria-pressed',String(button.dataset.dockMaterial===state.dock.material));
+    syncSettingsControlBusy(button,disabled);
+  });
+  const dockLayer=state.dock.topmost?'above':'desktop';
+  root.querySelectorAll('[data-dock-layer]').forEach(button=>{
+    button.setAttribute('aria-pressed',String(button.dataset.dockLayer===dockLayer));
     syncSettingsControlBusy(button,disabled);
   });
   const style=root.querySelector('[data-dock-running-style]');
@@ -341,7 +363,7 @@ export function syncDockControls(root,state) {
   if(hint)hint.hidden=!disconnected(state.dock);
   const mode=state.dock.positionMode??'center';
   const edge=state.dock.edge??'bottom', edgeSelect=root.querySelector('#dock-edge');
-  if(edgeSelect){edgeSelect.value=edge;edgeSelect.disabled=disabled;}
+  if(edgeSelect){edgeSelect.value=edge;syncSettingsControlBusy(edgeSelect,disabled);}
   const [positionLabel,firstOffset,lastOffset]=positionLabels(edge);
   const label=root.querySelector('#dock-position-label');
   if(label)label.textContent=positionLabel;
@@ -394,6 +416,15 @@ export function syncDockControls(root,state) {
     button.classList.toggle('checked',shown);
     button.setAttribute('aria-checked',String(shown));syncSettingsControlBusy(button,disabled);
   });
+  const startActionRow=root.querySelector('[data-dock-start-action-row]');
+  if(startActionRow){
+    startActionRow.hidden=state.dock.showStartMenu===false;
+    const action=state.dock.startMenuAction??'windows';
+    startActionRow.querySelectorAll('[data-dock-start-action]').forEach(button=>{
+      button.setAttribute('aria-pressed',String(button.dataset.dockStartAction===action));
+      syncSettingsControlBusy(button,disabled||startActionRow.hidden);
+    });
+  }
   root.querySelectorAll('[data-action="dock-show-running"]').forEach(button=>{
     const shown=state.dock.showRunning??true;
     button.classList.toggle('checked',shown);
@@ -405,6 +436,23 @@ export function syncDockControls(root,state) {
   });
   root.querySelectorAll('[data-action="dock-show-notification-area"]').forEach(button=>{
     const shown=state.dock.showNotificationArea??true;
+    button.classList.toggle('checked',shown);
+    button.setAttribute('aria-checked',String(shown));syncSettingsControlBusy(button,disabled);
+  });
+  for(const [action,key] of [['dock-show-status-network','showStatusNetwork'],['dock-show-status-volume','showStatusVolume'],['dock-show-status-battery','showStatusBattery']]) {
+    root.querySelectorAll(`[data-action="${action}"]`).forEach(button=>{
+      const shown=state.dock[key]??true;
+      button.classList.toggle('checked',shown);
+      button.setAttribute('aria-checked',String(shown));syncSettingsControlBusy(button,disabled);
+    });
+  }
+  root.querySelectorAll('[data-action="dock-show-ime-indicator"]').forEach(button=>{
+    const shown=state.dock.showImeIndicator??true;
+    button.classList.toggle('checked',shown);
+    button.setAttribute('aria-checked',String(shown));syncSettingsControlBusy(button,disabled);
+  });
+  root.querySelectorAll('[data-action="dock-show-clock"]').forEach(button=>{
+    const shown=state.dock.showClock??true;
     button.classList.toggle('checked',shown);
     button.setAttribute('aria-checked',String(shown));syncSettingsControlBusy(button,disabled);
   });

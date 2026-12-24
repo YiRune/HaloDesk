@@ -1,6 +1,7 @@
 #include "platform/windows/organizer/organizer_icon_protocol.h"
 #include "platform/windows/organizer/dock_shell_menu.h"
 #include "platform/windows/organizer/shell_open.h"
+#include "platform/windows/shell_location.h"
 #include "platform/windows/windows_settings.h"
 #include <windows.h>
 #include <appmodel.h>
@@ -12,6 +13,8 @@
 #include <algorithm>
 #include <cerrno>
 #include <cwchar>
+#include <fstream>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -153,8 +156,41 @@ bool InternetShortcutIcon(IWICImagingFactory* factory,Message& message) {
     // Prefer that resource over the Shell image list's framed small icon.
     return ResourceIcon(factory,icon,static_cast<int>(index),message,true);
 }
+bool IsRecycleBinShortcut(const wchar_t* path) {
+    if (!path || !*path) return false;
+    if (_wcsicmp(path, lume::platform::windows::RecycleBinLocation) == 0) return true;
+    if (!HasExtension(path, L".lnk")) return false;
+    PIDLIST_ABSOLUTE recycle = nullptr;
+    if (FAILED(SHGetKnownFolderIDList(FOLDERID_RecycleBinFolder, 0, nullptr, &recycle)) || !recycle) return false;
+    PIDLIST_ABSOLUTE target = nullptr;
+    Com<IShellLinkW> shortcut;
+    Com<IPersistFile> file;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(shortcut.Put()))) &&
+        SUCCEEDED(shortcut->QueryInterface(IID_PPV_ARGS(file.Put()))) &&
+        SUCCEEDED(file->Load(path, STGM_READ))) {
+        shortcut->GetIDList(&target);
+    }
+    const bool same = target && ILIsEqual(target, recycle);
+    CoTaskMemFree(target);
+    CoTaskMemFree(recycle);
+    return same;
+}
+bool RecycleBinIcon(IWICImagingFactory* factory, const wchar_t* path, Message& message) {
+    if (!IsRecycleBinShortcut(path)) return false;
+    SHQUERYRBINFO rb{};
+    rb.cbSize = sizeof(rb);
+    const bool empty = SUCCEEDED(SHQueryRecycleBinW(nullptr, &rb)) && rb.i64NumItems == 0;
+    SHSTOCKICONINFO sii{};
+    sii.cbSize = sizeof(sii);
+    if (SUCCEEDED(SHGetStockIconInfo(empty ? SIID_RECYCLER : SIID_RECYCLERFULL, SHGSI_ICONLOCATION, &sii)) &&
+        sii.szPath[0] && ResourceIcon(factory, sii.szPath, sii.iIcon, message)) {
+        return true;
+    }
+    return ShellImage(factory, lume::platform::windows::RecycleBinLocation, message);
+}
 bool ExtractImage(IWICImagingFactory* factory,Message& message) {
     using namespace lume::platform::windows;
+    if (RecycleBinIcon(factory, message.path, message)) return true;
     if (_wcsicmp(message.path, WindowsSettingsImage().c_str()) == 0) {
         const auto app = std::wstring(L"shell:AppsFolder\\") + WindowsSettingsAppId;
         if (ShellImage(factory, app.c_str(), message)) return true;
@@ -404,6 +440,153 @@ int ServeShellContextMenuRequests(HANDLE mapping,HANDLE request,HANDLE reply,HAN
     CloseHandle(mapping);CloseHandle(request);CloseHandle(reply);CloseHandle(quit);
     return result;
 }
+void RestoreDesktopIconsOnCrash() {
+    const HWND shellWindow=GetShellWindow();
+    DWORD shellPid=0;
+    if(!shellWindow||!GetWindowThreadProcessId(shellWindow,&shellPid)||!shellPid)return;
+    struct Search { DWORD pid; std::vector<HWND> lists; } search{shellPid,{}};
+    EnumWindows([](HWND hwnd,LPARAM data)->BOOL {
+        auto& s=*reinterpret_cast<Search*>(data);
+        DWORD pid=0;
+        if(!GetWindowThreadProcessId(hwnd,&pid)||pid!=s.pid)return TRUE;
+        wchar_t cls[64]{};
+        if(!GetClassNameW(hwnd,cls,64)||(wcscmp(cls,L"Progman")!=0&&wcscmp(cls,L"WorkerW")!=0))return TRUE;
+        const HWND view=FindWindowExW(hwnd,nullptr,L"SHELLDLL_DefView",nullptr);
+        if(!view)return TRUE;
+        HWND list=FindWindowExW(view,nullptr,L"SysListView32",nullptr);
+        if(!list) {
+            EnumChildWindows(view,[](HWND child,LPARAM out)->BOOL {
+                wchar_t c[64]{};
+                if(!*reinterpret_cast<HWND*>(out)&&GetClassNameW(child,c,64)&&wcscmp(c,L"SysListView32")==0) {
+                    *reinterpret_cast<HWND*>(out)=child;
+                    return FALSE;
+                }
+                return TRUE;
+            },reinterpret_cast<LPARAM>(&list));
+        }
+        if(list)s.lists.push_back(list);
+        return s.lists.size()<8;
+    },reinterpret_cast<LPARAM>(&search));
+    for(const HWND list:search.lists) {
+        if(!IsWindow(list)||IsWindowVisible(list))continue;
+        ShowWindowAsync(list,SW_SHOWNA);
+        const ULONGLONG start=GetTickCount64();
+        while(IsWindow(list)&&!IsWindowVisible(list)&&GetTickCount64()-start<500)Sleep(15);
+    }
+}
+void RestoreTaskbarsOnCrash(const wchar_t* stateFilePath) {
+    EnumWindows([](HWND window,LPARAM)->BOOL {
+        constexpr wchar_t ownerMark[]=L"Lume.Taskbar.FullyHidden.v1";
+        wchar_t name[64]{};
+        if(!GetClassNameW(window,name,64)||
+           (wcscmp(name,L"Shell_TrayWnd")!=0&&wcscmp(name,L"Shell_SecondaryTrayWnd")!=0))return TRUE;
+        const auto style=GetWindowLongPtrW(window,GWL_EXSTYLE);
+        const bool marked=GetPropW(window,ownerMark)!=nullptr;
+        bool alphaZero=false;
+        if((style&(WS_EX_LAYERED|WS_EX_TRANSPARENT))==(WS_EX_LAYERED|WS_EX_TRANSPARENT)) {
+            COLORREF key=0;BYTE alpha=255;DWORD flags=0;
+            alphaZero=GetLayeredWindowAttributes(window,&key,&alpha,&flags)&&(flags&LWA_ALPHA)&&alpha==0;
+        }
+        if(!marked&&!alphaZero&&IsWindowVisible(window))return TRUE;
+        constexpr LONG_PTR mask=WS_EX_LAYERED|WS_EX_TRANSPARENT;
+        SetLastError(ERROR_SUCCESS);
+        if (alphaZero) SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA);
+        SetWindowLongPtrW(window,GWL_EXSTYLE,style&~mask);
+        ShowWindowAsync(window,SW_SHOWNA);
+        RemovePropW(window,ownerMark);
+        SetWindowPos(window,HWND_TOPMOST,0,0,0,0,
+            SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_ASYNCWINDOWPOS);
+        RedrawWindow(window,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_FRAME);
+        return TRUE;
+    },0);
+    // Also restore Windows' native system tray overflow window if HaloDesk crashed
+    // during a brief silent tray-wake cloak.
+    for (const auto* cls : {L"TopLevelWindowForOverflowXamlIsland", L"NotifyIconOverflowWindow"}) {
+        const HWND overflow = FindWindowW(cls, nullptr);
+        if (!overflow || !IsWindow(overflow)) continue;
+        constexpr wchar_t cloakMark[] = L"Lume.TrayOverflow.Cloaked.v1";
+        const auto style = GetWindowLongPtrW(overflow, GWL_EXSTYLE);
+        const bool marked = GetPropW(overflow, cloakMark) != nullptr;
+        bool alphaZero = false;
+        if ((style & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) == (WS_EX_LAYERED | WS_EX_TRANSPARENT)) {
+            COLORREF key = 0; BYTE alpha = 255; DWORD flags = 0;
+            alphaZero = GetLayeredWindowAttributes(overflow, &key, &alpha, &flags) && (flags & LWA_ALPHA) && alpha == 0;
+        }
+        if (!marked && !alphaZero) continue;
+        constexpr LONG_PTR mask = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+        SetLayeredWindowAttributes(overflow, 0, 255, LWA_ALPHA);
+        SetWindowLongPtrW(overflow, GWL_EXSTYLE, style & ~mask);
+        RemovePropW(overflow, cloakMark);
+        RedrawWindow(overflow, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME);
+    }
+    if(!stateFilePath||!*stateFilePath)return;
+    std::ifstream input(stateFilePath,std::ios::binary);
+    if(!input)return;
+    const std::string content((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
+    auto hasBool=[&](const char* key,const char* expected)->bool {
+        const std::string needle=std::string("\"")+key+"\"";
+        const auto pos=content.find(needle);
+        if(pos==std::string::npos)return false;
+        const auto colon=content.find(':',pos+needle.size());
+        if(colon==std::string::npos)return false;
+        std::size_t valueStart=colon+1;
+        while(valueStart<content.size()&&(content[valueStart]==' '||content[valueStart]=='\t'||
+              content[valueStart]=='\r'||content[valueStart]=='\n'))++valueStart;
+        return content.compare(valueStart,std::strlen(expected),expected)==0;
+    };
+    if(hasBool("ownsAutoHide","true")&&hasBool("originalAutoHide","false")) {
+        const HWND tray=FindWindowW(L"Shell_TrayWnd",nullptr);
+        if(tray) {
+            APPBARDATA data{};data.cbSize=sizeof(data);data.hWnd=tray;
+            const auto current=SHAppBarMessage(ABM_GETSTATE,&data);
+            if(current&ABS_AUTOHIDE) {
+                data.lParam=static_cast<LPARAM>(current&~static_cast<UINT_PTR>(ABS_AUTOHIDE));
+                SHAppBarMessage(ABM_SETSTATE,&data);
+            }
+        }
+    }
+}
+int RunExitGuardWithEvent(DWORD parentPid,HANDLE cleanEvent,const wchar_t* taskbarStatePath) {
+    if(!parentPid) {
+        if(cleanEvent)CloseHandle(cleanEvent);
+        return 2;
+    }
+    const HANDLE parent=OpenProcess(SYNCHRONIZE,FALSE,parentPid);
+    if(!parent) {
+        const bool clean=cleanEvent&&WaitForSingleObject(cleanEvent,0)==WAIT_OBJECT_0;
+        if(cleanEvent)CloseHandle(cleanEvent);
+        if(!clean&&cleanEvent) {
+            RestoreDesktopIconsOnCrash();
+            RestoreTaskbarsOnCrash(taskbarStatePath);
+        }
+        return 0;
+    }
+    SetProcessWorkingSetSizeEx(GetCurrentProcess(),static_cast<SIZE_T>(-1),static_cast<SIZE_T>(-1),0);
+    bool cleanExit=false;
+    if(cleanEvent) {
+        const HANDLE handles[]{cleanEvent,parent};
+        const DWORD wait=WaitForMultipleObjects(2,handles,FALSE,INFINITE);
+        if(wait==WAIT_OBJECT_0)cleanExit=true;
+        else if(wait==WAIT_OBJECT_0+1) {
+            Sleep(100);
+            cleanExit=WaitForSingleObject(cleanEvent,0)==WAIT_OBJECT_0;
+        }
+        CloseHandle(cleanEvent);
+    } else {
+        WaitForSingleObject(parent,INFINITE);
+    }
+    CloseHandle(parent);
+    if(!cleanExit) {
+        RestoreDesktopIconsOnCrash();
+        RestoreTaskbarsOnCrash(taskbarStatePath);
+    }
+    return 0;
+}
+int RunExitGuard(DWORD parentPid,const wchar_t* cleanEventName,const wchar_t* taskbarStatePath) {
+    if(!parentPid||!cleanEventName||!*cleanEventName)return 2;
+    const HANDLE cleanEvent=OpenEventW(SYNCHRONIZE,FALSE,cleanEventName);
+    return RunExitGuardWithEvent(parentPid,cleanEvent,taskbarStatePath);
+}
 }
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int) {
     SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX|SEM_NOOPENFILEERRORBOX);
@@ -423,6 +606,28 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int) {
         LocalFree(args);
         if(!valid)return 2;
         return ShowShellContextMenu(owner,point,paths)?0:11;
+    }
+    if(args&&count>=4&&count<=5&&_wcsicmp(args[1],L"--exit-guard-handle")==0) {
+        wchar_t* end=nullptr;
+        const unsigned long pid=wcstoul(args[2],&end,10);
+        const HANDLE cleanEvent=Inherited(args[3]);
+        const std::wstring taskbarState=count==5?std::wstring(args[4]):std::wstring{};
+        const bool valid=end&&!*end&&pid>0&&cleanEvent!=nullptr;
+        LocalFree(args);
+        if(!valid)return 2;
+        return RunExitGuardWithEvent(static_cast<DWORD>(pid),cleanEvent,
+            taskbarState.empty()?nullptr:taskbarState.c_str());
+    }
+    if(args&&count>=4&&count<=5&&_wcsicmp(args[1],L"--exit-guard")==0) {
+        wchar_t* end=nullptr;
+        const unsigned long pid=wcstoul(args[2],&end,10);
+        const std::wstring eventName=args[3];
+        const std::wstring taskbarState=count==5?std::wstring(args[4]):std::wstring{};
+        const bool valid=end&&!*end&&pid>0&&!eventName.empty();
+        LocalFree(args);
+        if(!valid)return 2;
+        return RunExitGuard(static_cast<DWORD>(pid),eventName.c_str(),
+            taskbarState.empty()?nullptr:taskbarState.c_str());
     }
     if(args&&count==6&&_wcsicmp(args[1],L"--context-menu-server")==0) {
         const HANDLE mapping=Inherited(args[2]),request=Inherited(args[3]),

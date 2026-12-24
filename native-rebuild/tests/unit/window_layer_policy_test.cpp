@@ -301,6 +301,10 @@ void MaximizedWorkAreaTransitionScenario(){
     Check(hides==0,"1440-to-1380 maximized work-area transitions never transiently suppress and restore visuals");
     Check(!ForegroundCoversMonitor(monitor,monitor,true,WS_OVERLAPPEDWINDOW|WS_MAXIMIZE,QUNS_BUSY),
           "ordinary captioned maximized windows also ignore temporary monitor-sized geometry");
+    Check(!ForegroundCoversMonitor(monitor,monitor,true,
+          static_cast<DWORD>(WS_POPUP|WS_THICKFRAME|WS_CAPTION|WS_MINIMIZEBOX|WS_MAXIMIZEBOX|WS_MAXIMIZE),
+          QUNS_ACCEPTS_NOTIFICATIONS),
+          "maximized Qt/UWP resizable windows with WS_POPUP are not misclassified as fullscreen games");
     Check(ForegroundCoversMonitor(monitor,monitor,false,observedStyle,QUNS_BUSY),
           "nonmaximized monitor-sized application retains geometric fullscreen protection");
     for(const auto borderlessStyle:{static_cast<DWORD>(WS_POPUP|WS_VISIBLE|WS_MAXIMIZE),observedStyle&~WS_THICKFRAME}){

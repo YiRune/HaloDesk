@@ -5,7 +5,7 @@
 #error OutputDir must be supplied by build-installer.ps1
 #endif
 #ifndef AppVersion
-#define AppVersion "1.0.3"
+#define AppVersion "1.0.4"
 #endif
 #ifndef OutputBaseFilename
 #define OutputBaseFilename "HaloDesk-Setup-" + AppVersion
@@ -99,6 +99,7 @@ Name: "{autodesktop}\HaloDesk"; Filename: "{app}\HaloDesk.exe"; WorkingDir: "{ap
 
 [Run]
 Filename: "{app}\HaloDesk.exe"; Description: "运行 HaloDesk"; Flags: postinstall nowait skipifsilent; Check: IsVerifiedHaloDeskStart
+Filename: "{app}\HaloDesk.exe"; Flags: nowait runasoriginaluser; Check: IsSilentUpdateAutoRestart
 
 [Code]
 function GetDefaultInstallDir(Param: String): String;
@@ -117,6 +118,12 @@ var InstallPreparedForLaunch: Boolean;
 function IsVerifiedHaloDeskStart: Boolean;
 begin
   Result := UiWasVerified and InstallPreparedForLaunch;
+end;
+
+function IsSilentUpdateAutoRestart: Boolean;
+begin
+  Result := IsVerifiedHaloDeskStart and
+    ((ExpandConstant('{param:HALODESKUPDATE|0}') = '1') or (ExpandConstant('{param:LUMEUPDATE|0}') = '1'));
 end;
 
 procedure RefreshExistingStartupTaskIfEnabled;

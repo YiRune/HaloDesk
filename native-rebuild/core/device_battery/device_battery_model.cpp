@@ -10,6 +10,13 @@ namespace {
 using Json = nlohmann::json;
 
 constexpr std::uint64_t kConnectDebounceMs = 15000;
+// Passive-push mice (e.g. Nordic nRF54L) and RF keyboards can miss a single
+// 4-5s poll window or get polled early between periodic broadcasts while the
+// user is actively using them. Require sustained silence (>= 2 consecutive
+// misses and >= 3 minutes since the last fresh reading) before marking a
+// grace-held device as asleep so active mice do not falsely dim.
+constexpr std::uint64_t kGraceSleepDelayMs = 180000ULL;
+constexpr unsigned kGraceSleepMinMisses = 2u;
 constexpr std::size_t kMaxPreferencesBytes = 64 * 1024;
 constexpr std::size_t kMaxStoredDevices = 128;
 
@@ -266,18 +273,24 @@ PollUpdate DeviceBatteryTracker::Ingest(const std::vector<RawDeviceReading>& raw
         if (freshNumeric) {
             mem.lastPercent = cur.percent;
             mem.lastFreshTick = nowMs;
+            mem.consecutiveMisses = 0;
         } else if (cur.connected && cur.charging && !HasNumericPercent(cur)) {
             // Many 2.4 GHz keyboards/mice hide intermediate percentages while charging
             // (only reporting 100% / full when done). Leave percent unknown rather than
             // injecting a stale pre-charge reading, and do not mark the device as asleep.
+            mem.consecutiveMisses = 0;
         } else if (cur.connected && cur.asleep && !HasNumericPercent(cur) && mem.lastPercent >= 0) {
             cur.percent = mem.lastPercent;
         } else if (cur.connected && !cur.asleep && !HasNumericPercent(cur) && cur.levelText.empty() &&
                    mem.lastPercent >= 0 && cur.graceSec > 0 && mem.lastFreshTick > 0 &&
                    nowMs >= mem.lastFreshTick &&
                    (nowMs - mem.lastFreshTick) <= static_cast<std::uint64_t>(cur.graceSec) * 1000ULL) {
+            ++mem.consecutiveMisses;
             cur.percent = mem.lastPercent;
-            cur.asleep = true;
+            cur.asleep = mem.consecutiveMisses >= kGraceSleepMinMisses &&
+                         (nowMs - mem.lastFreshTick) >= kGraceSleepDelayMs;
+        } else if (freshVisible) {
+            mem.consecutiveMisses = 0;
         }
 
         mem.lastRaw = cur;
@@ -401,14 +414,18 @@ PollUpdate DeviceBatteryTracker::Ingest(const std::vector<RawDeviceReading>& raw
         if (!mem.lastRaw.isSystemBattery && mem.lastRaw.graceSec > 0 && mem.lastPercent >= 0 &&
             mem.lastSeenTick > 0 && nowMs >= mem.lastSeenTick &&
             (nowMs - mem.lastSeenTick) <= static_cast<std::uint64_t>(mem.lastRaw.graceSec) * 1000ULL) {
+            ++mem.consecutiveMisses;
             RawDeviceReading held = mem.lastRaw;
             held.percent = mem.lastPercent;
-            held.asleep = true;
+            held.asleep = mem.consecutiveMisses >= kGraceSleepMinMisses &&
+                          mem.lastFreshTick > 0 && nowMs >= mem.lastFreshTick &&
+                          (nowMs - mem.lastFreshTick) >= kGraceSleepDelayMs;
             held.connected = true;
             merged.push_back(std::move(held));
         } else {
             mem.currentlyConnected = false;
             mem.connectPopupPending = false;
+            mem.consecutiveMisses = 0;
         }
     }
 

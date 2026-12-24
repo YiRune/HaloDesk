@@ -163,6 +163,25 @@ int main(int argc, char** argv) {
     }
     Check(IsWeChatExecutablePath(L"C:\\Program Files\\Tencent\\WeChat\\WeChat.exe"));
     Check(IsWeChatExecutablePath(L"D:\\Apps\\Weixin\\WEIXIN.EXE"));
+    // Verify strict and NTQQ fallback tray icon matching (fixes QQ unclickable fallback).
+    Check(MatchesTrayIconName("qq", L"QQ", false));
+    Check(MatchesTrayIconName("qq", L"QQ：小明(123456789)", false));
+    Check(MatchesTrayIconName("qq", L"腾讯QQ", false));
+    Check(MatchesTrayIconName("qq", L"QQNT", false));
+    Check(MatchesTrayIconName("qq", L"QQ9.9", false));
+    Check(MatchesTrayIconName("qq", L"在线\nQQ(12345678)", false));
+    Check(!MatchesTrayIconName("qq", L"QQ音乐", false));
+    Check(!MatchesTrayIconName("qq", L"QQ浏览器", false));
+    Check(!MatchesTrayIconName("qq", L"QQ输入法", false));
+    Check(!MatchesTrayIconName("qq", L"小明(123456789)", false));
+    Check(MatchesTrayIconName("qq", L"小明(123456789)", true));
+    Check(MatchesTrayIconName("qq", L"小明（24512500）\r\n声音：开启", true));
+    Check(!MatchesTrayIconName("qq", L"App (2026)", true));
+    Check(!MatchesTrayIconName("qq", L"QQ音乐 (12345678)", true));
+    Check(MatchesTrayIconName("wechat", L"微信", false));
+    Check(MatchesTrayIconName("wechat", L"WeChat (3)", false));
+    Check(!MatchesTrayIconName("wechat", L"微信输入法", false));
+    Check(!MatchesTrayIconName("wechat", L"企业微信", false));
     Check(!IsNotificationAppForeground(""));
     Check(!IsNotificationAppForeground("other"));
     for (const auto* path : {L"", L"C:\\WeChat.exe\\Other.exe", L"C:\\NotWeChat.exe", L"C:\\WeChat.exe.bak"})
@@ -187,8 +206,10 @@ int main(int argc, char** argv) {
         receiver.Configure({true, true, false, false});
         Check(!receiver.RequestAccess());
         // The real listener can spend up to ten seconds waiting for the initial Windows snapshot.
-        EventuallyAt([&] { const auto value = receiver.Snapshot().qq; return value != "access-required" && value != "requesting"; },
-                     __LINE__, 12000);
+        EventuallyAt([&] {
+            const auto value = receiver.Snapshot().qq;
+            return value != "disabled" && value != "access-required" && value != "requesting";
+        }, __LINE__, 12000);
         Check(receiver.Snapshot().wechat == "disabled");
         if (receiver.Snapshot().qq == "attention") {
             const auto hook = FindWindowForProcess(GetCurrentProcessId(), L"LumeIslandNotificationReceiver");

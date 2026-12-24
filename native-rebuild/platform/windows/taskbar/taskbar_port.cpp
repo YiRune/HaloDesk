@@ -4,6 +4,7 @@
 #include "platform/windows/taskbar/taskbar_visibility.h"
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <tlhelp32.h>
 #include <winternl.h>
 #include <cstring>
@@ -61,6 +62,70 @@ bool Conflict() {
     }
     CloseHandle(snapshot); return conflict;
 }
+bool PathWithoutReparse(const std::filesystem::path& path) {
+    if (!path.is_absolute()) return false;
+    auto current = path.root_path();
+    for (const auto& component : path.relative_path()) {
+        if (component == L".." || component == L".") return false;
+        current /= component;
+        const DWORD attributes = GetFileAttributesW(current.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+    }
+    return true;
+}
+bool ExistingAncestorsWithoutReparse(const std::filesystem::path& path) {
+    if (!path.is_absolute()) return false;
+    auto current = path.root_path();
+    for (const auto& component : path.relative_path()) {
+        if (component == L".." || component == L".") return false;
+        current /= component;
+        const DWORD attributes = GetFileAttributesW(current.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) break;
+        if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) return false;
+    }
+    return true;
+}
+std::filesystem::path TaskbarStatusDirectory(const std::filesystem::path& fallback) {
+    // LumeTaskbarCore.exe is launched de-elevated with Explorer's medium-IL token
+    // so Win11 XAML Diagnostics can attach. When cacheRoot is inside a protected
+    // install directory (e.g. Program Files), that medium-IL child cannot write
+    // core-status-<pid>.json there. Store the report under Explorer's writable
+    // LocalAppData directory instead.
+    HANDLE impersonation = nullptr;
+    HWND shellWindow = GetShellWindow();
+    if (!shellWindow) shellWindow = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (shellWindow) {
+        DWORD shellPid = 0;
+        GetWindowThreadProcessId(shellWindow, &shellPid);
+        if (shellPid) {
+            if (HANDLE shellProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, shellPid)) {
+                HANDLE shellToken = nullptr;
+                if (OpenProcessToken(shellProcess, TOKEN_QUERY | TOKEN_DUPLICATE, &shellToken)) {
+                    DuplicateTokenEx(shellToken, TOKEN_QUERY | TOKEN_IMPERSONATE, nullptr,
+                                     SecurityImpersonation, TokenImpersonation, &impersonation);
+                    CloseHandle(shellToken);
+                }
+                CloseHandle(shellProcess);
+            }
+        }
+    }
+    PWSTR local = nullptr;
+    HRESULT hr = SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, impersonation, &local);
+    if (FAILED(hr) && impersonation) {
+        hr = SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local);
+    }
+    if (impersonation) CloseHandle(impersonation);
+    if (SUCCEEDED(hr) && local) {
+        std::filesystem::path dir = std::filesystem::path(local) / L"HaloDesk" / L"taskbar-status";
+        CoTaskMemFree(local);
+        if (ExistingAncestorsWithoutReparse(dir)) {
+            std::error_code ec;
+            std::filesystem::create_directories(dir, ec);
+            if (!ec && PathWithoutReparse(dir)) return dir;
+        }
+    }
+    return fallback;
+}
 }
 struct WindowsTaskbarPort::Impl {
     Impl(TaskbarPaths value, const std::atomic_bool& c) : paths(std::move(value)), cancel(c) {
@@ -73,8 +138,9 @@ struct WindowsTaskbarPort::Impl {
             if (staged != Error::None) return staged;
             // The verified child overwrites a per-host report in place. Matching
             // child and Explorer identities reject content from earlier runs.
-            launch.diagnosticsFile = paths.cacheRoot /
+            launch.diagnosticsFile = TaskbarStatusDirectory(paths.cacheRoot) /
                 (L"core-status-" + std::to_wstring(GetCurrentProcessId()) + L".json");
+            statusFile = launch.diagnosticsFile;
             // An already-installed core must still restore Explorer during
             // shutdown. Missing-framework deployment, however, is cancellable:
             // closing Lume must not begin or wait for a new installation.
@@ -86,6 +152,10 @@ struct WindowsTaskbarPort::Impl {
         // A failed normal shutdown deliberately leaves the durable ownership
         // journal intact. Job close is only final process containment.
         core.reset();
+        if (!statusFile.empty()) {
+            DeleteFileW(statusFile.c_str());
+            statusFile.clear();
+        }
         Release();
     }
     void Release() {
@@ -144,6 +214,7 @@ struct WindowsTaskbarPort::Impl {
     taskbar::Mode mode = taskbar::Mode::Unknown;
     Composition get = nullptr, set = nullptr;
     HANDLE ownership = nullptr;
+    std::filesystem::path statusFile;
     std::unique_ptr<TaskbarCoreProcess> core;
 };
 WindowsTaskbarPort::WindowsTaskbarPort(TaskbarPaths p, const std::atomic_bool& c)
@@ -199,10 +270,13 @@ Error WindowsTaskbarPort::ReadVisibility(std::vector<taskbar::Visibility>& outpu
     output = std::move(state.found); return Error::None;
 }
 Error WindowsTaskbarPort::Hide(const taskbar::Visibility& original) {
+    return Hide(original, false);
+}
+Error WindowsTaskbarPort::Hide(const taskbar::Visibility& original, bool cloakOnly) {
     if (!impl_->paths.allowSystemEffects) return Error::SystemEffectsDisabled;
     if (!impl_->ownership) return Error::Busy;
     if (!Current(original)) return Error::ApplyVisibility;
-    return taskbar_visibility::Hide(reinterpret_cast<HWND>(static_cast<std::uintptr_t>(original.window)))
+    return taskbar_visibility::Hide(reinterpret_cast<HWND>(static_cast<std::uintptr_t>(original.window)), !cloakOnly)
         ? Error::None : Error::ApplyVisibility;
 }
 taskbar::RestoreResult WindowsTaskbarPort::RestoreVisibility(const taskbar::Visibility& original) {

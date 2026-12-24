@@ -371,9 +371,10 @@ export function validHostMessage(m) {
       ["id","title","detail","fix"].every(key => typeof check[key] === "string" && check[key].length <= 2000)))) &&
     (!Object.hasOwn(m,"file") || (typeof m.file === "string" && m.file.length <= 260)) &&
     (!Object.hasOwn(m,"error") || (typeof m.error === "string" && m.error.length <= 240));
-  if (m.type === "visibility") return exactKeys(m,["version","type","visible"],["generation"]) &&
+  if (m.type === "visibility") return exactKeys(m,["version","type","visible"],["generation","present"]) &&
     typeof m.visible === "boolean" &&
-    (!Object.hasOwn(m,"generation") || integerIn(m.generation,1,0xffffffff));
+    (!Object.hasOwn(m,"generation") || integerIn(m.generation,1,0xffffffff)) &&
+    (!Object.hasOwn(m,"present") || typeof m.present === "boolean");
   if (m.type === "window") return typeof m.fullscreen === "boolean";
   if (m.type === "navigate") return m.page === "applicationSettings"
     ? exactKeys(m,["version","type","page","section"]) && ["general","about"].includes(m.section)
@@ -647,7 +648,8 @@ export function createBridge(webview = globalThis.window?.chrome?.webview) {
             (action==='material' && ['none','liquid-glass','frosted-glass','acrylic'].includes(value)))))) ||
         (kind === "ready" && parts.length === 1) ||
         (kind === 'dock' && ((parts.length===2 && action==='reset') ||
-          (parts.length===3 && ((['enabled','reflection','showRunning','runningPreview','animation','animateRestore','animateLaunch','animateClose','showStartMenu','launchpadEnabled','systemTray','showNotificationArea','summonEnabled','summonCapture'].includes(action) && typeof value==='boolean') ||
+          (parts.length===3 && ((['enabled','reflection','showRunning','runningPreview','animation','animateRestore','animateLaunch','animateClose','showStartMenu','launchpadEnabled','systemTray','showNotificationArea','showStatusNetwork','showStatusVolume','showStatusBattery','showImeIndicator','showClock','topmost','summonEnabled','summonCapture'].includes(action) && typeof value==='boolean') ||
+            (action==='startMenuAction' && ['launchpad','windows'].includes(value)) ||
             (action==='screen' && integerIn(value,0,64)) ||
             (action==='summonMode' && validDockSummonMode(value)) ||
             (action==='summonShortcut' && validDockSummonShortcut(value)) ||
@@ -734,6 +736,15 @@ export function createBridge(webview = globalThis.window?.chrome?.webview) {
       if (!allowed || typeof webview?.postMessage !== "function") return false;
       try {
         webview.postMessage(["v1", ...parts].join("|"));
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    resize(edge) {
+      if (!["n", "s", "e", "w", "nw", "ne", "sw", "se"].includes(edge) || typeof webview?.postMessage !== "function") return false;
+      try {
+        webview.postMessage({ version: 1, scope: "window-resize", edge });
         return true;
       } catch {
         return false;

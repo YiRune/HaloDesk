@@ -140,6 +140,27 @@ int main() {
     EXPECT(u8.snapshot.devices.size() == 1);
     EXPECT(u8.snapshot.devices[0].asleep && u8.snapshot.devices[0].percent == 100);
 
+    // 5b. Transient missed polls (e.g. passive-push mouse polled early or single RF drop)
+    //     keep the device awake with its last reading; sustained silence marks it asleep.
+    {
+        DeviceBatteryTracker graceTracker;
+        RawDeviceReading mouse = MakeMouse(85);
+        mouse.graceSec = 1800;
+        auto g0 = graceTracker.Ingest({mouse}, Preferences{}, AlertOptions{}, 10000);
+        EXPECT(g0.snapshot.devices.size() == 1 && !g0.snapshot.devices[0].asleep && g0.snapshot.devices[0].percent == 85);
+        // Rapid missed polls within 60s of last fresh reading must NOT dim the mouse.
+        auto g1 = graceTracker.Ingest({}, Preferences{}, AlertOptions{}, 35000);
+        EXPECT(g1.snapshot.devices.size() == 1 && !g1.snapshot.devices[0].asleep && g1.snapshot.devices[0].percent == 85);
+        auto g2 = graceTracker.Ingest({}, Preferences{}, AlertOptions{}, 60000);
+        EXPECT(g2.snapshot.devices.size() == 1 && !g2.snapshot.devices[0].asleep && g2.snapshot.devices[0].percent == 85);
+        // Sustained silence (>= 180s & >= 2 misses) transitions cleanly to asleep.
+        auto g3 = graceTracker.Ingest({}, Preferences{}, AlertOptions{}, 200000);
+        EXPECT(g3.snapshot.devices.size() == 1 && g3.snapshot.devices[0].asleep && g3.snapshot.devices[0].percent == 85);
+        // Fresh reading immediately wakes it and resets miss counter.
+        auto g4 = graceTracker.Ingest({MakeMouse(84)}, Preferences{}, AlertOptions{}, 210000);
+        EXPECT(g4.snapshot.devices.size() == 1 && !g4.snapshot.devices[0].asleep && g4.snapshot.devices[0].percent == 84);
+    }
+
     // 6. Newly connected wireless device triggers Connected popup once, then debounces.
     RawDeviceReading buds;
     buds.key = L"airpods:1";
