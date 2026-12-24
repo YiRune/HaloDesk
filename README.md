@@ -70,15 +70,50 @@
 
 <br /><br />
 
+<img src="docs/assets/screenshot-dock-status.png" alt="Dock 与右侧悬浮状态胶囊实机效果" width="100%" />
+<br /><sub><b>🧲 Dock 与悬浮状态胶囊（实机）</b> — 实时倒影、双层高对比分隔线、原生 <code>^</code> 托盘、快捷控制块、输入法与时钟通知中心</sub>
+
+<br /><br />
+
 <table>
 <tr>
 <td width="50%" align="center">
-<img src="docs/assets/screenshot-island.png" alt="灵动岛与设备电量" />
-<br /><sub><b>🌊 Windows 灵动岛</b> — 媒体控制、实时歌词、通知聚合、快捷工具与电量卡片</sub>
+<img src="docs/assets/screenshot-workbench-dark.png" alt="曜石深色设置工作台" />
+<br /><sub><b>🌑 曜石深色工作台</b> — 全新扁平化单页设置与左侧常驻导航</sub>
 </td>
 <td width="50%" align="center">
-<img src="docs/assets/screenshot-battery.png" alt="无线外设电量组件" />
-<br /><sub><b>🔋 无线外设电量组件</b> — 140+ 纯 C++17 驱动，实时电量百分比与状态语义色</sub>
+<img src="docs/assets/screenshot-workbench-light.png" alt="雾白浅色设置工作台" />
+<br /><sub><b>☀️ 雾白浅色工作台</b> — 108 场景 WCAG 2.1 AA 对比度巡检清零</sub>
+</td>
+</tr>
+<tr>
+<td width="50%" align="center">
+<img src="docs/assets/screenshot-status-island.png" alt="悬浮状态胶囊特写" />
+<br /><sub><b>🏝️ 悬浮状态胶囊特写</b> — 原生 <code>^</code>、Wi-Fi/音量/电量闪电、无底色 <code>微 中</code> 与时钟</sub>
+</td>
+<td width="50%" align="center">
+<img src="docs/assets/screenshot-battery-live.png" alt="实机无线外设三环电量" />
+<br /><sub><b>🔋 无线外设电量（实机）</b> — 本机电池、MCHOSE G87 与 <b>MLOONG MX302 Pro</b></sub>
+</td>
+</tr>
+<tr>
+<td width="50%" align="center">
+<img src="docs/assets/screenshot-island.png" alt="灵动岛与设备电量" />
+<br /><sub><b>🌊 Windows 灵动岛</b> — 媒体控制、实时歌词、通知聚合与电量卡片</sub>
+</td>
+<td width="50%" align="center">
+<img src="docs/assets/screenshot-clock-weather.png" alt="时钟与天气组件实机" />
+<br /><sub><b>🕒 时钟与天气组件（实机）</b> — 大号清晰时钟与本地离线天气预报</sub>
+</td>
+</tr>
+<tr>
+<td width="50%" align="center">
+<img src="docs/assets/screenshot-settings-dock.png" alt="Dock 设置页" />
+<br /><sub><b>⚙️ Dock 设置页（深色）</b> — 桌面层 / 智能隐藏、悬浮岛与外观调节</sub>
+</td>
+<td width="50%" align="center">
+<img src="docs/assets/screenshot-settings-island.png" alt="灵动岛设置页" />
+<br /><sub><b>⚙️ 灵动岛设置页（浅色）</b> — 浅色主题清晰可读，组件一键配置</sub>
 </td>
 </tr>
 </table>
