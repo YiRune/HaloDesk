@@ -9,8 +9,8 @@ void Check(bool ok, const char* reason) {
 }
 }
 int main() {
-    Check(std::string(CurrentVersion) == "1.0.4", "workspace identifies the 1.0.4 release");
-    Check(CompareVersions("1.0.5", CurrentVersion) == 1, "1.0.5 supersedes 1.0.4");
+    Check(std::string(CurrentVersion) == "2.0.0", "workspace identifies the 2.0.0 release");
+    Check(CompareVersions("2.0.1", CurrentVersion) == 1, "2.0.1 supersedes 2.0.0");
     Check(CompareVersions("1.0.3.2", "1.0.2.1") == 1, "release is newer than the accepted baseline");
     Check(CompareVersions("1.0.3.2", "1.0.3") == 1, "fourth version segment identifies the patch release");
     Check(CompareVersions("1.0.2.2", "1.0.2.1") == 1, "compare the fourth version segment");
@@ -21,19 +21,19 @@ int main() {
         Check(!CompareVersions(bad, CurrentVersion), "reject malformed or overflowing versions");
 
     // GitHub Releases API format (current & newer with native sha256 digest)
-    const std::string ghCurrent = R"({"tag_name":"v1.0.4","assets":[]})";
-    Check(EvaluateManifest(ghCurrent, "1.0.4").update.status == "current", "GitHub release matching current version is current");
-    const std::string ghNew = R"({"tag_name":"v1.0.5","assets":[{"name":"HaloDesk-Setup-1.0.5.exe","size":30000000,"digest":"sha256:)" +
-        std::string(64, 'b') + R"(","browser_download_url":"https://github.com/YiRune/HaloDesk/releases/download/v1.0.5/HaloDesk-Setup-1.0.5.exe"}]})";
-    const auto ghRelease = EvaluateManifest(ghNew, "1.0.4");
-    Check(ghRelease.update.status == "available" && ghRelease.update.version == "1.0.5" &&
+    const std::string ghCurrent = R"({"tag_name":"v2.0.0","assets":[]})";
+    Check(EvaluateManifest(ghCurrent, "2.0.0").update.status == "current", "GitHub release matching current version is current");
+    const std::string ghNew = R"({"tag_name":"v2.0.1","assets":[{"name":"HaloDesk-Setup-2.0.1.exe","size":30000000,"digest":"sha256:)" +
+        std::string(64, 'b') + R"(","browser_download_url":"https://github.com/YiRune/HaloDesk/releases/download/v2.0.1/HaloDesk-Setup-2.0.1.exe"}]})";
+    const auto ghRelease = EvaluateManifest(ghNew, "2.0.0");
+    Check(ghRelease.update.status == "available" && ghRelease.update.version == "2.0.1" &&
           ghRelease.error.empty() && ghRelease.installer.size == 30000000 &&
           ghRelease.installer.sha256 == std::string(64, 'b'),
           "GitHub release with native digest produces a verified update descriptor");
 
     // Static manifest format
-    Check(EvaluateManifest(R"({"version":"1.0.4"})").update.status == "current", "current native version does not require an installer");
-    Check(EvaluateManifest(R"({"version":"1.2.0","downloadUrl":"https://github.com/YiRune/HaloDesk/releases/download/v1.2.0/HaloDesk-Setup-1.2.0.exe"})").update.status == "incompatible",
+    Check(EvaluateManifest(R"({"version":"2.0.0"})").update.status == "current", "current native version does not require an installer");
+    Check(EvaluateManifest(R"({"version":"2.2.0","downloadUrl":"https://github.com/YiRune/HaloDesk/releases/download/v2.2.0/HaloDesk-Setup-2.2.0.exe"})").update.status == "incompatible",
           "static manifest without explicit native identity is blocked");
     const std::string valid = R"({"version":"1.0.4","runtime":"native-win32","channel":"standalone","downloadUrl":"https://github.com/YiRune/HaloDesk/releases/download/v1.0.4/HaloDesk-Setup-1.0.4.exe","sha256":")" +
         std::string(64, 'a') + R"(","size":1024})";

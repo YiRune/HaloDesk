@@ -17,13 +17,13 @@
 
 <br />
 
-[**⬇️ 下载 HaloDesk-Setup-1.0.4.exe**](https://github.com/YiRune/HaloDesk/releases/latest) &nbsp;·&nbsp; [**📝 更新日志**](CHANGELOG.md) &nbsp;·&nbsp; [**📖 完整改进清单**](IMPROVEMENTS.md) &nbsp;·&nbsp; [**🔨 从源码构建**](BUILDING.md)
+[**⬇️ 下载 HaloDesk-Setup-2.0.0.exe**](https://github.com/YiRune/HaloDesk/releases/latest) &nbsp;·&nbsp; [**📝 更新日志**](CHANGELOG.md) &nbsp;·&nbsp; [**📖 完整改进清单**](IMPROVEMENTS.md) &nbsp;·&nbsp; [**🔨 从源码构建**](BUILDING.md)
 
 </div>
 
 ---
 
-## 🎉 v1.0.4 亮点速览
+## 🎉 v2.0.0 亮点速览
 
 <table>
 <tr>
@@ -50,7 +50,7 @@
 
 ## ✨ 一眼看懂：HaloDesk vs 上游
 
-| 对比维度 | HaloDesk `v1.0.4` | 上游 Lumedesktop `v1.1.7` |
+| 对比维度 | HaloDesk `v2.0.0` | 上游 Lumedesktop `v1.1.7` |
 | :--- | :--- | :--- |
 | **隐私与联网** | ✅ **100% 本地优先**，零账号、零云同步、零遥测（仅手动检查更新直连 GitHub Releases） | 含壁纸库、账号登录、VIP、后台公告 |
 | **主程序体积** | **9.50 MB**（零拷贝渲染 + 精简自绘控制中心后端） | 11.73 MB |
@@ -168,13 +168,13 @@
 | :--- | :--- |
 | 操作系统 | Windows 10 / 11 x64 |
 | 运行时 | Microsoft Edge WebView2 Runtime（Windows 11 默认内置） |
-| 安装包 | `HaloDesk-Setup-1.0.4.exe` · **28.48 MB** |
-| SHA-256 | `BBA82969694F87DD0BBFC145A631945158EC76DB858B7E68CA329F449A938391` |
+| 安装包 | `HaloDesk-Setup-2.0.0.exe` · **28.48 MB** |
+| SHA-256 | `EA9BE96A57E9F9402A714B94DF65E71F132DB009D5EB8A7DA425688A5B03D027` |
 
 ### 1. 全新安装 / 覆盖升级（推荐）
 
-1. 前往 [**Releases**](https://github.com/YiRune/HaloDesk/releases/latest) 下载 `HaloDesk-Setup-1.0.4.exe`
-2. 核对 SHA-256：`BBA82969694F87DD0BBFC145A631945158EC76DB858B7E68CA329F449A938391`
+1. 前往 [**Releases**](https://github.com/YiRune/HaloDesk/releases/latest) 下载 `HaloDesk-Setup-2.0.0.exe`
+2. 核对 SHA-256：`EA9BE96A57E9F9402A714B94DF65E71F132DB009D5EB8A7DA425688A5B03D027`
 3. 直接运行安装程序即可（覆盖升级会完整保留现有 `.json` 偏好、`Data\` 待办数据与日志）
 
 ### 2. 从 Lume SE / Lume 无缝迁移
@@ -193,8 +193,8 @@ chcp 65001
 cmake -S native-rebuild -B build-artifacts/native-rebuild/release --preset windows-release
 cmake --build build-artifacts/native-rebuild/release --target LumeShell LumeIconHost LumeSetupShutdown lume-material-dll
 
-# 2. 打包生成安装程序（输出至 release\HaloDesk-Setup-1.0.4.exe）
-pwsh -NoProfile -ExecutionPolicy Bypass -File native-rebuild/tools/build-installer.ps1 -Version 1.0.4
+# 2. 打包生成安装程序（输出至 release\HaloDesk-Setup-2.0.0.exe）
+pwsh -NoProfile -ExecutionPolicy Bypass -File native-rebuild/tools/build-installer.ps1 -Version 2.0.0
 ```
 
 详细步骤、依赖清单与测试命令见 [**BUILDING.md**](BUILDING.md)。
@@ -213,7 +213,7 @@ HaloDesk 是基于 Lumedesktop v1.1.7 的独立社区分支，并非官方 fork�
 <details>
 <summary><b>点击 Dock 上的微信 / QQ 会把系统托盘弹出来吗？</b></summary>
 
-不会。`v1.0.4` 采用静默隐身唤醒（`SilentOverflowCloak`），在完全隐身状态下完成原生 UIA 唤醒并即时关闭溢出窗，全程零闪现；同时微信/QQ 留在原生 `^` 中，手动点击 `^` 依然保留完整悬停消息预览和原生右键菜单。
+不会。`v2.0.0` 采用静默隐身唤醒（`SilentOverflowCloak`），在完全隐身状态下完成原生 UIA 唤醒并即时关闭溢出窗，全程零闪现；同时微信/QQ 留在原生 `^` 中，手动点击 `^` 依然保留完整悬停消息预览和原生右键菜单。
 
 </details>
 
