@@ -401,7 +401,7 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
     </div></div></div>
     <div class="application-settings__panel application-settings__about" data-settings-panel="about" hidden>
     <div class="application-settings__brand"><div class="application-settings__logo">${HALODESK_LOGO}</div><div class="application-settings__brand-name">HaloDesk</div>
-    <div class="application-settings__version"><span data-settings-text="version"></span> 2.1.1</div>
+    <div class="application-settings__version"><span data-settings-text="version"></span> 2.1.2</div>
     <p class="application-settings__description" data-settings-text="aboutSubtitle"></p>
     <div class="hd-about-pills"><span>AGPL-3.0</span><span>Local-first</span><span>240Hz Ready</span><button type="button" class="hd-about-whats-new-btn" data-open-whats-new data-settings-text="whatsNewBtn"></button></div></div>
     <div class="application-settings__field hd-update-card" data-update-card>
@@ -599,7 +599,7 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
     const updProgress = $("[data-update-progress]");
     const updBar = $("[data-update-progress-bar]");
     if (updStatusEl && updBtn && updProgress && updBar) {
-      const fmt = (tpl) => (tpl || "").replace("{version}", upd.version || "2.1.1").replace("{progress}", String(upd.progress ?? 0));
+      const fmt = (tpl) => (tpl || "").replace("{version}", upd.version || "2.1.2").replace("{progress}", String(upd.progress ?? 0));
       let statusText = t.updateIdle;
       let btnLabel = t.updateCheck;
       let btnAction = "checkUpdate";

@@ -1118,20 +1118,7 @@ struct DynamicIslandSession::Impl {
             self->EachWindow([&](auto& target){target.ShowHud(hud);});
             return 0;
         }
-        if(message==WM_INPUT){
-            RAWINPUT raw{};
-            UINT size=sizeof(raw);
-            if(GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam),RID_INPUT,&raw,&size,sizeof(RAWINPUTHEADER))!=static_cast<UINT>(-1)&&
-               raw.header.dwType==RIM_TYPEKEYBOARD&&!(raw.data.keyboard.Flags&RI_KEY_BREAK)){
-                const USHORT vk=raw.data.keyboard.VKey;
-                if(vk==VK_CAPITAL||vk==VK_NUMLOCK){
-                    SetTimer(hwnd,LockKeyHudTimer,15,nullptr);
-                }
-            }
-            return 0;
-        }
         if(message==WM_TIMER&&wparam==LockKeyHudTimer){
-            KillTimer(hwnd,LockKeyHudTimer);
             const bool caps=(GetKeyState(VK_CAPITAL)&1)!=0;
             const bool num=(GetKeyState(VK_NUMLOCK)&1)!=0;
             if(caps!=self->lastCapsLock){
@@ -1171,24 +1158,16 @@ struct DynamicIslandSession::Impl {
         if(!rawInputRegistered){
             lastCapsLock=(GetKeyState(VK_CAPITAL)&1)!=0;
             lastNumLock=(GetKeyState(VK_NUMLOCK)&1)!=0;
-            RAWINPUTDEVICE rid{};
-            rid.usUsagePage=0x01;
-            rid.usUsage=0x06;
-            rid.dwFlags=RIDEV_INPUTSINK;
-            rid.hwndTarget=hotkeyWindow;
-            rawInputRegistered=RegisterRawInputDevices(&rid,1,sizeof(rid))!=FALSE;
+            // Poll lock-key toggle bits lightly instead of registering keyboard
+            // Raw Input, which is process-global and owned by DesktopIconsRuntime.
+            rawInputRegistered=SetTimer(hotkeyWindow,LockKeyHudTimer,150,nullptr)!=0;
         }
     }
     void StopHudAndHotkey(){
         volumeHudMonitor.Stop();
         if(hotkeyWindow){
             if(rawInputRegistered){
-                RAWINPUTDEVICE rid{};
-                rid.usUsagePage=0x01;
-                rid.usUsage=0x06;
-                rid.dwFlags=RIDEV_REMOVE;
-                rid.hwndTarget=nullptr;
-                RegisterRawInputDevices(&rid,1,sizeof(rid));
+                KillTimer(hotkeyWindow,LockKeyHudTimer);
                 rawInputRegistered=false;
             }
             if(clipboardHotkeyRegistered){
