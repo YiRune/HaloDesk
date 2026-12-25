@@ -129,6 +129,9 @@ bool Service::Save(const Preferences& preferences, bool saveAutostart, bool rest
                  decoded.preferences.gamePrograms != preferences.gamePrograms ||
                  decoded.preferences.interfaceScale != preferences.interfaceScale ||
                  decoded.preferences.updateReminders != preferences.updateReminders ||
+                 decoded.preferences.launchpadHotkey != preferences.launchpadHotkey ||
+                 decoded.preferences.clipboardHotkey != preferences.clipboardHotkey ||
+                 decoded.preferences.screenshotHotkey != preferences.screenshotHotkey ||
                  decoded.preferences.autostart != autostartIntent_)) {
                 Fail("preferences-save");
                 return false;
@@ -246,6 +249,27 @@ bool Service::SetWallpaperDirectory(const std::string& directory) {
         if (static_cast<unsigned char>(c) < 32) { Fail("wallpaper-directory-invalid"); return false; }
     auto next = state_.preferences;
     next.wallpaperDirectory = directory;
+    return Save(next);
+}
+bool Service::SetLaunchpadHotkey(const std::string& hotkey) {
+    if (!Ready()) return false;
+    if (!IsValidHotkeyString(hotkey)) { Fail("hotkey-invalid"); return false; }
+    auto next = state_.preferences;
+    next.launchpadHotkey = hotkey;
+    return Save(next);
+}
+bool Service::SetClipboardHotkey(const std::string& hotkey) {
+    if (!Ready()) return false;
+    if (!IsValidHotkeyString(hotkey)) { Fail("hotkey-invalid"); return false; }
+    auto next = state_.preferences;
+    next.clipboardHotkey = hotkey;
+    return Save(next);
+}
+bool Service::SetScreenshotHotkey(const std::string& hotkey) {
+    if (!Ready()) return false;
+    if (!IsValidHotkeyString(hotkey)) { Fail("hotkey-invalid"); return false; }
+    auto next = state_.preferences;
+    next.screenshotHotkey = hotkey;
     return Save(next);
 }
 bool Service::ApplyAutostart(bool enabled, bool restoring) {

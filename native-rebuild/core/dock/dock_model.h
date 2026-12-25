@@ -109,12 +109,41 @@ bool Valid(const Preferences&, const TextKey& pathKey);
 bool Encode(const Preferences&, std::string& output);
 bool Decode(const std::string& input, Preferences& output, const TextKey& pathKey);
 
+enum class EntryKind { File, Collection, Window, Command };
+enum class QuickCommandId { Lock, Sleep, RestartExplorer, Settings, TaskManager };
+struct QuickCommand {
+    QuickCommandId id = QuickCommandId::Lock;
+    std::string command;
+    std::string title;
+    std::string subtitle;
+    std::string keywords;
+};
+struct CalcResult {
+    bool valid = false;
+    double value = 0.0;
+    std::string formatted;
+    std::string expression;
+};
+struct HotkeySpec {
+    unsigned modifiers = 0;  // bit0=Alt, bit1=Ctrl, bit2=Shift, bit3=Win
+    unsigned vk = 0;
+    bool valid = false;
+};
+CalcResult EvaluateExpression(std::string_view input);
+const std::vector<QuickCommand>& AllQuickCommands();
+std::vector<QuickCommand> MatchQuickCommands(std::string_view query, const TextKey& searchKey);
+HotkeySpec ParseHotkeyString(std::string_view text);
+
 struct Entry {
     std::string path, name;
     bool added = false;
     bool collection = false;
     std::string collectionId;
     std::vector<std::string> previewPaths;  // Display only: first four members in saved order.
+    EntryKind kind = EntryKind::File;
+    std::uint64_t windowHandle = 0;
+    std::string subtitle;
+    QuickCommandId quickCommand = QuickCommandId::Lock;
 };
 std::string EntryName(std::string_view normalizedPath);
 std::string CollectionKey(std::string_view id);

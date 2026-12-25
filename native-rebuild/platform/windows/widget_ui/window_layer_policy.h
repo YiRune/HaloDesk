@@ -7,8 +7,10 @@
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <algorithm>
+#include <cstdint>
 #include <functional>
 #include <unordered_map>
+#include <utility>
 #include <cwchar>
 #include <vector>
 
@@ -165,6 +167,8 @@ inline bool MaximizedOn(const RECT& bounds, const Context& state) {
 }
 inline thread_local Context context;
 inline thread_local bool enabled = false, applying = false;
+inline thread_local bool contextInitialized = false;
+inline thread_local std::uint64_t updateCount = 0;
 inline thread_local std::function<void(HWND, Kind, bool)> observer;
 inline thread_local std::function<HWND()> applicationCeiling;
 inline thread_local std::function<bool()> desktopForeground;
@@ -178,6 +182,71 @@ struct Entry {
     bool fullscreenBypass = false;
 };
 inline thread_local std::unordered_map<HWND, Entry> windows;
+inline constexpr wchar_t OwnerGlassSurfaceProp[] = L"Lume.OwnerGlassSurface.v1";
+struct CompanionEntry {
+    HWND glass = nullptr;
+    HWND display = nullptr;
+    bool scanned = false;
+};
+inline thread_local std::unordered_map<HWND, CompanionEntry> companions;
+inline void RegisterDisplayCompanion(HWND owner, HWND display) {
+    if (!owner || !display) return;
+    companions[owner].display = display;
+}
+inline void UnregisterDisplayCompanion(HWND owner, HWND display) {
+    const auto it = companions.find(owner);
+    if (it != companions.end() && it->second.display == display) it->second.display = nullptr;
+}
+inline void ForgetCompanions(HWND window) {
+    if (!window) return;
+    companions.erase(window);
+    for (auto& pair : companions) {
+        if (pair.second.display == window) pair.second.display = nullptr;
+        if (pair.second.glass == window) pair.second.glass = nullptr;
+    }
+}
+inline std::pair<HWND, HWND> ResolveCompanions(HWND owner) {
+    if (!owner || !IsWindow(owner)) return {nullptr, nullptr};
+    HWND propGlass = reinterpret_cast<HWND>(GetPropW(owner, OwnerGlassSurfaceProp));
+    if (propGlass && (!IsWindow(propGlass) ||
+        GetPropW(propGlass, lume::window_ids::GlassSurfaceOwnerProp) != owner)) {
+        propGlass = nullptr;
+    }
+    auto& entry = companions[owner];
+    if (propGlass) {
+        entry.glass = propGlass;
+    } else if (entry.glass && (!IsWindow(entry.glass) ||
+               GetPropW(entry.glass, lume::window_ids::GlassSurfaceOwnerProp) != owner)) {
+        entry.glass = nullptr;
+        entry.scanned = false;
+    }
+    if (entry.display && (!IsWindow(entry.display) ||
+        GetPropW(entry.display, lume::window_ids::DesktopCompanionOwnerProp) != owner)) {
+        entry.display = nullptr;
+        entry.scanned = false;
+    }
+    const bool registeredOwner = windows.find(owner) != windows.end();
+    const bool hasLiveGlassOwner = GetPropW(owner, lume::window_ids::GlassOwnerProp) != nullptr;
+    // Registered production owners track display companions directly and glass
+    // surfaces via OwnerGlassSurfaceProp, avoiding EnumWindows entirely.
+    // Unregistered fixtures fall back to a single cached EnumWindows scan.
+    if (!entry.scanned && (!registeredOwner || (hasLiveGlassOwner && !entry.glass))) {
+        struct Search { HWND owner, glass, display; } search{owner, entry.glass, entry.display};
+        EnumWindows([](HWND window, LPARAM data) -> BOOL {
+            auto& s = *reinterpret_cast<Search*>(data);
+            DWORD pid = 0;
+            GetWindowThreadProcessId(window, &pid);
+            if (pid != GetCurrentProcessId()) return TRUE;
+            if (!s.glass && GetPropW(window, lume::window_ids::GlassSurfaceOwnerProp) == s.owner) s.glass = window;
+            if (!s.display && GetPropW(window, lume::window_ids::DesktopCompanionOwnerProp) == s.owner) s.display = window;
+            return !(s.glass && s.display);
+        }, reinterpret_cast<LPARAM>(&search));
+        entry.glass = search.glass;
+        entry.display = search.display;
+        entry.scanned = true;
+    }
+    return {entry.glass, entry.display};
+}
 inline const Entry* IslandPolicy(const Entry& entry) {
     const Entry* current=&entry;
     for(unsigned depth=0;depth<8;++depth) {
@@ -245,18 +314,16 @@ inline bool Blocked(HWND window, const Entry& entry, const Context& state, const
     return Protected(bounds,state,island?island->hideFullscreen:true);
 }
 inline void HideCompanions(HWND owner) {
-    EnumWindows([](HWND window, LPARAM data) -> BOOL {
-        const HWND parent = reinterpret_cast<HWND>(data);
-        if (GetPropW(window, lume::window_ids::GlassSurfaceOwnerProp) == parent) {
-            // The material worker owns this HWND and checks the owner's current
-            // suppression flag before every show; never wait on that thread here.
-            PostMessageW(window, lume::window_ids::GlassRestackMessage, 0, 0);
-            ShowWindowAsync(window, SW_HIDE);
-        } else if (GetPropW(window, lume::window_ids::DesktopCompanionOwnerProp) == parent) {
-            ShowWindowAsync(window, SW_HIDE);
-        }
-        return TRUE;
-    }, reinterpret_cast<LPARAM>(owner));
+    const auto [glass, display] = ResolveCompanions(owner);
+    if (glass) {
+        // The material worker owns this HWND and checks the owner's current
+        // suppression flag before every show; never wait on that thread here.
+        PostMessageW(glass, lume::window_ids::GlassRestackMessage, 0, 0);
+        ShowWindowAsync(glass, SW_HIDE);
+    }
+    if (display) {
+        ShowWindowAsync(display, SW_HIDE);
+    }
 }
 inline UINT RestackMessage() { static const UINT value = RegisterWindowMessageW(L"Lume.DesktopLevel.v1"); return value; }
 inline UINT PolicyMessage() { static const UINT value = RegisterWindowMessageW(L"Lume.DisplayPolicy.v1"); return value; }
@@ -286,11 +353,10 @@ inline void Apply(HWND window) {
         PostMessageW(window, ContentVisibilityMessage(), 0, 0);
         // Only on coverage transitions. Wake worker-owned material HWNDs
         // without restacking, hiding or waiting for their message threads.
-        EnumWindows([](HWND surface,LPARAM owner)->BOOL {
-            if(GetPropW(surface,lume::window_ids::GlassSurfaceOwnerProp)==reinterpret_cast<HWND>(owner))
-                PostMessageW(surface,ContentVisibilityMessage(),0,0);
-            return TRUE;
-        },reinterpret_cast<LPARAM>(window));
+        if (const auto [glass, display] = ResolveCompanions(window); glass) {
+            (void)display;
+            PostMessageW(glass, ContentVisibilityMessage(), 0, 0);
+        }
     }
     const Entry previous = found->second;
     const bool blocked = Blocked(window, previous, context);
@@ -340,6 +406,8 @@ inline bool SameContext(const Context& a, const Context& b) {
 }
 inline void Update(const Context& next) {
     context = next;
+    contextInitialized = true;
+    ++updateCount;
     std::vector<HWND> roots, children;
     for (const auto& pair : windows) (pair.second.owner ? children : roots).push_back(pair.first);
     for (const auto window : roots) Apply(window);
@@ -350,8 +418,11 @@ inline void Refresh() {
     auto next=ReadContext();
     const bool nextPolicyIdle=balancedPolicy && balancedPolicy(next);
     const bool nextIdle=fullscreenProtection && nextPolicyIdle;
-    if (!contextReader && nextIdle == balancedIdle && nextPolicyIdle == balancedPolicyIdle &&
-        SameContext(context, next) && context.fullscreen.empty() && context.maximized.empty() && !context.allDisplays) {
+    // Skip redundant Apply() sweeps whenever context and balanced-idle state
+    // are unchanged, including when maximized windows are open. Keep checking
+    // while fullscreen/allDisplays is active so widget moves update promptly.
+    if (contextInitialized && nextIdle == balancedIdle && nextPolicyIdle == balancedPolicyIdle &&
+        SameContext(context, next) && context.fullscreen.empty() && !context.allDisplays) {
         return;
     }
     balancedPolicyIdle=nextPolicyIdle;
@@ -367,12 +438,18 @@ inline void WantVisible(HWND window) {
 inline void Start(bool protectFullscreen = true) {
     fullscreenProtection = protectFullscreen;
     enabled = true;
+    contextInitialized = false;
     Refresh();
 }
 inline void Stop() {
     enabled = false;
+    contextInitialized = false;
     fullscreenProtection = true;
-    balancedPolicy={}; balancedIdle=false; balancedPolicyIdle=false; Update({}); observer = {}; desktopForeground = {};
+    balancedPolicy={}; balancedIdle=false; balancedPolicyIdle=false;
+    Update({});
+    contextInitialized = false;
+    companions.clear();
+    observer = {}; desktopForeground = {};
 }
 inline LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR) {
     if (message == RestackMessage()) RestoreDesktop(window);
@@ -381,7 +458,7 @@ inline LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM w, LPARAM l,
         if(enabled)context=ReadContext();Apply(window);return 0;
     }
     if (message == WM_NCDESTROY) {
-        windows.erase(window); RemovePropW(window, lume::window_ids::LayerSuppressedProp);
+        windows.erase(window); ForgetCompanions(window); RemovePropW(window, lume::window_ids::LayerSuppressedProp);
         RemovePropW(window,lume::window_ids::ContentOccludedProp);
         desktop_peek::Forget(window);
         RemovePropW(window, lume::window_ids::LayerRoleProp); RemoveWindowSubclass(window, Procedure, id);
@@ -440,6 +517,8 @@ inline bool Register(HWND window, Kind kind, HWND owner = nullptr, bool aboveApp
     if (!SetWindowSubclass(window, Procedure, 0x4c5952, 0)) return false;
     const auto inserted=windows.emplace(window, Entry{kind,owner,IsWindowVisible(window)!=FALSE,false,false,
         kind==Kind::Island&&aboveApplications,hideFullscreen});
+    if (owner && GetPropW(window, lume::window_ids::DesktopCompanionOwnerProp) == owner)
+        RegisterDisplayCompanion(owner, window);
     SetPropW(window, lume::window_ids::LayerRoleProp, reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(kind) + 1));
     // Aero Peek previews another application by fading ordinary windows. The
     // Dock, widgets and their display companions remain part of the desktop,
@@ -475,11 +554,12 @@ inline bool SetFullscreenBypass(HWND window,bool bypass) {
     if(found->second.fullscreenBypass==bypass)return true;
     found->second.fullscreenBypass=bypass;
     if(enabled){context=ReadContext();Apply(window);}
-    if(bypass)EnumWindows([](HWND surface,LPARAM owner)->BOOL {
-        if(GetPropW(surface,lume::window_ids::GlassSurfaceOwnerProp)==reinterpret_cast<HWND>(owner))
-            PostMessageW(surface,lume::window_ids::GlassRestackMessage,0,0);
-        return TRUE;
-    },reinterpret_cast<LPARAM>(window));
+    if(bypass) {
+        if (const auto [glass, display] = ResolveCompanions(window); glass) {
+            (void)display;
+            PostMessageW(glass, lume::window_ids::GlassRestackMessage, 0, 0);
+        }
+    }
     return true;
 }
 } // namespace lume::platform::windows::window_layer

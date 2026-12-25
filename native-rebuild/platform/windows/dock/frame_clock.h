@@ -52,22 +52,36 @@ public:
     }
     void Consumed() { pending_ = false; }
     bool Running() const { return active_; }
+    // Optional integer VBlank pacing cap: 0 (default) posts at native display
+    // refresh (1:1 VBlank). Non-zero values pace via an integer VBlank divisor
+    // inside the clock thread so dropped VBlanks never wake the UI thread and
+    // never produce beat judder on 120/144/165/180/240 Hz displays.
+    void SetTargetHz(unsigned hz) { targetHz_.store(hz, std::memory_order_relaxed); }
+    unsigned TargetHz() const { return targetHz_.load(std::memory_order_relaxed); }
+    unsigned RefreshHz() const { return refreshHz_.load(std::memory_order_relaxed); }
     // QueryPerformanceCounter value of the last vblank of the window's display
     // the clock waited for; 0 before the first one, or while only DwmFlush works.
     std::int64_t LastVBlank() const { return lastVBlank_; }
 private:
     void Run() {
+        std::uint64_t lastGeneration = 0;
+        unsigned vblankCounter = 0;
         for (;;) {
             HWND window = nullptr;
             UINT message = 0;
             std::uint64_t generation = 0;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
+                const bool wasInactive = !active_;
                 wake_.wait(lock, [this] { return quit_ || active_; });
                 if (quit_) return;
                 window = window_;
                 message = message_;
                 generation = generation_;
+                if (wasInactive || generation != lastGeneration) {
+                    lastGeneration = generation;
+                    vblankCounter = 0;
+                }
             }
             // Blocks until the window's display refreshes; falls back to the
             // next composition, then to ~120 Hz.
@@ -77,7 +91,19 @@ private:
             // Retargeting while DwmFlush blocks must not post to the old
             // (possibly destroyed) window. The next loop will read the new
             // target and generation.
-            if (!active_ || generation_.load() != generation) continue;
+            if (!active_ || generation_.load() != generation) {
+                vblankCounter = 0;
+                continue;
+            }
+            const unsigned refresh = vblank_.RefreshHz();
+            refreshHz_.store(refresh, std::memory_order_relaxed);
+            const unsigned target = targetHz_.load(std::memory_order_relaxed);
+            unsigned step = 1;
+            if (target > 0 && refresh > target) {
+                step = (refresh + target / 2) / target;
+                if (step < 1) step = 1;
+            }
+            if ((vblankCounter++ % step) != 0) continue;
             if (!pending_.exchange(true) && !PostMessageW(window, message, 0, 0)) pending_ = false;
         }
     }
@@ -96,6 +122,7 @@ private:
             Reset();  // a removed or changed display: resolve again next frame
             return false;
         }
+        unsigned RefreshHz() const { return refreshHz_; }
     private:
         void Reset() { if (output_) { output_->Release(); output_ = nullptr; } monitor_ = nullptr; }
         void Resolve(HMONITOR monitor) {
@@ -118,6 +145,14 @@ private:
                     DXGI_OUTPUT_DESC description{};
                     if (SUCCEEDED(candidate->GetDesc(&description)) && description.Monitor == monitor) {
                         output_ = candidate;
+                        DEVMODEW mode{};
+                        mode.dmSize = sizeof(mode);
+                        if (EnumDisplaySettingsW(description.DeviceName, ENUM_CURRENT_SETTINGS, &mode) &&
+                            mode.dmDisplayFrequency > 1) {
+                            refreshHz_ = mode.dmDisplayFrequency;
+                        } else {
+                            refreshHz_ = 60;
+                        }
                         break;
                     }
                     candidate->Release();
@@ -130,6 +165,7 @@ private:
         IDXGIFactory1* factory_ = nullptr;
         IDXGIOutput* output_ = nullptr;
         HMONITOR monitor_ = nullptr;
+        unsigned refreshHz_ = 60;
     };
     VBlank vblank_;
     std::mutex mutex_;
@@ -140,6 +176,8 @@ private:
     std::atomic<bool> active_{false}, pending_{false};
     std::atomic<std::uint64_t> generation_{0};
     std::atomic<std::int64_t> lastVBlank_{0};
+    std::atomic<unsigned> targetHz_{0};
+    std::atomic<unsigned> refreshHz_{60};
     bool quit_ = false;
 };
 }  // namespace lume::platform::windows

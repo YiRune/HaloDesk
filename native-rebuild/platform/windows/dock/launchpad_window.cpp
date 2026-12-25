@@ -289,7 +289,7 @@ struct LaunchpadWindow::Impl {
     UINT caretInterval = 0;
     COLORREF matte = 0;
     ULONG watch = 0;
-    int page = 0, hover = -1;
+    int page = 0, hover = -1, selectedIndex = -1;
     HitKind hoverKind = HitKind::None;
     LaunchpadWheelPager wheelPager;
     bool pageTurning = false;
@@ -297,6 +297,10 @@ struct LaunchpadWindow::Impl {
     std::string query;
     std::wstring typed;  // keys pressed before the search field appears
     std::vector<dock::Entry> all, shown;
+    dock::CalcResult calcResult;
+    bool calcSelected = false;
+    bool calcCopied = false;
+    ULONGLONG calcCopiedUntil = 0;
     // Final (fully open) window rectangle in screen pixels, and its size in DIPs.
     RECT final{};
     float width = 0, height = 0;
@@ -483,6 +487,7 @@ struct LaunchpadWindow::Impl {
     int pressed = -1, dragged = -1, drop = -1;
     bool outside = false;  // the dragged item is over the Dock
     bool refreshPending = false;
+    bool ghostMovePending = false;
     POINT pressPoint{};
     float dragX = 0, dragY = 0, grabX = 0, grabY = 0;
     struct DragDiagnostics {
@@ -516,6 +521,9 @@ struct LaunchpadWindow::Impl {
     std::shared_ptr<const WidgetBitmap> animationSource, searchFrame;
     std::unique_ptr<Dib> searchBlack, searchWhite;
     int searchWidth = 0, searchHeight = 0;
+    std::wstring lastPresentedKey;
+    bool lastPresentedFocused = false, lastPresentedCaret = false, lastPresentedComposing = false, lastPresentedRenaming = false;
+    DWORD lastPresentedSelStart = 0, lastPresentedSelEnd = 0;
     LayeredSurface surface;
     // While the glass presents the panel the window shows this instead: every
     // pixel at alpha 1 and full window opacity, invisible yet hit-testable.
@@ -770,6 +778,7 @@ struct LaunchpadWindow::Impl {
             if (traceStarted) RecordDragSample(DragSample::GhostMove, ui_stall::Now() - traceStarted);
         });
         if (!ghost || dragged < 0) return;
+        ghostMovePending = false;
         POINT origin{static_cast<LONG>(std::lround((dragX - grabX) * dpi / 96)) - 6,
                      static_cast<LONG>(std::lround((dragY - grabY) * dpi / 96)) - 6};
         ClientToScreen(window, &origin);
@@ -787,6 +796,12 @@ struct LaunchpadWindow::Impl {
         // compositor on every pointer sample.
         SetWindowPos(ghost, nullptr, origin.x, origin.y, 0, 0,
                      SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+    }
+    void QueueGhostMove() {
+        if (!ghost || dragged < 0) return;
+        if (!ghostPlaced) { MoveGhost(); return; }
+        ghostMovePending = true;
+        Animate();
     }
     void HideGhost() { if (ghost) ShowWindow(ghost, SW_HIDE); }
     void DestroyGhost() {
@@ -820,9 +835,46 @@ struct LaunchpadWindow::Impl {
         return true;
     }
     void Filter() {
+        calcResult = {};
+        calcSelected = false;
+        calcCopied = false;
+        if (!compact && !collectionView && !query.empty()) {
+            const auto quickCommands = dock::MatchQuickCommands(query, dock_sources::SearchKey);
+            if (!quickCommands.empty()) {
+                shown.clear();
+                for (const auto& cmd : quickCommands) {
+                    dock::Entry entry;
+                    entry.path = "command:" + cmd.command;
+                    entry.name = cmd.title;
+                    entry.subtitle = cmd.subtitle;
+                    entry.kind = dock::EntryKind::Command;
+                    entry.quickCommand = cmd.id;
+                    shown.push_back(std::move(entry));
+                }
+                page = 0;
+                hover = -1;
+                selectedIndex = shown.empty() ? -1 : 0;
+                return;
+            }
+            calcResult = dock::EvaluateExpression(query);
+            if (calcResult.valid) calcSelected = true;
+        }
         shown = ports.filter ? ports.filter(all, query) : all;
+        if (!compact && !collectionView && !query.empty() && ports.searchWindows) {
+            auto winEntries = ports.searchWindows(query);
+            if (!winEntries.empty()) {
+                // Prepend open windows when searching so user can jump straight to them,
+                // or keep matched apps first and append windows right after.
+                shown.insert(shown.end(), std::make_move_iterator(winEntries.begin()),
+                             std::make_move_iterator(winEntries.end()));
+            }
+        }
         page = std::clamp(page, 0, Pages() - 1);
         hover = -1;
+        const auto onPage = PageEntries().size();
+        if (calcSelected) selectedIndex = -1;
+        else if (!query.empty() && onPage > 0) selectedIndex = 0;
+        else selectedIndex = -1;
     }
     void Refresh() {
         if (collectionClosing) return;
@@ -1135,7 +1187,9 @@ struct LaunchpadWindow::Impl {
         reducedMotion = !animate;
         if(!Geometry(dockBounds))return false;
         lastDock = dockBounds;
-        if (!prepareOnly) rewarm = true;
+        if (!prepareOnly && !transparent && !acrylic) rewarm = false;
+        // Never keep software RGBA buffers warm while hidden; only detach/free cleanly on hide.
+        rewarm = false;
         openingPainted = false;
         // Reopened while still closing on the glass: continue from where the close
         // is now, on a fresh opening timeline (the close's must not play on).
@@ -1184,10 +1238,20 @@ struct LaunchpadWindow::Impl {
         presenceMoving = !started || resume;
         searchShown = searchMasked = false;
         if (search) ShowWindow(search, SW_HIDE);
-        // Initialize the native edit and its first bitmap before any opening
-        // frame is visible, instead of blocking the spring's last frame.
+        // Lazy-create Win32 EDIT search control on demand (first click in search box or typing)
+        // to avoid WeType IME 10-thread injection at startup and eliminate 21-30ms open stalls.
+        // If search was already created from an earlier session, reset its text cheaply.
+        if (search) {
+            preparingSearch = true;
+            SetWindowTextW(search, L"");
+            preparingSearch = false;
+            SetWindowLongPtrW(search, GWL_STYLE, GetWindowLongPtrW(search, GWL_STYLE) & ~(ES_CENTER | ES_RIGHT));
+            searchDpi = 0;
+            PositionSearch();
+            lastPresentedKey.clear();
+        }
         preparing = prepareOnly;
-        const bool painted = PrepareSearch() && Paint();
+        const bool painted = Paint();
         preparing = false;
         if (!painted) { DestroySearch(); Finish(); return false; }
         openingPainted = true;
@@ -1205,20 +1269,8 @@ struct LaunchpadWindow::Impl {
         holdUntil = AnimationSeconds() + .12;
         SetForegroundWindow(window);
         SetFocus(window);
-        if (!reducedMotion && search) {
-            // Show and activate the (still blank) live EDIT now, while the
-            // first frame is held: showing it at rest cost two to three frames.
-            // Blank it before it is shown: it still holds the fully drawn
-            // placeholder from preparing (or the last close), and DWM could show
-            // that for a frame ahead of the panel.
-            searchMasked = true;
-            PresentSearch();
-            ShowWindow(search, SW_SHOW);
-            SetFocus(search);
-        }
         watch = dock_sources::WatchDesktop(window, DesktopChanged);
         BeginTrace();
-        if (reducedMotion && !BeginSearch()) { Hide(); return false; }
         Animate();
         if (ports.visibility) ports.visibility();
         return true;
@@ -1290,24 +1342,27 @@ struct LaunchpadWindow::Impl {
         if (window) ShowWindow(window, SW_HIDE);
         presenceMoving = false;
         hover = -1;
+        selectedIndex = -1;
         hoverKind = HitKind::None;
-        const bool shouldRewarm = window && std::exchange(rewarm, false);
-        if (shouldRewarm) {
-            PostMessageW(window, RewarmMessage, 0, 0);
-        } else {
-            // Release offscreen Launchpad frame buffers while hidden so idle RAM stays low.
-            surface.Release();
-            animationSurface.Release();
-            hitSurface.Release();
-            bitmap = {};
-            animationBitmap = {};
-            hitBitmap = {};
-            canvas.reset();
-            animationCanvas.reset();
-            animationSource.reset();
-            searchFrame.reset();
-            collectionBackground.reset();
-            collectionSharp.reset();
+        ghostMovePending = false;
+        rewarm = false;
+        // Always release offscreen Launchpad software RGBA buffers on hide (~39MB saved!).
+        // Never post RewarmMessage when transparent || acrylic, and never retain SW buffers while hidden.
+        surface.Release();
+        animationSurface.Release();
+        hitSurface.Release();
+        bitmap = {};
+        animationBitmap = {};
+        hitBitmap = {};
+        canvas.reset();
+        animationCanvas.reset();
+        animationSource.reset();
+        searchFrame.reset();
+        collectionBackground.reset();
+        collectionSharp.reset();
+        if (transparent || acrylic) {
+            material.Detach();
+            lastMaterial = {};
         }
     }
     void Stop() {
@@ -1428,7 +1483,7 @@ struct LaunchpadWindow::Impl {
             auto& m = motion[items[i].path];
             m.x = {cell.x, 0}; m.y = {cell.y, 0}; m.scale = {1, 0}; m.placed = true;
         }
-        if (SearchReady() && !searchShown) { if (!BeginSearch()) Paint(); }
+        if (SearchReady() && !searchShown && !typed.empty()) { if (!BeginSearch()) Paint(); }
         else Paint();
     }
     // Screen rectangle for the current presence, scaled about the final centre.
@@ -1555,12 +1610,25 @@ struct LaunchpadWindow::Impl {
                 if (searchFrame && typed.empty() && !renaming) canvas->ImageFrame(searchFrame, text, alpha);
                 else if (renaming && !query.empty()) DrawReadableText(OrganizerWide(query), text, 14 * s, 0xffffff, .95f);
                 else if (!typed.empty()) DrawReadableText(typed, text, 14 * s, 0xffffff, .95f);
-                else DrawReadableText(collectionView ? L"搜索当前收纳" : L"搜索桌面项目", text, 14 * s, 0xffffff, (plainTransparent ? .55f : .70f) * alpha);
+                else DrawReadableText(collectionView ? L"搜索当前收纳" : L"搜索应用、窗口、计算或 >命令", text, 14 * s, 0xffffff, (plainTransparent ? .55f : .70f) * alpha);
             }
+        }
+        // Inline calculator result banner (pure C++ safe expression evaluator).
+        if (!compact && !collectionView && calcResult.valid) {
+            const WidgetRect calcBar{field.x, field.y + field.height + 6 * s, field.width, 32 * s};
+            const bool copiedNow = calcCopied && GetTickCount64() < calcCopiedUntil;
+            canvas->Rounded(calcBar, 10 * s, calcSelected ? 0x2563eb : 0x1e293b, calcSelected ? .82f * alpha : .72f * alpha);
+            canvas->StrokeRounded(calcBar, 10 * s, 0xffffff, calcSelected ? .36f * alpha : .18f * alpha, 1.f);
+            const std::wstring exprText = L"= " + OrganizerWide(calcResult.formatted);
+            const std::wstring hintText = copiedNow ? L"已复制 ✓" : L"Enter 复制结果";
+            DrawReadableText(exprText, {calcBar.x + 14 * s, calcBar.y, calcBar.width * .62f, calcBar.height},
+                             15 * s, 0xffffff, .98f * alpha, true, WidgetTextAlign::Left);
+            DrawReadableText(hintText, {calcBar.x + calcBar.width * .62f, calcBar.y, calcBar.width * .38f - 14 * s, calcBar.height},
+                             12 * s, copiedNow ? 0x86efac : 0xe2e8f0, .90f * alpha, false, WidgetTextAlign::Right);
         }
         // Items; the dragged one floats above the rest.
         const auto items = PageEntries();
-        if (items.empty())
+        if (items.empty() && !calcResult.valid)
             DrawReadableText(!query.empty() ? L"没有找到匹配的项目" : collectionView ? L"这个收纳还是空的" : L"桌面上没有项目",
                              R(layout.grid), 15 * s, 0xffffff, plainTransparent ? .6f : .72f, false, WidgetTextAlign::Center);
         int floating = -1;
@@ -1598,7 +1666,16 @@ struct LaunchpadWindow::Impl {
         const WidgetRect localIcon{x + (cell.width - icon) / 2, top, icon, icon};
         const auto iconRect = floating ? localIcon : MapCollectionRect(localIcon);
         const float alpha = floating ? 1.f : CollectionAlpha();
-        if (entry.collection) {
+        if (!floating && selectedIndex == static_cast<int>(index) && !calcSelected) {
+            const WidgetRect selRect = MapCollectionRect({x + 6, y + 4, cell.width - 12, cell.height - 8});
+            canvas->Rounded(selRect, 14 * s, 0xffffff, .16f * alpha);
+            canvas->StrokeRounded(selRect, 14 * s, 0x60a5fa, .82f * alpha, 1.5f);
+        }
+        if (entry.kind == dock::EntryKind::Command) {
+            canvas->Rounded(iconRect, icon * .24f * s, 0x2563eb, .82f * alpha);
+            canvas->StrokeRounded(iconRect, icon * .24f * s, 0xffffff, .26f * alpha, 1.f);
+            DrawReadableText(L">_", iconRect, icon * .38f * s, 0xffffff, .98f * alpha, true, WidgetTextAlign::Center);
+        } else if (entry.collection) {
             // A launchpad collection uses the add button's frosted-glass tile
             // language instead of a file icon, so it never looks like a folder
             // that opens Explorer.
@@ -1623,8 +1700,15 @@ struct LaunchpadWindow::Impl {
             }
         } else if (const auto image = ports.icon ? ports.icon(entry.path) : nullptr) {
             canvas->ImageBitmap(image, iconRect, alpha, 0, dragged < 0 && !presenceMoving);
+            if (entry.kind == dock::EntryKind::Window) {
+                const float badge = std::max(12.f, icon * .28f);
+                const WidgetRect bRect{iconRect.x + iconRect.width - badge * .85f, iconRect.y - badge * .10f, badge, badge};
+                canvas->Ellipse(bRect, 0x2563eb, .95f * alpha);
+                canvas->Ellipse({bRect.x + badge * .28f, bRect.y + badge * .28f, badge * .44f, badge * .44f}, 0xffffff, .96f * alpha);
+            }
         } else {
-            canvas->Rounded(iconRect, icon * .22f * s, 0xffffff, .14f * alpha);
+            canvas->Rounded(iconRect, icon * .22f * s, entry.kind == dock::EntryKind::Window ? 0x3b82f6 : 0xffffff,
+                            (entry.kind == dock::EntryKind::Window ? .42f : .14f) * alpha);
         }
         if (floating || (renaming && renameTile && entry.collection && entry.collectionId == renameId)) return;
         const auto label = FitText(*canvas, OrganizerWide(entry.name), (cell.width - 16) * s, LabelSize * s);
@@ -1733,12 +1817,15 @@ struct LaunchpadWindow::Impl {
         } else if (!full) {
             if (!animationSource) animationSource = std::make_shared<const WidgetBitmap>(bitmap);
             if (!animationCanvas) animationCanvas = std::make_unique<WidgetCanvas>();
-            // One fixed-size canvas for the whole motion (a frame-sized one was
-            // reallocated every frame and halved the frame rate); only its
-            // top-left frame-sized part is composed.
+            // Use bilinear resampling (highQuality=false) during open/close scale motion
+            // and copy only the live frame rect (size.cx x size.cy) directly into animationSurface.
             if (!animationCanvas->Begin(width * MaxSpread, height * MaxSpread, dpi) ||
-                !animationCanvas->ImageFrame(animationSource, {offsetX, offsetY, width * s, height * s}, 1, true) ||
-                !animationCanvas->Finish(animationBitmap) || !animationSurface.Upload(animationBitmap) ||
+                !animationCanvas->ImageFrame(animationSource, {offsetX, offsetY, width * s, height * s}, 1, false)) return false;
+            const unsigned surfW = animationCanvas->SurfaceWidth(), surfH = animationCanvas->SurfaceHeight();
+            const unsigned liveW = std::clamp(static_cast<unsigned>(size.cx), 1u, surfW);
+            const unsigned liveH = std::clamp(static_cast<unsigned>(size.cy), 1u, surfH);
+            void* dst = animationSurface.LockTarget(surfW, surfH);
+            if (!dst || !animationCanvas->FinishInto(dst, surfW * 4, liveW, liveH) ||
                 !animationSurface.Compose(window, origin, size, {}, opacity)) return false;
         } else {
             if (surfaceGeneration != bitmapGeneration) {
@@ -2156,6 +2243,7 @@ struct LaunchpadWindow::Impl {
         searchBlack.reset();
         searchWhite.reset();
         searchWidth = searchHeight = 0;
+        lastPresentedKey.clear();
         searchFrame.reset();
         composing = false;
     }
@@ -2217,6 +2305,19 @@ struct LaunchpadWindow::Impl {
             caretVisible = true;
             if (interval) SetTimer(search, CaretTimer, interval, nullptr);
         }
+        const std::wstring currentText = SearchText();
+        DWORD selStart = 0, selEnd = 0;
+        SendMessageW(search, EM_GETSEL, reinterpret_cast<WPARAM>(&selStart), reinterpret_cast<LPARAM>(&selEnd));
+        if (searchFrame && searchWidth == w && searchHeight == h &&
+            currentText == lastPresentedKey &&
+            focused == lastPresentedFocused &&
+            caretVisible == lastPresentedCaret &&
+            composing == lastPresentedComposing &&
+            renaming == lastPresentedRenaming &&
+            selStart == lastPresentedSelStart &&
+            selEnd == lastPresentedSelEnd) {
+            return true;
+        }
         searchPainting = true;
         // Foreground alpha is derived from black and white WM_PRINTCLIENT passes.
         for (int pass = 0; pass < 2; ++pass) {
@@ -2232,7 +2333,7 @@ struct LaunchpadWindow::Impl {
                 const BYTE channel = pass ? 255 : (plainTransparent ? 140 : 175);
                 direct_write::Style style;
                 style.size = 14.f * static_cast<float>(dpi) / 96.f;
-                direct_write::Draw(dib.dc, collectionView ? L"搜索当前收纳" : L"搜索桌面项目", text, RGB(channel, channel, channel), style);
+                direct_write::Draw(dib.dc, collectionView ? L"搜索当前收纳" : L"搜索应用、窗口、计算或 >命令", text, RGB(channel, channel, channel), style);
             }
             GUITHREADINFO caret{};
             caret.cbSize = sizeof(caret);
@@ -2271,7 +2372,14 @@ struct LaunchpadWindow::Impl {
             std::fill(black.pixels, black.pixels + static_cast<std::size_t>(w) * h, 0x01000000u);
         }
         searchFrame = std::move(frame);
-        presentedText = SearchText();
+        presentedText = currentText;
+        lastPresentedKey = currentText;
+        lastPresentedFocused = focused;
+        lastPresentedCaret = caretVisible;
+        lastPresentedComposing = composing;
+        lastPresentedRenaming = renaming;
+        lastPresentedSelStart = selStart;
+        lastPresentedSelEnd = selEnd;
         BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
         return UpdateLayeredWindow(search, nullptr, nullptr, &size, black.dc, &origin, 0, &blend, ULW_ALPHA) != FALSE;
     }
@@ -2282,12 +2390,122 @@ struct LaunchpadWindow::Impl {
     }
     void OpenEntry(const dock::Entry& entry) {
         const auto value = entry; // callbacks can replace the current entries
+        if (value.kind == dock::EntryKind::Command) {
+            Hide();
+            if (ports.runQuickCommand) Modal([&] { ports.runQuickCommand(value.quickCommand); });
+            return;
+        }
         if (!value.collection) Hide();
         if (ports.open) Modal([&] { ports.open(value); });
     }
-    void OpenFirst() {
+    bool CopyCalcResult() {
+        if (!calcResult.valid || calcResult.formatted.empty()) return false;
+        bool ok = false;
+        if (ports.copyText) {
+            ok = ports.copyText(calcResult.formatted);
+        } else {
+            const auto wide = OrganizerWide(calcResult.formatted);
+            if (OpenClipboard(window)) {
+                EmptyClipboard();
+                const std::size_t bytes = (wide.size() + 1) * sizeof(wchar_t);
+                if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+                    if (void* dst = GlobalLock(mem)) {
+                        std::memcpy(dst, wide.c_str(), bytes);
+                        GlobalUnlock(mem);
+                        ok = SetClipboardData(CF_UNICODETEXT, mem) != nullptr;
+                    }
+                    if (!ok) GlobalFree(mem);
+                }
+                CloseClipboard();
+            }
+        }
+        if (ok) {
+            calcCopied = true;
+            calcCopiedUntil = GetTickCount64() + 1400;
+            Paint();
+        }
+        return ok;
+    }
+    void ExecuteSelected() {
+        if (calcResult.valid && calcSelected) {
+            CopyCalcResult();
+            return;
+        }
         const auto items = PageEntries();
-        if (!items.empty()) OpenEntry(items.front());
+        if (items.empty()) {
+            if (calcResult.valid) CopyCalcResult();
+            return;
+        }
+        const int idx = (selectedIndex >= 0 && static_cast<std::size_t>(selectedIndex) < items.size()) ? selectedIndex : 0;
+        OpenEntry(items[static_cast<std::size_t>(idx)]);
+    }
+    bool NavigateSelection(WPARAM key, bool shift) {
+        const auto items = PageEntries();
+        const int count = static_cast<int>(items.size());
+        const auto layout = CurrentLayout();
+        const int cols = std::max(1, layout.columns);
+        if (count == 0) {
+            if (calcResult.valid) { calcSelected = true; Paint(); return true; }
+            return false;
+        }
+        if (key == VK_TAB) {
+            const int step = shift ? -1 : 1;
+            if (calcResult.valid) {
+                if (calcSelected) {
+                    calcSelected = false;
+                    selectedIndex = step > 0 ? 0 : count - 1;
+                } else {
+                    const int next = selectedIndex + step;
+                    if (next < 0 || next >= count) { calcSelected = true; selectedIndex = -1; }
+                    else selectedIndex = next;
+                }
+            } else {
+                selectedIndex = selectedIndex < 0 ? (step > 0 ? 0 : count - 1) : (selectedIndex + step + count) % count;
+            }
+            Paint();
+            return true;
+        }
+        if (key == VK_DOWN) {
+            if (calcSelected) { calcSelected = false; selectedIndex = 0; }
+            else if (selectedIndex < 0) selectedIndex = 0;
+            else if (selectedIndex + cols < count) selectedIndex += cols;
+            else if (page + 1 < Pages()) { Turn(1); selectedIndex = 0; }
+            Paint();
+            return true;
+        }
+        if (key == VK_UP) {
+            if (selectedIndex < 0) {
+                if (calcResult.valid) calcSelected = true;
+                else selectedIndex = count - 1;
+            } else if (selectedIndex - cols >= 0) {
+                selectedIndex -= cols;
+            } else if (calcResult.valid) {
+                calcSelected = true;
+                selectedIndex = -1;
+            } else if (page > 0) {
+                Turn(-1);
+                selectedIndex = std::max(0, static_cast<int>(PageEntries().size()) - 1);
+            }
+            Paint();
+            return true;
+        }
+        if (key == VK_RIGHT) {
+            if (calcSelected) { calcSelected = false; selectedIndex = 0; }
+            else if (selectedIndex < 0) selectedIndex = 0;
+            else if (selectedIndex + 1 < count) ++selectedIndex;
+            else if (page + 1 < Pages()) { Turn(1); selectedIndex = 0; }
+            Paint();
+            return true;
+        }
+        if (key == VK_LEFT) {
+            if (calcSelected) return true;
+            if (selectedIndex < 0) selectedIndex = 0;
+            else if (selectedIndex > 0) --selectedIndex;
+            else if (page > 0) { Turn(-1); selectedIndex = std::max(0, static_cast<int>(PageEntries().size()) - 1); }
+            Paint();
+            return true;
+        }
+        return false;
     }
     void Escape() {
         if (collectionView && !compact && (!query.empty() || !typed.empty())) {
@@ -2325,8 +2543,14 @@ struct LaunchpadWindow::Impl {
                 if (w == VK_RETURN) { self->EndRename(true); return 0; }
             } else {
                 if (w == VK_ESCAPE) { self->Escape(); return 0; }
-                if (w == VK_RETURN) { self->OpenFirst(); return 0; }
+                if (w == VK_RETURN) { self->ExecuteSelected(); return 0; }
                 if (w == VK_PRIOR || w == VK_NEXT) { self->Turn(w == VK_PRIOR ? -1 : 1); return 0; }
+                if (w == VK_TAB || w == VK_UP || w == VK_DOWN) {
+                    if (self->NavigateSelection(w, GetKeyState(VK_SHIFT) < 0)) return 0;
+                }
+                if ((w == VK_LEFT || w == VK_RIGHT) && self->SearchText().empty()) {
+                    if (self->NavigateSelection(w, false)) return 0;
+                }
             }
         }
         const auto result = CallWindowProcW(original, hwnd, message, w, l);
@@ -2412,11 +2636,7 @@ struct LaunchpadWindow::Impl {
             }
             break;
         case RewarmMessage:
-            if (!self->visible && !self->closing && self->window) {
-                self->material.Detach();
-                self->lastMaterial = {};
-                self->Show(self->lastDock, self->frosted, self->transparent, true, self->dockEdge, self->acrylic);
-            }
+            // Intentionally no-op: Launchpad never retains software buffers while hidden.
             return 0;
         case FrameMessage: {
             // Release the vblank latch only after this frame finishes painting,
@@ -2433,6 +2653,9 @@ struct LaunchpadWindow::Impl {
             // A refresh deferred by a drag lands as soon as it ends.
             if (self->refreshPending && self->dragged < 0 && !self->presenceMoving) {
                 self->refreshPending = false; self->Refresh(); self->Animate(); self->dirty = true;
+            }
+            if (self->ghostMovePending && self->dragged >= 0) {
+                self->MoveGhost();
             }
             self->TraceFrame();
             const bool moving = self->Step();
@@ -2461,14 +2684,18 @@ struct LaunchpadWindow::Impl {
                 }
                 if (self->dirty) { self->dirty = false; self->Paint(); }
             }
-            if (self->SearchReady() && !self->searchShown && !self->searchTimerPending)
+            if (self->SearchReady() && !self->searchShown && !self->searchTimerPending && !self->typed.empty())
                 self->searchTimerPending = SetTimer(hwnd, SearchTimer, static_cast<UINT>(SearchSettleSeconds * 1000), nullptr) != 0;
             return 0;
         }
         case WM_CHAR:
-            // Typed before the search field appears (during the opening spring).
+            // Typed before the search field appears (or lazily creating it on first keypress).
             if (self->searchMasked && self->search && w >= 32) { SendMessageW(self->search, WM_CHAR, w, l); return 0; }
-            if (!self->searchShown && self->visible && w >= 32) { self->typed.push_back(static_cast<wchar_t>(w)); self->Paint(); }
+            if (!self->searchShown && self->visible && w >= 32) {
+                self->typed.push_back(static_cast<wchar_t>(w));
+                if (self->SearchReady()) self->BeginSearch();
+                else self->Paint();
+            }
             return 0;
         case WM_CTLCOLOREDIT:
             if (self->search && reinterpret_cast<HWND>(l) == self->search) {
@@ -2542,7 +2769,7 @@ struct LaunchpadWindow::Impl {
                     // Only a crossing changes the panel; the pointer's icon lives
                     // in its own window and the gap springs repaint themselves.
                     if (wasOutside != self->outside) { self->dirty = true; self->Paint(); }
-                    self->MoveGhost();
+                    self->QueueGhostMove();
                     return 0;
                 }
             }
@@ -2616,10 +2843,19 @@ struct LaunchpadWindow::Impl {
                 return 0;
             }
             if (GetCapture() == hwnd) ReleaseCapture();
-            if (!self->compact && self->collectionView &&
-                Inside(self->CurrentLayout().search, self->LayoutX(l), self->LayoutY(l))) {
+            const float lx = self->LayoutX(l), ly = self->LayoutY(l);
+            if (!self->compact && !self->collectionView && self->calcResult.valid) {
+                const auto field = self->CurrentLayout().search;
+                const WidgetRect calcBar{field.x, field.y + field.height + 6.f, field.width, 32.f};
+                if (Inside(calcBar, lx, ly)) {
+                    self->CopyCalcResult();
+                    return 0;
+                }
+            }
+            if ((!self->compact || !self->collectionView) &&
+                Inside(self->CurrentLayout().search, lx, ly)) {
                 if (self->SearchReady()) self->BeginSearch();
-                if (self->searchShown) SetFocus(self->search);
+                if (self->searchShown && self->search) SetFocus(self->search);
                 return 0;
             }
             const auto hit = self->HitAt(l);
@@ -2679,8 +2915,12 @@ struct LaunchpadWindow::Impl {
                 self->Escape();
                 return 0;
             }
-            if (w == VK_PRIOR || w == VK_LEFT) { self->Turn(-1); return 0; }
-            if (w == VK_NEXT || w == VK_RIGHT) { self->Turn(1); return 0; }
+            if (w == VK_RETURN) { self->ExecuteSelected(); return 0; }
+            if (w == VK_PRIOR) { self->Turn(-1); return 0; }
+            if (w == VK_NEXT) { self->Turn(1); return 0; }
+            if (w == VK_LEFT || w == VK_RIGHT || w == VK_UP || w == VK_DOWN || w == VK_TAB) {
+                if (self->NavigateSelection(w, GetKeyState(VK_SHIFT) < 0)) return 0;
+            }
             break;
         case DesktopChanged:
             // Coalesce bursts of shell notifications into one re-read.

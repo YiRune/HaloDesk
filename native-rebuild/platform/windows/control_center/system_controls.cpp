@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -16,6 +17,7 @@ namespace lume::platform::windows::control_center {
 namespace {
 using Microsoft::WRL::ComPtr;
 std::atomic_bool controlsShuttingDown{false};
+std::mutex nativeControlsMutex;
 
 // --- notification area overflow --------------------------------------------
 HWND Win10Chevron() {
@@ -41,10 +43,10 @@ bool IsChevronGlyph(BSTR text) {
     }
 }
 bool HasChevronGlyph(IUIAutomationTreeWalker* walker, IUIAutomationElement* element, int depth, ULONGLONG started) {
-    if (!walker || !element || depth > 2 || GetTickCount64() - started >= 700) return false;
+    if (!walker || !element || depth > 2 || GetTickCount64() - started >= 450) return false;
     ComPtr<IUIAutomationElement> child;
     if (FAILED(walker->GetFirstChildElement(element, &child))) return false;
-    while (child && GetTickCount64() - started < 700) {
+    while (child && GetTickCount64() - started < 450) {
         BstrGuard name;
         if (SUCCEEDED(child->get_CurrentName(&name.value)) && IsChevronGlyph(name.value)) return true;
         if (depth < 2 && HasChevronGlyph(walker, child.Get(), depth + 1, started)) return true;
@@ -63,8 +65,8 @@ ComPtr<IUIAutomationInvokePattern> Win11Chevron(HWND tray) {
         FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&automation)))) return nullptr;
     ComPtr<IUIAutomation2> limits;
     if (SUCCEEDED(automation.As(&limits)) && limits) {
-        limits->put_ConnectionTimeout(500);
-        limits->put_TransactionTimeout(700);
+        limits->put_ConnectionTimeout(250);
+        limits->put_TransactionTimeout(350);
     }
     // Hidden taskbars expose no descendants through their root UIA provider.
     // Explorer's XAML child still exposes the chevron without revealing the bar.
@@ -110,11 +112,11 @@ ComPtr<IUIAutomationInvokePattern> Win11Chevron(HWND tray) {
     };
     for (HWND host : hosts) {
         if (!host) continue;
-        if (GetTickCount64() - started >= 700) break;
+        if (GetTickCount64() - started >= 450) break;
         ComPtr<IUIAutomationElement> root;
         ComPtr<IUIAutomationElementArray> buttons;
         int count = 0;
-        if (FAILED(automation->ElementFromHandle(host, &root)) || !root || GetTickCount64() - started >= 700 ||
+        if (FAILED(automation->ElementFromHandle(host, &root)) || !root || GetTickCount64() - started >= 450 ||
             FAILED(root->FindAllBuildCache(TreeScope_Descendants, byClass.Get(), cache.Get(), &buttons)) || !buttons ||
             FAILED(buttons->get_Length(&count))) continue;
         std::vector<Candidate> candidates;
@@ -135,7 +137,7 @@ ComPtr<IUIAutomationInvokePattern> Win11Chevron(HWND tray) {
         std::stable_sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.left < b.left; });
         std::vector<std::size_t> normalFallback;
         for (std::size_t idx = 0; idx < candidates.size(); ++idx) {
-            if (GetTickCount64() - started >= 700) break;
+            if (GetTickCount64() - started >= 450) break;
             const auto& c = candidates[idx];
             if (c.isNotifyItem) continue;
             ComPtr<IUIAutomationElement> child;
@@ -147,7 +149,7 @@ ComPtr<IUIAutomationInvokePattern> Win11Chevron(HWND tray) {
             if (c.isNormal) normalFallback.push_back(idx);
         }
         for (const auto idx : normalFallback) {
-            if (GetTickCount64() - started >= 700) break;
+            if (GetTickCount64() - started >= 450) break;
             ComPtr<IUIAutomationInvokePattern> invoke;
             if (SUCCEEDED(candidates[idx].button->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(&invoke))) && invoke) return invoke;
         }
@@ -192,6 +194,42 @@ bool InvokeChevron(HWND tray) {
     return invoked;
 }
 std::atomic<std::uint64_t> overflowAnchorGeneration{0};
+std::atomic<DWORD> overflowGuardThreadId{0};
+std::atomic<DWORD> quickSettingsGuardThreadId{0};
+
+void WakeGuardThread(std::atomic<DWORD>& tidSlot) {
+    if (const DWORD tid = tidSlot.exchange(0, std::memory_order_acq_rel)) {
+        PostThreadMessageW(tid, WM_QUIT, 0, 0);
+    }
+}
+
+struct AnchorGuardContext {
+    HWND target = nullptr;
+    std::uint64_t generation = 0;
+    std::atomic<std::uint64_t>* generationCounter = nullptr;
+    bool stopped = false;
+};
+thread_local AnchorGuardContext* tlsAnchorGuard = nullptr;
+
+void CALLBACK AnchorWinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject, LONG idChild, DWORD, DWORD) {
+    auto* ctx = tlsAnchorGuard;
+    if (!ctx || ctx->stopped || idObject != OBJID_WINDOW || idChild != CHILDID_SELF || hwnd != ctx->target) return;
+    if (controlsShuttingDown.load(std::memory_order_acquire) ||
+        ctx->generationCounter->load(std::memory_order_acquire) != ctx->generation) {
+        ctx->stopped = true;
+        PostQuitMessage(0);
+        return;
+    }
+    if (event == EVENT_OBJECT_HIDE || event == EVENT_OBJECT_DESTROY) {
+        ctx->stopped = true;
+        PostQuitMessage(0);
+        return;
+    }
+    if (event == EVENT_OBJECT_LOCATIONCHANGE) {
+        PostThreadMessageW(GetCurrentThreadId(), WM_APP + 1, 0, 0);
+    }
+}
+
 bool ComputeOverflowPosition(HWND overflow, POINT anchor, TrayPlacement placement, POINT& out, RECT& current) {
     if (!GetWindowRect(overflow, &current)) return false;
     const int width = current.right - current.left, height = current.bottom - current.top;
@@ -217,23 +255,62 @@ bool AnchorOverflowOnce(HWND overflow, POINT anchor, TrayPlacement placement, bo
 }
 // Win11's TopLevelWindowForOverflowXamlIsland finishes XAML layout 50-300ms
 // after becoming visible and Explorer snaps it back to the native taskbar
-// corner. Keep guarding its anchor until the popup closes or a newer click runs.
+// corner. Guard its anchor via PID/TID-scoped WinEventHook + low-rate watchdog
+// instead of spinning Sleep(16/50) for 60s.
 void StartOverflowAnchorGuard(HWND overflow, POINT anchor, TrayPlacement placement) {
     if (controlsShuttingDown.load(std::memory_order_acquire)) return;
     const auto generation = overflowAnchorGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+    WakeGuardThread(overflowGuardThreadId);
     try {
         std::thread([overflow, anchor, placement, generation] {
+            MSG init{};
+            PeekMessageW(&init, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+            const DWORD selfTid = GetCurrentThreadId();
+            if (overflowAnchorGeneration.load(std::memory_order_acquire) != generation) return;
+            overflowGuardThreadId.store(selfTid, std::memory_order_release);
+            DWORD pid = 0;
+            const DWORD tid = GetWindowThreadProcessId(overflow, &pid);
+            AnchorGuardContext ctx{};
+            ctx.target = overflow;
+            ctx.generation = generation;
+            ctx.generationCounter = &overflowAnchorGeneration;
+            tlsAnchorGuard = &ctx;
+            HWINEVENTHOOK locHook = pid ? SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE,
+                nullptr, AnchorWinEventProc, pid, tid, WINEVENT_OUTOFCONTEXT) : nullptr;
+            HWINEVENTHOOK hideHook = pid ? SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+                nullptr, AnchorWinEventProc, pid, tid, WINEVENT_OUTOFCONTEXT) : nullptr;
             const auto started = GetTickCount64();
-            const auto fastUntil = started + 900;
+            const auto fastUntil = started + 750;
             const auto maxUntil = started + 60000;
-            while (!controlsShuttingDown.load(std::memory_order_acquire) &&
-                   overflowAnchorGeneration.load(std::memory_order_acquire) == generation) {
-                const auto now = GetTickCount64();
-                if (now >= maxUntil) break;
-                if (!IsWindow(overflow) || !VisibleTrayWindow(overflow)) break;
-                AnchorOverflowOnce(overflow, anchor, placement, false);
-                Sleep(now < fastUntil ? 16 : 50);
+            UINT currentCadence = 45;
+            UINT_PTR timer = SetTimer(nullptr, 0, currentCadence, nullptr);
+            MSG msg{};
+            while (!ctx.stopped && !controlsShuttingDown.load(std::memory_order_acquire) &&
+                   overflowAnchorGeneration.load(std::memory_order_acquire) == generation &&
+                   GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                if (msg.message == WM_APP + 1) {
+                    if (!IsWindow(overflow) || !VisibleTrayWindow(overflow)) break;
+                    AnchorOverflowOnce(overflow, anchor, placement, false);
+                } else if (msg.message == WM_TIMER && msg.wParam == timer) {
+                    const auto now = GetTickCount64();
+                    if (now >= maxUntil || !IsWindow(overflow) || !VisibleTrayWindow(overflow)) break;
+                    AnchorOverflowOnce(overflow, anchor, placement, false);
+                    const UINT nextCadence = now < fastUntil ? 45u : (locHook ? 500u : 80u);
+                    if (nextCadence != currentCadence) {
+                        currentCadence = nextCadence;
+                        SetTimer(nullptr, timer, currentCadence, nullptr);
+                    }
+                } else {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
+            if (timer) KillTimer(nullptr, timer);
+            if (locHook) UnhookWinEvent(locHook);
+            if (hideHook) UnhookWinEvent(hideHook);
+            tlsAnchorGuard = nullptr;
+            DWORD expected = selfTid;
+            overflowGuardThreadId.compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
         }).detach();
     } catch (...) {}
 }
@@ -356,22 +433,67 @@ bool AnchorQuickSettingsOnce(HWND hwnd, RECT anchor, TrayPlacement placement, bo
 void StartQuickSettingsAnchorGuard(HWND hwnd, RECT anchor, TrayPlacement placement) {
     if (controlsShuttingDown.load(std::memory_order_acquire)) return;
     const auto generation = quickSettingsAnchorGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+    WakeGuardThread(quickSettingsGuardThreadId);
     try {
         std::thread([hwnd, anchor, placement, generation] {
+            MSG init{};
+            PeekMessageW(&init, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+            const DWORD selfTid = GetCurrentThreadId();
+            if (quickSettingsAnchorGeneration.load(std::memory_order_acquire) != generation) return;
+            quickSettingsGuardThreadId.store(selfTid, std::memory_order_release);
+            DWORD pid = 0;
+            const DWORD tid = GetWindowThreadProcessId(hwnd, &pid);
+            AnchorGuardContext ctx{};
+            ctx.target = hwnd;
+            ctx.generation = generation;
+            ctx.generationCounter = &quickSettingsAnchorGeneration;
+            tlsAnchorGuard = &ctx;
+            HWINEVENTHOOK locHook = pid ? SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE,
+                nullptr, AnchorWinEventProc, pid, tid, WINEVENT_OUTOFCONTEXT) : nullptr;
+            HWINEVENTHOOK hideHook = pid ? SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+                nullptr, AnchorWinEventProc, pid, tid, WINEVENT_OUTOFCONTEXT) : nullptr;
             const auto started = GetTickCount64();
-            const auto fastUntil = started + 1200;
+            const auto fastUntil = started + 900;
             const auto maxUntil = started + 120000;
-            while (!controlsShuttingDown.load(std::memory_order_acquire) &&
-                   quickSettingsAnchorGeneration.load(std::memory_order_acquire) == generation) {
-                const auto now = GetTickCount64();
-                if (now >= maxUntil) break;
-                if (!IsWindow(hwnd) || !VisibleTrayWindow(hwnd)) {
-                    lastQuickSettingsClosedAt.store(GetTickCount64(), std::memory_order_release);
-                    break;
+            UINT currentCadence = 45;
+            UINT_PTR timer = SetTimer(nullptr, 0, currentCadence, nullptr);
+            MSG msg{};
+            while (!ctx.stopped && !controlsShuttingDown.load(std::memory_order_acquire) &&
+                   quickSettingsAnchorGeneration.load(std::memory_order_acquire) == generation &&
+                   GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                if (msg.message == WM_APP + 1) {
+                    if (!IsWindow(hwnd) || !VisibleTrayWindow(hwnd)) {
+                        lastQuickSettingsClosedAt.store(GetTickCount64(), std::memory_order_release);
+                        break;
+                    }
+                    AnchorQuickSettingsOnce(hwnd, anchor, placement, false);
+                } else if (msg.message == WM_TIMER && msg.wParam == timer) {
+                    const auto now = GetTickCount64();
+                    if (now >= maxUntil) break;
+                    if (!IsWindow(hwnd) || !VisibleTrayWindow(hwnd)) {
+                        lastQuickSettingsClosedAt.store(GetTickCount64(), std::memory_order_release);
+                        break;
+                    }
+                    AnchorQuickSettingsOnce(hwnd, anchor, placement, false);
+                    const UINT nextCadence = now < fastUntil ? 45u : (locHook ? 500u : 80u);
+                    if (nextCadence != currentCadence) {
+                        currentCadence = nextCadence;
+                        SetTimer(nullptr, timer, currentCadence, nullptr);
+                    }
+                } else {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
                 }
-                AnchorQuickSettingsOnce(hwnd, anchor, placement, false);
-                Sleep(now < fastUntil ? 16 : 50);
             }
+            if (ctx.stopped) {
+                lastQuickSettingsClosedAt.store(GetTickCount64(), std::memory_order_release);
+            }
+            if (timer) KillTimer(nullptr, timer);
+            if (locHook) UnhookWinEvent(locHook);
+            if (hideHook) UnhookWinEvent(hideHook);
+            tlsAnchorGuard = nullptr;
+            DWORD expected = selfTid;
+            quickSettingsGuardThreadId.compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
         }).detach();
     } catch (...) {}
 }
@@ -409,8 +531,12 @@ bool OpenTrayOverflow(POINT anchor, TrayPlacement placement) {
     if (!overflow) {
         invoked = InvokeChevron(tray);
         if (invoked) {
-            const auto deadline = GetTickCount64() + 1200;
-            while (!(overflow = VisibleOverflow()) && GetTickCount64() < deadline) Sleep(12);
+            const auto waitStart = GetTickCount64();
+            const auto deadline = waitStart + 1200;
+            while (!controlsShuttingDown.load(std::memory_order_acquire) &&
+                   !(overflow = VisibleOverflow()) && GetTickCount64() < deadline) {
+                Sleep(GetTickCount64() - waitStart < 120 ? 10 : 22);
+            }
         }
     }
     if (!overflow) return finish(false, invoked ? "tray-open-unconfirmed" : "overflow-button-unavailable");
@@ -420,33 +546,74 @@ bool OpenTrayOverflow(POINT anchor, TrayPlacement placement) {
     return finish(VisibleTrayWindow(overflow), "overflow-visible");
 }
 
+bool CloseQuickSettingsFast() {
+    HWND existing = VisibleQuickSettings();
+    if (!existing) return true;
+    quickSettingsAnchorGeneration.fetch_add(1, std::memory_order_acq_rel);
+    WakeGuardThread(quickSettingsGuardThreadId);
+    SendWinKeyChord('A');
+    const auto deadline = GetTickCount64() + 220;
+    while (!controlsShuttingDown.load(std::memory_order_acquire) &&
+           VisibleQuickSettings() && GetTickCount64() < deadline) {
+        Sleep(8);
+    }
+    if (VisibleQuickSettings() && GetForegroundWindow() == existing) {
+        if (const HWND desktop = GetShellWindow()) SetForegroundWindow(desktop);
+        const auto fallbackDeadline = GetTickCount64() + 120;
+        while (!controlsShuttingDown.load(std::memory_order_acquire) &&
+               VisibleQuickSettings() && GetTickCount64() < fallbackDeadline) {
+            Sleep(8);
+        }
+    }
+    lastQuickSettingsClosedAt.store(GetTickCount64(), std::memory_order_release);
+    return !VisibleQuickSettings();
+}
+
+bool CloseTrayOverflowFast() {
+    HWND overflow = VisibleOverflow();
+    if (!overflow) return true;
+    overflowAnchorGeneration.fetch_add(1, std::memory_order_acq_rel);
+    WakeGuardThread(overflowGuardThreadId);
+    const HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (tray && InvokeChevron(tray)) {
+        const auto deadline = GetTickCount64() + 220;
+        while (!controlsShuttingDown.load(std::memory_order_acquire) &&
+               VisibleOverflow() && GetTickCount64() < deadline) {
+            Sleep(8);
+        }
+    }
+    if (VisibleOverflow()) {
+        if (GetForegroundWindow() == overflow) {
+            if (const HWND desktop = GetShellWindow()) SetForegroundWindow(desktop);
+        }
+        const auto fallbackDeadline = GetTickCount64() + 120;
+        while (!controlsShuttingDown.load(std::memory_order_acquire) &&
+               VisibleOverflow() && GetTickCount64() < fallbackDeadline) {
+            Sleep(8);
+        }
+    }
+    return !VisibleOverflow();
+}
+
 bool ToggleTrayOverflow(POINT anchor, TrayPlacement placement) {
+    std::lock_guard<std::mutex> lock(nativeControlsMutex);
     if (HWND overflow = VisibleOverflow()) {
-        overflowAnchorGeneration.fetch_add(1, std::memory_order_acq_rel);
         const auto started = GetTickCount64();
         const auto finish = [started](bool ok, const char* stage) {
             diag::Log("control-center-tray", std::string(stage) + (ok ? " success" : " failed") +
                       " elapsed-ms=" + std::to_string(GetTickCount64() - started));
             return ok;
         };
-        const HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
-        if (tray && InvokeChevron(tray)) {
-            const auto deadline = GetTickCount64() + 500;
-            while (VisibleOverflow() && GetTickCount64() < deadline) Sleep(12);
-        }
-        if (VisibleOverflow()) {
-            if (GetForegroundWindow() == overflow) {
-                if (const HWND desktop = GetShellWindow()) SetForegroundWindow(desktop);
-            }
-            const auto deadline = GetTickCount64() + 300;
-            while (VisibleOverflow() && GetTickCount64() < deadline) Sleep(12);
-        }
-        return finish(!VisibleOverflow(), "overflow-closed");
+        return finish(CloseTrayOverflowFast(), "overflow-closed");
+    }
+    if (VisibleQuickSettings()) {
+        CloseQuickSettingsFast();
     }
     return OpenTrayOverflow(anchor, placement);
 }
 
 bool ToggleNativeQuickSettings(RECT anchor, TrayPlacement placement) {
+    std::lock_guard<std::mutex> lock(nativeControlsMutex);
     if (controlsShuttingDown.load(std::memory_order_acquire)) return false;
     const auto started = GetTickCount64();
     const auto finish = [started](bool ok, const char* stage) {
@@ -454,26 +621,29 @@ bool ToggleNativeQuickSettings(RECT anchor, TrayPlacement placement) {
                   " elapsed-ms=" + std::to_string(GetTickCount64() - started));
         return ok;
     };
-    if (HWND existing = VisibleQuickSettings()) {
-        quickSettingsAnchorGeneration.fetch_add(1, std::memory_order_acq_rel);
-        SendWinKeyChord('A');
-        const auto deadline = GetTickCount64() + 450;
-        while (VisibleQuickSettings() && GetTickCount64() < deadline) Sleep(12);
-        if (VisibleQuickSettings() && GetForegroundWindow() == existing) {
-            if (const HWND desktop = GetShellWindow()) SetForegroundWindow(desktop);
-        }
-        lastQuickSettingsClosedAt.store(GetTickCount64(), std::memory_order_release);
-        return finish(!VisibleQuickSettings(), "quick-settings-closed");
+    if (VisibleQuickSettings()) {
+        return finish(CloseQuickSettingsFast(), "quick-settings-closed");
+    }
+    bool closedOverflow = false;
+    if (VisibleOverflow()) {
+        CloseTrayOverflowFast();
+        closedOverflow = true;
     }
     // Debounce: if Quick Settings was dismissed by this very click moments earlier, do not reopen it.
-    const auto closedAt = lastQuickSettingsClosedAt.load(std::memory_order_acquire);
-    if (closedAt && started >= closedAt && started - closedAt < 240ULL) {
-        return finish(true, "quick-settings-close-debounced");
+    if (!closedOverflow) {
+        const auto closedAt = lastQuickSettingsClosedAt.load(std::memory_order_acquire);
+        if (closedAt && started >= closedAt && started - closedAt < 240ULL) {
+            return finish(true, "quick-settings-close-debounced");
+        }
     }
     if (!SendWinKeyChord('A')) return finish(false, "send-win-a");
     HWND window = nullptr;
-    const auto deadline = GetTickCount64() + 1200;
-    while (!(window = VisibleQuickSettings()) && GetTickCount64() < deadline) Sleep(10);
+    const auto waitStart = GetTickCount64();
+    const auto deadline = waitStart + 1200;
+    while (!controlsShuttingDown.load(std::memory_order_acquire) &&
+           !(window = VisibleQuickSettings()) && GetTickCount64() < deadline) {
+        Sleep(GetTickCount64() - waitStart < 120 ? 10 : 22);
+    }
     if (!window) return finish(false, "quick-settings-not-found");
     if (!AnchorQuickSettingsOnce(window, anchor, placement, true)) {
         return finish(false, "quick-settings-position");
@@ -485,6 +655,7 @@ bool ToggleNativeQuickSettings(RECT anchor, TrayPlacement placement) {
 void CloseNativeQuickSettings() {
     if (HWND existing = VisibleQuickSettings()) {
         quickSettingsAnchorGeneration.fetch_add(1, std::memory_order_acq_rel);
+        WakeGuardThread(quickSettingsGuardThreadId);
         if (GetForegroundWindow() == existing) {
             if (const HWND desktop = GetShellWindow()) SetForegroundWindow(desktop);
         }
@@ -503,10 +674,23 @@ bool QuickSettingsRect(RECT& out) {
     return false;
 }
 
+bool IsTrayOverflowOpen() {
+    return VisibleOverflow() != nullptr;
+}
+
+bool TrayOverflowRect(RECT& out) {
+    if (HWND existing = VisibleOverflow()) {
+        return GetWindowRect(existing, &out) != FALSE;
+    }
+    return false;
+}
+
 void ShutdownNativeControls() {
     controlsShuttingDown.store(true, std::memory_order_release);
     overflowAnchorGeneration.fetch_add(1, std::memory_order_acq_rel);
     quickSettingsAnchorGeneration.fetch_add(1, std::memory_order_acq_rel);
+    WakeGuardThread(overflowGuardThreadId);
+    WakeGuardThread(quickSettingsGuardThreadId);
 }
 
 }  // namespace lume::platform::windows::control_center

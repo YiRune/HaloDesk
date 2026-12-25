@@ -12,6 +12,7 @@
 namespace lume::platform::windows {
 namespace {
 constexpr ULONGLONG ClassicMaintainMs = 100;
+constexpr ULONGLONG FullyHiddenMaintainMs = 1500;
 bool TrayInteractionActive() {
     const auto foreground = GetForegroundWindow();
     wchar_t name[96]{};
@@ -25,19 +26,33 @@ bool StartMenuInteractionActive() {
     DWORD pid = 0;
     GetWindowThreadProcessId(foreground, &pid);
     if (!pid) return false;
+    struct ForegroundCache {
+        HWND hwnd = nullptr;
+        DWORD pid = 0;
+        bool isStartMenu = false;
+    };
+    static thread_local ForegroundCache cache{};
+    if (foreground == cache.hwnd && pid == cache.pid) return cache.isStartMenu;
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!process) return false;
+    if (!process) {
+        cache = {foreground, pid, false};
+        return false;
+    }
     wchar_t path[MAX_PATH]{};
     DWORD size = MAX_PATH;
     const bool ok = QueryFullProcessImageNameW(process, 0, path, &size) != FALSE;
     CloseHandle(process);
-    if (!ok) return false;
-    const wchar_t* name = path;
-    for (const wchar_t* p = path; *p; ++p) if (*p == L'\\' || *p == L'/') name = p + 1;
-    return _wcsicmp(name, L"StartMenuExperienceHost.exe") == 0 ||
-           _wcsicmp(name, L"SearchHost.exe") == 0 ||
-           _wcsicmp(name, L"SearchApp.exe") == 0 ||
-           _wcsicmp(name, L"ShellExperienceHost.exe") == 0;
+    bool match = false;
+    if (ok) {
+        const wchar_t* name = path;
+        for (const wchar_t* p = path; *p; ++p) if (*p == L'\\' || *p == L'/') name = p + 1;
+        match = _wcsicmp(name, L"StartMenuExperienceHost.exe") == 0 ||
+                _wcsicmp(name, L"SearchHost.exe") == 0 ||
+                _wcsicmp(name, L"SearchApp.exe") == 0 ||
+                _wcsicmp(name, L"ShellExperienceHost.exe") == 0;
+    }
+    cache = {foreground, pid, match};
+    return match;
 }
 bool TaskbarSlidOutOnScreen() {
     const HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
@@ -80,7 +95,13 @@ struct TaskbarRuntime::Impl {
         const auto nextState = controller->Snapshot();
         taskbar::TransparencyStatus transparency;
         if (nextState.preferences.enabled && nextState.preferences.transparentTaskbar) {
-            if (nextState.mode == taskbar::Mode::Classic) {
+            const bool deferredByFullHide = nextState.preferences.autoHideTaskbar &&
+                nextState.preferences.hideBehavior == taskbar::HideBehavior::FullyHidden;
+            if (deferredByFullHide) {
+                transparency.effectStatus = nextState.running && nextState.error == taskbar::Error::None ? "applied" : "pending";
+                transparency.stage = "deferred-fully-hidden";
+                transparency.taskbarType = "hidden";
+            } else if (nextState.mode == taskbar::Mode::Classic) {
                 transparency.effectStatus = nextState.running && nextState.error == taskbar::Error::None ? "applied" : "pending";
                 transparency.stage = "classic-accent";
                 transparency.taskbarType = "classic";
@@ -285,14 +306,16 @@ struct TaskbarRuntime::Impl {
                 // event (TranslucentTB blocks it with an Explorer hook). Keep the
                 // classic accent maintained, as the 1.0.1 helper did.
                 if (state.running && state.mode == taskbar::Mode::Classic && state.preferences.enabled &&
-                    state.preferences.transparentTaskbar)
+                    state.preferences.transparentTaskbar && !state.fullyHidden)
                     due = GetTickCount64() + ClassicMaintainMs;
-                if (state.fullyHidden)
-                    due = GetTickCount64() + ClassicMaintainMs;
+                if (state.fullyHidden) {
+                    const auto hiddenCheckAt = GetTickCount64() + FullyHiddenMaintainMs;
+                    if (!due || due > hiddenCheckAt) due = hiddenCheckAt;
+                }
                 // Periodic readback also covers an external change without a
                 // shell event, without retrying terminal transparency failures.
                 if (state.running || state.hideApplied) {
-                    const auto checkAt = GetTickCount64() + 1000;
+                    const auto checkAt = GetTickCount64() + (state.fullyHidden ? FullyHiddenMaintainMs : 1000ULL);
                     if (!due || due > checkAt) due = checkAt;
                 }
             }

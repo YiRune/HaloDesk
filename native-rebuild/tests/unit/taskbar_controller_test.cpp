@@ -216,12 +216,12 @@ int main() {
     {
         Files recoveryFiles; RecordStore recoveryStore(recoveryFiles);
         Port stalled; stalled.files = &recoveryFiles; stalled.mode = Mode::Windows11X64;
-        Controller c(recoveryStore, "taskbar.json", stalled); Preferences on; on.enabled = true; on.autoHideTaskbar = true;
-        on.hideBehavior = HideBehavior::FullyHidden;
-        Visibility vis; vis.window = 150; vis.process = 20; vis.processCreated = 30;
-        stalled.visibility = {vis};
-        Check(c.Apply(on) && stalled.autoHide && stalled.fullyHidden, "core failure fixture initially owns auto-hide");
-        stalled.failRestore = true; on.enabled = false;
+        Controller c(recoveryStore, "taskbar.json", stalled); Preferences on; on.enabled = true; on.autoHideTaskbar = false;
+        on.hideBehavior = HideBehavior::AutoHide;
+        c.SetAutoHideDemand(true);
+        Check(c.Apply(on) && stalled.autoHide && stalled.core && c.Journal().ownsCore && c.Journal().ownsAutoHide,
+              "core failure fixture initially owns both auto-hide and transparency core");
+        stalled.failRestore = true; c.SetAutoHideDemand(false); on.enabled = false;
         Check(!c.Apply(on) && c.Journal().ownsCore && !c.Journal().ownsAutoHide && !stalled.autoHide,
               "failed core shutdown does not prevent independent auto-hide restoration");
         stalled.failRestore = false;
@@ -265,7 +265,9 @@ int main() {
               "shutdown keeps a taskbar the user had already auto-hidden");
     }
     {
-        // Transparency payload or access errors must not discard hiding edits.
+        // Transparency payload or access errors must not discard hiding edits
+        // when the taskbar is visible/auto-hidden, and FullyHidden bypasses
+        // transparency core acquisition altogether.
         for (const auto failure : {Error::MissingPayload, Error::PayloadIntegrity, Error::FrameworkInstall,
                                    Error::Conflict, Error::CoreAccessDenied}) {
             Files hideFiles; RecordStore hideStore(hideFiles);
@@ -274,36 +276,74 @@ int main() {
             Visibility window; window.window = 201; window.process = 20; window.processCreated = 30;
             denied.visibility = {window};
             Controller c(hideStore, "taskbar.json", denied);
-            Preferences hidden; hidden.enabled = true; hidden.autoHideTaskbar = true;
-            hidden.hideBehavior = HideBehavior::FullyHidden;
-            Check(!c.Apply(hidden) && c.Snapshot().error == failure && denied.autoHide && denied.fullyHidden &&
-                  c.Snapshot().hideApplied && c.Snapshot().effectiveAutoHide && c.Snapshot().fullyHidden,
-                  "transparency acquisition failure preserves applied hiding");
-            Check(c.Journal().preferences == hidden && c.Journal().hiddenTaskbars.size() == 1 && denied.starts == 0,
+            Preferences autoHidden; autoHidden.enabled = true; autoHidden.autoHideTaskbar = true;
+            autoHidden.hideBehavior = HideBehavior::AutoHide;
+            Check(!c.Apply(autoHidden) && c.Snapshot().error == failure && denied.autoHide &&
+                  c.Snapshot().hideApplied && c.Snapshot().effectiveAutoHide && !c.Snapshot().fullyHidden,
+                  "transparency acquisition failure preserves applied auto-hiding");
+            Check(c.Journal().preferences == autoHidden && denied.starts == 0,
                   "hiding preference is durable even when transparency cannot acquire");
             const auto starts = denied.starts, stops = denied.stops, resets = denied.resetFailures;
-            denied.fullyHidden = false;
-            Check(c.MaintainHiding() && denied.autoHide && denied.fullyHidden && c.Snapshot().hideApplied &&
+            Check(c.MaintainHiding() && denied.autoHide && c.Snapshot().hideApplied &&
                   c.Snapshot().error == failure && !c.Snapshot().running && denied.starts == starts &&
                   denied.stops == stops && denied.resetFailures == resets,
                   "paused transparency still maintains hiding without a core retry");
-            denied.visibility.clear();
-            Check(!c.MaintainHiding() && !c.Snapshot().hideApplied && c.Snapshot().error == failure &&
-                  c.Journal().hiddenTaskbars.size() == 1 && denied.starts == starts && denied.stops == stops,
-                  "temporarily missing taskbars invalidate hiding evidence while retaining both recoveries");
-            denied.visibility = {window};
-            Check(c.MaintainHiding() && c.Snapshot().hideApplied, "hiding recovers when the taskbar returns");
             const auto resetFailures = denied.resetFailures;
-            hidden.autoHideTaskbar = false;
-            Check(!c.Apply(hidden) && !denied.autoHide && !denied.fullyHidden && c.Snapshot().hideApplied &&
-                  !c.Snapshot().effectiveAutoHide && c.Journal().hiddenTaskbars.empty(),
+            autoHidden.autoHideTaskbar = false;
+            Check(!c.Apply(autoHidden) && !denied.autoHide && c.Snapshot().hideApplied &&
+                  !c.Snapshot().effectiveAutoHide,
                   "turning hiding off restores the taskbar while transparency remains denied");
             Check(denied.resetFailures == resetFailures,
                   "a hiding-only edit does not unblock a known transparency failure");
-            hidden.transparentTaskbar = false;
-            Check(c.Apply(hidden) && c.Snapshot().running && c.Shutdown(),
+            // Switching to FullyHidden succeeds without requiring transparency payloads.
+            autoHidden.autoHideTaskbar = true; autoHidden.hideBehavior = HideBehavior::FullyHidden;
+            Check(c.Apply(autoHidden) && denied.autoHide && denied.fullyHidden && c.Snapshot().running &&
+                  c.Snapshot().error == Error::None && denied.starts == 0 && !c.Journal().ownsCore,
+                  "FullyHidden succeeds without launching or acquiring transparency core");
+            autoHidden.transparentTaskbar = false; autoHidden.autoHideTaskbar = false;
+            Check(c.Apply(autoHidden) && c.Snapshot().running && c.Shutdown(),
                   "hiding-only operation does not require transparency payloads");
         }
+    }
+    {
+        // M1.1: LumeTaskbarCore.exe must be gated off during FullyHidden mode,
+        // without flapping on transient TrayReveal/StartMenuSuppress, and cleanly
+        // stop/re-launch when switching between visible/AutoHide and FullyHidden.
+        Files gateFiles; RecordStore gateStore(gateFiles);
+        Port win11; win11.files = &gateFiles; win11.mode = Mode::Windows11X64;
+        Visibility vis; vis.window = 301; vis.process = 20; vis.processCreated = 30;
+        win11.visibility = {vis};
+        Controller c(gateStore, "taskbar.json", win11);
+        Preferences p; p.enabled = true; p.transparentTaskbar = true;
+        p.autoHideTaskbar = true; p.hideBehavior = HideBehavior::FullyHidden;
+        Check(c.Apply(p) && win11.fullyHidden && win11.autoHide && c.Snapshot().running &&
+              win11.starts == 0 && !win11.core && !c.Journal().ownsCore,
+              "FullyHidden + transparentTaskbar does not launch LumeTaskbarCore");
+        c.SetTrayReveal(true);
+        Check(c.Tick() && !win11.fullyHidden && win11.starts == 0 && !win11.core,
+              "transient TrayReveal in FullyHidden mode does not cold-launch core");
+        c.SetTrayReveal(false);
+        Check(c.Tick() && win11.fullyHidden && win11.starts == 0 && !win11.core,
+              "ending TrayReveal returns to FullyHidden without launching core");
+        p.hideBehavior = HideBehavior::AutoHide;
+        Check(c.Apply(p) && !win11.fullyHidden && win11.autoHide && win11.core &&
+              win11.starts == 1 && c.Journal().ownsCore,
+              "switching from FullyHidden to AutoHide launches transparency core");
+        c.SetStartMenuSuppress(true);
+        Check(c.Tick() && win11.fullyHidden && win11.core && win11.stops == 0 && win11.starts == 1,
+              "transient StartMenuSuppress in AutoHide mode keeps core alive without flapping");
+        c.SetStartMenuSuppress(false);
+        Check(c.Tick() && !win11.fullyHidden && win11.core && win11.stops == 0 && win11.starts == 1,
+              "ending StartMenuSuppress keeps core alive cleanly");
+        p.hideBehavior = HideBehavior::FullyHidden;
+        Check(c.Apply(p) && win11.fullyHidden && !win11.core && win11.stops == 1 && !c.Journal().ownsCore,
+              "switching from AutoHide to FullyHidden stops transparency core and clears ownsCore");
+        p.autoHideTaskbar = false;
+        Check(c.Apply(p) && !win11.fullyHidden && !win11.autoHide && win11.core &&
+              win11.starts == 2 && c.Journal().ownsCore,
+              "disabling auto-hide while hideBehavior=FullyHidden re-launches transparency core");
+        Check(c.Shutdown() && !win11.core && win11.stops == 2 && !c.Snapshot().pendingRecovery,
+              "shutdown cleanly stops re-launched core");
     }
     {
         Files hideFiles; RecordStore hideStore(hideFiles);

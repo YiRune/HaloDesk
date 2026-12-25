@@ -6,7 +6,12 @@ import { HALODESK_LOGO, hdIcon } from "./halodesk-icons.js";
 
 export { validApplicationSettingsState as isApplicationSettingsSnapshot };
 
-const sections = ["general", "about"];
+const sections = ["general", "performance", "about"];
+const DEFAULT_HOTKEYS = {
+  launchpadHotkey: "Alt+Space",
+  clipboardHotkey: "Ctrl+Shift+V",
+  screenshotHotkey: "Alt+A",
+};
 const defaultPerformanceSettings = {
   fullscreenBehavior: "pause",
   focusBehavior: "ignore",
@@ -23,14 +28,13 @@ const text = {
     categories: "设置分类",
     back: "返回",
     general: "通用",
+    performance: "性能与快捷键",
     about: "关于",
     language: "语言",
     appearance: "外观主题",
     themeSystem: "跟随系统",
     themeDark: "曜石深色",
     themeLight: "雾白浅色",
-    interfaceScale: "界面缩放",
-    interfaceScaleRatio: "缩放比例",
     autostartLabel: "开机自启（仅启动桌面美化组件）",
     autostartDescription: "写入当前用户注册表启动项（HKCU\\...\\Run\\HaloDesk），开机仅静默加载美化组件，不启动设置客户端。",
     autostartHighPriorityLabel: "开机自启（高优先级已开启）",
@@ -49,6 +53,39 @@ const text = {
     "data-directory-save": "无法保存目录更改，请重试。",
     "data-move": "数据迁移失败，仍在使用原目录。请重新选择文件夹。",
     changeFolder: "更改…",
+    backupHeading: "配置备份与恢复",
+    backupDescription: "一键导出全部本地设置、组件布局与待办为便携 .zip 备份（自动跳过本机加密剪贴板）；导入恢复前会自动保留原文件备份，重启 HaloDesk 后生效。",
+    backupExport: "导出配置 (.zip)",
+    backupImport: "导入恢复 (.zip)",
+    backupExported: "已导出 {count} 个配置文件。",
+    backupImported: "已恢复 {count} 个配置文件，请完全退出并重启 HaloDesk 使全部设置生效。",
+    "backup-empty": "当前数据目录中没有可导出的配置文件。",
+    "backup-invalid": "所选文件不是有效的 HaloDesk 配置备份包。",
+    "backup-corrupt": "备份包校验失败（文件可能已损坏）。",
+    "backup-read": "无法读取备份文件，请检查路径与权限。",
+    "backup-write": "写入备份或配置失败，请重试。",
+    "backup-invalid-path": "备份文件路径无效。",
+    perfSceneHeading: "自动降耗与沉浸场景",
+    perfSceneDescription: "在全屏游戏、使用电池或系统省电模式时自动暂停非必要动画与后台轮询，降低 CPU/GPU 占用。",
+    fullscreenBehavior: "全屏应用 / 游戏在前台时",
+    batteryBehavior: "笔记本使用电池供电时",
+    powerSaverBehavior: "Windows 省电模式开启时",
+    remoteDesktopBehavior: "远程桌面会话期间",
+    behaviorPause: "自动降耗（暂停动画与高频轮询）",
+    behaviorIgnore: "保持正常运行",
+    gameWhitelistHeading: "游戏 / 沉浸白名单",
+    gameWhitelistDescription: "针对无边框窗口化游戏或专业软件，加入白名单后只要该程序处于前台即自动进入降耗模式。",
+    addGame: "添加程序…",
+    removeGame: "移除",
+    gameWhitelistEmpty: "暂未添加白名单程序。",
+    hotkeysHeading: "全局快捷键",
+    hotkeysDescription: "点击按钮后按下组合键即可修改（支持 Ctrl / Alt / Shift / Win 组合，按 Esc 取消）。",
+    launchpadHotkey: "启动台快搜",
+    hotkeyDisabled: "未设置",
+    hotkeyListening: "请按下组合键…",
+    hotkeyClear: "清除",
+    hotkeyReset: "默认",
+    "hotkey-invalid": "快捷键格式无效，请使用修饰键加普通按键（如 Alt+Space）。",
     version: "版本",
     aboutSubtitle: "轻量本地桌面美化工作台（开源、零账号、零弹窗、零后台推送）",
     updateHeading: "在线更新",
@@ -91,14 +128,13 @@ const text = {
     categories: "Settings categories",
     back: "Back",
     general: "General",
+    performance: "Performance & Shortcuts",
     about: "About",
     language: "Language",
     appearance: "Appearance",
     themeSystem: "System",
     themeDark: "Obsidian dark",
     themeLight: "Mist light",
-    interfaceScale: "Interface scale",
-    interfaceScaleRatio: "Scale",
     autostartLabel: "Start with Windows (desktop widgets only)",
     autostartDescription: "Writes a per-user registry Run entry (HKCU\\...\\Run\\HaloDesk) that silently restores desktop components without opening the settings window.",
     autostartHighPriorityLabel: "Start with Windows (High Priority)",
@@ -117,6 +153,39 @@ const text = {
     "data-directory-save": "Could not save the folder change. Please try again.",
     "data-move": "The move failed. Still using the original folder. Please choose a folder again.",
     changeFolder: "Change…",
+    backupHeading: "Config Backup & Restore",
+    backupDescription: "Export all local preferences, layouts and tasks to a portable .zip archive (excludes machine-encrypted clipboard data). Existing files are backed up before restoring; restart HaloDesk to apply.",
+    backupExport: "Export Backup (.zip)",
+    backupImport: "Import & Restore (.zip)",
+    backupExported: "Exported {count} configuration file(s).",
+    backupImported: "Restored {count} file(s). Fully quit and restart HaloDesk to apply all settings.",
+    "backup-empty": "No configuration files found to export.",
+    "backup-invalid": "The selected file is not a valid HaloDesk configuration backup.",
+    "backup-corrupt": "Backup checksum verification failed (archive may be corrupted).",
+    "backup-read": "Could not read the backup file. Check path and permissions.",
+    "backup-write": "Could not write backup or configuration files. Please try again.",
+    "backup-invalid-path": "Invalid backup file path.",
+    perfSceneHeading: "Power & Fullscreen Throttling",
+    perfSceneDescription: "Automatically pause non-essential animations and polling during fullscreen games, battery power or Windows Battery Saver.",
+    fullscreenBehavior: "Fullscreen app / game in foreground",
+    batteryBehavior: "When running on battery",
+    powerSaverBehavior: "When Windows Battery Saver is on",
+    remoteDesktopBehavior: "During Remote Desktop sessions",
+    behaviorPause: "Throttle (pause animations & polling)",
+    behaviorIgnore: "Keep running normally",
+    gameWhitelistHeading: "Game / Focus App Whitelist",
+    gameWhitelistDescription: "For borderless-windowed games or creative apps, add the executable so HaloDesk automatically enters low-overhead mode while it is focused.",
+    addGame: "Add App…",
+    removeGame: "Remove",
+    gameWhitelistEmpty: "No whitelisted programs added yet.",
+    hotkeysHeading: "Global Shortcuts",
+    hotkeysDescription: "Click a shortcut button and press a key combination (Ctrl / Alt / Shift / Win + key, Esc to cancel).",
+    launchpadHotkey: "Quick Launchpad",
+    hotkeyDisabled: "Disabled",
+    hotkeyListening: "Press keys…",
+    hotkeyClear: "Clear",
+    hotkeyReset: "Reset",
+    "hotkey-invalid": "Invalid shortcut format. Use a modifier plus a key (e.g. Alt+Space).",
     version: "Version",
     aboutSubtitle: "Lightweight local Windows desktop suite (open-source, no login, no popups, no cloud feeds)",
     updateHeading: "Software Update",
@@ -168,6 +237,7 @@ const errorKeys = {
   "preferences-invalid": "readError",
   "preferences-version": "readError",
   "not-restored": "readError",
+  "hotkey-invalid": "hotkey-invalid",
   autostart: "startupError",
   startup: "startupError",
   "autostart-read": "startupError",
@@ -207,11 +277,42 @@ const sectionIcon = {
     "sliders",
     "M32 64C14.3 64 0 78.3 0 96s14.3 32 32 32l86.7 0c12.3 28.3 40.5 48 73.3 48s61-19.7 73.3-48L480 128c17.7 0 32-14.3 32-32s-14.3-32-32-32L265.3 64C253 35.7 224.8 16 192 16s-61 19.7-73.3 48L32 64zm0 160c-17.7 0-32 14.3-32 32s14.3 32 32 32l246.7 0c12.3 28.3 40.5 48 73.3 48s61-19.7 73.3-48l54.7 0c17.7 0 32-14.3 32-32s-14.3-32-32-32l-54.7 0c-12.3-28.3-40.5-48-73.3-48s-61 19.7-73.3 48L32 224zm0 160c-17.7 0-32 14.3-32 32s14.3 32 32 32l54.7 0c12.3 28.3 40.5 48 73.3 48s61-19.7 73.3-48L480 448c17.7 0 32-14.3 32-32s-14.3-32-32-32l-246.7 0c-12.3-28.3-40.5-48-73.3-48s-61 19.7-73.3 48L32 384z",
   ),
+  performance: icon(
+    "bolt",
+    "M349.4 44.6c5.9-13.7 1.5-29.7-10.6-38.5s-28.6-8-39.9 1.8l-256 224c-10 8.8-13.6 22.9-8.9 35.3S50.7 288 64 288l111.5 0L98.6 467.4c-5.9 13.7-1.5 29.7 10.6 38.5s28.6 8 39.9-1.8l256-224c10-8.8 13.6-22.9 8.9-35.3s-16.6-20.7-30-20.7l-111.5 0L349.4 44.6z",
+    448,
+  ),
   about: icon(
     "circle-info",
     "M256 512a256 256 0 1 0 0-512 256 256 0 1 0 0 512zM224 160a32 32 0 1 1 64 0 32 32 0 1 1 -64 0zm-8 64l48 0c13.3 0 24 10.7 24 24l0 88 8 0c13.3 0 24 10.7 24 24s-10.7 24-24 24l-80 0c-13.3 0-24-10.7-24-24s10.7-24 24-24l24 0 0-64-24 0c-13.3 0-24-10.7-24-24s10.7-24 24-24z",
   ),
 };
+
+function hotkeyFromEvent(event) {
+  const mods = [];
+  if (event.ctrlKey) mods.push("Ctrl");
+  if (event.altKey) mods.push("Alt");
+  if (event.shiftKey) mods.push("Shift");
+  if (event.metaKey) mods.push("Win");
+  if (!mods.length) return null;
+  let key = "";
+  const code = event.code || "";
+  if (/^Key[A-Z]$/.test(code)) key = code.slice(3);
+  else if (/^Digit[0-9]$/.test(code)) key = code.slice(5);
+  else if (/^F([1-9]|1[0-2])$/.test(code)) key = code;
+  else if (code === "Space" || event.key === " ") key = "Space";
+  else if (["Tab", "Insert", "Delete", "Home", "End", "PrintScreen"].includes(code)) key = code;
+  else if (typeof event.key === "string" && /^[a-zA-Z0-9]$/.test(event.key)) key = event.key.toUpperCase();
+  if (!key) return null;
+  const combo = [...mods, key].join("+");
+  if (combo === "Ctrl+Alt+Delete" || combo === "Alt+F4") return null;
+  return combo;
+}
+
+function fileBasename(fullPath) {
+  const parts = String(fullPath || "").split(/[\\/]/);
+  return parts[parts.length - 1] || fullPath;
+}
 
 export function mountApplicationSettings(host, { bridge, theme = null, onBack = () => {}, onLanguage = () => {} } = {}) {
   const doc = host.ownerDocument;
@@ -249,10 +350,55 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
     <button type="button" class="application-settings__path-button" data-settings-action="chooseDataDirectory" data-settings-text="changeFolder"></button></div>
     <p class="application-settings__message error" data-directory-error role="alert" hidden></p>
     <div class="application-settings__description application-settings__directory-note" role="status">
-    <div data-directory-notice></div><div data-settings-text="dataFolderCancel" hidden></div></div></div></div></div>
+    <div data-directory-notice></div><div data-settings-text="dataFolderCancel" hidden></div></div></div>
+    <div class="application-settings__field" data-backup-card>
+    <div class="application-settings__label" data-settings-text="backupHeading"></div>
+    <p class="application-settings__description" data-settings-text="backupDescription"></p>
+    <div class="hd-backup-actions">
+    <button type="button" class="application-settings__path-button hd-backup-btn--primary" data-settings-action="exportConfigBackup" data-settings-text="backupExport"></button>
+    <button type="button" class="application-settings__path-button" data-settings-action="importConfigBackup" data-settings-text="backupImport"></button>
+    </div>
+    <p class="hd-backup-status" data-backup-status role="status" hidden></p>
+    </div></div></div>
+    <div class="application-settings__panel" data-settings-panel="performance" hidden>
+    <div class="application-settings__fields">
+    <div class="application-settings__field">
+    <div class="application-settings__label" data-settings-text="hotkeysHeading"></div>
+    <p class="application-settings__description" data-settings-text="hotkeysDescription"></p>
+    <div class="hd-hotkey-list">
+    <div class="hd-hotkey-row">
+      <span class="hd-hotkey-row__label" data-settings-text="launchpadHotkey"></span>
+      <div class="hd-hotkey-row__controls">
+        <button type="button" class="hd-hotkey-btn" data-hotkey-capture="launchpadHotkey"></button>
+        <button type="button" class="hd-hotkey-mini" data-hotkey-reset="launchpadHotkey" data-settings-text="hotkeyReset"></button>
+        <button type="button" class="hd-hotkey-mini" data-hotkey-clear="launchpadHotkey" data-settings-text="hotkeyClear"></button>
+      </div>
+    </div>
+    </div></div>
+    <div class="application-settings__field">
+    <div class="application-settings__label" data-settings-text="perfSceneHeading"></div>
+    <p class="application-settings__description" data-settings-text="perfSceneDescription"></p>
+    <div class="hd-perf-grid">
+      <label class="hd-perf-select-row"><span data-settings-text="fullscreenBehavior"></span>
+        <select data-performance-setting="fullscreenBehavior"><option value="pause" data-settings-text="behaviorPause"></option><option value="ignore" data-settings-text="behaviorIgnore"></option></select></label>
+      <label class="hd-perf-select-row"><span data-settings-text="batteryBehavior"></span>
+        <select data-performance-setting="batteryBehavior"><option value="pause" data-settings-text="behaviorPause"></option><option value="ignore" data-settings-text="behaviorIgnore"></option></select></label>
+      <label class="hd-perf-select-row"><span data-settings-text="powerSaverBehavior"></span>
+        <select data-performance-setting="powerSaverBehavior"><option value="pause" data-settings-text="behaviorPause"></option><option value="ignore" data-settings-text="behaviorIgnore"></option></select></label>
+      <label class="hd-perf-select-row"><span data-settings-text="remoteDesktopBehavior"></span>
+        <select data-performance-setting="remoteDesktopBehavior"><option value="pause" data-settings-text="behaviorPause"></option><option value="ignore" data-settings-text="behaviorIgnore"></option></select></label>
+    </div></div>
+    <div class="application-settings__field">
+    <div class="hd-whitelist-head">
+      <div class="application-settings__label" data-settings-text="gameWhitelistHeading"></div>
+      <button type="button" class="application-settings__path-button application-settings__priority-button" data-settings-action="chooseGame" data-settings-text="addGame"></button>
+    </div>
+    <p class="application-settings__description" data-settings-text="gameWhitelistDescription"></p>
+    <div class="hd-game-list" data-game-programs></div>
+    </div></div></div>
     <div class="application-settings__panel application-settings__about" data-settings-panel="about" hidden>
     <div class="application-settings__brand"><div class="application-settings__logo">${HALODESK_LOGO}</div><div class="application-settings__brand-name">HaloDesk</div>
-    <div class="application-settings__version"><span data-settings-text="version"></span> 2.0.0</div>
+    <div class="application-settings__version"><span data-settings-text="version"></span> 2.1.0</div>
     <p class="application-settings__description" data-settings-text="aboutSubtitle"></p>
     <div class="hd-about-pills"><span>AGPL-3.0</span><span>Local-first</span><span>120Hz Ready</span></div></div>
     <div class="application-settings__field hd-update-card" data-update-card>
@@ -274,6 +420,13 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
     revision: -1,
     language: "zh-CN",
     performanceSettings: { ...defaultPerformanceSettings },
+    gamePrograms: [],
+    launchpadHotkey: DEFAULT_HOTKEYS.launchpadHotkey,
+    clipboardHotkey: DEFAULT_HOTKEYS.clipboardHotkey,
+    screenshotHotkey: DEFAULT_HOTKEYS.screenshotHotkey,
+    backupStatus: "",
+    backupError: "",
+    backupFileCount: 0,
     autostart: true,
     highPriorityStartup: false,
     updateReminders: false,
@@ -286,10 +439,13 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
     performanceSettings: { ...defaultPerformanceSettings },
     autostart: true,
     updateReminders: false,
-    interfaceScale: 75,
+    launchpadHotkey: DEFAULT_HOTKEYS.launchpadHotkey,
+    clipboardHotkey: DEFAULT_HOTKEYS.clipboardHotkey,
+    screenshotHotkey: DEFAULT_HOTKEYS.screenshotHotkey,
   };
   let section = "general";
   let pending = null;
+  let capturingHotkey = "";
   let localError = "";
   let disposed = false;
   let requested = false;
@@ -302,7 +458,6 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
     });
   };
   const effective = (key) => (pending?.action === key ? pending.fields.value : confirmed[key]);
-  const interfaceScale = { sync() {}, cancel() {}, dispose() {} };
   function sync() {
     if (disposed) return;
     syncSettingsPending(root, state.revision >= 0 && (state.busy || !!pending));
@@ -314,7 +469,7 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
     const themePicker = root.querySelector(".hd-theme-picker");
     if (themePicker) themePicker.setAttribute("aria-label", t.appearance);
     root.querySelectorAll("[data-settings-text]").forEach((e) => {
-      e.textContent = t[e.dataset.settingsText];
+      if (t[e.dataset.settingsText] !== undefined) e.textContent = t[e.dataset.settingsText];
     });
     $("[data-settings-heading]").textContent = t[section];
     $("[data-settings-back]").title = t.back;
@@ -329,7 +484,6 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
     });
     const busy = state.busy || !!pending || state.revision < 0;
     syncTheme();
-    interfaceScale.sync(effective("interfaceScale"), busy, t.interfaceScaleRatio);
     const dataPath = $('[data-settings-path="data"]');
     dataPath.textContent = dataPath.title = state.dataDirectory || "—";
     const target = state.pendingDataDirectory;
@@ -341,6 +495,25 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
     folderError.hidden = !state.dataDirectoryError;
     folderError.textContent = state.dataDirectoryError ? t[state.dataDirectoryError] || t.failure : "";
     syncSettingsControlBusy($('[data-settings-action="chooseDataDirectory"]'), busy);
+    syncSettingsControlBusy($('[data-settings-action="exportConfigBackup"]'), busy);
+    syncSettingsControlBusy($('[data-settings-action="importConfigBackup"]'), busy);
+    const backupEl = $("[data-backup-status]");
+    if (backupEl) {
+      let backupMsg = "";
+      let backupErr = false;
+      if (state.backupStatus === "exported") {
+        backupMsg = t.backupExported.replace("{count}", String(state.backupFileCount || 0));
+      } else if (state.backupStatus === "imported") {
+        backupMsg = t.backupImported.replace("{count}", String(state.backupFileCount || 0));
+      } else if (state.backupStatus === "error") {
+        backupErr = true;
+        backupMsg = t[state.backupError] || t.failure;
+      }
+      backupEl.textContent = backupMsg;
+      backupEl.hidden = !backupMsg;
+      backupEl.classList.toggle("is-error", backupErr);
+      backupEl.classList.toggle("is-success", !backupErr && !!backupMsg);
+    }
     for (const key of ["language", "autostart"]) {
       const control = root.querySelector('[data-setting="' + key + '"]');
       if (key === "language") control.value = effective(key);
@@ -349,6 +522,63 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
         control.setAttribute("aria-checked", String(effective(key)));
       }
       syncSettingsControlBusy(control, busy);
+    }
+    const perf = effective("performanceSettings") || defaultPerformanceSettings;
+    root.querySelectorAll("[data-performance-setting]").forEach((select) => {
+      const prop = select.dataset.performanceSetting;
+      if (prop in perf) select.value = perf[prop];
+      syncSettingsControlBusy(select, busy);
+    });
+    for (const hkKey of ["launchpadHotkey"]) {
+      const btn = root.querySelector(`[data-hotkey-capture="${hkKey}"]`);
+      const clearBtn = root.querySelector(`[data-hotkey-clear="${hkKey}"]`);
+      const resetBtn = root.querySelector(`[data-hotkey-reset="${hkKey}"]`);
+      const val = effective(hkKey) ?? DEFAULT_HOTKEYS[hkKey];
+      const listening = capturingHotkey === hkKey;
+      if (btn) {
+        btn.textContent = listening ? t.hotkeyListening : val || t.hotkeyDisabled;
+        btn.classList.toggle("is-capturing", listening);
+        btn.classList.toggle("is-empty", !listening && !val);
+        syncSettingsControlBusy(btn, busy);
+      }
+      if (clearBtn) syncSettingsControlBusy(clearBtn, busy || !val);
+      if (resetBtn) syncSettingsControlBusy(resetBtn, busy || val === DEFAULT_HOTKEYS[hkKey]);
+    }
+    const addGameBtn = $('[data-settings-action="chooseGame"]');
+    const games = Array.isArray(state.gamePrograms) ? state.gamePrograms : [];
+    if (addGameBtn) syncSettingsControlBusy(addGameBtn, busy || games.length >= 16);
+    const gameList = $("[data-game-programs]");
+    if (gameList) {
+      gameList.replaceChildren();
+      if (!games.length) {
+        const empty = doc.createElement("p");
+        empty.className = "hd-game-list__empty";
+        empty.textContent = t.gameWhitelistEmpty;
+        gameList.appendChild(empty);
+      } else {
+        games.forEach((program, idx) => {
+          const row = doc.createElement("div");
+          row.className = "hd-game-row";
+          const info = doc.createElement("div");
+          info.className = "hd-game-row__info";
+          const name = doc.createElement("strong");
+          name.className = "hd-game-row__name";
+          name.textContent = fileBasename(program);
+          const full = doc.createElement("code");
+          full.className = "hd-game-row__path";
+          full.textContent = program;
+          full.title = program;
+          info.append(name, full);
+          const removeBtn = doc.createElement("button");
+          removeBtn.type = "button";
+          removeBtn.className = "hd-game-row__remove";
+          removeBtn.dataset.removeGame = String(idx);
+          removeBtn.textContent = t.removeGame;
+          syncSettingsControlBusy(removeBtn, busy);
+          row.append(info, removeBtn);
+          gameList.appendChild(row);
+        });
+      }
     }
     const highPriority = Boolean(state.highPriorityStartup);
     const autostartOn = effective("autostart");
@@ -366,7 +596,7 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
     const updProgress = $("[data-update-progress]");
     const updBar = $("[data-update-progress-bar]");
     if (updStatusEl && updBtn && updProgress && updBar) {
-      const fmt = (tpl) => (tpl || "").replace("{version}", upd.version || "2.0.0").replace("{progress}", String(upd.progress ?? 0));
+      const fmt = (tpl) => (tpl || "").replace("{version}", upd.version || "2.1.0").replace("{progress}", String(upd.progress ?? 0));
       let statusText = t.updateIdle;
       let btnLabel = t.updateCheck;
       let btnAction = "checkUpdate";
@@ -433,6 +663,7 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
   function render(nextSection) {
     if (disposed) return null;
     captureScroll();
+    capturingHotkey = "";
     section = sections.includes(nextSection) ? nextSection : "general";
     if (root.parentNode !== host) host.replaceChildren(root);
     panels.forEach((panel) => {
@@ -446,9 +677,10 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
   function request(action, fields = {}) {
     if (disposed) return false;
     const snapshot = action === "snapshot";
-    const picking = action === "chooseDataDirectory";
-    if (!snapshot && (state.revision < 0 || state.busy || pending)) return false;
-    if (!snapshot && !picking) {
+    const immediate = action === "triggerScreenshot";
+    const picking = ["chooseDataDirectory", "chooseGame", "exportConfigBackup", "importConfigBackup"].includes(action);
+    if (!snapshot && !immediate && (state.revision < 0 || state.busy || pending)) return false;
+    if (!snapshot && !picking && !immediate) {
       pending = { action, fields, revision: state.revision };
       localError = "";
       sync();
@@ -458,7 +690,7 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
       sent = bridge?.applicationSettings?.(action, fields) === true;
     } catch {}
     if (!sent) {
-      if (!snapshot && !picking) pending = null;
+      if (!snapshot && !picking && !immediate) pending = null;
       localError = "unavailable";
       sync();
     }
@@ -477,14 +709,26 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
       !root.hidden &&
       ((message.pendingDataDirectory && message.pendingDataDirectory !== state.pendingDataDirectory) ||
         (message.dataDirectoryError && message.dataDirectoryError !== state.dataDirectoryError));
-    state = { ...message, update: { ...message.update } };
+    state = {
+      ...message,
+      gamePrograms: Array.isArray(message.gamePrograms) ? [...message.gamePrograms] : [],
+      launchpadHotkey: Object.hasOwn(message, "launchpadHotkey") ? message.launchpadHotkey : DEFAULT_HOTKEYS.launchpadHotkey,
+      clipboardHotkey: Object.hasOwn(message, "clipboardHotkey") ? message.clipboardHotkey : DEFAULT_HOTKEYS.clipboardHotkey,
+      screenshotHotkey: Object.hasOwn(message, "screenshotHotkey") ? message.screenshotHotkey : DEFAULT_HOTKEYS.screenshotHotkey,
+      backupStatus: message.backupStatus || "",
+      backupError: message.backupError || "",
+      backupFileCount: message.backupFileCount || 0,
+      update: { ...message.update },
+    };
     if (!message.busy) {
       confirmed = {
         language: message.language,
         performanceSettings: { ...message.performanceSettings },
         autostart: message.autostart,
         updateReminders: false,
-        interfaceScale: message.interfaceScale ?? 75,
+        launchpadHotkey: state.launchpadHotkey,
+        clipboardHotkey: state.clipboardHotkey,
+        screenshotHotkey: state.screenshotHotkey,
       };
     }
     if (pending && !message.busy && message.revision > pending.revision) pending = null;
@@ -500,9 +744,29 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
       btn.setAttribute("aria-pressed", String(btn.dataset.themeMode === current));
     });
   }
+  const onKeyDown = (event) => {
+    if (!capturingHotkey || disposed) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === "Escape") {
+      capturingHotkey = "";
+      sync();
+      return;
+    }
+    if (["Control", "Alt", "Shift", "Meta"].includes(event.key)) return;
+    const combo = hotkeyFromEvent(event);
+    if (!combo) return;
+    const targetAction = capturingHotkey;
+    capturingHotkey = "";
+    request(targetAction, { value: combo });
+  };
   const onClick = (event) => {
     const button = event.target.closest?.("button");
     if (!button || !root.contains(button) || button.closest("[hidden]")) return;
+    if (capturingHotkey && button.dataset.hotkeyCapture !== capturingHotkey) {
+      capturingHotkey = "";
+      sync();
+    }
     if (button.dataset.themeMode) {
       theme?.setMode?.(button.dataset.themeMode);
       syncTheme();
@@ -517,11 +781,39 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
       render(button.dataset.settingsSection);
       return;
     }
+    if (button.dataset.hotkeyCapture && !button.disabled && button.getAttribute("aria-disabled") !== "true") {
+      capturingHotkey = capturingHotkey === button.dataset.hotkeyCapture ? "" : button.dataset.hotkeyCapture;
+      sync();
+      return;
+    }
+    if (button.dataset.hotkeyClear && !button.disabled && button.getAttribute("aria-disabled") !== "true") {
+      request(button.dataset.hotkeyClear, { value: "" });
+      return;
+    }
+    if (button.dataset.hotkeyReset && !button.disabled && button.getAttribute("aria-disabled") !== "true") {
+      const key = button.dataset.hotkeyReset;
+      request(key, { value: DEFAULT_HOTKEYS[key] });
+      return;
+    }
+    if (button.dataset.removeGame !== undefined && !button.disabled && button.getAttribute("aria-disabled") !== "true") {
+      const index = Number(button.dataset.removeGame);
+      if (Number.isInteger(index) && index >= 0 && index < 16) request("removeGame", { value: index });
+      return;
+    }
     if (button.dataset.settingsAction && !button.disabled && button.getAttribute("aria-disabled") !== "true") {
       request(button.dataset.settingsAction);
     }
   };
   const onChange = (event) => {
+    const perfKey = event.target.dataset.performanceSetting;
+    if (perfKey) {
+      if (event.target.getAttribute("aria-disabled") === "true") { sync(); return; }
+      const val = event.target.value;
+      if (!["pause", "ignore"].includes(val)) { sync(); return; }
+      const next = { ...(confirmed.performanceSettings || defaultPerformanceSettings), [perfKey]: val };
+      request("performanceSettings", { value: next });
+      return;
+    }
     const key = event.target.dataset.setting;
     if (!["language", "autostart"].includes(key)) return;
     if (event.target.getAttribute("aria-disabled") === "true") {
@@ -542,7 +834,7 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
   };
   function hide() {
     if (disposed) return;
-    interfaceScale.cancel();
+    capturingHotkey = "";
     captureScroll();
     root.hidden = true;
   }
@@ -552,6 +844,7 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
   root.addEventListener("click", onClick);
   root.addEventListener("change", onChange);
   root.addEventListener("scroll", onScroll, true);
+  doc.addEventListener("keydown", onKeyDown, true);
   render();
   return {
     render,
@@ -572,11 +865,12 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
     },
     dispose() {
       if (disposed) return;
-      interfaceScale.dispose();
       disposed = true;
+      capturingHotkey = "";
       root.removeEventListener("click", onClick);
       root.removeEventListener("change", onChange);
       root.removeEventListener("scroll", onScroll, true);
+      doc.removeEventListener("keydown", onKeyDown, true);
       pending = null;
       scroll.clear();
       root.remove();

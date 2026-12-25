@@ -36,4 +36,42 @@ inline WidgetBitmap MakeDockReflection(const WidgetBitmap& source, int ratio, do
     }
     return result;
 }
+
+// Cropped reflection strip allocating only the visible mirrored rows/columns
+// (ratio% of icon extent), cutting reflection RAM and D2D bitmap uploads by
+// ~(100 - ratio)% compared to full-size zero-padded reflections.
+inline WidgetBitmap MakeDockReflectionStrip(const WidgetBitmap& source, int ratio, dock::Edge edge = dock::Edge::Bottom){
+    if(ratio<=0||!source.width||!source.height||source.pixels.size()!=
+        static_cast<std::size_t>(source.width)*source.height)return {};
+    const bool across = dock::Vertical(edge);
+    const bool reverse = edge == dock::Edge::Top || edge == dock::Edge::Left;
+    const unsigned extent = across ? source.width : source.height;
+    const unsigned span = across ? source.height : source.width;
+    const auto rows=std::max(1u,static_cast<unsigned>(std::lround(extent*(std::min(ratio,100)/100.0))));
+    const unsigned outWidth = across ? rows : source.width;
+    const unsigned outHeight = across ? source.height : rows;
+    WidgetBitmap result{outWidth,outHeight,{}};
+    result.pixels.resize(static_cast<std::size_t>(outWidth)*outHeight);
+    const float depth=std::max(1.f,static_cast<float>(rows)-1.f);
+    for(unsigned y=0;y<rows;++y){
+        const float t=static_cast<float>(y)/depth;
+        const float opacity=1-t*t*(3-2*t);
+        const unsigned input = reverse ? y : extent - 1 - y;
+        const unsigned output = reverse ? rows - 1 - y : y;
+        for(unsigned x=0;x<span;++x){
+            const std::size_t srcIndex = across
+                ? static_cast<std::size_t>(x) * source.width + input
+                : static_cast<std::size_t>(input) * source.width + x;
+            const std::size_t dstIndex = across
+                ? static_cast<std::size_t>(x) * outWidth + output
+                : static_cast<std::size_t>(output) * outWidth + x;
+            const auto pixel = source.pixels[srcIndex];
+            const auto channel=[&](unsigned shift){
+                return static_cast<std::uint32_t>(std::lround(((pixel>>shift)&255)*opacity))<<shift;
+            };
+            result.pixels[dstIndex]=channel(0)|channel(8)|channel(16)|channel(24);
+        }
+    }
+    return result;
+}
 }

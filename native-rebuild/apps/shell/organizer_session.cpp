@@ -57,9 +57,6 @@ constexpr UINT_PTR ScrollBarFadeTimer=43109;
 constexpr UINT DropHoverMilliseconds=450;
 constexpr double ScrollBarHoldSeconds=0.85;
 constexpr float UnfoldMilliseconds=300.f;
-// 6.5 ms floor: runs 60/120/144 Hz displays natively and cleanly halves 240 Hz
-// to a locked 120 Hz without jitter from sub-ms VBlank scheduling variance.
-constexpr double MinFrameInterval=0.0065;
 double NowSeconds(){
     static const double invFreq=[]{
         LARGE_INTEGER f{};
@@ -106,17 +103,36 @@ constexpr wchar_t RemoveGhostClass[]=L"LumeOrganizerDragIcon";
 constexpr UINT MergeCommand=43107;
 struct EditorDib {
     HDC dc=nullptr;HBITMAP bitmap=nullptr;HGDIOBJ previous=nullptr;std::uint32_t* pixels=nullptr;
-    EditorDib(int width,int height){
-        dc=CreateCompatibleDC(nullptr);if(!dc)return;
-        BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
-        info.bmiHeader.biWidth=width;info.bmiHeader.biHeight=-height;
-        info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;
-        void* bits=nullptr;bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&bits,nullptr,0);
-        if(bitmap){previous=SelectObject(dc,bitmap);pixels=static_cast<std::uint32_t*>(bits);}
-    }
-    ~EditorDib(){if(previous)SelectObject(dc,previous);if(bitmap)DeleteObject(bitmap);if(dc)DeleteDC(dc);}
+    int width=0,height=0;
+    EditorDib()=default;
+    EditorDib(int w,int h){Ensure(w,h);}
+    ~EditorDib(){Release();}
     EditorDib(const EditorDib&)=delete;
     EditorDib& operator=(const EditorDib&)=delete;
+    bool Ensure(int w,int h){
+        if(w<=0||h<=0){Release();return false;}
+        if(pixels&&width==w&&height==h)return true;
+        Release();
+        dc=CreateCompatibleDC(nullptr);if(!dc)return false;
+        BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth=w;info.bmiHeader.biHeight=-h;
+        info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;
+        void* bits=nullptr;bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&bits,nullptr,0);
+        if(!bitmap||!bits){Release();return false;}
+        previous=SelectObject(dc,bitmap);
+        pixels=static_cast<std::uint32_t*>(bits);
+        width=w;height=h;
+        return true;
+    }
+    void Release(){
+        if(previous&&dc)SelectObject(dc,previous);
+        previous=nullptr;
+        if(bitmap)DeleteObject(bitmap);
+        bitmap=nullptr;
+        if(dc)DeleteDC(dc);
+        dc=nullptr;
+        pixels=nullptr;width=height=0;
+    }
 };
 std::string PathKey(std::string_view text){return OrganizerPathKey(text);}
 std::wstring Wide(std::string_view text){return OrganizerWide(text);}
@@ -194,11 +210,11 @@ struct OrganizerSession::Impl {
     struct Entry {
         Entry(Impl& owner,std::string id):owner(owner),id(std::move(id)),window(owner.instance,L"HaloDesk 图标收纳",Limits,Shelf(WidgetWindowPorts{
             [this](WidgetCanvas& canvas,float w,float h){
+                pendingInteractivePaint=false;
                 if(const auto* c=Collection()){
                     const double now=NowSeconds();
                     const float dt=lastMotionTime>0.0?std::min(.05f,std::max(0.f,static_cast<float>(now-lastMotionTime))):0.f;
                     lastMotionTime=now;
-                    lastFramePresentTime=now;
                     const auto baseLayout=LayoutOrganizer(w,h,*c,view);
                     view.scroll=std::clamp(view.scroll,0.f,baseLayout.maxScroll);
                     view.tabScroll=std::clamp(view.tabScroll,0.f,baseLayout.maxTabScroll);
@@ -253,7 +269,7 @@ struct OrganizerSession::Impl {
                     const bool animating=scrollAnimating||tabScrollAnimating||scrollBarAnimating||view.folding||view.unfold<1.f||motion.Active();
                     missingIcons=false;
                     DrawOrganizer(canvas,w,h,*c,renderLayout,hover,[this](const auto& item){
-                        auto image=icons.Find(Wide(item.path));
+                        auto image=SharedOrganizerIconCache().Find(Wide(item.path));
                         if(!image)missingIcons=true;
                         return image;
                     },renderView,&paintFrame,!animating);
@@ -261,7 +277,7 @@ struct OrganizerSession::Impl {
                 }
             },
             [this](WidgetAction action,const auto& bounds){this->owner.Native(*this,action,bounds);},
-            [this]{iconUpdatePosted=false;window.Paint();PlanIconRetry(window.ContentVisible());},
+            [this]{iconUpdatePosted->store(false);window.Paint();PlanIconRetry(window.ContentVisible());},
             [this]{if(!this->owner.stopped&&!this->owner.applying)this->owner.Publish(false);},
             [this](HWND hwnd,UINT message,WPARAM w,LPARAM l){return Event(hwnd,message,w,l);},
             [this](float w,float h){
@@ -457,6 +473,20 @@ struct OrganizerSession::Impl {
             visualScroll=view.scroll;scrollVelocity=0.f;scrollAnimating=false;
             if(delta!=0.f)motion.ShiftScroll(delta);
         }
+        void RequestVBlankPaint(){
+            if(reducedMotion){window.Paint();return;}
+            pendingInteractivePaint=true;
+            if(!motionClockActive){
+                const auto hwnd=window.Handle();
+                if(hwnd){
+                    motionClockActive=true;
+                    motionClock.Start(hwnd,NativeWidgetWindow::FrameMessage);
+                }else{
+                    pendingInteractivePaint=false;
+                    window.Paint();
+                }
+            }
+        }
         void ScheduleMotion(){
             const auto hwnd=window.Handle();if(!hwnd)return;
             bool scrolling=false;
@@ -465,7 +495,7 @@ struct OrganizerSession::Impl {
                 scrolling=pointer->x>=r.x&&pointer->x<r.x+r.width&&pointer->y>=r.y-12&&pointer->y<=r.y+r.height+12&&
                     ((pointer->y<r.y+30&&view.scroll>0)||(pointer->y>r.y+r.height-30&&view.scroll<layout.maxScroll));
             }
-            const bool needed=view.folding||view.unfold<1.f||motion.Active()||scrolling||scrollAnimating||tabScrollAnimating||scrollBarAnimating;
+            const bool needed=pendingInteractivePaint||view.folding||view.unfold<1.f||motion.Active()||scrolling||scrollAnimating||tabScrollAnimating||scrollBarAnimating;
             if(needed&&!motionClockActive){
                 motionClockActive=true;
                 motionClock.Start(hwnd,NativeWidgetWindow::FrameMessage);
@@ -766,9 +796,12 @@ struct OrganizerSession::Impl {
             const unsigned pixelSize=OrganizerIconPixelsForDpi(MulDiv(static_cast<int>(dpi?dpi:GetDpiForWindow(receiver)),c->iconScale,100));
             const auto paths=detail::OrganizerIconPathsForViewport(*c,Layout());
             if(!force&&pixelSize==lastIconPixelSize&&paths==lastIconPaths)return true;
-            const bool ok=icons.SetPaths(paths,[this,receiver]{
-                if(!iconUpdatePosted.exchange(true)&&
-                    !PostMessageW(receiver,NativeWidgetWindow::UpdateMessage,0,0))iconUpdatePosted=false;
+            iconCallbackAlive->store(true);
+            const auto alive=iconCallbackAlive;
+            const auto posted=iconUpdatePosted;
+            const bool ok=SharedOrganizerIconCache().SetPaths(paths,[alive,posted,receiver]{
+                if(alive->load()&&!posted->exchange(true)&&
+                    !PostMessageW(receiver,NativeWidgetWindow::UpdateMessage,0,0))posted->store(false);
             },pixelSize);
             if(ok){lastIconPaths=paths;lastIconPixelSize=pixelSize;}
             return ok;
@@ -777,24 +810,25 @@ struct OrganizerSession::Impl {
             stopping=true;dropTarget.Detach();dropWindow=nullptr;HideTabGhost();HideRemoveGhost();
             if(nameTip&&IsWindow(nameTip))DestroyWindow(nameTip);
             nameTip=nullptr;nameTipHit={};nameTipText.clear();
-            motionClock.Pause();motionClockActive=false;
+            motionClock.Pause();motionClockActive=false;pendingInteractivePaint=false;
             if(window.Handle()){KillTimer(window.Handle(),MotionTimer);KillTimer(window.Handle(),TabPressTimer);KillTimer(window.Handle(),DropHoverTimer);KillTimer(window.Handle(),ScrollBarFadeTimer);}
             PlanIconRetry(false);missingIcons=false;
             shownId.clear();wasFolded=false;
             motion.Reset();interaction.Clear();interaction.EndDrag();pointer.reset();marquee.reset();
-            externalDrop=false;externalCount=0;lastMotionTime=0.0;lastScrollTime=0.0;lastFramePresentTime=0.0;unfoldStartTime=0.0;dragPrimary.clear();
+            externalDrop=false;externalCount=0;lastMotionTime=0.0;lastScrollTime=0.0;unfoldStartTime=0.0;dragPrimary.clear();
             visualScroll=0.f;scrollVelocity=0.f;scrollAnimating=false;
             visualTabScroll=0.f;tabScrollVelocity=0.f;tabScrollAnimating=false;
             scrollBarAlpha=0.f;scrollBarAnimating=false;scrollBarHover=false;scrollBarDragging=false;scrollBarDragOffset=0.f;scrollBarHoldUntil=0.0;
             lastIconPaths.clear();lastIconPixelSize=0;
             dropHoverPending=false;dropHoverTarget.clear();dropExpanded=false;view.dropTarget=false;view.dropTab.reset();
-            DestroyEditor();icons.Stop();window.Stop();iconUpdatePosted=false;
+            DestroyEditor();iconCallbackAlive->store(false);window.Stop();iconUpdatePosted->store(false);
             view={};hover.reset();pressed.reset();lastClick=0;stopping=false;
         }
         void DestroyEditor(){
             const auto old=editor;editor=nullptr;
             if(old&&IsWindow(old)){KillTimer(old,EditorCaretTimer);DestroyWindow(old);}
             if(font){DeleteObject(font);font=nullptr;}
+            editorBlack.Release();editorWhite.Release();
             view.titleEditing=false;view.searchEditing=false;composing=false;
             editorDpi=0;editorCaretInterval=0;editorPaintPending=false;editorPainting=false;editorCaretVisible=true;
         }
@@ -807,7 +841,7 @@ struct OrganizerSession::Impl {
             if(!editor||editorPainting)return false;
             RECT rect{};GetClientRect(editor,&rect);const int width=rect.right,height=rect.bottom;
             if(width<=0||height<=0)return false;
-            EditorDib black(width,height),white(width,height);if(!black.pixels||!white.pixels)return false;
+            if(!editorBlack.Ensure(width,height)||!editorWhite.Ensure(width,height))return false;
             const bool focused=GetFocus()==editor&&!composing;
             const auto blink=GetCaretBlinkTime();
             const UINT interval=focused&&blink&&blink!=INFINITE?std::max(250u,blink):0;
@@ -819,7 +853,7 @@ struct OrganizerSession::Impl {
             // As with the native todo inputs, retain the real EDIT HWND and
             // derive foreground alpha from its black/white WM_PRINTCLIENT passes.
             for(int pass=0;pass<2;++pass){
-                auto& dib=pass?white:black;editorMatte=pass?RGB(255,255,255):RGB(0,0,0);
+                auto& dib=pass?editorWhite:editorBlack;editorMatte=pass?RGB(255,255,255):RGB(0,0,0);
                 FillRect(dib.dc,&rect,static_cast<HBRUSH>(GetStockObject(pass?WHITE_BRUSH:BLACK_BRUSH)));
                 CallWindowProcW(editorProcedure,editor,WM_PRINTCLIENT,reinterpret_cast<WPARAM>(dib.dc),PRF_CLIENT|PRF_ERASEBKGND);
                 if(editorKind==SearchEditor&&!GetWindowTextLengthW(editor)&&!composing){
@@ -836,30 +870,45 @@ struct OrganizerSession::Impl {
             editorPainting=false;GdiFlush();
             const float scale=static_cast<float>(editorDpi?editorDpi:96)/96;
             const float radius=editorKind==TitleEditor?std::min({5.f*scale,width*.5f,height*.5f}):0.f;
-            const auto coverage=[&](float x,float y,float inset){
-                const float r=std::max(0.f,radius-inset);
-                const float dx=std::max({r-(x-inset),x-(width-inset-r),0.f});
-                const float dy=std::max({r-(y-inset),y-(height-inset-r),0.f});
-                return std::clamp(r+.5f-std::hypot(dx,dy),0.f,1.f);
-            };
-            for(int y=0;y<height;++y)for(int x=0;x<width;++x){
-                const auto index=static_cast<std::size_t>(y)*width+x;
-                const auto b=black.pixels[index],w=white.pixels[index];int alpha=0;
-                for(const int shift:{0,8,16})
-                    alpha=std::max(alpha,255-static_cast<int>((w>>shift)&255)+static_cast<int>((b>>shift)&255));
-                alpha=std::clamp(alpha,0,255);
-                const float outer=radius?coverage(x+.5f,y+.5f,0):1.f;
-                const float border=radius?(1-coverage(x+.5f,y+.5f,scale))*.25f:0.f;
-                const int framedAlpha=static_cast<int>(std::lround(255*border+alpha*(1-border)));
-                auto pixel=static_cast<std::uint32_t>(std::lround(framedAlpha*outer))<<24;
-                for(const int shift:{0,8,16})
-                    pixel|=static_cast<std::uint32_t>(std::lround(std::min(static_cast<int>((b>>shift)&255),alpha)*(1-border)*outer+255*border*outer))<<shift;
-                // Empty search pixels must still accept mouse selection/focus.
-                if(outer==1.f&&!(pixel>>24))pixel=0x01000000u;
-                black.pixels[index]=pixel;
+            if(radius<=0.f){
+                const std::size_t count=static_cast<std::size_t>(width)*height;
+                for(std::size_t index=0;index<count;++index){
+                    const auto b=editorBlack.pixels[index],w=editorWhite.pixels[index];
+                    const int a0=255-static_cast<int>(w&255u)+static_cast<int>(b&255u);
+                    const int a1=255-static_cast<int>((w>>8)&255u)+static_cast<int>((b>>8)&255u);
+                    const int a2=255-static_cast<int>((w>>16)&255u)+static_cast<int>((b>>16)&255u);
+                    const int alpha=std::clamp(std::max({a0,a1,a2}),0,255);
+                    if(alpha==0){editorBlack.pixels[index]=0x01000000u;continue;}
+                    const auto c0=static_cast<std::uint32_t>(std::min(static_cast<int>(b&255u),alpha));
+                    const auto c1=static_cast<std::uint32_t>(std::min(static_cast<int>((b>>8)&255u),alpha));
+                    const auto c2=static_cast<std::uint32_t>(std::min(static_cast<int>((b>>16)&255u),alpha));
+                    editorBlack.pixels[index]=(static_cast<std::uint32_t>(alpha)<<24)|(c2<<16)|(c1<<8)|c0;
+                }
+            }else{
+                const auto coverage=[&](float x,float y,float inset){
+                    const float r=std::max(0.f,radius-inset);
+                    const float dx=std::max({r-(x-inset),x-(width-inset-r),0.f});
+                    const float dy=std::max({r-(y-inset),y-(height-inset-r),0.f});
+                    return std::clamp(r+.5f-std::hypot(dx,dy),0.f,1.f);
+                };
+                for(int y=0;y<height;++y)for(int x=0;x<width;++x){
+                    const auto index=static_cast<std::size_t>(y)*width+x;
+                    const auto b=editorBlack.pixels[index],w=editorWhite.pixels[index];int alpha=0;
+                    for(const int shift:{0,8,16})
+                        alpha=std::max(alpha,255-static_cast<int>((w>>shift)&255)+static_cast<int>((b>>shift)&255));
+                    alpha=std::clamp(alpha,0,255);
+                    const float outer=coverage(x+.5f,y+.5f,0);
+                    const float border=(1-coverage(x+.5f,y+.5f,scale))*.25f;
+                    const int framedAlpha=static_cast<int>(std::lround(255*border+alpha*(1-border)));
+                    auto pixel=static_cast<std::uint32_t>(std::lround(framedAlpha*outer))<<24;
+                    for(const int shift:{0,8,16})
+                        pixel|=static_cast<std::uint32_t>(std::lround(std::min(static_cast<int>((b>>shift)&255),alpha)*(1-border)*outer+255*border*outer))<<shift;
+                    if(outer==1.f&&!(pixel>>24))pixel=0x01000000u;
+                    editorBlack.pixels[index]=pixel;
+                }
             }
             POINT origin{};SIZE size{width,height};BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};
-            return UpdateLayeredWindow(editor,nullptr,nullptr,&size,black.dc,&origin,0,&blend,ULW_ALPHA)!=FALSE;
+            return UpdateLayeredWindow(editor,nullptr,nullptr,&size,editorBlack.dc,&origin,0,&blend,ULW_ALPHA)!=FALSE;
         }
         void PositionEditor(){
             if(!editor||!window.Handle())return;
@@ -1051,7 +1100,7 @@ struct OrganizerSession::Impl {
             WidgetCanvas canvas;
             if(!canvas.Begin(side,side,dpi?dpi:96))return;
             const WidgetRect bounds{padding,padding,size,size};
-            if(!canvas.ImageBitmap(icons.Find(Wide(found->path)),bounds,1.f))
+            if(!canvas.ImageBitmap(SharedOrganizerIconCache().Find(Wide(found->path)),bounds,1.f))
                 canvas.Rounded(bounds,size*.22f,0xffffff,.12f);
             canvas.Finish(exportImage);
         }
@@ -1106,7 +1155,7 @@ struct OrganizerSession::Impl {
                 WidgetCanvas canvas;WidgetBitmap bitmap;
                 if(!canvas.Begin(width,height,dpi))return;
                 const WidgetRect r{(width-size)/2,labelHeight+labelGap,size,size};
-                if(!canvas.ImageBitmap(icons.Find(Wide(found->path)),r,.8f))canvas.Rounded(r,size*.22f,0xffffff,.14f);
+                if(!canvas.ImageBitmap(SharedOrganizerIconCache().Find(Wide(found->path)),r,.8f))canvas.Rounded(r,size*.22f,0xffffff,.14f);
                 const auto count=interaction.Dragged().size();
                 const std::wstring label=count>1?L"移除 "+std::to_wstring(count)+L" 项":L"移除";
                 const float labelWidth=canvas.MeasureText(label,12)+22;
@@ -1438,7 +1487,7 @@ struct OrganizerSession::Impl {
                 if(!missingIcons||!window.ContentVisible()){PlanIconRetry(false);return 0;}
                 // The cache owns the five- and thirty-second cooldowns and
                 // per-path attempt limit. Successful icons are never reloaded.
-                icons.RetryMissing();
+                SharedOrganizerIconCache().RetryMissing();
                 if(++iconRetryChecks>=7)PlanIconRetry(false);
                 return 0;
             }
@@ -1452,8 +1501,6 @@ struct OrganizerSession::Impl {
                 } consume{motionClock};
                 if(!motionClockActive)return 0;
                 DrainPendingWheel(hwnd);
-                const double now=NowSeconds();
-                if(lastFramePresentTime>0.0&&now-lastFramePresentTime<MinFrameInterval)return 0;
                 StepMotionFrame();return 0;
             }
             if(message==WM_TIMER&&w==ScrollBarFadeTimer){
@@ -1530,9 +1577,11 @@ struct OrganizerSession::Impl {
                     changed|=ApplyWheelDelta(hwnd,msg.wParam,msg.lParam);
                 if(!changed)return 0;
                 const double now=NowSeconds();
-                if(!motionClockActive||reducedMotion||now-lastFramePresentTime>=MinFrameInterval){
+                if(!motionClockActive||reducedMotion){
                     if(!reducedMotion&&lastMotionTime<=0.0)lastMotionTime=now-.008;
                     window.Paint();
+                }else{
+                    pendingInteractivePaint=true;
                 }
                 return 0;
             }
@@ -1609,10 +1658,10 @@ struct OrganizerSession::Impl {
                 if(scrollBarDragging){
                     DragScrollBarTo(pointer->y);
                     WakeScrollBar(NowSeconds());
-                    if(!motionClockActive||NowSeconds()-lastFramePresentTime>=MinFrameInterval)window.Paint();
+                    RequestVBlankPaint();
                     return 0;
                 }
-                if(marquee){MarqueeSelection(*pointer);window.Paint();return 0;}
+                if(marquee){MarqueeSelection(*pointer);RequestVBlankPaint();return 0;}
                 const auto hit=hitAt();
                 if(!SameHit(hit,nameTipHit))HideNameTip();
                 if(nameTipHit.kind==OrganizerHit::Kind::None&&CanShowNameTip(hit)){
@@ -1623,10 +1672,10 @@ struct OrganizerSession::Impl {
                     // A lifted tab follows the cursor with a card that says what
                     // releasing will do: reorder, detach or merge.
                     dragging=true;TrackLiftedTab(hwnd,l);SetCursor(LoadCursorW(nullptr,IDC_SIZEALL));
-                    window.Paint();return 0;
+                    RequestVBlankPaint();return 0;
                 }
                 const auto tabHover=hit.kind==OrganizerHit::Kind::Tab?std::optional<std::size_t>(hit.index):std::nullopt;
-                if(view.hoverTab!=tabHover){view.hoverTab=tabHover;window.Paint();}
+                if(view.hoverTab!=tabHover){view.hoverTab=tabHover;RequestVBlankPaint();}
                 // While a tab press may still become a long press, tolerate hand
                 // movement instead of starting the window move at once.
                 const bool holding=pressed&&pressed->kind==OrganizerHit::Kind::Tab&&view.tabs.size()>1&&
@@ -1680,7 +1729,7 @@ struct OrganizerSession::Impl {
                         return 0;
                     }
                     HideRemoveGhost();
-                    PreviewDrag(*pointer);hover.reset();window.Paint();return 0;
+                    PreviewDrag(*pointer);hover.reset();RequestVBlankPaint();return 0;
                 }
                 const auto b=window.Bounds();
                 const bool nextBarHover=!Collapsed()&&!interaction.Dragging()&&!marquee&&
@@ -1688,11 +1737,15 @@ struct OrganizerSession::Impl {
                 if(nextBarHover!=scrollBarHover){
                     scrollBarHover=nextBarHover;
                     if(scrollBarHover)WakeScrollBar(NowSeconds());
-                    if(!motionClockActive||NowSeconds()-lastFramePresentTime>=MinFrameInterval)window.Paint();
+                    RequestVBlankPaint();
                 }
                 const auto next=ItemHit(hit)?std::optional<std::size_t>(hit.index):std::nullopt;
-                hover=next;
-                if(!motionClockActive||NowSeconds()-lastFramePresentTime>=MinFrameInterval)window.Paint();
+                const auto* host=Host();
+                const bool hoverMagnify=(!host||host->hoverMagnify)&&!Collapsed()&&InViewport(*pointer);
+                if(hover!=next||hoverMagnify){
+                    hover=next;
+                    RequestVBlankPaint();
+                }
                 return {};
             }
             if(message==WM_CAPTURECHANGED){
@@ -1857,7 +1910,7 @@ struct OrganizerSession::Impl {
         organizer::Interaction interaction;OrganizerMotion motion;OrganizerDropTarget dropTarget;HWND dropWindow=nullptr;
         std::optional<OrganizerPoint> pointer;OrganizerPoint dragOffset{};std::string dragPrimary;
         std::optional<WidgetRect> marquee;std::vector<std::string> marqueeBase,dragOriginal;float marqueeStartScroll=0;
-        bool reducedMotion=false,motionClockActive=false,externalDrop=false;std::size_t externalCount=0;
+        bool reducedMotion=false,motionClockActive=false,pendingInteractivePaint=false,externalDrop=false;std::size_t externalCount=0;
         RECT foldedRect{};double unfoldStartTime=0.0;float foldFrom=0;bool wasFolded=false;
         bool dropExpanded=false,dropHoverPending=false;std::string dropHoverTarget;
         ULONGLONG dropHoverDue=0;
@@ -1867,15 +1920,17 @@ struct OrganizerSession::Impl {
         float scrollBarAlpha=0.f,scrollBarDragOffset=0.f;
         bool scrollBarAnimating=false,scrollBarHover=false,scrollBarDragging=false;
         double scrollBarHoldUntil=0.0;
-        double lastMotionTime=0.0,lastScrollTime=0.0,lastFramePresentTime=0.0;
+        double lastMotionTime=0.0,lastScrollTime=0.0;
         FrameClock motionClock;
         std::vector<std::wstring> lastIconPaths;unsigned lastIconPixelSize=0;
         HWND editor=nullptr;UINT editorKind=0;WNDPROC editorProcedure=nullptr;HFONT font=nullptr;
+        EditorDib editorBlack,editorWhite;
         unsigned editorDpi=0;UINT editorCaretInterval=0;COLORREF editorMatte=0;
         bool editorPaintPending=false,editorPainting=false,editorCaretVisible=true;
-        OrganizerIconCache icons{OrganizerIconCache::Loader{},true,MaxOrganizerViewportIconPaths};
         bool missingIcons=false,iconRetryArmed=false;unsigned iconRetryChecks=0;
-        std::atomic_bool iconUpdatePosted{false};NativeWidgetWindow window;
+        std::shared_ptr<std::atomic_bool> iconCallbackAlive=std::make_shared<std::atomic_bool>(true);
+        std::shared_ptr<std::atomic_bool> iconUpdatePosted=std::make_shared<std::atomic_bool>(false);
+        NativeWidgetWindow window;
     };
     Impl(HINSTANCE instance,std::string path,Notify notify,std::function<void()> settings,settings::IFileStore* files,OpenTarget open,DragTargets drag,bool automaticDesktop,std::vector<std::wstring> desktopRoots,ShellContextMenu shellContextMenu):
         instance(instance),path(std::move(path)),notify(std::move(notify)),openSettings(std::move(settings)),open(std::move(open)),drag(std::move(drag)),shellContextMenu(std::move(shellContextMenu)),
@@ -2050,9 +2105,8 @@ struct OrganizerSession::Impl {
             if(!host){retired.push_back(std::move(it->second));it=entries.erase(it);}else ++it;
         }
         if(!enabled){if(ownsShellContextMenuHost)StopOrganizerShellContextMenuHost();return true;}
-        // Overlap the isolated STA startup with window and icon setup so the
-        // first Shell context-menu request is less likely to pay its cold start.
-        if(ownsShellContextMenuHost)WarmOrganizerShellContextMenuHost();
+        // Spawn the isolated Shell context-menu host lazily on first right-click
+        // (with a 60s idle auto-exit) so idle RAM stays low.
         PlaceDesktopDefaults();
         AssignGlassSlots();
         for(const auto& collection:state.collections){

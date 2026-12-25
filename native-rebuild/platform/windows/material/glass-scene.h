@@ -50,6 +50,8 @@ class GlassScene {
   std::unordered_map<std::shared_ptr<GlassCaptureRegistry::SurfaceFeed>,
       std::shared_ptr<lume_glass::FrameNotifications::Subscription>> feedSubscriptions;
   int left = 0, top = 0, width = 1, height = 1;
+  bool needsMips = false;
+  bool textureHasMips = false;
   std::vector<Source> previousSources;
   RECT previousLens{};
   bool pendingScene = false;
@@ -72,7 +74,8 @@ class GlassScene {
     return result;
   }
 
-  std::vector<Source> SourcesBelow(HWND owner, HWND surface, const RECT& lens) {
+  std::vector<Source> SourcesBelow(HWND owner, HWND surface, const RECT& lens,
+      std::vector<std::shared_ptr<GlassCaptureRegistry::SurfaceFeed>>& pendingFeeds) {
     std::vector<Source> sources;
     std::vector<HWND> lowerGlassOwners;
     const HWND desktopHost = FindDesktopHost();
@@ -109,26 +112,40 @@ class GlassScene {
       GetClassNameW(hwnd, name, ARRAYSIZE(name));
       if (wcscmp(name, L"LumeNativeGlassSurfaceV3") == 0 && !surfaceOwner) continue;
       const bool nativeSurface = surfaceOwner != nullptr;
-      const auto surface = nativeSurface ? g_glassCaptureRegistry.Surface(hwnd) : nullptr;
-      // Native surfaces are composited from their shared output, not captured
-      // through WGC. Until published, use the transparent owner temporarily.
-      if (nativeSurface && (!surface || !surface->view)) continue;
+      const auto surfaceFeed = nativeSurface ? g_glassCaptureRegistry.Surface(hwnd) : nullptr;
+      if (nativeSurface && !surfaceFeed) continue;
       RECT bounds{}, overlap{};
-      if (nativeSurface) bounds = surface->bounds;
-      else if (!Bounds(hwnd, &bounds) || IsRectEmpty(&bounds)) continue;
-      if (IsRectEmpty(&bounds)) continue;
-      RECT coverage = bounds;
-      if (surfaceOwner) {
-        if (!Bounds(surfaceOwner, &coverage)) continue;
+      if (nativeSurface) {
+        // Check owner coverage before requiring a published feed so a lower
+        // glass allocates/copies its feedTexture lazily only on real overlap.
+        RECT coverage{};
+        if (!Bounds(surfaceOwner, &coverage) || IsRectEmpty(&coverage)) continue;
         InflateRect(&coverage, 34, 34);
+        bool visible = false;
+        for (const auto& region : uncovered) {
+          if (IntersectRect(&overlap, &region, &coverage)) { visible = true; break; }
+        }
+        if (!visible) continue;
+        g_glassCaptureRegistry.RequestSurfaceFeed(hwnd);
+        if (!surfaceFeed->view) {
+          pendingFeeds.push_back(surfaceFeed);
+          continue;
+        }
+        bounds = surfaceFeed->bounds;
+        if (IsRectEmpty(&bounds)) continue;
+        sources.push_back({hwnd, bounds, IntersectRect(&overlap, &coverage, &lens) != FALSE,
+            false, false, true, surfaceFeed, surfaceFeed->revision.load()});
+        continue;
       }
+      if (!Bounds(hwnd, &bounds) || IsRectEmpty(&bounds)) continue;
+      RECT coverage = bounds;
       bool visible = false;
       for (const auto& region : uncovered) {
         if (IntersectRect(&overlap, &region, &coverage)) { visible = true; break; }
       }
       if (!visible) continue;
       sources.push_back({hwnd, bounds, IntersectRect(&overlap, &coverage, &lens) != FALSE,
-          false, false, nativeSurface, surface, surface ? surface->revision.load() : 0});
+          false, false, false, nullptr, 0});
       // Preserve a border for rounded corners and shadows over lower windows.
       if (!glassOwner && !surfaceOwner && !(extended & WS_EX_LAYERED)) {
         RECT interior = bounds;
@@ -235,9 +252,10 @@ public:
   template<class BindPipeline>
   bool Render(HWND owner, HWND surface, const RECT& lens, ID3D11Device* device, ID3D11DeviceContext* context,
       std::unique_lock<lume::material::ContextMutex>& contextLock,BindPipeline&& bindPipeline) {
-    const auto visible = SourcesBelow(owner, surface, lens);
+    std::vector<std::shared_ptr<GlassCaptureRegistry::SurfaceFeed>> pendingFeeds;
+    const auto visible = SourcesBelow(owner, surface, lens, pendingFeeds);
     const unsigned beforeFrames = captureFrames;
-    bool changed = pendingScene || !texture || !EqualRect(&lens, &previousLens) || visible.size() != previousSources.size();
+    bool changed = pendingScene || !texture || textureHasMips != needsMips || !EqualRect(&lens, &previousLens) || visible.size() != previousSources.size();
     if (!changed) {
       for (size_t i = 0; i < visible.size(); ++i) {
         if (visible[i].window != previousSources[i].window ||
@@ -247,7 +265,9 @@ public:
       }
     }
     for (auto it = feedSubscriptions.begin(); it != feedSubscriptions.end();) {
-      if (std::none_of(visible.begin(), visible.end(), [&](const Source& source) { return source.surface == it->first; }))
+      const bool inVisible = std::any_of(visible.begin(), visible.end(), [&](const Source& source) { return source.surface == it->first; });
+      const bool inPending = std::any_of(pendingFeeds.begin(), pendingFeeds.end(), [&](const auto& feed) { return feed == it->first; });
+      if (!inVisible && !inPending)
         it = feedSubscriptions.erase(it);
       else ++it;
     }
@@ -255,6 +275,11 @@ public:
       if (!source.surface || !wake) continue;
       auto& subscription = feedSubscriptions[source.surface];
       if (!subscription) subscription = source.surface->notifications->Subscribe(wake);
+    }
+    for (const auto& feed : pendingFeeds) {
+      if (!feed || !wake) continue;
+      auto& subscription = feedSubscriptions[feed];
+      if (!subscription) subscription = feed->notifications->Subscribe(wake);
     }
     // WGC dequeue/Close/Recreate and first-session startup can enter the OS.
     // Keep these out of the shared immediate-context lock so a slow capture
@@ -320,22 +345,22 @@ public:
     left = lens.left; top = lens.top;
     const int nextWidth = ((lens.right - lens.left + 63) / 64) * 64;
     const int nextHeight = ((lens.bottom - lens.top + 63) / 64) * 64;
-    if (!texture || nextWidth != width || nextHeight != height) {
+    if (!texture || nextWidth != width || nextHeight != height || textureHasMips != needsMips) {
       view.Reset(); target.Reset(); texture.Reset();
       backdrop.Reset(); backdropView.Reset(); backdropTarget.Reset();
       backdropWidth = backdropHeight = 0;
       width = nextWidth; height = nextHeight;
       D3D11_TEXTURE2D_DESC desc{};
-      // Mipmapped: a wide frost (the Dock's) reads a downsampled level, so fine
-      // wallpaper detail averages out instead of aliasing into grain. All other
-      // consumers sample level 0 explicitly.
-      desc.Width = width; desc.Height = height; desc.ArraySize = 1; desc.MipLevels = 0;
+      // Allocate mip chain only for frosted glass (which samples downsampled
+      // levels); liquid glass samples level 0 explicitly (-33% scene VRAM).
+      desc.Width = width; desc.Height = height; desc.ArraySize = 1; desc.MipLevels = needsMips ? 0 : 1;
       desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM; desc.SampleDesc.Count = 1;
       desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-      desc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+      desc.MiscFlags = needsMips ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0;
       winrt::check_hresult(device->CreateTexture2D(&desc, nullptr, texture.GetAddressOf()));
       winrt::check_hresult(device->CreateShaderResourceView(texture.Get(), nullptr, view.GetAddressOf()));
       winrt::check_hresult(device->CreateRenderTargetView(texture.Get(), nullptr, target.GetAddressOf()));
+      textureHasMips = needsMips;
     }
     // The scene needs only the sampled region, not a virtual-desktop-sized
     // allocation for every widget. Source viewports retain screen coordinates.
@@ -412,11 +437,13 @@ public:
       context->PSSetShaderResources(0, 1, &empty);
     }
     context->OMSetRenderTargets(0, nullptr, nullptr);
-    if (view) context->GenerateMips(view.Get());
+    if (view && textureHasMips) context->GenerateMips(view.Get());
     context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
     presentable = readyCount > 0;
     return true;
   }
+
+  void SetNeedsMips(bool enabled) { needsMips = enabled; }
 
   static bool HasDesktopView(HWND hwnd) {
     return hwnd && FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr) != nullptr;
@@ -443,11 +470,18 @@ public:
   // sibling. The host is sometimes hidden from the normal visible-window
   // walk, so keep an explicit lookup instead of relying on its Z-order.
   static HWND FindDesktopHost() {
+    static std::atomic<HWND> cachedHost{nullptr};
+    const HWND cached = cachedHost.load(std::memory_order_relaxed);
+    if (cached && IsWindow(cached) && lume::IsDesktopHost(cached) && HasDesktopView(cached))
+      return cached;
     // GetShellWindow is more reliable than FindWindowW while Explorer is
     // rebuilding the desktop (and also works with alternate shell layouts).
     const HWND shell = GetShellWindow();
     const HWND progman = shell && lume::IsDesktopHost(shell) ? shell : FindWindowW(L"Progman", nullptr);
-    if (progman && lume::IsDesktopHost(progman) && HasDesktopView(progman)) return progman;
+    if (progman && lume::IsDesktopHost(progman) && HasDesktopView(progman)) {
+      cachedHost.store(progman, std::memory_order_relaxed);
+      return progman;
+    }
     HWND result = nullptr;
     EnumWindows([](HWND hwnd, LPARAM data) -> BOOL {
       auto* found = reinterpret_cast<HWND*>(data);
@@ -457,7 +491,11 @@ public:
       }
       return TRUE;
     }, reinterpret_cast<LPARAM>(&result));
-    if (result) return result;
+    if (result) {
+      cachedHost.store(result, std::memory_order_relaxed);
+      return result;
+    }
+    cachedHost.store(nullptr, std::memory_order_relaxed);
     return progman && lume::IsDesktopHost(progman) ? progman : nullptr;
   }
 

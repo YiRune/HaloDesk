@@ -273,12 +273,45 @@ bool WriteIslandClipboard(HWND owner,const IslandClip& clip){
     if(!fallback.empty())Data(CF_DIBV5,fallback.data(),fallback.size());
     return true;
 }
+bool WriteIslandPlainTextClipboard(HWND owner,const IslandClip& clip){
+    std::wstring plain;
+    if(clip.kind==IslandClip::Kind::Text){
+        plain=clip.text;
+    }else if(clip.kind==IslandClip::Kind::Files){
+        for(const auto& path:clip.files){
+            if(!plain.empty())plain+=L"\r\n";
+            plain+=path;
+            if(plain.size()>IslandTextLimit){plain.resize(IslandTextLimit);break;}
+        }
+    }else{
+        return WriteIslandClipboard(owner,clip);
+    }
+    if(plain.empty()||plain.size()>IslandTextLimit)return false;
+    std::vector<unsigned char> bytes((plain.size()+1)*sizeof(wchar_t));
+    std::memcpy(bytes.data(),plain.data(),plain.size()*sizeof(wchar_t));
+    ClipboardLease lease;lease.open=OpenClipboard(owner)!=FALSE;if(!lease.open||!EmptyClipboard())return false;
+    return Data(CF_UNICODETEXT,bytes.data(),bytes.size());
+}
 std::wstring IslandClipLabel(const IslandClip& clip,bool english){
     if(clip.kind==IslandClip::Kind::Text)return clip.text;
     if(clip.kind==IslandClip::Kind::Image)return (english?L"Image ":L"图片 ")+std::to_wstring(clip.imageWidth)+L" × "+std::to_wstring(clip.imageHeight);
     std::wstring names;
     for(const auto& path:clip.files){if(!names.empty())names+=L"、";names+=std::filesystem::path(path).filename().wstring();if(names.size()>160)break;}
     return (clip.effect==DROPEFFECT_MOVE?(english?L"Cut · ":L"剪切 · "):(english?L"Files · ":L"文件 · "))+names;
+}
+bool IslandClipMatchesQuery(const IslandClip& clip,std::wstring_view query,bool english){
+    if(query.empty())return true;
+    auto lower=[](std::wstring_view value){
+        std::wstring out(value);
+        for(auto& c:out)if(c>=L'A'&&c<=L'Z')c=static_cast<wchar_t>(c-L'A'+L'a');
+        return out;
+    };
+    const auto needle=lower(query);
+    if(clip.kind==IslandClip::Kind::Text)return lower(clip.text).find(needle)!=std::wstring::npos;
+    if(clip.kind==IslandClip::Kind::Files){
+        for(const auto& path:clip.files)if(lower(path).find(needle)!=std::wstring::npos)return true;
+    }
+    return lower(IslandClipLabel(clip,english)).find(needle)!=std::wstring::npos;
 }
 
 struct IslandToolsData::Storage {
@@ -325,6 +358,7 @@ struct IslandToolsData::Storage {
         using json=nlohmann::json;json value={{"schema",1},{"history",json::array()},{"files",json::array()}};
         for(const auto& clip:snapshot.history){json row={{"id",clip->id},{"kind",static_cast<int>(clip->kind)},{"text",text::Utf8(clip->text)},
             {"effect",clip->effect},{"imageType",static_cast<int>(clip->imageType)},{"files",json::array()},{"image",json::binary(clip->image)}};
+            if(clip->pinned)row["pinned"]=true;
             if(Stored(*clip)&&clip->thumbnail){
                 // The image itself is in its own file; keep what a restart needs to list it.
                 const auto& thumb=*clip->thumbnail;const auto* pixels=reinterpret_cast<const std::uint8_t*>(thumb.pixels.data());
@@ -360,6 +394,7 @@ struct IslandToolsData::Storage {
                 if(tools.history.size()>=IslandClipboardMaxLimit)break;
                 IslandClip clip;const int kind=row.at("kind").get<int>();if(kind<0||kind>2)continue;clip.kind=static_cast<IslandClip::Kind>(kind);
                 if(const auto id=row.find("id");id!=row.end()&&id->is_number_unsigned())clip.id=id->get<std::uint64_t>();
+                clip.pinned=row.value("pinned",false);
                 clip.text=text::Wide(row.at("text").get<std::string>());if(clip.text.size()>IslandTextLimit)continue;
                 clip.effect=row.value("effect",DWORD(DROPEFFECT_COPY));if(clip.effect!=DROPEFFECT_MOVE)clip.effect=DROPEFFECT_COPY;
                 for(const auto& path:row.at("files")){if(clip.files.size()>=200)break;clip.files.push_back(text::Wide(path.get<std::string>()));}
@@ -402,12 +437,33 @@ std::uint64_t IslandToolsData::AllocateClipId(){
     for(;;){const auto id=nextClipId_++;if(id&&!FindClip(id))return id;}
 }
 bool IslandToolsData::TrimHistory(){
-    std::size_t bytes=0,count=0;
-    for(auto it=history.begin();it!=history.end();++it){
-        bytes+=Weight(**it);
-        if(bytes>HistoryBudget||count++>=clipboardLimit){history.erase(it,history.end());return true;}
+    // Pinned entries are exempt from LRU count eviction; only unpinned entries
+    // are trimmed first when over clipboardLimit or HistoryBudget.
+    bool trimmed=false;
+    std::size_t unpinnedCount=0,totalBytes=0;
+    for(const auto& entry:history){
+        totalBytes+=Weight(*entry);
+        if(!entry->pinned)++unpinnedCount;
     }
-    return false;
+    while(unpinnedCount>clipboardLimit||(totalBytes>HistoryBudget&&unpinnedCount>0)){
+        auto victim=history.end();
+        for(auto it=history.end();it!=history.begin();){
+            --it;
+            if(!(*it)->pinned){victim=it;break;}
+        }
+        if(victim==history.end())break;
+        totalBytes-=Weight(**victim);
+        --unpinnedCount;
+        history.erase(victim);
+        trimmed=true;
+    }
+    // Hard safety cap if pinned items alone ever exceed the byte/max limit.
+    while((totalBytes>HistoryBudget||history.size()>IslandClipboardMaxLimit)&&history.size()>1){
+        totalBytes-=Weight(*history.back());
+        history.pop_back();
+        trimmed=true;
+    }
+    return trimmed;
 }
 void IslandToolsData::ApplyPreferences(bool clipboard,bool stash,std::size_t limit){
     clipboardEnabled=clipboard;stashEnabled=stash;clipboardLimit=std::clamp(limit,std::size_t(1),IslandClipboardMaxLimit);
@@ -423,17 +479,59 @@ bool IslandToolsData::RemoveClip(std::uint64_t id){
     if(it==history.end())return false;
     history.erase(it);Changed();return true;
 }
+bool IslandToolsData::TogglePinClip(std::uint64_t id){
+    const auto it=std::find_if(history.begin(),history.end(),[id](const auto& clip){return id&&clip->id==id;});
+    if(it==history.end())return false;
+    auto updated=std::make_shared<IslandClip>(**it);
+    updated->pinned=!updated->pinned;
+    history.erase(it);
+    if(updated->pinned){
+        history.push_front(std::move(updated));
+    }else{
+        auto insertPos=std::find_if(history.begin(),history.end(),[](const auto& entry){return !entry->pinned;});
+        history.insert(insertPos,std::move(updated));
+        TrimHistory();
+    }
+    Changed();
+    return true;
+}
+void IslandToolsData::ClearHistory(bool keepPinned){
+    if(history.empty())return;
+    if(keepPinned){
+        const bool hasUnpinned=std::any_of(history.begin(),history.end(),[](const auto& entry){return !entry->pinned;});
+        if(hasUnpinned){
+            history.erase(std::remove_if(history.begin(),history.end(),[](const auto& entry){return !entry->pinned;}),history.end());
+            Changed();
+            return;
+        }
+    }
+    history.clear();
+    Changed();
+}
 bool IslandToolsData::Remember(IslandClip clip){
     if(!clipboardEnabled)return false;
     SealImage(clip);
-    if(!history.empty()&&history.front()->Same(clip))return false;
     const auto previous=std::find_if(history.begin(),history.end(),[&](const auto& item){return item->Same(clip);});
-    clip.id=previous==history.end()?AllocateClipId():(*previous)->id;
-    history.erase(std::remove_if(history.begin(),history.end(),[&](const auto& item){return item->Same(clip);}),history.end());
+    if(previous!=history.end()){
+        clip.id=(*previous)->id;
+        clip.pinned=(*previous)->pinned;
+        const auto targetFront=clip.pinned?history.begin():
+            std::find_if(history.begin(),history.end(),[](const auto& entry){return !entry->pinned;});
+        if(previous==targetFront)return false;
+        history.erase(previous);
+    }else{
+        clip.id=AllocateClipId();
+    }
     auto entry=std::make_shared<IslandClip>(std::move(clip));
-    history.push_front(entry);
+    if(entry->pinned){
+        history.push_front(entry);
+    }else{
+        auto insertPos=std::find_if(history.begin(),history.end(),[](const auto& item){return !item->pinned;});
+        history.insert(insertPos,entry);
+    }
     TrimHistory();
-    const bool admitImage=!history.empty()&&history.front()==entry&&entry->kind==IslandClip::Kind::Image&&!entry->image.empty();
+    const bool stillPresent=std::find(history.begin(),history.end(),entry)!=history.end();
+    const bool admitImage=stillPresent&&entry->kind==IslandClip::Kind::Image&&!entry->image.empty();
     Changed(admitImage?entry.get():nullptr);
     return true;
 }

@@ -614,12 +614,59 @@ void ImmediateRestackScenario(){
     desktop_level::foregroundDesktop=nullptr;desktop_level::desktopPlacementAnchor.Reset();
     DestroyWindow(widget);DestroyWindow(view);DestroyWindow(host);
 }
+void MaximizedRefreshNoOpScenario(){
+    using namespace window_layer;
+    const RECT monitor{0,0,2560,1440};
+    Context simulated;
+    simulated.foreignForeground=true;
+    simulated.foregroundBounds=monitor;
+    simulated.maximized.push_back(monitor);
+    contextReader=[&]{return simulated;};
+    HWND widget=Make(L"LumeNativeDesktopMaxNoOpWidget",{40,40,240,200});
+    HWND island=Make(L"LumeMaxNoOpIsland",{300,10,540,60});
+    Check(Register(widget,Kind::Desktop)&&Register(island,Kind::Island,nullptr,true,true),
+          "register maximized refresh no-op fixtures");
+    unsigned transitions=0;
+    observer=[&](HWND,Kind,bool){++transitions;};
+    Start();Pump();
+    Check(Suppressed(island)&&!IsWindowVisible(island)&&ContentOccluded(widget)&&!Suppressed(widget),
+          "initial maximized context suppresses island and marks covered desktop widget occluded");
+    const auto baselineUpdates=updateCount;
+    const auto baselineTransitions=transitions;
+    for(int tick=0;tick<10;++tick){Refresh();Pump();}
+    Check(updateCount==baselineUpdates&&transitions==baselineTransitions,
+          "unchanged maximized context skips redundant Update/Apply sweeps on policy refreshes");
+    Check(Suppressed(island)&&!IsWindowVisible(island)&&ContentOccluded(widget),
+          "skipping redundant maximized refreshes preserves suppression and content occlusion");
+    simulated.maximized.clear();
+    simulated.foregroundBounds={};
+    simulated.foreignForeground=false;
+    Refresh();Pump();
+    Check(updateCount==baselineUpdates+1&&!Suppressed(island)&&IsWindowVisible(island)&&!ContentOccluded(widget),
+          "leaving maximized state immediately triggers Update and restores island and widget");
+    Stop();contextReader={};
+    for(HWND h:{island,widget})DestroyWindow(h);
+
+    // Host cache self-invalidates when the desktop host is replaced.
+    desktop_level::InvalidateHostCache();
+    HWND firstHost=Make(L"LumeCacheHostA",{0,0,800,600});
+    HWND firstView=Make(L"SHELLDLL_DefView",{0,0,1,1},0,firstHost,WS_CHILD|WS_VISIBLE);
+    Check(desktop_level::Host()==firstHost&&desktop_level::Host()==firstHost,
+          "cached desktop host returns the active host consistently");
+    DestroyWindow(firstView);DestroyWindow(firstHost);
+    HWND secondHost=Make(L"LumeCacheHostB",{0,0,800,600});
+    HWND secondView=Make(L"SHELLDLL_DefView",{0,0,1,1},0,secondHost,WS_CHILD|WS_VISIBLE);
+    Check(desktop_level::Host()==secondHost,
+          "destroyed desktop host invalidates cache and resolves replacement host");
+    DestroyWindow(secondView);DestroyWindow(secondHost);
+    desktop_level::InvalidateHostCache();
+}
 }
 int main(){
     wchar_t name[80]{};swprintf_s(name,L"LumeLayerPolicy-%lu",GetCurrentProcessId());
     HDESK desktop=CreateDesktopW(name,nullptr,nullptr,0,GENERIC_ALL,nullptr);
     if(!desktop)return 2;
-    std::thread test([&]{if(!SetThreadDesktop(desktop)){++failures;return;}BalancedGames();FullscreenProtectionDisabled();PopupContentOcclusion();DesktopPeekScenario();BlockedMaterialRestackScenario();ShellTransitionScenario();MaximizedWorkAreaTransitionScenario();FullscreenInputReleaseScenario();Scenario();DesktopRestoreScenario();DesktopMenuScenario();ImmediateRestackScenario();});test.join();CloseDesktop(desktop);
+    std::thread test([&]{if(!SetThreadDesktop(desktop)){++failures;return;}BalancedGames();FullscreenProtectionDisabled();PopupContentOcclusion();DesktopPeekScenario();BlockedMaterialRestackScenario();ShellTransitionScenario();MaximizedWorkAreaTransitionScenario();FullscreenInputReleaseScenario();Scenario();DesktopRestoreScenario();DesktopMenuScenario();ImmediateRestackScenario();MaximizedRefreshNoOpScenario();});test.join();CloseDesktop(desktop);
     if(!failures)std::puts("PASS isolated display policy: fullscreen, multimonitor, families, late callbacks and application ceilings");
     return failures?1:0;
 }

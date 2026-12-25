@@ -2,6 +2,11 @@
 #include <utility>
 
 namespace lume::taskbar {
+namespace {
+bool TransparencyDeferredByFullHide(const Preferences& p) {
+    return p.enabled && p.autoHideTaskbar && p.hideBehavior == HideBehavior::FullyHidden;
+}
+}  // namespace
 Controller::Controller(RecordStore& store, std::string path, ITaskbarPort& port)
     : store_(store), path_(std::move(path)), port_(port) {
     const auto loaded = store_.Load(path_);
@@ -62,8 +67,11 @@ bool Controller::Apply(Preferences preferences) {
          (preferences.autoHideTaskbar && !previous.enabled) ||
          (preferences.autoHideTaskbar && preferences.hideBehavior != previous.hideBehavior)))
         autoHideRequested_ = true;
-    if (preferences.enabled && preferences.transparentTaskbar &&
-        (!previous.enabled || !previous.transparentTaskbar || preferences == previous))
+    const bool willNeedTransparency = preferences.enabled && preferences.transparentTaskbar &&
+        !TransparencyDeferredByFullHide(preferences);
+    const bool hadTransparency = previous.enabled && previous.transparentTaskbar &&
+        !TransparencyDeferredByFullHide(previous);
+    if (willNeedTransparency && (!hadTransparency || preferences == previous))
         port_.ResetCoreFailure();
     if (!(record_.preferences == preferences)) {
         // Hiding has no dependency on the transparency core or its frameworks.
@@ -316,10 +324,16 @@ bool Controller::Tick() {
         auto next = record_; next.ownsCore = false;
         if (!Save(std::move(next))) return false;
     }
-    if (preferences.transparentTaskbar && !transparencyAcquired_) {
+    // Do not launch or keep LumeTaskbarCore.exe running while the taskbar is
+    // configured FullyHidden (invisible): saves ~60 MB Private + ~11 MB VRAM.
+    // Checking record_.preferences avoids flapping across transient tray reveals
+    // or Start-menu cloaks.
+    const bool needsTransparency = preferences.transparentTaskbar &&
+        !TransparencyDeferredByFullHide(record_.preferences);
+    if (needsTransparency && !transparencyAcquired_) {
         if (!Acquire(true)) return false;
     }
-    if (!preferences.transparentTaskbar) {
+    if (!needsTransparency) {
         if (record_.ownsCore) {
             error = port_.StopCore(!startedCore_);
             if (error != Error::None) return Fail(error);

@@ -58,7 +58,7 @@ bool QQMusic(DWORD pid) {
 struct PlayerPosition::Impl {
     std::mutex mutex;
     std::condition_variable wake;
-    bool stop = false, done = false;
+    bool stop = false, done = false, started = false;
     ULONGLONG requested = 0;
     std::wstring title;  // wanted track (window title starts with it)
     // Latest reading.
@@ -161,9 +161,20 @@ struct PlayerPosition::Impl {
             bool active = false;
             {
                 std::unique_lock lock(mutex);
-                wake.wait_for(lock, std::chrono::milliseconds(250), [this] { return stop; });
+                const auto isActive = [this] {
+                    const auto now = GetTickCount64();
+                    return requested != 0 && now >= requested && now - requested < 3000;
+                };
+                if (!isActive()) {
+                    valid = false;
+                    // Park indefinitely until QQMusic playback actually requests a read
+                    // again (zero idle wakeups, zero 4Hz polling).
+                    wake.wait(lock, [this, &isActive] { return stop || isActive(); });
+                } else {
+                    wake.wait_for(lock, std::chrono::milliseconds(250), [this] { return stop; });
+                }
                 if (stop) break;
-                active = GetTickCount64() - requested < 3000;
+                active = isActive();
                 wanted = title;
                 if (!active) valid = false;
             }
@@ -176,29 +187,49 @@ struct PlayerPosition::Impl {
 };
 
 PlayerPosition::PlayerPosition() : impl_(std::make_shared<Impl>()) {
-    worker_ = std::thread([state = impl_] {
-        state->Run();
-        std::lock_guard lock(state->mutex);
-        state->done = true;
-        state->wake.notify_all();
-    });
+    // Do NOT spawn the UIA worker thread or load uiautomationcore.dll eagerly
+    // at startup; wait until Read() actually sees QQMusic.exe.
 }
 PlayerPosition::~PlayerPosition() {
-    std::unique_lock lock(impl_->mutex);
-    impl_->stop = true;
-    impl_->wake.notify_all();
-    // A UI Automation call into a hung player must not stall exit.
-    const bool finished = impl_->wake.wait_for(lock, std::chrono::milliseconds(1500), [this] { return impl_->done; });
-    lock.unlock();
-    if (finished) worker_.join();
-    else worker_.detach();
+    std::thread workerToFinish;
+    {
+        std::unique_lock lock(impl_->mutex);
+        impl_->stop = true;
+        workerToFinish = std::move(worker_);
+        impl_->wake.notify_all();
+        if (workerToFinish.joinable()) {
+            // A UI Automation call into a hung player must not stall exit.
+            const bool finished = impl_->wake.wait_for(lock, std::chrono::milliseconds(1500), [this] { return impl_->done; });
+            lock.unlock();
+            if (finished) workerToFinish.join();
+            else workerToFinish.detach();
+        }
+    }
 }
 std::optional<PlayerPosition::Reading> PlayerPosition::Read(const std::string& app, const std::wstring& title, bool playing) {
     if (_stricmp(app.c_str(), "QQMusic.exe") != 0 || title.empty()) return {};
     const auto now = GetTickCount64();
     std::lock_guard lock(impl_->mutex);
+    if (impl_->stop) return {};
+    const bool wasInactive = !impl_->requested || now < impl_->requested || now - impl_->requested >= 3000;
     impl_->requested = now;
     if (impl_->title != title) { impl_->title = title; impl_->valid = false; impl_->seconds = -1; }
+    if (!impl_->started) {
+        impl_->started = true;
+        try {
+            worker_ = std::thread([state = impl_] {
+                state->Run();
+                std::lock_guard doneLock(state->mutex);
+                state->done = true;
+                state->wake.notify_all();
+            });
+        } catch (...) {
+            impl_->started = false;
+            return {};
+        }
+    } else if (wasInactive) {
+        impl_->wake.notify_one();
+    }
     if (!impl_->valid || now - impl_->sampledAt > 1500) return {};
     const double fraction = playing ? std::clamp(static_cast<double>(now - impl_->changedAt) / 1000, 0.0, .999) : 0;
     Reading reading{impl_->seconds + fraction, static_cast<double>(impl_->total)};

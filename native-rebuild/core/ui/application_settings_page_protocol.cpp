@@ -47,6 +47,12 @@ std::optional<ApplicationSettingsPageCommand> ParseApplicationSettingsPageJson(s
         else if (action == "updateReminders") { command.action = ApplicationSettingsAction::UpdateReminders; hasValue = true; }
         else if (action == "interfaceScale") { command.action = ApplicationSettingsAction::InterfaceScale; hasValue = true; }
         else if (action == "previewInterfaceScale") { command.action = ApplicationSettingsAction::PreviewInterfaceScale; hasValue = true; }
+        else if (action == "launchpadHotkey") { command.action = ApplicationSettingsAction::SetLaunchpadHotkey; hasValue = true; }
+        else if (action == "clipboardHotkey") { command.action = ApplicationSettingsAction::SetClipboardHotkey; hasValue = true; }
+        else if (action == "screenshotHotkey") { command.action = ApplicationSettingsAction::SetScreenshotHotkey; hasValue = true; }
+        else if (action == "exportConfigBackup") command.action = ApplicationSettingsAction::ExportConfigBackup;
+        else if (action == "importConfigBackup") command.action = ApplicationSettingsAction::ImportConfigBackup;
+        else if (action == "triggerScreenshot") command.action = ApplicationSettingsAction::TriggerScreenshot;
         else return {};
         if (json.size() != (hasValue ? 4u : 3u)) return {};
         if (hasValue) {
@@ -86,6 +92,12 @@ std::optional<ApplicationSettingsPageCommand> ParseApplicationSettingsPageJson(s
                        command.action == ApplicationSettingsAction::PreviewInterfaceScale) {
                 if (!value.is_number_integer() || value < 50 || value > 75) return {};
                 command.scalePercent = value.get<int>();
+            } else if (command.action == ApplicationSettingsAction::SetLaunchpadHotkey ||
+                       command.action == ApplicationSettingsAction::SetClipboardHotkey ||
+                       command.action == ApplicationSettingsAction::SetScreenshotHotkey) {
+                if (!value.is_string()) return {};
+                command.hotkey = value.get<std::string>();
+                if (!application_settings::IsValidHotkeyString(command.hotkey)) return {};
             } else {
                 if (!value.is_boolean()) return {};
                 command.flag = value.get<bool>();

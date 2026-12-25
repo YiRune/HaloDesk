@@ -11,10 +11,49 @@
 #include <vector>
 
 namespace lume::application_settings {
-inline constexpr char CurrentVersion[] = "2.0.0";
+inline constexpr char CurrentVersion[] = "2.1.0";
 inline constexpr char NativeRuntime[] = "native-win32";
 inline constexpr char NativeChannel[] = "standalone";
 inline constexpr char ManifestUrl[] = "https://api.github.com/repos/YiRune/HaloDesk/releases/latest";
+inline constexpr char DefaultLaunchpadHotkey[] = "Alt+Space";
+inline constexpr char DefaultClipboardHotkey[] = "Ctrl+Shift+V";
+inline constexpr char DefaultScreenshotHotkey[] = "Alt+A";
+
+inline bool IsValidHotkeyString(std::string_view value) noexcept {
+    if (value.empty()) return true;
+    if (value.size() > 48) return false;
+    bool hasModifier = false;
+    bool hasKey = false;
+    std::size_t pos = 0;
+    while (pos <= value.size()) {
+        const auto next = value.find('+', pos);
+        const auto token = value.substr(pos, next == std::string_view::npos ? value.size() - pos : next - pos);
+        if (token.empty() || token.size() > 16) return false;
+        for (const char c : token) {
+            const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+            if (!ok) return false;
+        }
+        auto eq = [](std::string_view a, std::string_view b) {
+            if (a.size() != b.size()) return false;
+            for (std::size_t i = 0; i < a.size(); ++i) {
+                const char la = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] + 32) : a[i];
+                const char lb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] + 32) : b[i];
+                if (la != lb) return false;
+            }
+            return true;
+        };
+        if (eq(token, "Ctrl") || eq(token, "Control") || eq(token, "Alt") || eq(token, "Shift") || eq(token, "Win")) {
+            if (hasKey) return false;
+            hasModifier = true;
+        } else {
+            if (hasKey) return false;
+            hasKey = true;
+        }
+        if (next == std::string_view::npos) break;
+        pos = next + 1;
+    }
+    return hasModifier && hasKey;
+}
 
 struct Preferences {
     std::string language = "zh-CN";
@@ -51,6 +90,9 @@ struct Preferences {
     std::string uiTheme = "dark-violet";
     bool updateReminders = true;
     PerformanceSettings performanceSettings;
+    std::string launchpadHotkey = DefaultLaunchpadHotkey;
+    std::string clipboardHotkey = DefaultClipboardHotkey;
+    std::string screenshotHotkey = DefaultScreenshotHotkey;
 };
 inline bool IsValidPerformanceSettings(const Preferences::PerformanceSettings& settings) noexcept {
     const auto validBehavior = [](const std::string& value) {
@@ -114,6 +156,9 @@ struct Snapshot {
     bool busy = false;
     std::string error;
     UpdateState update;
+    std::string backupStatus;
+    std::string backupError;
+    std::size_t backupFileCount = 0;
 };
 struct ManifestResult {
     UpdateState update;
@@ -177,6 +222,9 @@ public:
     bool SetAutostart(bool enabled);
     bool SetUpdateReminders(bool enabled);
     bool SetWallpaperDirectory(const std::string& directory);
+    bool SetLaunchpadHotkey(const std::string& hotkey);
+    bool SetClipboardHotkey(const std::string& hotkey);
+    bool SetScreenshotHotkey(const std::string& hotkey);
     bool BeginCheck();
     void FinishCheck(const ManifestResult& result);
     void UnsupportedUpdate();

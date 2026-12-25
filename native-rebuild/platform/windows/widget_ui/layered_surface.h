@@ -39,14 +39,11 @@ public:
         return EnsureBuffer(width, height) ? pixels_ : nullptr;
     }
     const void* Pixels() const { return pixels_; }
-    bool PresentLocked(HWND window, const POINT* position = nullptr, BYTE opacity = 255) {
+    bool PresentLocked(HWND window, const POINT* position = nullptr, BYTE opacity = 255,
+                       const RECT* dirtyRect = nullptr) {
         if (!dc_ || !width_ || !height_) return false;
-        SIZE size{static_cast<LONG>(width_), static_cast<LONG>(height_)};
-        POINT source{};
-        BLENDFUNCTION blend{AC_SRC_OVER, 0, opacity, AC_SRC_ALPHA};
-        POINT destination = position ? *position : POINT{};
-        return UpdateLayeredWindow(window, nullptr, position ? &destination : nullptr, &size,
-                                   dc_, &source, 0, &blend, ULW_ALPHA) != FALSE;
+        const SIZE size{static_cast<LONG>(width_), static_cast<LONG>(height_)};
+        return PresentInternal(window, position, size, POINT{}, opacity, dirtyRect);
     }
     bool Upload(const WidgetBitmap& bitmap) {
         return Upload(bitmap,bitmap.width,bitmap.height);
@@ -67,23 +64,18 @@ public:
         }
         return true;
     }
-    bool Compose(HWND window, POINT position, SIZE size, POINT source = {}, BYTE opacity = 255) {
+    bool Compose(HWND window, POINT position, SIZE size, POINT source = {}, BYTE opacity = 255,
+                 const RECT* dirtyRect = nullptr) {
         if (!dc_) return false;
         size.cx = std::clamp(size.cx, 1L, static_cast<LONG>(width_) - source.x);
         size.cy = std::clamp(size.cy, 1L, static_cast<LONG>(height_) - source.y);
-        BLENDFUNCTION blend{AC_SRC_OVER, 0, opacity, AC_SRC_ALPHA};
-        return UpdateLayeredWindow(window, nullptr, &position, &size, dc_, &source, 0,
-                                   &blend, ULW_ALPHA) != FALSE;
+        return PresentInternal(window, &position, size, source, opacity, dirtyRect);
     }
     bool Present(HWND window, const WidgetBitmap& bitmap, const POINT* position = nullptr,
-                 BYTE opacity = 255) {
+                 BYTE opacity = 255, const RECT* dirtyRect = nullptr) {
         if (!Upload(bitmap)) return false;
-        SIZE size{static_cast<LONG>(width_), static_cast<LONG>(height_)};
-        POINT source{};
-        BLENDFUNCTION blend{AC_SRC_OVER, 0, opacity, AC_SRC_ALPHA};
-        POINT destination = position ? *position : POINT{};
-        return UpdateLayeredWindow(window, nullptr, position ? &destination : nullptr, &size,
-                                   dc_, &source, 0, &blend, ULW_ALPHA) != FALSE;
+        const SIZE size{static_cast<LONG>(width_), static_cast<LONG>(height_)};
+        return PresentInternal(window, position, size, POINT{}, opacity, dirtyRect);
     }
     unsigned Width() const { return width_; }
     unsigned Height() const { return height_; }
@@ -95,14 +87,58 @@ public:
         if (dib_) DeleteObject(dib_);
         dc_ = nullptr; dib_ = nullptr; original_ = nullptr; pixels_ = nullptr;
         width_ = height_ = 0;
+        lastPresentedWindow_ = nullptr;
+        lastPresentedWidth_ = lastPresentedHeight_ = 0;
     }
 private:
+    bool PresentInternal(HWND window, const POINT* position, SIZE size, POINT source, BYTE opacity,
+                         const RECT* dirtyRect) {
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, opacity, AC_SRC_ALPHA};
+        POINT destination = position ? *position : POINT{};
+        POINT* dstPtr = position ? &destination : nullptr;
+        // Partial prcDirty updates are only safe once the window already has a
+        // committed layered surface of identical dimensions; first present or
+        // resize commits the full surface so DWM never exposes stale pixels.
+        if (dirtyRect && window == lastPresentedWindow_ &&
+            size.cx == lastPresentedWidth_ && size.cy == lastPresentedHeight_) {
+            RECT dirty{
+                (std::max)(0L, dirtyRect->left),
+                (std::max)(0L, dirtyRect->top),
+                (std::min)(size.cx, dirtyRect->right),
+                (std::min)(size.cy, dirtyRect->bottom)
+            };
+            if (dirty.left >= dirty.right || dirty.top >= dirty.bottom) return true;
+            UPDATELAYEREDWINDOWINFO info{};
+            info.cbSize = sizeof(info);
+            info.hdcDst = nullptr;
+            info.pptDst = dstPtr;
+            info.psize = &size;
+            info.hdcSrc = dc_;
+            info.pptSrc = &source;
+            info.crKey = 0;
+            info.pblend = &blend;
+            info.dwFlags = ULW_ALPHA;
+            info.prcDirty = &dirty;
+            if (UpdateLayeredWindowIndirect(window, &info) != FALSE) return true;
+        }
+        const bool ok = UpdateLayeredWindow(window, nullptr, dstPtr, &size, dc_, &source, 0,
+                                            &blend, ULW_ALPHA) != FALSE;
+        if (ok) {
+            lastPresentedWindow_ = window;
+            lastPresentedWidth_ = size.cx;
+            lastPresentedHeight_ = size.cy;
+        }
+        return ok;
+    }
     HDC dc_ = nullptr;
     HBITMAP dib_ = nullptr;
     HGDIOBJ original_ = nullptr;
     void* pixels_ = nullptr;
     unsigned width_ = 0;
     unsigned height_ = 0;
+    HWND lastPresentedWindow_ = nullptr;
+    LONG lastPresentedWidth_ = 0;
+    LONG lastPresentedHeight_ = 0;
 };
 
 inline void SubmitMaterial(WidgetMaterialRuntime& material,

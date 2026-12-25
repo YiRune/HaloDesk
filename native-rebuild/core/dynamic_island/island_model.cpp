@@ -19,8 +19,30 @@ void Model::Update(Media media) {
     media_ = std::move(media);
 }
 void Model::StartFocus(std::uint64_t now) {
-    deadline_ = now + 25ULL * 60 * 1000;
-    remaining_ = 25 * 60;
+    const unsigned duration = focusDuration_ ? focusDuration_ : 25u * 60u;
+    deadline_ = now + static_cast<std::uint64_t>(duration) * 1000ULL;
+    remaining_ = duration;
+    finished_ = false;
+}
+void Model::SetFocusDuration(unsigned seconds) {
+    static constexpr unsigned Presets[] = {5u * 60u, 15u * 60u, 25u * 60u, 45u * 60u};
+    unsigned chosen = 25u * 60u;
+    for (const unsigned preset : Presets) {
+        if (preset == seconds) { chosen = preset; break; }
+    }
+    focusDuration_ = chosen;
+    if (!deadline_) finished_ = false;
+}
+void Model::CycleFocusDuration(int step) {
+    if (deadline_ || !step) return;
+    static constexpr unsigned Presets[] = {5u * 60u, 15u * 60u, 25u * 60u, 45u * 60u};
+    constexpr int Count = static_cast<int>(sizeof(Presets) / sizeof(Presets[0]));
+    int index = 2;
+    for (int i = 0; i < Count; ++i) {
+        if (Presets[i] == focusDuration_) { index = i; break; }
+    }
+    index = ((index + (step > 0 ? 1 : -1)) % Count + Count) % Count;
+    focusDuration_ = Presets[index];
     finished_ = false;
 }
 void Model::CancelFocus() { deadline_ = 0; remaining_ = 0; finished_ = false; }

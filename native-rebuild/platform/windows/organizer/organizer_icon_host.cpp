@@ -409,11 +409,30 @@ int ServeShellContextMenuRequests(HANDLE mapping,HANDLE request,HANDLE reply,HAN
     }
     int result=0;
     const HANDLE waits[]{quit,request};
+    constexpr ULONGLONG kContextMenuIdleExitMs=60000;
+    ULONGLONG lastActivity=GetTickCount64();
     bool running=true;
     while(running) {
-        const auto status=MsgWaitForMultipleObjectsEx(2,waits,INFINITE,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
-        if(status==WAIT_OBJECT_0)break;
-        if(status==WAIT_OBJECT_0+1) {
+        const ULONGLONG now=GetTickCount64();
+        const ULONGLONG elapsed=now>=lastActivity?(now-lastActivity):0;
+        bool hasRequest=false;
+        if(elapsed>=kContextMenuIdleExitMs) {
+            if(WaitForSingleObject(request,0)==WAIT_OBJECT_0) hasRequest=true;
+            else break;
+        }
+        DWORD status=WAIT_OBJECT_0+1;
+        if(!hasRequest) {
+            const DWORD waitMs=static_cast<DWORD>(kContextMenuIdleExitMs-elapsed);
+            status=MsgWaitForMultipleObjectsEx(2,waits,waitMs,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+            if(status==WAIT_OBJECT_0)break;
+            if(status==WAIT_TIMEOUT) {
+                if(WaitForSingleObject(request,0)==WAIT_OBJECT_0) hasRequest=true;
+                else break;
+            } else if(status==WAIT_OBJECT_0+1) {
+                hasRequest=true;
+            }
+        }
+        if(hasRequest) {
             ResetEvent(reply);
             HWND owner=nullptr;POINT point{};std::vector<std::wstring> paths;
             const bool valid=ReadShellContextRequest(*message,owner,point,paths);
@@ -427,6 +446,7 @@ int ServeShellContextMenuRequests(HANDLE mapping,HANDLE request,HANDLE reply,HAN
                     dock?&message->dockPhase:nullptr,dock?&message->dockSelected:nullptr);
             message->result=shown?Result::Ready:Result::Missing;
             if(!SetEvent(reply)){result=5;break;}
+            lastActivity=GetTickCount64();
             continue;
         }
         if(status!=WAIT_OBJECT_0+2){result=6;break;}

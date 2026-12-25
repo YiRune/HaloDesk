@@ -42,6 +42,16 @@ bool ToggleForegroundIme(HWND target = nullptr);
 bool ToggleCapsLock();
 bool SwitchKeyboardLayout(HWND target = nullptr);
 bool SendWinChord(WORD vk);
+bool SwitchVirtualDesktop(int delta);
+bool IsWindowTopmost(std::uint64_t handle);
+bool ToggleWindowTopmost(std::uint64_t handle);
+bool MoveWindowToNextMonitor(std::uint64_t handle);
+bool IsLocalDirectory(const std::string& path);
+std::vector<std::string> DirectoryEntriesNewestFirst(const std::string& folderPath, std::size_t maxEntries = 120);
+const GUID& EnergySaverStatusGuid();
+const GUID& PowerSavingStatusGuid();
+void NotifyEnergySaverStatus(bool active);
+void NotifyPowerSavingStatus(bool active);
 bool IsAppVisibleOnScreen(std::string_view source);
 bool IsTrayAppRunning(std::string_view source);
 struct TrayAppPresence {

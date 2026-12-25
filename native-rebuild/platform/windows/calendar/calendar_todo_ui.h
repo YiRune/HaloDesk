@@ -50,6 +50,5 @@ private:
     float opaqueRadius_=24.f;
     bool popoverShadow_=false;
     COLORREF matte_=RGB(0,0,0);
-    ULONG_PTR graphicsToken_=0;
 };
 }

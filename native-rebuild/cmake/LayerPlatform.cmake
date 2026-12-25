@@ -123,6 +123,16 @@ target_compile_definitions(lume-widget-ui PRIVATE UNICODE _UNICODE WIN32_LEAN_AN
 target_link_libraries(lume-widget-ui PRIVATE lume-core lume-window-surface lume-wallpaper-static-image gdiplus dwmapi user32 gdi32 comctl32 uxtheme d2d1 dwrite windowscodecs ole32 uuid imm32 msimg32 shell32 shcore)
 lume_enable_native_warnings(lume-widget-ui)
 
+add_library(lume-screenshot-editor STATIC
+  platform/windows/screenshot/screenshot_editor.cpp
+  platform/windows/screenshot/screenshot_image.cpp
+  platform/windows/screenshot/screenshot_render.cpp
+)
+target_include_directories(lume-screenshot-editor PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(lume-screenshot-editor PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+target_link_libraries(lume-screenshot-editor PUBLIC lume-core PRIVATE lume-widget-ui gdiplus comdlg32 comctl32 dwmapi user32 gdi32 ole32)
+lume_enable_native_warnings(lume-screenshot-editor)
+
 add_library(lume-native-clock STATIC
   platform/windows/clock/clock_renderer.cpp
   platform/windows/clock/native_clock_window.cpp

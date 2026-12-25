@@ -23,6 +23,14 @@ struct IslandPresentation {
     std::wstring time, date;
     unsigned remaining = 0;
     bool focusing = false, finished = false, english = false;
+    unsigned focusDuration = 1500;
+};
+enum class IslandHudKind { Volume, CapsLock, NumLock };
+struct IslandHud {
+    IslandHudKind kind = IslandHudKind::Volume;
+    float value = 0.f;      // 0..1 for Volume
+    bool active = false;    // muted for Volume, or ON for CapsLock/NumLock
+    unsigned durationMs = 1500;
 };
 // Without an activation callback the capsule opens its full message inside
 // the island. App notifications activate their source directly on click.
@@ -180,6 +188,10 @@ public:
     // Applies new display options; recreates the window when layering changes.
     bool SetDisplay(const IslandDisplay&);
     void SetAutoPopupEnabled(bool);
+    void SetDoNotDisturb(bool);
+    bool DoNotDisturb() const;
+    void OpenClipboardQuick(HWND previousForeground);
+    void ShowHud(const IslandHud&);
     void Update(IslandPresentation);
     // Shared weather readings for the compact widgets.
     void SetWeather(dynamic_island::Weather);

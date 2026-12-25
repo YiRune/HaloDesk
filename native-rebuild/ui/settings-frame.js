@@ -9,7 +9,7 @@ export function settingsFrame({title,description,tab,body,status='',error=false,
   // Music, quick launch and clock are hidden for now;
   // their routes still render a placeholder if reached directly.
   const pages=navigationPages??(island?[
-    ['home',t('首页','Home')],['todo',t('待办','To-do')],['notifications',t('通知','Notifications')],['tools',t('工具','Tools')],['settings',t('设置','Settings')],['details',t('详情','Details')]
+    ['home',t('首页','Home')],['todo',t('待办','To-do')],['notifications',t('通知','Notifications')],['settings',t('设置','Settings')],['details',t('详情','Details')]
   ]:[...extraPages,['settings',t('设置','Settings')],['details',t('详情','Details')]]);
   // Hide standalone "Details" tab in the visible bar — expose description inline via the Info toggle instead.
   const visiblePages=pages.filter(([key])=>key!=='details');

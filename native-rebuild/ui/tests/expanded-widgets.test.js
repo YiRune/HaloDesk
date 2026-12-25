@@ -75,21 +75,23 @@ test('island home exposes expanded widgets and style navigation without compact 
   assert.doesNotMatch(html,/data-island-compact|data-island-preview|data-island-native-preview/);
   assert.match(html,/data-island-expanded-panel>/);
   assert.match(html,/data-island-styles/);
-  // Focus stays hidden; performance and device battery are released.
+  // Focus (Pomodoro), performance and device battery are all released.
   assert.match(html,/data-island-expanded-toggle="0"/);
   assert.match(html,/data-island-expanded-toggle="1"/);
+  assert.match(html,/data-island-expanded-toggle="2"/);
   assert.match(html,/data-island-expanded-toggle="4"/);
   assert.match(html,/data-island-expanded-toggle="5"/);
   assert.match(html,/data-island-expanded-toggle="3"/);
   assert.match(html,/data-island-expanded-toggle="6"/);
   assert.match(html,/data-island-expanded-toggle="7"/);
-  assert.equal((html.match(/data-island-expanded-toggle="\d+"/g)||[]).length,7);
+  assert.equal((html.match(/data-island-expanded-toggle="\d+"/g)||[]).length,8);
   assert.doesNotMatch(html,/最多同时启用 5 个组件|按住已启用的胶囊拖动排序|Use the switches to enable/);
   const base=initialState();
   const layout=ids=>ids.reduce((code,id)=>code*6+id+1,0);
   const page=code=>islandPage({...base,dynamicIsland:{...base.dynamicIsland,expandedLayout:code}},'home');
   const mixed=page(layout([2,1,0,4]));
-  assert.equal((mixed.match(/data-island-expanded-toggle="\d+"/g)||[]).length,7,'the new widgets do not change a stored selection');
+  assert.equal((mixed.match(/data-island-expanded-toggle="\d+"/g)||[]).length,8,'all released widgets are visible');
+  assert.match(mixed,/data-island-expanded-toggle="2" aria-checked="true"/);
   assert.match(mixed,/data-island-expanded-toggle="4" aria-checked="true"/);
   assert.match(mixed,/data-island-expanded-toggle="1" aria-checked="true"/);
   assert.match(mixed,/data-island-expanded-toggle="0" aria-checked="true"/);
@@ -99,7 +101,7 @@ test('island home exposes expanded widgets and style navigation without compact 
   assert.match(clockPage,/data-island-expanded-toggle="4" aria-checked="true"/);
   assert.match(clockPage,/data-island-expanded-toggle="1" aria-checked="true"/);
   assert.match(clockPage,/data-island-expanded-toggle="0" aria-checked="false"/,'clock does not fall back to music');
-  assert.match(page(layout([2])),/data-island-expanded-toggle="0" aria-checked="true"/,'hidden-only layouts fall back to music');
+  assert.match(page(layout([2])),/data-island-expanded-toggle="2" aria-checked="true"/,'focus-only layouts preserve focus');
   assert.match(page(layout([2,3])),/data-island-expanded-toggle="3" aria-checked="true"/,'stored system monitor layouts now show performance');
   const five=page(encodeExpandedLayout([0,1,4,5,3]));
   assert.equal((five.match(/data-island-expanded-toggle="\d+" aria-checked="true"/g)||[]).length,5,'all five published widgets can be enabled together');
@@ -109,8 +111,8 @@ test('island home exposes expanded widgets and style navigation without compact 
   assert.doesNotMatch(html,/data-expanded-remove|data-expanded-number|data-expanded-selected|data-expanded-available|岛内|已加入|未加入/);
   assert.doesNotMatch(html,/QQ|WeChat|微信|data-island-messages/);
   const tabs=islandPage(initialState(),'home');
-  for(const key of ['home','todo','notifications','settings','details'])
+  for(const key of ['home','todo','notifications','settings'])
     assert.match(tabs,new RegExp(`data-tab="${key}"`));
-  for(const key of ['music','quick-launch','clock'])
+  for(const key of ['music','quick-launch','clock','tools'])
     assert.doesNotMatch(tabs,new RegExp(`data-tab="${key}"`),'hidden module tabs stay out of navigation');
 });

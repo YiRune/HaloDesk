@@ -62,7 +62,7 @@ struct ScreenshotEditor::Impl {
     struct Pin {
         Impl* owner=nullptr;HWND window=nullptr;Image image;float zoom=1;POINT offset{};
         ~Pin(){if(window)DestroyWindow(window);}
-        void Save(){if(!owner->Save(window,image)&&GetLastError()!=ERROR_CANCELLED)MessageBoxW(window,L"\u4fdd\u5b58\u5931\u8d25\uff0c\u8bf7\u91cd\u8bd5\u6216\u66f4\u6362\u76ee\u5f55",L"Lume",MB_OK|MB_ICONWARNING);}
+        void Save(){if(!owner->Save(window,image)&&GetLastError()!=ERROR_CANCELLED)MessageBoxW(window,L"\u4fdd\u5b58\u5931\u8d25\uff0c\u8bf7\u91cd\u8bd5\u6216\u66f4\u6362\u76ee\u5f55",L"HaloDesk",MB_OK|MB_ICONWARNING);}
         static LRESULT CALLBACK Proc(HWND hwnd,UINT message,WPARAM w,LPARAM l){
             auto* self=reinterpret_cast<Pin*>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
             if(message==WM_NCCREATE){self=static_cast<Pin*>(reinterpret_cast<CREATESTRUCTW*>(l)->lpCreateParams);self->window=hwnd;SetWindowLongPtrW(hwnd,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(self));}
@@ -97,15 +97,19 @@ struct ScreenshotEditor::Impl {
         }
     };
     std::vector<std::unique_ptr<Pin>> pins;
-    Impl(HINSTANCE i,EditorPorts p):instance(i),ports(std::move(p)){
-        Gdiplus::GdiplusStartupInput input;if(Gdiplus::GdiplusStartup(&gdiplus,&input,nullptr)!=Gdiplus::Ok)gdiplus=0;
-    }
+    Impl(HINSTANCE i,EditorPorts p):instance(i),ports(std::move(p)){}
     ~Impl(){Stop();pins.clear();if(gdiplus)Gdiplus::GdiplusShutdown(gdiplus);}
+    bool EnsureGdiplus(){
+        if(gdiplus)return true;
+        Gdiplus::GdiplusStartupInput input;
+        if(Gdiplus::GdiplusStartup(&gdiplus,&input,nullptr)!=Gdiplus::Ok){gdiplus=0;return false;}
+        return true;
+    }
     bool Copy(HWND owner,const Image& image){return ports.copy?ports.copy(owner,image):CopyImage(owner,image);}
     bool Save(HWND owner,const Image& image){return ports.save?ports.save(owner,image):SaveImage(owner,image);}
     bool Start(){
         if(active||busy)return true;
-        if(!gdiplus)return false;
+        if(!EnsureGdiplus())return false;
         Stop();Image grabbed;POINT offset{};
         if(!ports.capture)DwmFlush();
         if(!(ports.capture?ports.capture(grabbed,offset):GrabDesktop(grabbed,offset))||!grabbed.Valid())return false;
@@ -118,7 +122,7 @@ struct ScreenshotEditor::Impl {
         selection={};history.Clear();tool=Tool::Select;variant=0;hover=-1;exportBlocked=false;error.clear();
         WNDCLASSEXW wc{};wc.cbSize=sizeof(wc);wc.hInstance=instance;wc.lpfnWndProc=Procedure;wc.hCursor=LoadCursorW(nullptr,IDC_CROSS);wc.lpszClassName=EditorClass;wc.style=CS_DBLCLKS;
         if(!RegisterClassExW(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS){Stop();return false;}
-        window=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW,EditorClass,L"Lume \u622a\u56fe",WS_POPUP|WS_CLIPCHILDREN,origin.x,origin.y,source.width,source.height,nullptr,nullptr,instance,this);
+        window=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW,EditorClass,L"HaloDesk \u622a\u56fe",WS_POPUP|WS_CLIPCHILDREN,origin.x,origin.y,source.width,source.height,nullptr,nullptr,instance,this);
         if(!window){Stop();return false;}
         window_layer::Register(window,window_layer::Kind::ExplicitTool);
         scale=static_cast<float>(GetDpiForWindow(window))/96;if(scale<=0)scale=1;
@@ -424,7 +428,7 @@ struct ScreenshotEditor::Impl {
         auto pin=std::make_unique<Pin>();pin->owner=this;pin->image=std::move(image);
         WNDCLASSEXW wc{};wc.cbSize=sizeof(wc);wc.hInstance=instance;wc.lpszClassName=PinClass;wc.lpfnWndProc=Pin::Proc;wc.hCursor=LoadCursorW(nullptr,IDC_SIZEALL);wc.style=CS_DBLCLKS;
         if(!RegisterClassExW(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return;
-        HWND hwnd=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW,PinClass,L"Lume \u8d34\u56fe",WS_POPUP|WS_BORDER,origin.x+selection.left,origin.y+selection.top,pin->image.width,pin->image.height,nullptr,nullptr,instance,pin.get());
+        HWND hwnd=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW,PinClass,L"HaloDesk \u8d34\u56fe",WS_POPUP|WS_BORDER,origin.x+selection.left,origin.y+selection.top,pin->image.width,pin->image.height,nullptr,nullptr,instance,pin.get());
         if(!hwnd){error=L"\u8d34\u56fe\u521b\u5efa\u5931\u8d25";Repaint();return;}
         window_layer::Register(hwnd,window_layer::Kind::Editor);
         pins.push_back(std::move(pin));Stop();ShowWindow(hwnd,SW_SHOW);SetForegroundWindow(hwnd);

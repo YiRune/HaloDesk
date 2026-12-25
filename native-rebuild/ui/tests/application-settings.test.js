@@ -27,7 +27,14 @@ test('独立设置模块验证固定快照，不接受旧更新协议或凭据',
   assert.doesNotMatch(css,/grid-template-columns:\s*(?:220|190)px/,'application settings reuse the shared responsive sidebar');
   assert.match(css,/width:\s*88px/);
   assert.equal(isApplicationSettingsSnapshot({...message,uiTheme:'light-blue'}),true,'旧云白快照的其他设置仍可读取');
+  assert.equal(isApplicationSettingsSnapshot({...message,launchpadHotkey:'Alt+Space',clipboardHotkey:'Ctrl+Shift+V',screenshotHotkey:'Alt+A'}),true,'全局快捷键可选字段兼容');
+  assert.equal(isApplicationSettingsSnapshot({...message,launchpadHotkey:''}),true,'空字符串表示禁用该全局快捷键');
+  assert.equal(isApplicationSettingsSnapshot({...message,launchpadHotkey:'Space'}),false,'缺少修饰键的全局快捷键必须拒绝');
+  assert.equal(isApplicationSettingsSnapshot({...message,backupStatus:'exported',backupFileCount:12}),true,'配置备份状态字段兼容');
   assert.match(await readFileSync(new URL('../application-settings.js',import.meta.url),'utf8'),/data-setting="autostart"/);
+  assert.match(await readFileSync(new URL('../application-settings.js',import.meta.url),'utf8'),/data-settings-section/);
+  assert.match(await readFileSync(new URL('../application-settings.js',import.meta.url),'utf8'),/exportConfigBackup/);
+  assert.match(await readFileSync(new URL('../application-settings.js',import.meta.url),'utf8'),/screenshotHotkey/);
   assert.doesNotMatch(await readFileSync(new URL('../application-settings.js',import.meta.url),'utf8'),/data-support-note/);
 });
 test('设置 DOM 的 pending、语言、返回与更新兼容性回归',t=>{

@@ -255,23 +255,50 @@ public:
         lastInvalidation_ = now;
         ++revision_;
         ++generation_;
+        monitorsValid_ = false;
         sources_.clear();
         for (const auto& [window, entry] : windows_) Repaint(window);
     }
 
     PaintInputs Prepare(HWND window, std::uint32_t scope, const RECT& clip) {
         PaintInputs inputs;
-        EnumDisplayMonitors(nullptr, &clip, [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL {
-            auto& result = *reinterpret_cast<PaintInputs*>(data);
-            if (result.displayCount == result.displays.size()) return FALSE;
-            MONITORINFO info{}; info.cbSize = sizeof(info);
-            if (GetMonitorInfoW(monitor, &info)) {
-                const auto& rect = info.rcMonitor;
-                if (rect.right > rect.left && rect.bottom > rect.top)
-                    result.displays[result.displayCount++].monitor = {rect.left, rect.top, rect.right, rect.bottom};
+        const MonitorSignature signature{
+            GetSystemMetrics(SM_CMONITORS),
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        };
+        std::vector<ScreenRect> snapshot;
+        bool needEnum = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (monitorsValid_ && cachedSignature_ == signature) snapshot = cachedMonitors_;
+            else needEnum = true;
+        }
+        if (needEnum) {
+            EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL {
+                auto& result = *reinterpret_cast<std::vector<ScreenRect>*>(data);
+                MONITORINFO info{}; info.cbSize = sizeof(info);
+                if (GetMonitorInfoW(monitor, &info)) {
+                    const auto& rect = info.rcMonitor;
+                    if (rect.right > rect.left && rect.bottom > rect.top)
+                        result.push_back({rect.left, rect.top, rect.right, rect.bottom});
+                }
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(&snapshot));
+            std::lock_guard<std::mutex> lock(mutex_);
+            cachedMonitors_ = snapshot;
+            cachedSignature_ = signature;
+            monitorsValid_ = true;
+        }
+        for (const auto& rect : snapshot) {
+            if (inputs.displayCount == inputs.displays.size()) break;
+            if (rect.left < clip.right && rect.right > clip.left &&
+                rect.top < clip.bottom && rect.bottom > clip.top) {
+                inputs.displays[inputs.displayCount++].monitor = rect;
             }
-            return TRUE;
-        }, reinterpret_cast<LPARAM>(&inputs));
+        }
         std::lock_guard<std::mutex> lock(mutex_);
         windows_[window].scope = scope;
         inputs.settings = ResolveSettings(scope);
@@ -363,9 +390,19 @@ private:
         if (SUCCEEDED(apartment)) CoUninitialize();
     }
 
+    struct MonitorSignature {
+        int count = 0, x = 0, y = 0, width = 0, height = 0;
+        bool operator==(const MonitorSignature& other) const {
+            return count == other.count && x == other.x && y == other.y &&
+                width == other.width && height == other.height;
+        }
+    };
     std::mutex mutex_;
     std::condition_variable wake_;
     std::thread worker_;
+    std::vector<ScreenRect> cachedMonitors_;
+    MonitorSignature cachedSignature_{};
+    bool monitorsValid_ = false;
     std::map<ScreenRect, Source> sources_;
     std::map<HWND, Window> windows_;
     std::map<std::uint32_t, AcrylicSettings> settings_;

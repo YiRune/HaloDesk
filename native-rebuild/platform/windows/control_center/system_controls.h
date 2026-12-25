@@ -18,6 +18,8 @@ void CloseNativeQuickSettings();
 // Fast non-blocking visibility & geometry queries for Dock smart-hide / summon.
 bool IsQuickSettingsOpen();
 bool QuickSettingsRect(RECT& out);
+bool IsTrayOverflowOpen();
+bool TrayOverflowRect(RECT& out);
 // Cancels any background anchor guards during application shutdown.
 void ShutdownNativeControls();
 

@@ -1,4 +1,5 @@
 #include "StdAfx.h"
+#include "platform/windows/widget_ui/gdiplus_runtime.h"
 #include "platform/windows/widget_ui/window_layer_policy.h"
 #include "platform/windows/lume_window_ids.h"
 #include "LumeWidgetMenu.h"
@@ -981,18 +982,7 @@ UINT ShowPopup(HWND owner, POINT position, MenuKind kind,
 	const std::vector<MenuItem>* rootItems, MaterialMenu material, int calendarTheme, int timeStyle, bool compact,
 	LumeWidgetMenu::Scope scope, OrganizerMenuOptions organizer, int clockMaterial, bool centerAbove)
 {
-	if (!RegisterWindowClass()) return 0;
-	// Own the graphics lifetime as well as the modal window. Some callers
-	// render their widget with DirectWrite and have no GDI+ session of their own.
-	struct GraphicsSession {
-		ULONG_PTR token = 0;
-		GraphicsSession() {
-			Gdiplus::GdiplusStartupInput input;
-			if (Gdiplus::GdiplusStartup(&token, &input, nullptr) != Gdiplus::Ok) token = 0;
-		}
-		~GraphicsSession() { if (token) Gdiplus::GdiplusShutdown(token); }
-	} graphicsSession;
-	if (!graphicsSession.token) return 0;
+	if (!RegisterWindowClass() || !lume::widget_ui::EnsureGdiplusStarted()) return 0;
 	MenuState state;
 	state.owner = owner;
 	wchar_t ownerClass[32]{};

@@ -634,7 +634,9 @@ uint32_t SampleTexturePixel(ID3D11Device* device, ID3D11DeviceContext* context,
 }
 
 struct GlassCanvas {
+  static constexpr wchar_t OwnerGlassSurfaceProp[] = L"Lume.OwnerGlassSurface.v1";
   HWND window = nullptr;
+  HWND registeredOwner = nullptr;
   ComPtr<IDXGISwapChain3> swapChain;
   ComPtr<IDCompositionTarget> target;
   ComPtr<IDCompositionVisual> visual;
@@ -661,7 +663,7 @@ struct GlassCanvas {
 
   ~GlassCanvas() {
     if (window) {
-      g_glassCaptureRegistry.UnregisterSurface(window);
+      Unregister();
       DestroyWindow(window);
     }
   }
@@ -670,40 +672,64 @@ struct GlassCanvas {
     return SetWindowPos(window, nullptr, bounds.left, bounds.top, bounds.right - bounds.left,
         bounds.bottom - bounds.top, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER) != FALSE;
   }
-  void Register(HWND owner) const {
+  void Register(HWND owner, const std::shared_ptr<lume_glass::WakeSignal>& wake = nullptr) {
+    registeredOwner = owner;
     SetPropW(window, lume::window_ids::GlassSurfaceOwnerProp, owner);
-    g_glassCaptureRegistry.RegisterSurface(window, owner);
+    if (owner && IsWindow(owner)) SetPropW(owner, OwnerGlassSurfaceProp, window);
+    g_glassCaptureRegistry.RegisterSurface(window, owner, wake);
   }
-  void Unregister() const {
+  void Unregister() {
+    if (registeredOwner && IsWindow(registeredOwner) &&
+        GetPropW(registeredOwner, OwnerGlassSurfaceProp) == window) {
+      RemovePropW(registeredOwner, OwnerGlassSurfaceProp);
+    }
+    registeredOwner = nullptr;
     RemovePropW(window, lume::window_ids::GlassSurfaceOwnerProp);
     g_glassCaptureRegistry.UnregisterSurface(window);
   }
 
   HRESULT PrepareBuffers(ID3D11Device* device, int w, int h) {
     const bool resize = width != w || height != h;
-    if (!resize && renderTarget && feedView) return S_OK;
+    if (!resize && renderTarget) return S_OK;
     renderTarget.Reset();
     backbuffer.Reset();
-    feedView.Reset();
-    feedTexture.Reset();
+    if (feedView || feedTexture) {
+      g_glassCaptureRegistry.ClearSurfaceFeed(window);
+      feedView.Reset();
+      feedTexture.Reset();
+    }
     HRESULT hr = resize ? swapChain->ResizeBuffers(2, w, h, DXGI_FORMAT_UNKNOWN,
         DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) : S_OK;
     // D3D11 rotates buffer zero after Present, so this view stays bound to
     // the current back buffer without requesting a new view for every frame.
     if (SUCCEEDED(hr)) hr = swapChain->GetBuffer(0, IID_PPV_ARGS(backbuffer.GetAddressOf()));
     if (SUCCEEDED(hr)) hr = device->CreateRenderTargetView(backbuffer.Get(), nullptr, renderTarget.GetAddressOf());
+    if (SUCCEEDED(hr)) { width = w; height = h; }
+    return hr;
+  }
+
+  HRESULT EnsureFeed(ID3D11Device* device) {
+    if (feedTexture && feedView) return S_OK;
+    if (!device || width <= 0 || height <= 0) return E_FAIL;
     D3D11_TEXTURE2D_DESC description{};
-    description.Width = w;
-    description.Height = h;
+    description.Width = width;
+    description.Height = height;
     description.ArraySize = description.MipLevels = 1;
     description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     description.SampleDesc.Count = 1;
     description.Usage = D3D11_USAGE_DEFAULT;
     description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    if (SUCCEEDED(hr)) hr = device->CreateTexture2D(&description, nullptr, feedTexture.GetAddressOf());
+    HRESULT hr = device->CreateTexture2D(&description, nullptr, feedTexture.GetAddressOf());
     if (SUCCEEDED(hr)) hr = device->CreateShaderResourceView(feedTexture.Get(), nullptr, feedView.GetAddressOf());
-    if (SUCCEEDED(hr)) { width = w; height = h; }
+    if (FAILED(hr)) { feedView.Reset(); feedTexture.Reset(); }
     return hr;
+  }
+
+  void ReleaseFeed() {
+    if (!feedView && !feedTexture) return;
+    g_glassCaptureRegistry.ClearSurfaceFeed(window);
+    feedView.Reset();
+    feedTexture.Reset();
   }
 
   HRESULT Initialize(GlassInstance* glass, const RECT& bounds, IDXGIFactory2* factory,
@@ -841,7 +867,7 @@ bool InitializeAndRun(GlassInstance* glass) {
     LogNative("DCompInit", compositionResult);
     SignalInitialization(glass, false); return false;
   }
-  activeCanvas->Register(glass->owner);
+  activeCanvas->Register(glass->owner, glass->wake);
   glass->surface = activeCanvas->window;
   struct ResetCanvasHandle {
     GlassInstance* glass;
@@ -1304,6 +1330,12 @@ bool InitializeAndRun(GlassInstance* glass) {
     // Only the reserved wide-blur profile 4 uses the reduced backdrop; every
     // other profile (including the liquid path) needs the full-resolution scene.
     scene.SetBackdropScale(glass->opticalProfile.load(std::memory_order_relaxed) == 4 ? 4 : 1);
+    bool needsMips = glass->frosted.load(std::memory_order_relaxed);
+    if (!needsMips) {
+      std::lock_guard<std::mutex> lock(glass->discsMutex);
+      needsMips = !glass->discs.empty() || !glass->panels.empty();
+    }
+    scene.SetNeedsMips(needsMips);
     if (IntersectRect(&monitorRegion, &region, &sampleBounds))
       sceneChanged = scene.Render(anchor&&IsWindow(anchor)?anchor:glass->owner,
           glass->surface, monitorRegion, device.Get(), context.Get(),contextLock,bindPipeline);
@@ -1415,8 +1447,10 @@ bool InitializeAndRun(GlassInstance* glass) {
     // smooth instead of shimmering).
     {
       std::unique_lock<std::mutex> contentLock(glass->contentMutex);
-      if (glass->contentEnabled && glass->contentPixelWidth && glass->contentPixelHeight) {
-        if (!contentView || glass->contentRevision != contentUploaded) {
+      if (glass->contentEnabled && glass->contentPixelWidth && glass->contentPixelHeight &&
+          (contentView || !glass->contentPixels.empty())) {
+        if ((!contentView || glass->contentRevision != contentUploaded) &&
+            glass->contentPixels.size() >= static_cast<size_t>(glass->contentPixelWidth) * glass->contentPixelHeight) {
           if (!contentView || contentTextureWidth != glass->contentPixelWidth ||
               contentTextureHeight != glass->contentPixelHeight) {
             contentView.Reset();
@@ -1444,6 +1478,8 @@ bool InitializeAndRun(GlassInstance* glass) {
                 glass->contentPixelWidth * 4, 0);
             context->GenerateMips(contentView.Get());
             contentUploaded = glass->contentRevision;
+            // Release CPU staging copy immediately once uploaded to GPU VRAM.
+            std::vector<uint32_t>().swap(glass->contentPixels);
           }
         }
         const float contentScale = GetDpiForWindow(glass->owner) / 96.0f;
@@ -1496,8 +1532,17 @@ bool InitializeAndRun(GlassInstance* glass) {
     }
     const RECT feedBounds = {renderLeft, renderTop, renderLeft + bufferWidth, renderTop + bufferHeight};
     context->OMSetRenderTargets(0, nullptr, nullptr);
-    context->CopyResource(frameCanvas->feedTexture.Get(), frameCanvas->backbuffer.Get());
-    if (!replacingCanvas) g_glassCaptureRegistry.PublishSurface(frameCanvas->window, feedBounds, frameCanvas->feedView.Get());
+    // Lazily allocate and copy feedTexture only when an upper glass lens overlaps.
+    const bool feedNeeded = g_glassCaptureRegistry.SurfaceFeedNeeded(frameCanvas->window) ||
+        (replacingCanvas && g_glassCaptureRegistry.SurfaceFeedNeeded(activeCanvas->window));
+    if (feedNeeded) {
+      if (SUCCEEDED(frameCanvas->EnsureFeed(device.Get())) && frameCanvas->feedTexture && frameCanvas->feedView) {
+        context->CopyResource(frameCanvas->feedTexture.Get(), frameCanvas->backbuffer.Get());
+        if (!replacingCanvas) g_glassCaptureRegistry.PublishSurface(frameCanvas->window, feedBounds, frameCanvas->feedView.Get());
+      }
+    } else if (frameCanvas->feedTexture && !g_glassCaptureRegistry.SurfaceFeedNeeded(frameCanvas->window, 4000)) {
+      frameCanvas->ReleaseFeed();
+    }
     if (glass->outputSampleRequested.exchange(false)) {
       // Sample the shader output rather than the input backdrop.
       const int sampleX = (std::max)(0, (std::min)(bufferWidth - 1,
@@ -1554,10 +1599,13 @@ bool InitializeAndRun(GlassInstance* glass) {
       if (batch) batch = DeferWindowPos(batch, activeCanvas->window, nullptr, 0, 0, 0, 0,
           flags | SWP_HIDEWINDOW | SWP_NOZORDER);
       if (batch) batch = DeferWindowPos(batch, frameCanvas->window, anchor, 0, 0, 0, 0, flags | SWP_SHOWWINDOW);
-      frameCanvas->Register(glass->owner);
-      g_glassCaptureRegistry.PublishSurface(frameCanvas->window, feedBounds, frameCanvas->feedView.Get());
+      frameCanvas->Register(glass->owner, glass->wake);
+      if (frameCanvas->feedView) g_glassCaptureRegistry.PublishSurface(frameCanvas->window, feedBounds, frameCanvas->feedView.Get());
       if (!batch || !EndDeferWindowPos(batch)) { glass->lastError = E_FAIL; break; }
       activeCanvas->Unregister();
+      // Preserve OwnerGlassSurfaceProp pointing to the newly active canvas.
+      if (glass->owner && IsWindow(glass->owner))
+        SetPropW(glass->owner, GlassCanvas::OwnerGlassSurfaceProp, frameCanvas->window);
       glass->surface = frameCanvas->window;
       activeCanvas.swap(standbyCanvas);
       surfaceCanvas = nextCanvas;
@@ -1682,6 +1730,9 @@ void Configure(GlassInstance& g,const LumeMaterialParameters& p) {
        g.contentPixelWidth=p.contentPixelWidth;g.contentPixelHeight=p.contentPixelHeight;g.contentGeneration=p.contentGeneration;
        ++g.contentRevision;
      }
+   }else{
+     std::vector<uint32_t>().swap(g.contentPixels);
+     g.contentPixelWidth=g.contentPixelHeight=0;
    }
    if(v7&&p.timelineCount){
      if(p.timelineStart!=g.timelineStart||p.timelineCount!=g.timeline.size()){

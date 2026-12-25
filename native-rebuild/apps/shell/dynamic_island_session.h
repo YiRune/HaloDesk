@@ -112,6 +112,10 @@ public:
     bool ShowNotice(const std::string& taskId,const std::wstring& title,const std::wstring& time);
     void RecordTodoReminder(const std::wstring& title, const std::wstring& time, const std::string& taskId = {});
     void RecordPomodoroReminder(pomodoro::Phase phase);
+    void SetDoNotDisturb(bool enabled);
+    bool DoNotDisturb() const;
+    void SetClipboardHotkey(const std::string& hotkey);
+    void ShowClipboardHistory();
     const widget::Preferences& Snapshot() const;
     void Shutdown();
     bool Running() const;

@@ -82,6 +82,85 @@ struct UiIntegrityTask {
     std::atomic<bool> done{false};
     UiIntegrityResult result;
 };
+LPWSTR AllocComWideString(const std::wstring& value) {
+    const std::size_t bytes = (value.size() + 1) * sizeof(wchar_t);
+    auto* buffer = static_cast<LPWSTR>(CoTaskMemAlloc(bytes));
+    if (buffer) std::memcpy(buffer, value.c_str(), bytes);
+    return buffer;
+}
+class WebViewEnvironmentOptions final : public ICoreWebView2EnvironmentOptions {
+public:
+    explicit WebViewEnvironmentOptions(std::wstring arguments)
+        : arguments_(std::move(arguments)) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ICoreWebView2EnvironmentOptions)) {
+            *out = static_cast<ICoreWebView2EnvironmentOptions*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const auto refs = --refs_;
+        if (!refs) delete this;
+        return refs;
+    }
+    HRESULT STDMETHODCALLTYPE get_AdditionalBrowserArguments(LPWSTR* value) override {
+        if (!value) return E_POINTER;
+        *value = AllocComWideString(arguments_);
+        return *value ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT STDMETHODCALLTYPE put_AdditionalBrowserArguments(LPCWSTR value) override {
+        arguments_ = value ? value : L"";
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_Language(LPWSTR* value) override {
+        if (!value) return E_POINTER;
+        if (language_.empty()) { *value = nullptr; return S_OK; }
+        *value = AllocComWideString(language_);
+        return *value ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT STDMETHODCALLTYPE put_Language(LPCWSTR value) override {
+        language_ = value ? value : L"";
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_TargetCompatibleBrowserVersion(LPWSTR* value) override {
+        if (!value) return E_POINTER;
+        if (targetVersion_.empty()) { *value = nullptr; return S_OK; }
+        *value = AllocComWideString(targetVersion_);
+        return *value ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT STDMETHODCALLTYPE put_TargetCompatibleBrowserVersion(LPCWSTR value) override {
+        targetVersion_ = value ? value : L"";
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_AllowSingleSignOnUsingOSPrimaryAccount(BOOL* allow) override {
+        if (!allow) return E_POINTER;
+        *allow = allowSso_;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_AllowSingleSignOnUsingOSPrimaryAccount(BOOL allow) override {
+        allowSso_ = allow;
+        return S_OK;
+    }
+private:
+    std::atomic<ULONG> refs_{1};
+    std::wstring arguments_;
+    std::wstring language_;
+#ifdef CORE_WEBVIEW_TARGET_PRODUCT_VERSION
+    std::wstring targetVersion_{CORE_WEBVIEW_TARGET_PRODUCT_VERSION};
+#else
+    std::wstring targetVersion_;
+#endif
+    BOOL allowSso_ = FALSE;
+};
+constexpr wchar_t kWebViewBrowserArgs[] =
+    L"--renderer-process-limit=1 --disk-cache-size=16777216 --media-cache-size=1048576 "
+    L"--js-flags=--max-old-space-size=96 --disable-background-networking --disable-component-update "
+    L"--disable-features=msSmartScreenProtection,Translate,OptimizationHints,InterestFeedContentSuggestions,CalculateNativeWinOcclusion";
 std::filesystem::path WindowBoundsFile() {
     PWSTR local = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) return {};
@@ -156,9 +235,29 @@ UINT ParseResizeHitCode(std::wstring_view json) {
 }
 std::shared_ptr<UiIntegrityTask> StartIntegrityTask(const std::filesystem::path& directory,
     const std::filesystem::path& cache,bool verification,HWND notifyHwnd) {
+    struct CachedIntegrity {
+        std::filesystem::path directory;
+        std::filesystem::path cache;
+        std::filesystem::file_time_type indexMtime{};
+        bool valid = false;
+        UiIntegrityResult result;
+    };
     static std::mutex mutex;
     static std::weak_ptr<UiIntegrityTask> active[2];
+    static CachedIntegrity cached;
     std::lock_guard lock(mutex);
+    if (!verification && cached.valid && cached.directory == directory && cached.cache == cache &&
+        !cached.result.directory.empty()) {
+        std::error_code ec;
+        const auto mtime = std::filesystem::last_write_time(cached.result.directory / L"index.html", ec);
+        if (!ec && mtime == cached.indexMtime) {
+            auto readyTask = std::make_shared<UiIntegrityTask>();
+            readyTask->result = cached.result;
+            readyTask->done.store(true);
+            return readyTask;
+        }
+        cached.valid = false;
+    }
     auto& slot=active[verification?1:0];
     auto task=slot.lock();
     // Reopening during slow I/O reuses the sole in-flight check. The worker
@@ -166,9 +265,21 @@ std::shared_ptr<UiIntegrityTask> StartIntegrityTask(const std::filesystem::path&
     if(task&&!task->done.load())return task;
     task=std::make_shared<UiIntegrityTask>();
     auto manifest=BuiltUiManifest();
-    std::thread([task,directory,cache,notifyHwnd,manifest=std::move(manifest)]{
+    std::thread([task,directory,cache,verification,notifyHwnd,manifest=std::move(manifest)]{
         try{task->result=PrepareUiDirectory(directory/L"ui",directory/L"ui-recovery",cache,manifest);}
         catch(...){task->result.failedFile=L"ui";}
+        if (!verification && !task->result.directory.empty()) {
+            std::error_code ec;
+            const auto mtime = std::filesystem::last_write_time(task->result.directory / L"index.html", ec);
+            if (!ec) {
+                std::lock_guard cacheLock(mutex);
+                cached.directory = directory;
+                cached.cache = cache;
+                cached.indexMtime = mtime;
+                cached.result = task->result;
+                cached.valid = true;
+            }
+        }
         task->done.store(true);
         if(notifyHwnd && IsWindow(notifyHwnd)) PostMessageW(notifyHwnd, kIntegrityDoneMessage, 0, 0);
     }).detach();
@@ -193,6 +304,13 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
     std::filesystem::path uiDirectory;
     std::shared_ptr<UiIntegrityTask> integrityTask;
     ULONGLONG startupAt=GetTickCount64();
+    ULONGLONG lastManagerSelectedAt=0;
+    void NotifyManagerSelected() {
+        const ULONGLONG now = GetTickCount64();
+        if (lastManagerSelectedAt && now - lastManagerSelectedAt < 150) return;
+        lastManagerSelectedAt = now;
+        desktop_level::ManagerSelected();
+    }
     std::wstring verificationReadyScript;
     CommandHandler handler;
     ApplicationCommandHandler applicationHandler;
@@ -239,7 +357,7 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
         HWND target = GetLastActivePopup(hwnd);
         if (!target || !IsWindowVisible(target) || !IsWindowEnabled(target)) target = hwnd;
         ForceWindowForeground(target);
-        desktop_level::ManagerSelected();
+        NotifyManagerSelected();
         const bool synced = UpdateVisibility(false);
         Layout();
         if (wasHidden && !synced && visibilityHandler) visibilityHandler(true);
@@ -476,7 +594,7 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
                 ShowWindow(hwnd, SW_SHOWNORMAL);
                 UpdateWindow(hwnd);
                 if (!verification) ForceWindowForeground(hwnd);
-                desktop_level::ManagerSelected();
+                NotifyManagerSelected();
                 if (visibilityHandler) visibilityHandler(true);
             }
             if (gameCovered) UpdateVisibility(IsIconic(hwnd)!=FALSE);
@@ -648,7 +766,13 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
                 if (FAILED(hr)) self->Fail(L"无法创建页面窗口", hr);
                 return S_OK;
             });
-        const auto hr = create(nullptr, profile.c_str(), nullptr, environmentReady.Get());
+        ComPtr<ICoreWebView2EnvironmentOptions> envOptions(
+            new WebViewEnvironmentOptions(kWebViewBrowserArgs));
+        auto hr = create(nullptr, profile.c_str(), envOptions.Get(), environmentReady.Get());
+        if (FAILED(hr)) {
+            diag::Log("webview-startup", "environment-options-fallback hr=" + std::to_string(static_cast<long>(hr)));
+            hr = create(nullptr, profile.c_str(), nullptr, environmentReady.Get());
+        }
         if (FAILED(hr)) Fail(L"无法创建 WebView2 Environment", hr);
     }
 };
@@ -709,10 +833,10 @@ LRESULT CALLBACK WebViewPageWindow::WindowProc(HWND hwnd, UINT message, WPARAM w
         state->Layout(); return 0;
     }
     case WM_MOUSEACTIVATE:
-        desktop_level::ManagerSelected();
+        state->NotifyManagerSelected();
         break;
     case WM_ACTIVATE:
-        if (LOWORD(wparam) != WA_INACTIVE) desktop_level::ManagerSelected();
+        if (LOWORD(wparam) != WA_INACTIVE) state->NotifyManagerSelected();
         break;
     case WM_WINDOWPOSCHANGED: {
         const auto* position = reinterpret_cast<const WINDOWPOS*>(lparam);

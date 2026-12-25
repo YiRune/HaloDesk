@@ -49,6 +49,12 @@ public:
     void Stop();
     static unsigned ActiveWorkers();
 private:
+    struct SharedTag {};
+    explicit OrganizerIconCache(SharedTag);
+    friend OrganizerIconCache& SharedOrganizerIconCache();
     struct Impl;std::unique_ptr<Impl> impl_;
 };
+// Process-wide shared LRU-capped icon cache (96-entry LRU, <=128px cap).
+// Safely merges queues and per-path notifications across Dock, Launchpad, and Organizer.
+OrganizerIconCache& SharedOrganizerIconCache();
 }

@@ -21,6 +21,7 @@ public:
     bool Begin(float width,float height,unsigned dpi);
     bool Finish(WidgetBitmap&);
     bool FinishTo(void* pixels,unsigned width,unsigned height);
+    bool FinishInto(void* dstBgra,unsigned dstStrideBytes,unsigned liveWidth,unsigned liveHeight,bool clearOutside=false);
     unsigned SurfaceWidth()const;
     unsigned SurfaceHeight()const;
     void Text(const std::wstring&,WidgetRect,float size,std::uint32_t rgb=0xffffff,

@@ -189,7 +189,7 @@ const applicationSettings = mountApplicationSettings(content, {
   },
 });
 function showApplicationSettings(section = "general") {
-  applicationSettingsSection = ["general", "about"].includes(section) ? section : "general";
+  applicationSettingsSection = ["general", "performance", "about"].includes(section) ? section : "general";
   if (state.view === "applicationSettings") applicationSettings.show(applicationSettingsSection);
   else dispatch({ type: "navigate", view: "applicationSettings" });
 }
@@ -460,7 +460,6 @@ content.addEventListener("toggle", (event) => {
 }, true);
 document.addEventListener("visibilitychange", updateVisibility);
 const unsubscribe = bridge.subscribe((message) => {
-  interactionMotion.capture();
   if (message.type === 'island-tools-state') {
     state = { ...state, islandTools: message, islandToolsStatus: message.error ? 'error' : 'ready' };
     islandTools.receive(message); return;

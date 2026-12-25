@@ -62,6 +62,7 @@ struct DockSystemTrayStatus {
     bool batteryPowerSaver = false;
     int batteryPercent = 0;
     std::wstring batteryTooltip;
+    std::wstring batteryLabel;
     std::wstring bluetooth;
 };
 struct DockWindowPorts {
@@ -100,6 +101,11 @@ struct DockWindowPorts {
     std::function<void(std::size_t index)> middleClick = {};
     std::function<void(std::uint64_t handle)> closeWindow = {};
     std::function<void(std::size_t index, int delta)> wheel = {};
+    // Optional override deciding whether dragging an internal Dock icon onto `item`
+    // discards the dragged icon (Recycle Bin). When unset, falls back to `acceptsDrop`.
+    std::function<bool(const dock::Item&)> acceptsDiscard = {};
+    // Right-clicking a window preview card opens window actions (always-on-top, move screen, close).
+    std::function<void(std::uint64_t handle, POINT screen)> previewContext = {};
 };
 // The Dock: a glass bar at desktop level, positioned in the primary work
 // area (bottom-centre by default), with a transparent icon layer above it so icons can magnify past the

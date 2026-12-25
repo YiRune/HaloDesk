@@ -125,17 +125,18 @@ test('island shows expanded widgets and style choices without a live or compact 
   assert.equal(missing,before,'system choices remain visible without sampler readings');
   assert.match(home,/data-island-expanded-panel>/);
   assert.match(home,/data-island-expanded-picker/);
-  // Released expanded widgets share the picker; focus remains hidden.
+  // Released expanded widgets share the picker, including Focus (Pomodoro).
   assert.match(home,/data-island-expanded-toggle="6"/);
   assert.match(home,/data-island-expanded-toggle="7"/);
-  assert.equal((home.match(/data-island-expanded-toggle="\d+"/g)||[]).length,7);
+  assert.match(home,/data-island-expanded-toggle="2"/);
+  assert.equal((home.match(/data-island-expanded-toggle="\d+"/g)||[]).length,8);
   assert.match(home,/data-island-expanded-toggle="0"/);
   assert.match(home,/data-island-expanded-toggle="1"/);
   assert.match(home,/data-island-expanded-toggle="4"/);
   assert.match(home,/data-island-expanded-toggle="5"/);
   assert.match(home,/data-island-expanded-toggle="3"/);
   assert.doesNotMatch(home,/最多同时启用 5 个组件|Use the switches to enable/);
-  assert.doesNotMatch(home,/最多同时启用 4 个组件|data-island-expanded-toggle="2"/);
+  assert.doesNotMatch(home,/最多同时启用 4 个组件/);
   assert.doesNotMatch(home,/data-island-layout|data-island-membership|data-island-components-title/);
   for(const [key,values] of [['material',['none','liquid-glass','frosted-glass']],['size',['small','standard','large']]])
     for(const value of values)assert.match(home,new RegExp(`data-island-preference="${key}" data-value="${value}"`));

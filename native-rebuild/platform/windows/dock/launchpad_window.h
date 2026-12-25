@@ -37,6 +37,12 @@ struct LaunchpadPorts {
     std::function<void(POINT screen)> backgroundContext;
     // The maximize button toggled the full work-area launchpad (persist it).
     std::function<void(bool maximized)> maximized;
+    // Optional: currently open windows matched during Launchpad search (jump straight to window).
+    std::function<std::vector<dock::Entry>(const std::string& query)> searchWindows;
+    // Optional: copy calculator result to clipboard (returns true on success).
+    std::function<bool(const std::string& text)> copyText;
+    // Optional: execute a matched `>` quick command.
+    std::function<void(dock::QuickCommandId)> runQuickCommand;
 };
 // A paged glass grid above the Dock with a native search box. It springs open
 // from the Dock and fades out on close. Items can be dragged to rearrange,

@@ -612,6 +612,30 @@ int main() {
         Check(!Decode(R"({"version":1,"enabled":false,"frosted":false,"pinned":[],"added":[],"summonShortcutCode":371})", reopened, key),
               "reserved Dock summon shortcut is rejected from preferences");
     }
+    {
+        // Inline expression evaluator, quick commands, and hotkey parser tests.
+        const auto c1 = EvaluateExpression("1920*1080");
+        Check(c1.valid && c1.formatted == "2073600", "EvaluateExpression multiplies integers cleanly");
+        const auto c2 = EvaluateExpression("(12 + 8) / 4");
+        Check(c2.valid && c2.formatted == "5", "EvaluateExpression handles parentheses and division");
+        const auto c3 = EvaluateExpression("0xff + 1");
+        Check(c3.valid && c3.formatted == "256", "EvaluateExpression parses hex literals");
+        Check(!EvaluateExpression("hello world").valid && !EvaluateExpression("1/0").valid,
+              "EvaluateExpression rejects non-expressions and division by zero");
+
+        const auto cmds = MatchQuickCommands(">锁屏", key);
+        Check(!cmds.empty() && cmds[0].id == QuickCommandId::Lock, "MatchQuickCommands matches Chinese lock command");
+        const auto allCmds = MatchQuickCommands(">", key);
+        Check(allCmds.size() >= 4, "MatchQuickCommands lists commands on bare '>'");
+
+        const auto hk = ParseHotkeyString("Alt+Space");
+        Check(hk.valid && (hk.modifiers & 1u) != 0 && hk.vk == 0x20, "ParseHotkeyString parses Alt+Space");
+        const auto hk2 = ParseHotkeyString("Ctrl+Shift+V");
+        Check(hk2.valid && (hk2.modifiers & 2u) != 0 && (hk2.modifiers & 4u) != 0 && hk2.vk == 'V',
+              "ParseHotkeyString parses Ctrl+Shift+V");
+        Check(!ParseHotkeyString("").valid && !ParseHotkeyString("Space").valid,
+              "ParseHotkeyString rejects empty or modifierless hotkeys");
+    }
     if (failures) return 1;
     std::cout << "dock model passed\n";
     return 0;

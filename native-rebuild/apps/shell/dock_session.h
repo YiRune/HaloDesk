@@ -33,6 +33,8 @@ struct DockSessionOptions {
     std::function<bool()> taskbarFullyHidden;
     std::function<bool()> suppressTaskbarForStartMenu;
     std::function<bool(std::string_view)> openTrayApp;
+    // Optional: toggle Windows system taskbar visibility from the Dock blank-area menu.
+    std::function<void()> toggleSystemTaskbar;
 };
 // The Dock bar and its launchpad: pinned and running programs, the Lume
 // manager, and a searchable grid of desktop items plus user-added paths.
@@ -56,6 +58,12 @@ public:
     void SetGameIdle(bool idle);
     // Opens or closes the launchpad; false when the Dock is not running.
     bool ToggleLaunchpad();
+    void TriggerLaunchpad();
+    // Frozen cross-module contracts for desktop_application.cpp:
+    void SetWirelessBatterySummary(const std::wstring& tooltipSummary, std::optional<int> primaryPercent,
+                                   bool primaryCharging, std::wstring primaryLabel);
+    void SetDoNotDisturbCallback(std::function<void(bool)> onToggle, bool initialState);
+    void SetLaunchpadHotkey(const std::string& hotkey);
     const dock::Preferences& Snapshot() const;
     void Shutdown();
 private:

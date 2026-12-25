@@ -4,6 +4,7 @@
 #include "platform/windows/clock/clock_renderer.h"
 #include "platform/windows/material/acrylic_foreground.h"
 #include "platform/windows/widget_ui/StdAfx.h"
+#include "platform/windows/widget_ui/gdiplus_runtime.h"
 #include "platform/windows/widget_ui/LumeWidgetMenu.h"
 #include "platform/windows/widget_ui/LumeWidgetColorPicker.h"
 #include "platform/windows/widget_ui/LumeWidgetPositionEditor.h"
@@ -33,14 +34,6 @@ HCURSOR ResizeCursor(unsigned edges) {
     if(edges==(Top|Right) || edges==(Bottom|Left)) return LoadCursorW(nullptr,IDC_SIZENESW);
     return LoadCursorW(nullptr,(edges&(Top|Bottom)) ? IDC_SIZENS : IDC_SIZEWE);
 }
-class MenuGraphics {
-public:
-    MenuGraphics() { Gdiplus::GdiplusStartupInput input; valid=Gdiplus::GdiplusStartup(&token,&input,nullptr)==Gdiplus::Ok; }
-    ~MenuGraphics() { if(valid) Gdiplus::GdiplusShutdown(token); }
-    bool valid=false;
-private:
-    ULONG_PTR token=0;
-};
 }
 
 NativeClockWindow::NativeClockWindow(HINSTANCE instance,std::function<void(clock::Action)> handler)
@@ -122,6 +115,8 @@ void NativeClockWindow::Stop() {
         window_=nullptr;
     }
     renderer_.reset();
+    surface_.Release();
+    bitmap_ = {};
     acrylicCanvas_.reset();
     acrylicBackground_ = {};
     snapEdges_=0;snapSource_=nullptr;
@@ -145,6 +140,8 @@ void NativeClockWindow::Suspend() {
     ShowWindow(window_,SW_HIDE);
     material_.Detach();
     renderer_.reset();
+    surface_.Release();
+    bitmap_ = {};
 }
 void NativeClockWindow::Resume() {
     if(!window_ || !suspended_ || disposed_) return;
@@ -186,7 +183,7 @@ POINT NativeClockWindow::Constrain(POINT position,SIZE size) const {
 bool NativeClockWindow::Paint() {
     if(!window_ || !renderer_ || suspended_) return false;
     SYSTEMTIME time{}; GetLocalTime(&time);
-    ClockBitmap bitmap;
+    auto& bitmap=bitmap_;
     const auto look=resize_ ? resize_->preview : appearance_;
     const bool acrylic=look.material==clock::kMaterialAcrylic;
     const bool showBareGuide = look.material == clock::kMaterialNone && !look.locked && (hover_ || edgeHover_ || dragging_ || resize_.has_value());
@@ -212,25 +209,11 @@ bool NativeClockWindow::Paint() {
         acrylicCanvas_.reset();
         acrylicBackground_ = {};
     }
-    BITMAPINFO info{}; info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth=size.cx; info.bmiHeader.biHeight=-size.cy;
-    info.bmiHeader.biPlanes=1; info.bmiHeader.biBitCount=32; info.bmiHeader.biCompression=BI_RGB;
-    HDC screen=GetDC(nullptr);
-    HDC memory=CreateCompatibleDC(screen);
-    void* pixels=nullptr;
-    HBITMAP dib=CreateDIBSection(screen,&info,DIB_RGB_COLORS,&pixels,nullptr,0);
     bool success=false;
-    if(memory && dib && pixels) {
+    if(void* pixels=surface_.LockTarget(bitmap.width,bitmap.height)) {
         std::memcpy(pixels,bitmap.pixels.data(),bitmap.pixels.size()*4);
-        const HGDIOBJ previous=SelectObject(memory,dib);
-        POINT source{};
-        BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};
-        success=UpdateLayeredWindow(window_,screen,&position,&size,memory,&source,0,&blend,ULW_ALPHA)!=FALSE;
-        SelectObject(memory,previous);
+        success=surface_.PresentLocked(window_,&position);
     }
-    if(dib) DeleteObject(dib);
-    if(memory) DeleteDC(memory);
-    if(screen) ReleaseDC(nullptr,screen);
     if(success) {
         size_=size;
         contentOffset_={bitmap.originX,bitmap.originY};
@@ -459,8 +442,7 @@ void NativeClockWindow::CenterHorizontally() {
 
 void NativeClockWindow::ShowMenu(POINT position) {
     if(menuOpen_ || !window_) return;
-    MenuGraphics graphics;
-    if(!graphics.valid) return;
+    if(!lume::widget_ui::EnsureGdiplusStarted()) return;
     menuOpen_=true;
     const auto alive=alive_;
     const HWND owner=window_;
@@ -658,6 +640,12 @@ LRESULT CALLBACK NativeClockWindow::WindowProc(HWND window,UINT message,WPARAM w
         if(position.x==-1 && position.y==-1) GetCursorPos(&position);
         self->ShowMenu(position); return 0;
     }
+    case WM_SYSCOMMAND:
+        if((wparam&0xFFF0)==SC_CLOSE){
+            if(const HWND shell=GetShellWindow())SetForegroundWindow(shell);
+            return 0;
+        }
+        break;
     case WM_CLOSE: self->Dispatch({clock::ActionType::Enable,0}); return 0;
     case WM_NCDESTROY:
         ForgetAcrylicWindow(window);

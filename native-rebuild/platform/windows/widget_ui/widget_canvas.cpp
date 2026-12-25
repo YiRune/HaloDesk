@@ -5,10 +5,13 @@
 #include <dwrite.h>
 #include <wincodec.h>
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstring>
+#include <list>
 #include <map>
 #include <tuple>
+#include <unordered_map>
 namespace lume::platform::windows {
 namespace {
 template<class T> struct Com {
@@ -56,6 +59,46 @@ struct WidgetCanvas::State {
         float height=0;
     };
     std::map<WrappedKey,std::unique_ptr<WrappedLayout>> wrappedLayouts;
+    struct SingleLineKey {
+        std::wstring text;
+        float width=0,height=0,size=0;
+        WidgetTextWeight weight=WidgetTextWeight::Normal;
+        WidgetTextAlign align=WidgetTextAlign::Left;
+        bool chinese=false;
+        bool operator==(const SingleLineKey& o)const{
+            return weight==o.weight&&align==o.align&&chinese==o.chinese&&
+                width==o.width&&height==o.height&&size==o.size&&text==o.text;
+        }
+    };
+    struct SingleLineKeyHash {
+        std::size_t operator()(const SingleLineKey& k)const noexcept{
+            const auto mix=[](std::size_t h,std::size_t v)noexcept{
+                return h^(v+0x9e3779b97f4a7c15ull+(h<<6)+(h>>2));
+            };
+            const auto hashFloat=[](float v)noexcept{
+                std::uint32_t bits=0;
+                const float norm=(v==0.f)?0.f:v;
+                std::memcpy(&bits,&norm,sizeof(bits));
+                return std::hash<std::uint32_t>{}(bits);
+            };
+            std::size_t h=std::hash<std::wstring>{}(k.text);
+            h=mix(h,hashFloat(k.width));
+            h=mix(h,hashFloat(k.height));
+            h=mix(h,hashFloat(k.size));
+            h=mix(h,static_cast<std::size_t>(k.weight));
+            h=mix(h,static_cast<std::size_t>(k.align));
+            h=mix(h,k.chinese?1u:0u);
+            return h;
+        }
+    };
+    struct SingleLineEntry {
+        SingleLineKey key;
+        Com<IDWriteTextLayout> layout;
+        bool needsClip=true;
+    };
+    static constexpr std::size_t SingleLineCacheCap=256;
+    std::list<SingleLineEntry> singleLineLru;
+    std::unordered_map<SingleLineKey,std::list<SingleLineEntry>::iterator,SingleLineKeyHash> singleLineIndex;
     struct ResourceVariant {
         unsigned width=0,height=0;
         std::unique_ptr<Com<ID2D1Bitmap>> bitmap;
@@ -65,14 +108,18 @@ struct WidgetCanvas::State {
         std::vector<ResourceVariant> variants;
     };
     std::map<unsigned,ResourceImage> images;
+    static constexpr unsigned PreparedImageTtlFrames=12;
     struct Image {
         std::shared_ptr<const WidgetBitmap> pixels;
         std::unique_ptr<Com<ID2D1Bitmap>> bitmap;
         bool used = false;
+        std::weak_ptr<const WidgetBitmap> weakPixels{};
+        unsigned ttl = PreparedImageTtlFrames;
     };
-    std::vector<Image> preparedImages;
+    std::unordered_map<const WidgetBitmap*,Image> preparedImages;
     std::vector<Image> frameImages;
     unsigned width=0,height=0,dpi=0;
+    unsigned clearWidth=0,clearHeight=0;
     bool drawing=false;
     float scale=1,offsetX=0,offsetY=0;
     unsigned clips=0;
@@ -118,6 +165,65 @@ struct WidgetCanvas::State {
         if(wrappedLayouts.size()>=256)wrappedLayouts.clear();
         return wrappedLayouts.emplace(key,std::move(value)).first->second.get();
     }
+    const SingleLineEntry* SingleLine(const std::wstring& text,float maxWidth,float maxHeight,float size,
+                                      WidgetTextWeight weight,WidgetTextAlign align){
+        const bool chinese=ui_font::IsChinese(text);
+        SingleLineKey key{text,maxWidth==0.f?0.f:maxWidth,maxHeight==0.f?0.f:maxHeight,
+                          size==0.f?0.f:size,weight,align,chinese};
+        if(const auto found=singleLineIndex.find(key);found!=singleLineIndex.end()){
+            if(found->second!=singleLineLru.begin())
+                singleLineLru.splice(singleLineLru.begin(),singleLineLru,found->second);
+            return &(*found->second);
+        }
+        const auto format=Format(size,weight,align,text);if(!format)return nullptr;
+        Com<IDWriteTextLayout> layout;
+        if(FAILED(factories->write->CreateTextLayout(text.data(),static_cast<UINT32>(text.size()),
+                format,maxWidth,maxHeight,layout.Put())))return nullptr;
+        bool needsClip=true;
+        DWRITE_TEXT_METRICS tm{};
+        DWRITE_OVERHANG_METRICS ov{};
+        if(SUCCEEDED(layout->GetMetrics(&tm))&&SUCCEEDED(layout->GetOverhangMetrics(&ov))){
+            needsClip=ov.left>0.f||ov.top>0.f||ov.right>0.f||ov.bottom>0.f||
+                      tm.widthIncludingTrailingWhitespace>maxWidth||tm.height>maxHeight;
+        }
+        if(singleLineLru.size()>=SingleLineCacheCap){
+            singleLineIndex.erase(singleLineLru.back().key);
+            singleLineLru.pop_back();
+        }
+        singleLineLru.emplace_front();
+        auto& entry=singleLineLru.front();
+        entry.key=std::move(key);
+        entry.layout.value=layout.value;
+        layout.value=nullptr;
+        entry.needsClip=needsClip;
+        singleLineIndex.emplace(entry.key,singleLineLru.begin());
+        return &entry;
+    }
+    bool EndFrame(){
+        if(!drawing)return false;
+        while(clips){target->PopAxisAlignedClip();--clips;}
+        drawing=false;
+        if(FAILED(target->EndDraw())){
+            images.clear();preparedImages.clear();frameImages.clear();
+            context.Reset();target.Reset();brush.Reset();
+            clearWidth=width;clearHeight=height;
+            return false;
+        }
+        for(auto it=preparedImages.begin();it!=preparedImages.end();){
+            if(it->second.used){
+                it->second.ttl=PreparedImageTtlFrames;
+                ++it;
+            }else if(it->second.weakPixels.expired()||it->second.ttl<=1){
+                it=preparedImages.erase(it);
+            }else{
+                --it->second.ttl;
+                ++it;
+            }
+        }
+        frameImages.erase(std::remove_if(frameImages.begin(),frameImages.end(),
+            [](const auto& image){return !image.used;}),frameImages.end());
+        return true;
+    }
 };
 WidgetCanvas::WidgetCanvas():state_(std::make_unique<State>()){}
 WidgetCanvas::~WidgetCanvas()=default;
@@ -139,24 +245,28 @@ bool WidgetCanvas::Begin(float width,float height,unsigned dpi){
         }
         if(FAILED(s.target->QueryInterface(__uuidof(ID2D1DeviceContext),reinterpret_cast<void**>(s.context.Put()))))
             s.context.Reset();
-        s.width=w;s.height=h;s.dpi=dpi;++s.generation;
+        s.width=w;s.height=h;s.dpi=dpi;s.clearWidth=w;s.clearHeight=h;++s.generation;
     }
     s.scale=1;s.offsetX=s.offsetY=0;
-    s.target->BeginDraw();s.target->SetTransform(D2D1::Matrix3x2F::Identity());s.target->Clear(D2D1::ColorF(0,0,0,0));
-    for(auto& image:s.preparedImages)image.used=false;
+    s.target->BeginDraw();s.target->SetTransform(D2D1::Matrix3x2F::Identity());
+    if(s.clearWidth<s.width||s.clearHeight<s.height){
+        const float dipW=std::ceil(static_cast<float>(s.clearWidth)*96.f/static_cast<float>(s.dpi))+1.f;
+        const float dipH=std::ceil(static_cast<float>(s.clearHeight)*96.f/static_cast<float>(s.dpi))+1.f;
+        s.target->PushAxisAlignedClip(D2D1::RectF(0.f,0.f,dipW,dipH),D2D1_ANTIALIAS_MODE_ALIASED);
+        s.target->Clear(D2D1::ColorF(0,0,0,0));
+        s.target->PopAxisAlignedClip();
+    }else{
+        s.target->Clear(D2D1::ColorF(0,0,0,0));
+    }
+    s.clearWidth=s.width;s.clearHeight=s.height;
+    for(auto& [ptr,image]:s.preparedImages){(void)ptr;image.used=false;}
     for(auto& image:s.frameImages)image.used=false;
     s.target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);s.drawing=true;
     return true;
 }
 bool WidgetCanvas::Finish(WidgetBitmap& out){
-    auto& s=*state_;if(!s.drawing)return false;
-    while(s.clips)PopClip();
-    s.drawing=false;
-    if(FAILED(s.target->EndDraw())){s.images.clear();s.preparedImages.clear();s.frameImages.clear();s.context.Reset();s.target.Reset();s.brush.Reset();return false;}
-    s.preparedImages.erase(std::remove_if(s.preparedImages.begin(),s.preparedImages.end(),
-        [](const auto& image){return !image.used;}),s.preparedImages.end());
-    s.frameImages.erase(std::remove_if(s.frameImages.begin(),s.frameImages.end(),
-        [](const auto& image){return !image.used;}),s.frameImages.end());
+    auto& s=*state_;
+    if(!s.EndFrame())return false;
     out.width = s.width;
     out.height = s.height;
     // CopyPixels overwrites the entire frame. Keep the existing storage on same-size draws.
@@ -167,18 +277,45 @@ bool WidgetCanvas::Finish(WidgetBitmap& out){
     return false;
 }
 bool WidgetCanvas::FinishTo(void* pixels,unsigned width,unsigned height){
-    auto& s=*state_;if(!s.drawing)return false;
-    while(s.clips)PopClip();
-    s.drawing=false;
-    if(FAILED(s.target->EndDraw())){s.images.clear();s.preparedImages.clear();s.frameImages.clear();s.context.Reset();s.target.Reset();s.brush.Reset();return false;}
-    s.preparedImages.erase(std::remove_if(s.preparedImages.begin(),s.preparedImages.end(),
-        [](const auto& image){return !image.used;}),s.preparedImages.end());
-    s.frameImages.erase(std::remove_if(s.frameImages.begin(),s.frameImages.end(),
-        [](const auto& image){return !image.used;}),s.frameImages.end());
+    auto& s=*state_;
+    if(!s.EndFrame())return false;
     if(!pixels||width!=s.width||height!=s.height)return false;
     const auto bytes=static_cast<std::size_t>(s.width)*s.height*4;
     if(SUCCEEDED(s.bitmap->CopyPixels(nullptr,s.width*4,static_cast<UINT>(bytes),static_cast<BYTE*>(pixels))))return true;
     std::memset(pixels,0,bytes);
+    return false;
+}
+bool WidgetCanvas::FinishInto(void* dstBgra,unsigned dstStrideBytes,unsigned liveWidth,unsigned liveHeight,bool clearOutside){
+    auto& s=*state_;
+    if(!s.EndFrame())return false;
+    if(!dstBgra||!liveWidth||!liveHeight)return false;
+    const unsigned copyW=(std::min)(liveWidth,s.width);
+    const unsigned copyH=(std::min)(liveHeight,s.height);
+    if(!copyW||!copyH)return false;
+    const std::size_t rowBytes=static_cast<std::size_t>(copyW)*4u;
+    if(dstStrideBytes<rowBytes)return false;
+    const std::uint64_t totalBytes=static_cast<std::uint64_t>(dstStrideBytes)*copyH;
+    if(totalBytes>static_cast<std::uint64_t>(UINT_MAX))return false;
+    const WICRect region{0,0,static_cast<INT>(copyW),static_cast<INT>(copyH)};
+    auto* dst=static_cast<BYTE*>(dstBgra);
+    if(SUCCEEDED(s.bitmap->CopyPixels(&region,dstStrideBytes,static_cast<UINT>(totalBytes),dst))){
+        // Next Begin() only needs to clear the live rect (+4 px AA/shadow slack).
+        s.clearWidth=(std::min)(s.width,copyW+4u);
+        s.clearHeight=(std::min)(s.height,copyH+4u);
+        if(clearOutside){
+            if(dstStrideBytes>rowBytes){
+                const std::size_t tail=static_cast<std::size_t>(dstStrideBytes)-rowBytes;
+                for(unsigned row=0;row<copyH;++row)
+                    std::memset(dst+static_cast<std::size_t>(row)*dstStrideBytes+rowBytes,0,tail);
+            }
+            for(unsigned row=copyH;row<liveHeight;++row)
+                std::memset(dst+static_cast<std::size_t>(row)*dstStrideBytes,0,dstStrideBytes);
+        }
+        return true;
+    }
+    const unsigned clearRows=clearOutside?liveHeight:copyH;
+    for(unsigned row=0;row<clearRows;++row)
+        std::memset(dst+static_cast<std::size_t>(row)*dstStrideBytes,0,clearOutside?dstStrideBytes:rowBytes);
     return false;
 }
 unsigned WidgetCanvas::SurfaceWidth() const{return state_->width;}
@@ -187,13 +324,29 @@ void WidgetCanvas::Text(const std::wstring& text,WidgetRect r,float size,std::ui
     Text(text,r,size,rgb,alpha,semibold?WidgetTextWeight::Semibold:WidgetTextWeight::Normal,align);
 }
 void WidgetCanvas::Text(const std::wstring& text,WidgetRect r,float size,std::uint32_t rgb,float alpha,WidgetTextWeight weight,WidgetTextAlign align){
-    auto& s=*state_;if(!s.drawing||text.empty()||r.width<=0||r.height<=0||!std::isfinite(size)||size<=0)return;
-    const auto format=s.Format(size,weight,align,text);if(!format)return;
-    const auto draw=[&](WidgetRect bounds){s.target->DrawText(text.data(),static_cast<UINT32>(text.size()),format,Rect(bounds),s.brush.value,D2D1_DRAW_TEXT_OPTIONS_CLIP);};
-    // Keep glyph edges crisp at small sizes; the transparent surface already
-    // provides enough contrast without a second offset glyph pass.
-    s.Color(0,.12f*alpha);auto shadow=r;shadow.y+=1;draw(shadow);
-    s.Color(rgb,alpha);draw(r);
+    auto& s=*state_;
+    if(!s.drawing||text.empty()||!std::isfinite(r.x)||!std::isfinite(r.y)||
+       !std::isfinite(r.width)||!std::isfinite(r.height)||r.width<=0||r.height<=0||
+       !std::isfinite(size)||size<=0)return;
+    const auto* entry=s.SingleLine(text,r.width,r.height,size,weight,align);
+    if(!entry)return;
+    // Reuse one cached IDWriteTextLayout for both drop-shadow and foreground passes.
+    if(entry->needsClip){
+        auto shadow=r;shadow.y+=1.f;
+        s.target->PushAxisAlignedClip(Rect(shadow),D2D1_ANTIALIAS_MODE_ALIASED);
+        s.Color(0,.12f*alpha);
+        s.target->DrawTextLayout(D2D1::Point2F(r.x,r.y+1.f),entry->layout.value,s.brush.value,D2D1_DRAW_TEXT_OPTIONS_NONE);
+        s.target->PopAxisAlignedClip();
+        s.target->PushAxisAlignedClip(Rect(r),D2D1_ANTIALIAS_MODE_ALIASED);
+        s.Color(rgb,alpha);
+        s.target->DrawTextLayout(D2D1::Point2F(r.x,r.y),entry->layout.value,s.brush.value,D2D1_DRAW_TEXT_OPTIONS_NONE);
+        s.target->PopAxisAlignedClip();
+    }else{
+        s.Color(0,.12f*alpha);
+        s.target->DrawTextLayout(D2D1::Point2F(r.x,r.y+1.f),entry->layout.value,s.brush.value,D2D1_DRAW_TEXT_OPTIONS_NONE);
+        s.Color(rgb,alpha);
+        s.target->DrawTextLayout(D2D1::Point2F(r.x,r.y),entry->layout.value,s.brush.value,D2D1_DRAW_TEXT_OPTIONS_NONE);
+    }
 }
 void WidgetCanvas::SerifText(const std::wstring& text,WidgetRect r,float size,std::uint32_t rgb,float alpha,WidgetTextWeight weight,WidgetTextAlign align){
     auto& s=*state_;if(!s.drawing||text.empty()||r.width<=0||r.height<=0||!std::isfinite(size)||size<=0)return;
@@ -379,31 +532,50 @@ std::size_t WidgetCanvas::CachedImages() const{return state_->images.size();}
 std::size_t WidgetCanvas::CachedImageVariants() const{
     std::size_t count=0;for(const auto& entry:state_->images)count+=entry.second.variants.size();return count;
 }
-std::size_t WidgetCanvas::CachedBitmaps() const{return state_->preparedImages.size();}
+std::size_t WidgetCanvas::CachedBitmaps() const{
+    std::size_t active=0;
+    for(const auto& [ptr,image]:state_->preparedImages){
+        (void)ptr;
+        if(image.used)++active;
+    }
+    return active;
+}
 bool WidgetCanvas::ImageBitmap(std::shared_ptr<const WidgetBitmap> pixels,WidgetRect bounds,float opacity,float radius,bool highQuality){
     auto& s=*state_;
     if(!s.drawing||!pixels||!pixels->width||!pixels->height||pixels->width>256||pixels->height>256||
        pixels->pixels.size()!=static_cast<std::size_t>(pixels->width)*pixels->height||
        !std::isfinite(bounds.width)||!std::isfinite(bounds.height)||bounds.width<=0||bounds.height<=0||!std::isfinite(opacity))return false;
-    auto found=std::find_if(s.preparedImages.begin(),s.preparedImages.end(),
-        [&](const auto& image){return image.pixels==pixels;});
+    const WidgetBitmap* key=pixels.get();
+    auto found=s.preparedImages.find(key);
+    if(found!=s.preparedImages.end()&&found->second.weakPixels.lock().get()!=key){
+        s.preparedImages.erase(found);
+        found=s.preparedImages.end();
+    }
     if(found==s.preparedImages.end()){
         if(s.preparedImages.size()>=128){
-            const auto unused=std::find_if(s.preparedImages.begin(),s.preparedImages.end(),
-                [](const auto& image){return !image.used;});
-            if(unused==s.preparedImages.end())return false;
-            s.preparedImages.erase(unused);
+            auto victim=s.preparedImages.end();
+            for(auto it=s.preparedImages.begin();it!=s.preparedImages.end();++it){
+                if(!it->second.used&&(victim==s.preparedImages.end()||it->second.ttl<victim->second.ttl))
+                    victim=it;
+            }
+            if(victim==s.preparedImages.end())return false;
+            s.preparedImages.erase(victim);
         }
         auto image=std::make_unique<Com<ID2D1Bitmap>>();
         const auto props=D2D1::BitmapProperties(
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED),96,96);
         if(FAILED(s.target->CreateBitmap(D2D1::SizeU(pixels->width,pixels->height),pixels->pixels.data(),
             pixels->width*4,props,image->Put())))return false;
-        s.preparedImages.push_back({std::move(pixels),std::move(image),true});
-        found=std::prev(s.preparedImages.end());
+        State::Image entry;
+        entry.weakPixels=pixels;
+        entry.bitmap=std::move(image);
+        entry.ttl=State::PreparedImageTtlFrames;
+        entry.used=true;
+        found=s.preparedImages.emplace(key,std::move(entry)).first;
     }
-    found->used=true;
-    const auto size=found->bitmap->value->GetSize();
+    found->second.used=true;
+    found->second.ttl=State::PreparedImageTtlFrames;
+    const auto size=found->second.bitmap->value->GetSize();
     const float scale=std::min(bounds.width/size.width,bounds.height/size.height);
     const float width=size.width*scale,height=size.height*scale;
     bounds.x+=(bounds.width-width)/2;bounds.y+=(bounds.height-height)/2;
@@ -413,7 +585,7 @@ bool WidgetCanvas::ImageBitmap(std::shared_ptr<const WidgetBitmap> pixels,Widget
         Com<ID2D1BitmapBrush> imageBrush;
         const auto brushProperties=D2D1::BrushProperties(alpha,
             D2D1::Matrix3x2F::Scale(scale,scale)*D2D1::Matrix3x2F::Translation(bounds.x,bounds.y));
-        if(SUCCEEDED(s.target->CreateBitmapBrush(found->bitmap->value,D2D1::BitmapBrushProperties(),brushProperties,imageBrush.Put()))){
+        if(SUCCEEDED(s.target->CreateBitmapBrush(found->second.bitmap->value,D2D1::BitmapBrushProperties(),brushProperties,imageBrush.Put()))){
             radius=std::min(radius,std::min(width,height)/2);
             s.target->FillRoundedRectangle(D2D1::RoundedRect(destination,radius,radius),imageBrush.value);
             return true;
@@ -426,8 +598,8 @@ bool WidgetCanvas::ImageBitmap(std::shared_ptr<const WidgetBitmap> pixels,Widget
     const float physicalH=height*static_cast<float>(s.dpi)/96.f;
     const bool exactPixelSize=std::abs(physicalW-size.width)<.75f&&std::abs(physicalH-size.height)<.75f;
     if(highQuality&&!exactPixelSize&&s.context.value)
-        s.context->DrawBitmap(found->bitmap->value,&destination,alpha,D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,nullptr,nullptr);
-    else s.target->DrawBitmap(found->bitmap->value,destination,alpha,D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        s.context->DrawBitmap(found->second.bitmap->value,&destination,alpha,D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,nullptr,nullptr);
+    else s.target->DrawBitmap(found->second.bitmap->value,destination,alpha,D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     return true;
 }
 bool WidgetCanvas::ImageFrame(std::shared_ptr<const WidgetBitmap> pixels,WidgetRect bounds,float opacity,bool highQuality){

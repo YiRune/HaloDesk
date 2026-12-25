@@ -129,8 +129,10 @@ std::wstring ZoneCity() {
 
 // The dial and text share a square design. The caller centres that design
 // inside the independently sized panel and supplies its side in DIP.
-bool DrawCard(IDWriteFactory* write, ID2D1Factory* factory, ID2D1RenderTarget* target, clock::Style style,
+bool DrawCard(IDWriteFactory* write, ID2D1RenderTarget* target, ID2D1SolidColorBrush* brush,
+              ID2D1StrokeStyle* round, clock::Style style,
               const clock::Appearance& appearance, const SYSTEMTIME& time, float size) {
+    if (!brush || !round) return false;
     const float unit=size/170.0f;
     const int rgb=appearance.customColor ? appearance.color : 0xffffff;
     const float opacity=appearance.customColor ? static_cast<float>(appearance.alpha)/255.0f : 1.0f;
@@ -138,8 +140,7 @@ bool DrawCard(IDWriteFactory* write, ID2D1Factory* factory, ID2D1RenderTarget* t
         return D2D1::ColorF(static_cast<float>((rgb>>16)&255)/255.0f,static_cast<float>((rgb>>8)&255)/255.0f,
                             static_cast<float>(rgb&255)/255.0f,alpha*opacity);
     };
-    Com<ID2D1SolidColorBrush> brush;
-    if (FAILED(target->CreateSolidColorBrush(tint(1),brush.put()))) return false;
+    brush->SetColor(tint(1));
     const auto text=[&](const std::wstring& value,float points,DWRITE_FONT_WEIGHT weight,float centerX,float centerY,
                         float boxWidth,float alpha,const wchar_t* family=L"Segoe UI",bool leading=false) {
         Com<IDWriteTextFormat> format;
@@ -158,7 +159,7 @@ bool DrawCard(IDWriteFactory* write, ID2D1Factory* factory, ID2D1RenderTarget* t
             SUCCEEDED(typography->AddFontFeature({DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,1})))
             layout->SetTypography(typography.get(),{0,static_cast<UINT32>(value.size())});
         brush->SetColor(tint(alpha));
-        target->DrawTextLayout(D2D1::Point2F((leading ? centerX : centerX-boxWidth/2)*unit,centerY*unit-boxHeight/2),layout.get(),brush.get(),
+        target->DrawTextLayout(D2D1::Point2F((leading ? centerX : centerX-boxWidth/2)*unit,centerY*unit-boxHeight/2),layout.get(),brush,
                                D2D1_DRAW_TEXT_OPTIONS_NONE);
         return true;
     };
@@ -174,9 +175,6 @@ bool DrawCard(IDWriteFactory* write, ID2D1Factory* factory, ID2D1RenderTarget* t
             text(zone.empty() ? L"本地时间" : zone,14.5f,DWRITE_FONT_WEIGHT_BOLD,22,118,140,1,L"Microsoft YaHei UI",true) &&
             text(date,11.5f,DWRITE_FONT_WEIGHT_NORMAL,22,139,140,0.74f,L"Microsoft YaHei UI",true);
     }
-    Com<ID2D1StrokeStyle> round;
-    if (FAILED(factory->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND,D2D1_CAP_STYLE_ROUND,
-            D2D1_CAP_STYLE_ROUND),nullptr,0,round.put()))) return false;
     constexpr float pi=3.14159265358979f;
     constexpr float center=85,radius=71;
     const auto at=[&](float degrees,float distance) {
@@ -199,8 +197,8 @@ bool DrawCard(IDWriteFactory* write, ID2D1Factory* factory, ID2D1RenderTarget* t
             if (!numerals && !hour) continue;
             brush->SetColor(tint(numerals ? (hour ? 0.95f : 0.42f) : (quarter ? 1.0f : 0.6f)));
             const float inner=numerals ? (hour ? radius-6 : radius-3.5f) : radius-(quarter ? 13.0f : 10.0f);
-            target->DrawLine(at(static_cast<float>(tick)*6,inner),at(static_cast<float>(tick)*6,radius),brush.get(),
-                             (numerals ? (hour ? 2.0f : 1.0f) : (quarter ? 3.2f : 2.4f))*unit,round.get());
+            target->DrawLine(at(static_cast<float>(tick)*6,inner),at(static_cast<float>(tick)*6,radius),brush,
+                             (numerals ? (hour ? 2.0f : 1.0f) : (quarter ? 3.2f : 2.4f))*unit,round);
         }
         if (numerals) for (int hour=1;hour<=12;++hour) {
             const float angle=static_cast<float>(hour)*30.0f*pi/180.0f;
@@ -213,9 +211,9 @@ bool DrawCard(IDWriteFactory* write, ID2D1Factory* factory, ID2D1RenderTarget* t
     const auto hand=[&](float degrees,float length,float tail,float width,const D2D1_COLOR_F& color) {
         brush->SetColor(D2D1::ColorF(0,0,0,0.16f*color.a));
         const auto from=at(degrees+180,tail),to=at(degrees,length);
-        target->DrawLine(D2D1::Point2F(from.x,from.y+1.2f*unit),D2D1::Point2F(to.x,to.y+1.2f*unit),brush.get(),width*unit,round.get());
+        target->DrawLine(D2D1::Point2F(from.x,from.y+1.2f*unit),D2D1::Point2F(to.x,to.y+1.2f*unit),brush,width*unit,round);
         brush->SetColor(color);
-        target->DrawLine(from,to,brush.get(),width*unit,round.get());
+        target->DrawLine(from,to,brush,width*unit,round);
     };
     const float reach=style==clock::Style::AnalogSquare ? 50.0f : style==clock::Style::AnalogClassic ? 46.0f : 56.0f;
     // Hour and minute hands: a slim stem from the hub, then a rounded blade.
@@ -228,9 +226,9 @@ bool DrawCard(IDWriteFactory* write, ID2D1Factory* factory, ID2D1RenderTarget* t
     const auto red=D2D1::ColorF(1.0f,0.27f,0.23f,opacity);
     hand(seconds*6,reach+5,13,1.5f,red);
     brush->SetColor(tint(1));
-    target->FillEllipse(D2D1::Ellipse(D2D1::Point2F(center*unit,center*unit),4.2f*unit,4.2f*unit),brush.get());
+    target->FillEllipse(D2D1::Ellipse(D2D1::Point2F(center*unit,center*unit),4.2f*unit,4.2f*unit),brush);
     brush->SetColor(red);
-    target->FillEllipse(D2D1::Ellipse(D2D1::Point2F(center*unit,center*unit),2.6f*unit,2.6f*unit),brush.get());
+    target->FillEllipse(D2D1::Ellipse(D2D1::Point2F(center*unit,center*unit),2.6f*unit,2.6f*unit),brush);
     return true;
 }
 
@@ -247,9 +245,24 @@ struct ClockRenderer::State {
     Com<ID2D1Factory> draw;
     Com<IWICImagingFactory> wic;
     Com<IDWriteFontCollection> collection;
+    Com<ID2D1StrokeStyle> roundStroke;
+    Com<IWICBitmap> surface;
+    Com<ID2D1RenderTarget> target;
+    Com<ID2D1SolidColorBrush> brush;
+    unsigned surfaceWidth=0;
+    unsigned surfaceHeight=0;
+    unsigned surfaceDpi=0;
     FontLoader* loader=nullptr;
     bool registered=false;
+    void ResetSurface() {
+        brush.put();
+        target.put();
+        surface.put();
+        surfaceWidth=surfaceHeight=surfaceDpi=0;
+    }
     ~State() {
+        ResetSurface();
+        roundStroke.put();
         collection.put();
         if (registered) write->UnregisterFontCollectionLoader(loader);
         if (loader) loader->Release();
@@ -264,11 +277,16 @@ ClockRenderer::~ClockRenderer() = default;
 bool ClockRenderer::Initialize() {
     if (state_) return true;
     auto candidate=std::make_unique<State>();
-    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED,__uuidof(IDWriteFactory),
+    // Share the process DirectWrite factory/cache with WidgetCanvas instead of
+    // spinning up an isolated DirectWrite font cache instance (~4-6 MB Private).
+    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),
             reinterpret_cast<IUnknown**>(candidate->write.put()))) ||
         FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,candidate->draw.put())) ||
         FAILED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,
             __uuidof(IWICImagingFactory),reinterpret_cast<void**>(candidate->wic.put())))) return false;
+    if (FAILED(candidate->draw->CreateStrokeStyle(
+            D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND,D2D1_CAP_STYLE_ROUND,D2D1_CAP_STYLE_ROUND),
+            nullptr,0,candidate->roundStroke.put()))) return false;
     std::vector<std::wstring> files;
     const auto directory=FontDirectory();
     for (const auto* name:kFontFiles) {
@@ -279,7 +297,7 @@ bool ClockRenderer::Initialize() {
     candidate->loader=new FontLoader(std::move(files));
     if (FAILED(candidate->write->RegisterFontCollectionLoader(candidate->loader))) return false;
     candidate->registered=true;
-    const int key=1;
+    const void* const key=candidate->loader;
     if (FAILED(candidate->write->CreateCustomFontCollection(candidate->loader,&key,sizeof(key),candidate->collection.put()))) return false;
     // DirectWrite otherwise silently substitutes a system face. Require every original family.
     for (const auto* family:kFamilies) {
@@ -422,43 +440,57 @@ bool ClockRenderer::Render(clock::Style style, const clock::Appearance& appearan
         bitmap.cornerRadius=card ? widget_corner::PanelRadius(glassScope_,fullWidth,fullHeight) :
             std::min(widget_corner::Resolve(glassScope_,22.0f*scale,scale),std::min(fullWidth,fullHeight)/2.0f);
     }
-    Com<IWICBitmap> surface;
-    Com<ID2D1RenderTarget> target;
-    if (FAILED(state_->wic->CreateBitmap(bitmap.width,bitmap.height,GUID_WICPixelFormat32bppPBGRA,WICBitmapCacheOnLoad,surface.put()))) return false;
-    auto properties=D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED),static_cast<float>(dpi),static_cast<float>(dpi));
-    if (FAILED(state_->draw->CreateWicBitmapRenderTarget(surface.get(),properties,target.put()))) return false;
-    target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    // Reuse persistent WIC bitmap, D2D render target and brush across 1 Hz ticks;
+    // recreate only when pixel dimensions or DPI change.
+    if (!state_->target.get() || !state_->brush.get() || !state_->surface.get() ||
+        state_->surfaceWidth!=bitmap.width || state_->surfaceHeight!=bitmap.height || state_->surfaceDpi!=dpi) {
+        state_->ResetSurface();
+        auto properties=D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED),static_cast<float>(dpi),static_cast<float>(dpi));
+        if (FAILED(state_->wic->CreateBitmap(bitmap.width,bitmap.height,GUID_WICPixelFormat32bppPBGRA,WICBitmapCacheOnLoad,state_->surface.put())) ||
+            FAILED(state_->draw->CreateWicBitmapRenderTarget(state_->surface.get(),properties,state_->target.put())) ||
+            FAILED(state_->target->CreateSolidColorBrush(D2D1::ColorF(1,1,1,1),state_->brush.put()))) {
+            state_->ResetSurface();
+            return false;
+        }
+        state_->target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        state_->surfaceWidth=bitmap.width;
+        state_->surfaceHeight=bitmap.height;
+        state_->surfaceDpi=dpi;
+    }
+    ID2D1RenderTarget* const target=state_->target.get();
+    ID2D1SolidColorBrush* const brush=state_->brush.get();
     target->BeginDraw();
+    target->SetTransform(D2D1::Matrix3x2F::Identity());
     target->Clear(D2D1::ColorF(0,0,0,0));
     if (hoverOutline) {
-        Com<ID2D1SolidColorBrush> fillBrush;
         const float r = std::max(0.f, bitmap.cornerRadius - 0.75f);
         const auto rr = D2D1::RoundedRect(D2D1::RectF(0.75f, 0.75f, fullWidth - 0.75f, fullHeight - 0.75f), r, r);
-        if (SUCCEEDED(target->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.045f), fillBrush.put())))
-            target->FillRoundedRectangle(rr, fillBrush.get());
+        brush->SetColor(D2D1::ColorF(1, 1, 1, 0.045f));
+        target->FillRoundedRectangle(rr, brush);
     }
     if (card) {
         const float side=std::min(fullWidth,fullHeight);
         target->SetTransform(D2D1::Matrix3x2F::Translation((fullWidth-side)/2,(fullHeight-side)/2));
-        success=DrawCard(state_->write.get(),state_->draw.get(),target.get(),style,appearance,time,side);
+        success=DrawCard(state_->write.get(),target,brush,state_->roundStroke.get(),style,appearance,time,side);
     }
     for (const auto& prepared:lines) {
-        Com<ID2D1SolidColorBrush> brush;
-        if (FAILED(target->CreateSolidColorBrush(prepared->tint,brush.put()))) { success=false; break; }
-        target->DrawTextLayout(D2D1::Point2F(drawX,prepared->y+drawY),prepared->layout.get(),brush.get(),D2D1_DRAW_TEXT_OPTIONS_NONE);
+        brush->SetColor(prepared->tint);
+        target->DrawTextLayout(D2D1::Point2F(drawX,prepared->y+drawY),prepared->layout.get(),brush,D2D1_DRAW_TEXT_OPTIONS_NONE);
     }
     if (hoverOutline) {
         target->SetTransform(D2D1::Matrix3x2F::Identity());
-        Com<ID2D1SolidColorBrush> borderBrush;
         const float r = std::max(0.f, bitmap.cornerRadius - 0.75f);
         const auto rr = D2D1::RoundedRect(D2D1::RectF(0.75f, 0.75f, fullWidth - 0.75f, fullHeight - 0.75f), r, r);
-        if (SUCCEEDED(target->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, edgeHighlight ? 0.62f : 0.36f), borderBrush.put())))
-            target->DrawRoundedRectangle(rr, borderBrush.get(), edgeHighlight ? 1.5f : 1.1f);
+        brush->SetColor(D2D1::ColorF(1, 1, 1, edgeHighlight ? 0.62f : 0.36f));
+        target->DrawRoundedRectangle(rr, brush, edgeHighlight ? 1.5f : 1.1f);
     }
-    if (FAILED(target->EndDraw()) || !success) return false;
+    if (FAILED(target->EndDraw()) || !success) {
+        state_->ResetSurface();
+        return false;
+    }
     bitmap.pixels.resize(static_cast<std::size_t>(bitmap.width)*bitmap.height);
-    if (FAILED(surface->CopyPixels(nullptr,bitmap.width*4,static_cast<UINT>(bitmap.pixels.size()*4),
+    if (FAILED(state_->surface->CopyPixels(nullptr,bitmap.width*4,static_cast<UINT>(bitmap.pixels.size()*4),
         reinterpret_cast<BYTE*>(bitmap.pixels.data())))) return false;
     if (hitBody) {
         // Layered windows ignore zero-alpha pixels. Use the same rounded hit area with or without glass.

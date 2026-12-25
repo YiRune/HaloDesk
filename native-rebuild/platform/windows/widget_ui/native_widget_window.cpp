@@ -8,10 +8,9 @@
 #include "platform/windows/widget_ui/widget_placement.h"
 #include "platform/windows/widget_ui/display_layout_memory.h"
 #include "platform/windows/widget_ui/layered_surface.h"
+#include "platform/windows/widget_ui/gdiplus_runtime.h"
 #include <windowsx.h>
 #include <shellapi.h>
-#include <objidl.h>
-#include <gdiplus.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -212,8 +211,9 @@ struct NativeWidgetWindow::State {
     }
     void Stop(){
         stopping=true;PublishVisibility();moveAnchored=false;interacting=false;ClearSnapGuides();material.Detach();
+        const HWND oldWindow=window;
         if(window){auto old=window;window=nullptr;KillTimer(old,TopologySettleTimer);if(GetCapture()==old)ReleaseCapture();DestroyWindow(old);}
-        if(display){RemovePropW(display,lume::window_ids::DesktopCompanionOwnerProp);DestroyWindow(display);display=nullptr;}
+        if(display){window_layer::UnregisterDisplayCompanion(oldWindow,display);RemovePropW(display,lume::window_ids::DesktopCompanionOwnerProp);DestroyWindow(display);display=nullptr;}
         surface.Release();displaySurface.Release();canvas.reset();hover=false;edgeHover=false;closeHover=false;pressed=false;stopping=false;
     }
     // The click-through window that shows a hitShape widget's frames. It is
@@ -229,6 +229,7 @@ struct NativeWidgetWindow::State {
         if(!display)return false;
         window_layer::Register(display,window_layer::Kind::Desktop,window);
         SetPropW(display,lume::window_ids::DesktopCompanionOwnerProp,window);
+        window_layer::RegisterDisplayCompanion(window,display);
         return true;
     }
     // Follows the widget's position and visibility, directly below it.
@@ -374,14 +375,12 @@ struct NativeWidgetWindow::State {
     }
     void Menu(POINT point){
         if(menu)return;
-        Gdiplus::GdiplusStartupInput input;ULONG_PTR token=0;
-        if(Gdiplus::GdiplusStartup(&token,&input,nullptr)!=Gdiplus::Ok)return;
+        if(!lume::widget_ui::EnsureGdiplusStarted())return;
         menu=true;
         const auto result=ports.menu?ports.menu(window,point,Bounds()):
             LumeWidgetMenu::ShowActions(window,point,ports.canRefresh,false,false,false,prefs.frosted,ports.glass,prefs.locked,
                 false,0,false,ports.createLabel.empty()?nullptr:ports.createLabel.c_str(),prefs.transparent,ports.supportsNoMaterial,ports.glass,prefs.acrylic);
         menu=false;
-        Gdiplus::GdiplusShutdown(token);
         if(stopping||!window)return;
         switch(result){
             case 2:Action(WidgetAction::Refresh);break;
@@ -603,6 +602,12 @@ struct NativeWidgetWindow::State {
                 }
                 return 0;
             case NativeWidgetWindow::UpdateMessage:if(!s->stopping&&s->ports.update)s->ports.update();return 0;
+            case WM_SYSCOMMAND:
+                if((w&0xFFF0)==SC_CLOSE){
+                    if(const HWND shell=GetShellWindow())SetForegroundWindow(shell);
+                    return 0;
+                }
+                break;
             case WM_CLOSE:s->Action(WidgetAction::Close);return 0;
             case WM_DROPFILES:DragFinish(reinterpret_cast<HDROP>(w));return 0;
             case WM_NCDESTROY:KillTimer(hwnd,TopologySettleTimer);s->snap.Clear();RemovePropW(hwnd,lume::window_ids::DesktopWidgetProp);RemovePropW(hwnd,lume::window_ids::DesktopBottomProp);

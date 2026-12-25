@@ -51,7 +51,9 @@
 #include "apps/shell/clock_session.h"
 #include <objbase.h>
 #include <array>
+#include <cctype>
 #include <filesystem>
+#include <mutex>
 #include <deque>
 #include <set>
 #include <map>
@@ -85,6 +87,31 @@ MinimizeAnimationScope AnimationScope(const DesktopApplicationOptions& options) 
 }
 ApplicationSettingsOptions SettingsOptions(const DesktopApplicationOptions& options) {
     auto settings=options.applicationSettings;settings.verification=options.verification;return settings;
+}
+std::optional<std::wstring_view> ExtractWideJsonScalar(std::wstring_view json, std::wstring_view key) noexcept {
+    std::wstring needle;
+    needle.reserve(key.size() + 3);
+    needle.push_back(L'"');
+    needle.append(key);
+    needle.append(L"\":");
+    const auto found = json.find(needle);
+    if (found == std::wstring_view::npos) return std::nullopt;
+    std::size_t pos = found + needle.size();
+    while (pos < json.size() && (json[pos] == L' ' || json[pos] == L'\t')) ++pos;
+    if (pos >= json.size()) return std::nullopt;
+    if (json[pos] == L'"') {
+        const std::size_t start = pos + 1;
+        std::size_t end = start;
+        while (end < json.size()) {
+            if (json[end] == L'\\') { end += 2; continue; }
+            if (json[end] == L'"') return json.substr(start, end - start);
+            ++end;
+        }
+        return std::nullopt;
+    }
+    if (json.substr(pos, 4) == L"true") return std::wstring_view(L"true");
+    if (json.substr(pos, 5) == L"false") return std::wstring_view(L"false");
+    return std::nullopt;
 }
 }
 struct DesktopApplication::State {
@@ -442,6 +469,15 @@ struct DesktopApplication::State {
                 value.taskbarFullyHidden=[this]{return taskbar.FullyHidden();};
                 value.suppressTaskbarForStartMenu=[this]{return taskbar.SuppressForStartMenu();};
                 value.openTrayApp=[this](std::string_view source){return !exiting&&dynamicIsland.OpenNotificationApp(source);};
+                value.toggleSystemTaskbar=[this]{
+                    if(exiting)return;
+                    auto prefs=taskbar.Preferences();
+                    if(!prefs.enabled){prefs.enabled=true;prefs.autoHideTaskbar=true;}
+                    else prefs.autoHideTaskbar=!prefs.autoHideTaskbar;
+                    taskbar.Apply(prefs);
+                    Post(taskbar.State());
+                    Wake();
+                };
                 if(!value.nowPlaying)value.nowPlaying=[this]{return NowPlayingCover();};return value;}(),
             Notifier(ManagerPage::Dock),
             [this]{Open(ManagerPage::Home);},[this]{Open(ManagerPage::Dock);},[this]{return window.IsShown();}),
@@ -462,12 +498,20 @@ struct DesktopApplication::State {
                 if(!applicationSettings.HasWork()) {
                     const auto settings=applicationSettings.Preferences();
                     window.SetInterfaceScale(settings.interfaceScale);
-                    SetGamePreferences(settings);
+                    ApplyApplicationPreferences(settings);
                 }
                 Post(message);
                 if(!exiting){const bool en=applicationSettings.Preferences().language=="en";dynamicIsland.SetEnglish(en);deviceBattery.SetEnglish(en);lume::platform::windows::TodoSheetWindow::SetEnglish(en);Wake();}
             },
-            [](const application_settings::Preferences::PerformanceSettings&) { return true; }),
+            [this](const application_settings::Preferences::PerformanceSettings& perf) {
+                {
+                    std::lock_guard<std::mutex> lock(pendingPerfMutex);
+                    pendingPerfSettings = perf;
+                    pendingPerfDirty.store(true, std::memory_order_release);
+                }
+                Wake();
+                return true;
+            }),
         appInstance(instance),
         musicDesktop(instance,DesktopMusicOptions(),
             [this](const ui::MusicPageCommand& command){MusicDesktopCommand(command);},[this]{Open(ManagerPage::MusicDesktop);}),
@@ -622,8 +666,7 @@ struct DesktopApplication::State {
     inline static State* externalMusicOwner=nullptr;
     UINT_PTR externalMusicTimer=0;
     UINT_PTR memoryTrimTimer=0;
-    ULONGLONG startedTick=0,lastMemoryTrimTick=0;
-    bool initialMemoryTrimDone=false;
+    ULONGLONG lastHeapCompactTick=0;
     static void TrimProcessWorkingSet() {
         SetProcessWorkingSetSizeEx(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1), 0);
     }
@@ -631,21 +674,24 @@ struct DesktopApplication::State {
         auto* self=externalMusicOwner;
         if(!self||self->exiting||self->options.verification)return;
         const ULONGLONG now=GetTickCount64();
-        if(!self->initialMemoryTrimDone){
-            if(now-self->startedTick>=15000){
-                self->initialMemoryTrimDone=true;
-                self->lastMemoryTrimTick=now;
-                TrimProcessWorkingSet();
-            }
-            return;
-        }
-        if(now-self->lastMemoryTrimTick<60000)return;
+        if(now-self->lastHeapCompactTick<120000)return;
         LASTINPUTINFO input{sizeof(input)};
         if(!GetLastInputInfo(&input))return;
         const DWORD idleMs=GetTickCount()-input.dwTime;
         if(idleMs<30000)return;
-        self->lastMemoryTrimTick=now;
-        TrimProcessWorkingSet();
+        self->lastHeapCompactTick=now;
+        HeapCompact(GetProcessHeap(), 0);
+    }
+    std::string appliedLaunchpadHotkey;
+    std::mutex pendingPerfMutex;
+    application_settings::Preferences::PerformanceSettings pendingPerfSettings;
+    std::atomic<bool> pendingPerfDirty{false};
+    void ApplyApplicationPreferences(const application_settings::Preferences& prefs) {
+        SetGamePreferences(prefs);
+        if (prefs.launchpadHotkey != appliedLaunchpadHotkey) {
+            appliedLaunchpadHotkey = prefs.launchpadHotkey;
+            dock.SetLaunchpadHotkey(prefs.launchpadHotkey);
+        }
     }
     void SyncExternalMusicTimer(){
         if(options.verification||exiting||!ran)return;
@@ -836,17 +882,24 @@ struct DesktopApplication::State {
     // log, so a report shows when (and in which order) things went wrong.
     void TraceState(const std::wstring& message) {
         if(options.verification||message.size()>262144||message.find(L"-state\"")==std::wstring::npos)return;
-        const auto value=nlohmann::json::parse(Utf8(message),nullptr,false);
-        if(!value.is_object())return;
-        const auto type=value.value("type",std::string{});
-        if(type.size()<7||type.compare(type.size()-6,6,"-state")!=0||type.rfind("music",0)==0||type=="resource-snapshot")return;
+        const auto typeView=ExtractWideJsonScalar(message,L"type");
+        if(!typeView||typeView->size()<7||typeView->compare(typeView->size()-6,6,L"-state")!=0||
+           typeView->rfind(L"music",0)==0||*typeView==L"resource-snapshot")return;
         std::string signature;
-        for(const auto* field:{"error","catalogError","weatherError","materialStatus","loadStatus","status","enabled","running","mode","pendingRecovery"}) {
-            const auto item=value.find(field);
-            if(item==value.end())continue;
-            if(item->is_string())signature+=std::string(" ")+field+"="+item->get<std::string>();
-            else if(item->is_boolean())signature+=std::string(" ")+field+"="+(item->get<bool>()?"true":"false");
+        static constexpr std::pair<std::wstring_view,const char*> kTraceFields[]={
+            {L"error","error"},{L"catalogError","catalogError"},{L"weatherError","weatherError"},
+            {L"materialStatus","materialStatus"},{L"loadStatus","loadStatus"},{L"status","status"},
+            {L"enabled","enabled"},{L"running","running"},{L"mode","mode"},{L"pendingRecovery","pendingRecovery"}
+        };
+        for(const auto& [wkey,akey]:kTraceFields) {
+            const auto scalar=ExtractWideJsonScalar(message,wkey);
+            if(!scalar)continue;
+            signature+=' ';
+            signature+=akey;
+            signature+='=';
+            signature+=Utf8(std::wstring(*scalar));
         }
+        const auto type=Utf8(std::wstring(*typeView));
         auto& last=tracedStates[type];
         if(signature.empty()||last==signature)return;
         last=signature;
@@ -1028,7 +1081,7 @@ struct DesktopApplication::State {
         Post(std::wstring(L"{\"version\":1,\"type\":\"navigate\",\"page\":\"")+name+L"\"}");
     }
     void SetGamePreferences(const application_settings::Preferences& prefs) {
-        gamePolicy.Configure(true,prefs.gamePrograms);
+        gamePolicy.Configure(prefs.performanceSettings,prefs.gamePrograms);
         window_layer::Refresh();
     }
     bool ObserveGame(const window_layer::Context& state) {
@@ -1046,6 +1099,15 @@ struct DesktopApplication::State {
         return idle;
     }
     void DrainPendingWork(){
+        if (!exiting && pendingPerfDirty.exchange(false, std::memory_order_acq_rel)) {
+            application_settings::Preferences::PerformanceSettings perf;
+            {
+                std::lock_guard<std::mutex> lock(pendingPerfMutex);
+                perf = pendingPerfSettings;
+            }
+            gamePolicy.Configure(perf, applicationSettings.Preferences().gamePrograms);
+            window_layer::Refresh();
+        }
         if (!exiting && appliedGameIdle!=desiredGameIdle) {
             appliedGameIdle=desiredGameIdle;
             dock.SetGameIdle(appliedGameIdle);
@@ -1095,7 +1157,8 @@ struct DesktopApplication::State {
     void CloseManager(){materialPermission.Cancel();calendar.ForEach([](CalendarSession& session){session.CancelEditor();});window.RequestClose();}
     void Exit(){
         if(exiting)return;
-        exiting=true;materialPermission.Cancel();reminders.Shutdown();calendar.ForEach([](CalendarSession& session){session.CancelEditor();});
+        exiting=true;
+        materialPermission.Cancel();reminders.Shutdown();calendar.ForEach([](CalendarSession& session){session.CancelEditor();});
         // WM_QUIT also unwinds a native editor, which reposts it to the page loop.
         if(window.Handle())window.ForceClose();else {awaitingQuit=true;PostQuitMessage(0);}
         Wake();
@@ -1197,9 +1260,9 @@ struct DesktopApplication::State {
         ExitGuard exitGuard;
         if(!options.verification)exitGuard.Start(options.taskbarPaths.stateFile);
         externalMusicOwner=this;
-        startedTick=GetTickCount64();
+        lastHeapCompactTick=GetTickCount64();
         struct StopExternalMusic{State* owner;~StopExternalMusic(){if(owner->externalMusicTimer){KillTimer(nullptr,owner->externalMusicTimer);owner->externalMusicTimer=0;}if(owner->memoryTrimTimer){KillTimer(nullptr,owner->memoryTrimTimer);owner->memoryTrimTimer=0;}externalMusicOwner=nullptr;}} stopExternalMusic{this};
-        if(!options.verification)memoryTrimTimer=SetTimer(nullptr,0,15000,&MemoryTrimTick);
+        if(!options.verification)memoryTrimTimer=SetTimer(nullptr,0,60000,&MemoryTrimTick);
         const auto initialized=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);if(FAILED(initialized))return 1;
         // Display permissions must be ready before any restored widget can show.
         lume::platform::windows::desktop_level::Watcher desktopLevel;
@@ -1220,6 +1283,10 @@ struct DesktopApplication::State {
                 " visible="+std::to_string(IsWindowVisible(window)!=FALSE));
         };
         lifecycle.Restore();
+        if(!options.verification)ApplyApplicationPreferences(applicationSettings.Preferences());
+        dock.SetDoNotDisturbCallback([this](bool enabled){
+            if(!exiting)dynamicIsland.SetDoNotDisturb(enabled);
+        }, dynamicIsland.DoNotDisturb());
         SyncExternalMusicTimer();
         // Capture initial state only when the diagnostics feature is enabled.
         if constexpr(diagnostics::FeatureEnabled)for(const auto& snapshot:{clock.State(),calendar.State(),performance.State(),spectrum.State(),
@@ -1244,7 +1311,7 @@ struct DesktopApplication::State {
                 window.SetInterfaceScale(applicationSettings.Preferences().interfaceScale);
                 result=window.Run(instance,[this](ui::PageCommand command){Dispatch(command);return std::wstring{};},options.verification,options.readyScript);
                 visible=false;ready=false;dynamicIsland.SetToolsVisible(false);dynamicIsland.ReleasePreview();calendar.ForEach([](CalendarSession& session){session.CancelEditor();});dock.Refresh();
-                if(!options.verification){lastMemoryTrimTick=GetTickCount64();TrimProcessWorkingSet();}
+                if(!options.verification){lastHeapCompactTick=GetTickCount64();TrimProcessWorkingSet();}
             }
             // WebView Run consumes its own WM_QUIT and releases all COM ownership.
             // Retain this same native composition until its final widget closes.

@@ -28,10 +28,14 @@ DecodedPreferences DecodePreferences(std::string_view bytes) noexcept {
             (current && (!hasUpdateReminders || !hasPerformanceSettings || hasBalancedMode)) ||
             (!current && (!hasBalancedMode || hasPerformanceSettings))) return {{}, "preferences-invalid"};
         const bool hasGames=json.contains("gamePrograms");
+        const bool hasLaunchpadHotkey = current && json.contains("launchpadHotkey");
+        const bool hasClipboardHotkey = current && json.contains("clipboardHotkey");
+        const bool hasScreenshotHotkey = current && json.contains("screenshotHotkey");
         const auto baseKeys = current ? 3u : 4u;
         if (json.size() != baseKeys + (hasGames ? 1u : 0u) + (hasDirectory ? 1u : 0u) +
                 (hasScale ? 1u : 0u) + (hasTheme ? 1u : 0u) + (hasUpdateReminders ? 1u : 0u) +
-                (hasPerformanceSettings ? 1u : 0u) || !json.at("language").is_string() ||
+                (hasPerformanceSettings ? 1u : 0u) + (hasLaunchpadHotkey ? 1u : 0u) +
+                (hasClipboardHotkey ? 1u : 0u) + (hasScreenshotHotkey ? 1u : 0u) || !json.at("language").is_string() ||
             (!current && !json.at("balancedMode").is_boolean()) || !json.at("autostart").is_boolean())
             return {{}, "preferences-invalid"};
         Preferences preferences;
@@ -103,6 +107,18 @@ DecodedPreferences DecodePreferences(std::string_view bytes) noexcept {
                 preferences.gamePrograms.push_back(path);
             }
         }
+        const auto readHotkey = [&](const char* key, bool present, std::string& out) -> bool {
+            if (!present) return true;
+            if (!json.at(key).is_string()) return false;
+            const auto value = json.at(key).get<std::string>();
+            if (!IsValidHotkeyString(value)) return false;
+            out = value;
+            return true;
+        };
+        if (!readHotkey("launchpadHotkey", hasLaunchpadHotkey, preferences.launchpadHotkey) ||
+            !readHotkey("clipboardHotkey", hasClipboardHotkey, preferences.clipboardHotkey) ||
+            !readHotkey("screenshotHotkey", hasScreenshotHotkey, preferences.screenshotHotkey))
+            return {{}, "preferences-invalid"};
         return {preferences, {}};
     } catch (...) { return {{}, "preferences-invalid"}; }
 }
@@ -119,6 +135,9 @@ std::string EncodePreferences(const Preferences& preferences) {
             {"restartAfterLockScreen", performance.restartAfterLockScreen},
             {"displayPausePolicy", performance.displayPausePolicy}, {"algorithm", performance.algorithm}}}};
     if (!preferences.gamePrograms.empty()) json["gamePrograms"]=preferences.gamePrograms;
+    if (preferences.launchpadHotkey != DefaultLaunchpadHotkey) json["launchpadHotkey"] = preferences.launchpadHotkey;
+    if (preferences.clipboardHotkey != DefaultClipboardHotkey) json["clipboardHotkey"] = preferences.clipboardHotkey;
+    if (preferences.screenshotHotkey != DefaultScreenshotHotkey) json["screenshotHotkey"] = preferences.screenshotHotkey;
     return json.dump();
 }
 std::wstring SerializeSnapshot(const Snapshot& state) {
@@ -142,6 +161,12 @@ std::wstring SerializeSnapshot(const Snapshot& state) {
     if (!state.pendingDataDirectory.empty()) json["pendingDataDirectory"] = state.pendingDataDirectory;
     if (!state.dataDirectoryError.empty()) json["dataDirectoryError"] = state.dataDirectoryError;
     if (state.highPriorityStartup) json["highPriorityStartup"] = true;
+    if (state.preferences.launchpadHotkey != DefaultLaunchpadHotkey) json["launchpadHotkey"] = state.preferences.launchpadHotkey;
+    if (state.preferences.clipboardHotkey != DefaultClipboardHotkey) json["clipboardHotkey"] = state.preferences.clipboardHotkey;
+    if (state.preferences.screenshotHotkey != DefaultScreenshotHotkey) json["screenshotHotkey"] = state.preferences.screenshotHotkey;
+    if (!state.backupStatus.empty()) json["backupStatus"] = state.backupStatus;
+    if (!state.backupError.empty()) json["backupError"] = state.backupError;
+    if (state.backupFileCount > 0) json["backupFileCount"] = state.backupFileCount;
     const auto encoded = json.dump(-1, ' ', true);
     return {encoded.begin(), encoded.end()};
 }

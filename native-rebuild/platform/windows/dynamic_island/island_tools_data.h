@@ -32,12 +32,15 @@ struct IslandClip {
     std::vector<unsigned char> ImageData() const;
     unsigned imageWidth=0,imageHeight=0;
     std::shared_ptr<const WidgetBitmap> thumbnail;
+    bool pinned=false;
     bool Same(const IslandClip&) const;
 };
 enum class IslandClipboardRead { Ready, Busy, Excluded, Unsupported };
 IslandClipboardRead ReadIslandClipboard(HWND,IslandClip&);
 bool WriteIslandClipboard(HWND,const IslandClip&);
+bool WriteIslandPlainTextClipboard(HWND,const IslandClip&);
 std::wstring IslandClipLabel(const IslandClip&,bool english);
+bool IslandClipMatchesQuery(const IslandClip&,std::wstring_view query,bool english);
 
 // Shared by all monitor windows. Only UI-thread methods mutate the model;
 // encrypted, atomic persistence writes immutable snapshots off the UI thread.
@@ -58,6 +61,8 @@ public:
     bool Remember(IslandClip);
     std::shared_ptr<const IslandClip> FindClip(std::uint64_t id) const;
     bool RemoveClip(std::uint64_t id);
+    bool TogglePinClip(std::uint64_t id);
+    void ClearHistory(bool keepPinned = true);
     void Changed();
     void Flush();
 private:

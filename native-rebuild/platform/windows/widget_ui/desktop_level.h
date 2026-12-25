@@ -38,16 +38,24 @@ inline bool HostsDesktopIcons(HWND window) {
     return shell && pid == shell && GetClassNameW(window, name, 16) &&
         (!wcscmp(name, L"Progman") || !wcscmp(name, L"WorkerW"));
 }
+inline thread_local HWND cachedHost = nullptr;
+inline void InvalidateHostCache() { cachedHost = nullptr; }
 inline HWND Host() {
+    if (cachedHost && IsWindow(cachedHost) && HostsDesktopIcons(cachedHost)) return cachedHost;
+    cachedHost = nullptr;
     HWND host = nullptr;
     EnumWindows([](HWND window, LPARAM out) -> BOOL {
         if (!HostsDesktopIcons(window)) return TRUE;
         *reinterpret_cast<HWND*>(out) = window;
         return FALSE;
     }, reinterpret_cast<LPARAM>(&host));
+    if (host) {
+        cachedHost = host;
+        return host;
+    }
     // Before the icon view exists, stay above the shell window: HWND_BOTTOM
     // would leave the widget behind Progman once Explorer finishes starting.
-    return host ? host : GetShellWindow();
+    return GetShellWindow();
 }
 inline bool IsDesktopWidget(HWND window) {
     if (GetPropW(window, lume::window_ids::DesktopWidgetProp)) return true;
@@ -210,23 +218,13 @@ inline HWND ApplicationCeiling(HWND host) {
 }
 // Directly below a widget: its display window, then its glass.
 inline void KeepOwnedGlassBelow(HWND owner) {
-    struct Search { HWND owner, glass, display; } search{owner, nullptr, nullptr};
-    EnumWindows([](HWND window, LPARAM data) -> BOOL {
-        auto& result = *reinterpret_cast<Search*>(data);
-        DWORD pid = 0;
-        GetWindowThreadProcessId(window, &pid);
-        if (pid != GetCurrentProcessId()) return TRUE;
-        if (!result.glass && GetPropW(window, lume::window_ids::GlassSurfaceOwnerProp) == result.owner) result.glass = window;
-        if (!result.display && GetPropW(window, lume::window_ids::DesktopCompanionOwnerProp) == result.owner)
-            result.display = window;
-        return !(result.glass && result.display);
-    }, reinterpret_cast<LPARAM>(&search));
+    const auto [glass, display] = window_layer::ResolveCompanions(owner);
     HWND above = owner;
-    for (const HWND surface : {search.display, search.glass}) {
+    for (const HWND surface : {display, glass}) {
         if (!surface || !IsWindowVisible(surface)) continue;
         if (GetWindow(above, GW_HWNDNEXT) != surface) {
             const bool otherThread = GetWindowThreadProcessId(surface, nullptr) != GetCurrentThreadId();
-            if (surface == search.glass && otherThread) {
+            if (surface == glass && otherThread) {
                 // WGC can block this worker in a compositor RPC. Waiting for
                 // its window procedure here freezes every desktop component.
                 // The worker resolves its current family order when it resumes;
@@ -246,6 +244,25 @@ inline void KeepOwnedGlassBelow(HWND owner) {
         above = surface;
     }
 }
+// Shared per-batch snapshot so RequestAll computes Host() and ApplicationCeiling()
+// once across all desktop widgets instead of repeating DWM cloaking scans per widget.
+struct BatchContext {
+    bool active = false;
+    HWND host = nullptr;
+    HWND ceiling = nullptr;
+    bool desktopFg = false;
+};
+inline thread_local BatchContext batchContext;
+struct BatchScope {
+    BatchContext previous;
+    BatchScope(HWND host, HWND ceiling, bool desktopFg) : previous(batchContext) {
+        batchContext = {true, host, ceiling, desktopFg};
+    }
+    ~BatchScope() { batchContext = previous; }
+};
+// Set by Watcher while running so bursts of queued RequestAll() calls coalesce
+// into a single batched restack pass.
+inline thread_local bool (*coalesceRequestAll)() = nullptr;
 // Set while Place() restacks, so Changing() lets that move through.
 inline thread_local HWND placingWindow = nullptr;
 // Retained for existing callers; selection never grants cross-application order.
@@ -292,6 +309,7 @@ inline void ManagerSelected() {
 }
 inline void Forget(HWND window) {
     if (selectedWidget == window) selectedWidget = nullptr;
+    window_layer::ForgetCompanions(window);
 }
 // A hidden, unowned normal window gives desktop restorations a concrete
 // insert-after sibling even when Explorer is the highest non-topmost window.
@@ -347,13 +365,17 @@ inline thread_local DesktopPlacementAnchor desktopPlacementAnchor;
 // including its show -- with ERROR_ACCESS_DENIED. Fall back to the desktop
 // host only. If that also fails, hide instead of trying higher applications.
 inline bool RequestPlacement(HWND window, HWND anchor, UINT flags, HWND host) {
+    const auto resolveCeiling = [&]() -> HWND {
+        return (batchContext.active && batchContext.host == host) ? batchContext.ceiling : ApplicationCeiling(host);
+    };
+    const bool desktopFg = (batchContext.active && batchContext.host == host) ? batchContext.desktopFg : DesktopForeground(host);
     if(anchor&&anchor!=HWND_BOTTOM&&anchor!=HWND_TOPMOST&&anchor!=HWND_NOTOPMOST&&
        (GetWindowLongPtrW(anchor,GWL_EXSTYLE)&WS_EX_TOPMOST)) {
-        const HWND ceiling=ApplicationCeiling(host);
+        const HWND ceiling=resolveCeiling();
         anchor=ceiling?ceiling:HWND_TOP;
     }
-    if (!(flags & SWP_NOZORDER) && anchor == HWND_TOP && host && DesktopForeground(host)) {
-        if (const HWND ceiling = ApplicationCeiling(host)) anchor = ceiling;
+    if (!(flags & SWP_NOZORDER) && anchor == HWND_TOP && host && desktopFg) {
+        if (const HWND ceiling = resolveCeiling()) anchor = ceiling;
         else if (const HWND sibling = desktopPlacementAnchor.AboveHost(host)) {
             // Creating the sibling can dispatch messages. A newly raised app
             // remains the upper boundary even if desktop state changed meanwhile.
@@ -378,15 +400,16 @@ inline void Place(HWND window, bool show, bool raise) {
     // not reorder that owner group as a side effect of moving a glass/widget.
     const UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
                        (show ? SWP_SHOWWINDOW : 0);
-    const HWND host = Host();
+    const HWND host = batchContext.active ? batchContext.host : Host();
     if (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST)
         SetWindowPos(window, HWND_BOTTOM, 0, 0, 0, 0, flags & ~SWP_SHOWWINDOW);
-    HWND ceiling = ApplicationCeiling(host);
+    HWND ceiling = batchContext.active ? batchContext.ceiling : ApplicationCeiling(host);
     if(selectedWidget && selectedWidget!=window && IsWindowVisible(selectedWidget) &&
        BandOf(selectedWidget)==BandOf(window) && (!ceiling || !Above(selectedWidget,ceiling)))ceiling=selectedWidget;
     // Show Desktop raises Explorer above still-visible application windows.
     // Those covered windows are no longer a ceiling until an app is restored.
-    if (DesktopForeground(host) && Above(host, ceiling)) ceiling = nullptr;
+    const bool desktopFg = batchContext.active ? batchContext.desktopFg : DesktopForeground(host);
+    if (desktopFg && Above(host, ceiling)) ceiling = nullptr;
     if (!host) { RequestPlacement(window, HWND_BOTTOM, flags, nullptr); KeepOwnedGlassBelow(window); return; }
     if (AtBottom(window)) {
         // Right below the lowest of Lume's other desktop windows (Dock, widgets,
@@ -467,6 +490,7 @@ inline void Place(HWND window, bool show, bool raise) {
 inline thread_local bool restackingDesktop = false;
 namespace detail {
 inline void RequestAllImpl(bool immediate, HWND (WINAPI* foreground)()) {
+    if (!immediate && coalesceRequestAll && coalesceRequestAll()) return;
     // Explorer may raise the desktop during Win+D before queued widget
     // messages or the fallback timer run. Our own UI-thread windows can
     // repair their order now; never wait on another window/render thread.
@@ -476,18 +500,56 @@ inline void RequestAllImpl(bool immediate, HWND (WINAPI* foreground)()) {
         explicit Scope(bool value) : previous(restackingDesktop) { if (value) restackingDesktop = true; }
         ~Scope() { restackingDesktop = previous; }
     } scope(direct);
-    struct Request { bool direct; HWND (WINAPI* foreground)(); } request{direct, foreground};
-    EnumWindows([](HWND window, LPARAM data) -> BOOL {
-        const auto& request = *reinterpret_cast<Request*>(data);
+    const HWND host = Host();
+    const bool desktopFg = DesktopForeground(host);
+    const HWND ceiling = direct ? ApplicationCeiling(host) : nullptr;
+    const auto dispatchAll = [&](bool sendDirect, bool requireDesktopInteraction) {
+        struct Request {
+            bool direct;
+            bool requireDesktopInteraction;
+            HWND host;
+            HWND (WINAPI* foreground)();
+        } request{sendDirect, requireDesktopInteraction, host, foreground};
+        EnumWindows([](HWND window, LPARAM data) -> BOOL {
+            const auto& request = *reinterpret_cast<Request*>(data);
+            DWORD pid = 0;
+            const DWORD thread = GetWindowThreadProcessId(window, &pid);
+            if (pid != GetCurrentProcessId() || (!IsWindowVisible(window) && !window_layer::WantsDesktop(window)) ||
+                !IsDesktopWidget(window)) return TRUE;
+            if (request.direct && thread == GetCurrentThreadId() &&
+                (!request.requireDesktopInteraction || IsDesktopInteractionForeground(request.foreground(), request.host)))
+                SendMessageW(window, Message(), 0, 0);
+            else PostMessageW(window, Message(), 0, 0);
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&request));
+    };
+    if (direct) {
+        BatchScope batch(host, ceiling, desktopFg);
+        dispatchAll(true, true);
+    } else {
+        dispatchAll(false, true);
+    }
+}
+inline void DispatchCoalescedBatch() {
+    if (restackingDesktop) return;
+    struct Scope {
+        bool previous;
+        Scope() : previous(restackingDesktop) { restackingDesktop = true; }
+        ~Scope() { restackingDesktop = previous; }
+    } scope;
+    const HWND host = Host();
+    const bool desktopFg = DesktopForeground(host);
+    const HWND ceiling = ApplicationCeiling(host);
+    BatchScope batch(host, ceiling, desktopFg);
+    EnumWindows([](HWND window, LPARAM) -> BOOL {
         DWORD pid = 0;
         const DWORD thread = GetWindowThreadProcessId(window, &pid);
         if (pid != GetCurrentProcessId() || (!IsWindowVisible(window) && !window_layer::WantsDesktop(window)) ||
             !IsDesktopWidget(window)) return TRUE;
-        if (request.direct && thread == GetCurrentThreadId() && IsDesktopInteractionForeground(request.foreground(), Host()))
-            SendMessageW(window, Message(), 0, 0);
+        if (thread == GetCurrentThreadId()) SendMessageW(window, Message(), 0, 0);
         else PostMessageW(window, Message(), 0, 0);
         return TRUE;
-    }, reinterpret_cast<LPARAM>(&request));
+    }, 0);
 }
 } // namespace detail
 inline void RequestAll(bool immediate) { detail::RequestAllImpl(immediate, &GetForegroundWindow); }
@@ -513,8 +575,15 @@ public:
         if (!window_) return false;
         if (taskbarCreated_) ChangeWindowMessageFilterEx(window_, taskbarCreated_, MSGFLT_ALLOW, nullptr);
         current_ = this;
-        window_layer::applicationCeiling=[] { return ApplicationCeiling(Host()); };
-        window_layer::desktopForeground=[] { return DesktopForeground(Host()); };
+        coalesceRequestAll = &CoalesceRequestAll;
+        window_layer::applicationCeiling=[] {
+            if (batchContext.active) return batchContext.ceiling;
+            return ApplicationCeiling(Host());
+        };
+        window_layer::desktopForeground=[] {
+            if (batchContext.active) return batchContext.desktopFg;
+            return DesktopForeground(Host());
+        };
         window_layer::Start(protectFullscreen);
         SetTimer(window_, PolicyTimer, 1000, nullptr);
         Hook();
@@ -529,9 +598,12 @@ public:
     }
     void Stop() {
         if (current_ == this) {
+            coalesceRequestAll = nullptr;
             window_layer::Stop();
             desktopPlacementAnchor.Reset();
+            InvalidateHostCache();
         }
+        requestAllPending_ = false;
         foregroundDesktop = nullptr;
         if (hook_) { UnhookWinEvent(hook_); hook_ = nullptr; }
         if (foregroundHook_) { UnhookWinEvent(foregroundHook_); foregroundHook_ = nullptr; }
@@ -543,6 +615,13 @@ public:
 private:
     static constexpr UINT_PTR SweepTimer = 1, SettleTimer = 2, DesktopTimer = 3, PolicyTimer = 4;
     static constexpr UINT PolicyMessage = WM_APP + 0x7d1;
+    static constexpr UINT RequestAllMessage = WM_APP + 0x7d2;
+    static bool CoalesceRequestAll() {
+        if (!current_ || !current_->window_) return false;
+        if (current_->requestAllPending_) return true;
+        current_->requestAllPending_ = PostMessageW(current_->window_, RequestAllMessage, 0, 0) != FALSE;
+        return current_->requestAllPending_;
+    }
     // Scope EVENT_OBJECT_LOCATIONCHANGE to the current foreground window's
     // thread instead of (0, 0): a global location hook receives every
     // OBJID_CURSOR mouse-move event on the desktop and floods the UI queue.
@@ -593,6 +672,7 @@ private:
         if (GetAncestor(window, GA_PARENT) != GetDesktopWindow()) return;
         wchar_t name[16]{};
         if (!GetClassNameW(window, name, 16) || (wcscmp(name, L"WorkerW") && wcscmp(name, L"Progman"))) return;
+        InvalidateHostCache();
         if (IsDesktopInteractionForeground(GetForegroundWindow(), Host())) {
             window_layer::Refresh();
             RequestAll(true);
@@ -639,6 +719,11 @@ private:
             SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
         }
         if (!self) return DefWindowProcW(window, message, w, l);
+        if (message == RequestAllMessage) {
+            self->requestAllPending_ = false;
+            detail::DispatchCoalescedBatch();
+            return 0;
+        }
         if (message == PolicyMessage || (message == WM_TIMER && w == PolicyTimer)) {
             self->policyPending_=false;
             window_layer::Refresh();
@@ -649,6 +734,7 @@ private:
             return 0;
         }
         if (message == self->taskbarCreated_ && self->taskbarCreated_) {
+            InvalidateHostCache();
             self->Hook(); self->Sweep(); return 0;
         }
         if (message == WM_TIMER && w == DesktopTimer) {
@@ -674,6 +760,6 @@ private:
     DWORD hookProcess_ = 0, locationPid_ = 0, locationTid_ = 0;
     UINT taskbarCreated_ = 0;
     unsigned sweeps_ = 0;
-    bool policyPending_ = false, slowPolicy_ = false;
+    bool policyPending_ = false, slowPolicy_ = false, requestAllPending_ = false;
 };
 }  // namespace lume::platform::windows::desktop_level

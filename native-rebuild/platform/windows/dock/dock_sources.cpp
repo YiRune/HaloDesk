@@ -35,6 +35,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <cwctype>
 #include <filesystem>
 #include <map>
@@ -640,6 +641,138 @@ bool SendWinChord(WORD vk) {
     return SendInput(4, input, sizeof(INPUT)) == 4;
 }
 
+bool SwitchVirtualDesktop(int delta) {
+    if (delta == 0) return false;
+    if (GetAsyncKeyState(VK_LWIN) < 0 || GetAsyncKeyState(VK_RWIN) < 0 ||
+        GetAsyncKeyState(VK_MENU) < 0 || GetAsyncKeyState(VK_SHIFT) < 0) return false;
+    const WORD arrow = delta < 0 ? VK_LEFT : VK_RIGHT;
+    const bool ctrlHeld = GetAsyncKeyState(VK_CONTROL) < 0;
+    if (ctrlHeld) {
+        INPUT input[4]{};
+        input[0].type = INPUT_KEYBOARD; input[0].ki.wVk = VK_LWIN; input[0].ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+        input[1].type = INPUT_KEYBOARD; input[1].ki.wVk = arrow; input[1].ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+        input[2].type = INPUT_KEYBOARD; input[2].ki.wVk = arrow; input[2].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
+        input[3].type = INPUT_KEYBOARD; input[3].ki.wVk = VK_LWIN; input[3].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
+        const UINT sent = SendInput(4, input, sizeof(INPUT));
+        if (sent && sent < 4) {
+            const UINT releases = sent == 2 ? 2u : 1u;
+            SendInput(releases, input + 4 - releases, sizeof(INPUT));
+        }
+        return sent == 4;
+    }
+    INPUT input[6]{};
+    input[0].type = INPUT_KEYBOARD; input[0].ki.wVk = VK_LWIN; input[0].ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+    input[1].type = INPUT_KEYBOARD; input[1].ki.wVk = VK_LCONTROL;
+    input[2].type = INPUT_KEYBOARD; input[2].ki.wVk = arrow; input[2].ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+    input[3].type = INPUT_KEYBOARD; input[3].ki.wVk = arrow; input[3].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
+    input[4].type = INPUT_KEYBOARD; input[4].ki.wVk = VK_LCONTROL; input[4].ki.dwFlags = KEYEVENTF_KEYUP;
+    input[5].type = INPUT_KEYBOARD; input[5].ki.wVk = VK_LWIN; input[5].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
+    const UINT sent = SendInput(6, input, sizeof(INPUT));
+    if (sent && sent < 6) {
+        const UINT pressed = std::min(sent, 3u);
+        SendInput(pressed, input + (6u - pressed), sizeof(INPUT));
+    }
+    return sent == 6;
+}
+
+bool IsWindowTopmost(std::uint64_t handle) {
+    const auto hwnd = reinterpret_cast<HWND>(handle);
+    return hwnd && IsWindow(hwnd) && (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+}
+
+bool ToggleWindowTopmost(std::uint64_t handle) {
+    const auto hwnd = reinterpret_cast<HWND>(handle);
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    const bool topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    return SetWindowPos(hwnd, topmost ? HWND_NOTOPMOST : HWND_TOPMOST, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) != FALSE;
+}
+
+bool MoveWindowToNextMonitor(std::uint64_t handle) {
+    const auto hwnd = reinterpret_cast<HWND>(handle);
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    struct MonitorEntry { HMONITOR handle; RECT work; };
+    std::vector<MonitorEntry> monitors;
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL {
+        MONITORINFO info{sizeof(info)};
+        if (GetMonitorInfoW(monitor, &info)) {
+            reinterpret_cast<std::vector<MonitorEntry>*>(data)->push_back({monitor, info.rcWork});
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&monitors));
+    if (monitors.size() <= 1) return false;
+    std::sort(monitors.begin(), monitors.end(), [](const MonitorEntry& a, const MonitorEntry& b) {
+        return a.work.left != b.work.left ? a.work.left < b.work.left : a.work.top < b.work.top;
+    });
+    const HMONITOR current = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    std::size_t idx = 0;
+    for (std::size_t i = 0; i < monitors.size(); ++i) {
+        if (monitors[i].handle == current) { idx = i; break; }
+    }
+    const auto& src = monitors[idx].work;
+    const auto& dst = monitors[(idx + 1) % monitors.size()].work;
+    const bool wasMaximized = IsZoomed(hwnd) != FALSE;
+    const bool wasMinimized = IsIconic(hwnd) != FALSE;
+    if (wasMinimized || wasMaximized) ShowWindow(hwnd, SW_RESTORE);
+    RECT cur{};
+    if (!GetWindowRect(hwnd, &cur)) return false;
+    const int srcW = std::max(1, static_cast<int>(src.right - src.left));
+    const int srcH = std::max(1, static_cast<int>(src.bottom - src.top));
+    const int dstW = std::max(1, static_cast<int>(dst.right - dst.left));
+    const int dstH = std::max(1, static_cast<int>(dst.bottom - dst.top));
+    const int winW = std::min(static_cast<int>(cur.right - cur.left), dstW);
+    const int winH = std::min(static_cast<int>(cur.bottom - cur.top), dstH);
+    const double relX = static_cast<double>(cur.left - src.left) / static_cast<double>(srcW);
+    const double relY = static_cast<double>(cur.top - src.top) / static_cast<double>(srcH);
+    const int targetX = std::clamp(static_cast<int>(dst.left + std::lround(relX * dstW)),
+                                   static_cast<int>(dst.left),
+                                   std::max(static_cast<int>(dst.left), static_cast<int>(dst.right) - winW));
+    const int targetY = std::clamp(static_cast<int>(dst.top + std::lround(relY * dstH)),
+                                   static_cast<int>(dst.top),
+                                   std::max(static_cast<int>(dst.top), static_cast<int>(dst.bottom) - winH));
+    const bool moved = SetWindowPos(hwnd, nullptr, targetX, targetY, winW, winH,
+                                    SWP_NOZORDER | SWP_NOACTIVATE) != FALSE;
+    if (wasMaximized) ShowWindow(hwnd, SW_MAXIMIZE);
+    SetForegroundWindow(hwnd);
+    return moved;
+}
+
+bool IsLocalDirectory(const std::string& path) {
+    if (path.empty() || IsManagedShellLocationShortcut(path)) return false;
+    const auto wide = OrganizerWide(path);
+    if (wide.empty() || EndsWithLnk(wide)) return false;
+    const DWORD attrs = GetFileAttributesW(wide.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+std::vector<std::string> DirectoryEntriesNewestFirst(const std::string& folderPath, std::size_t maxEntries) {
+    std::vector<std::pair<std::uint64_t, std::string>> entries;
+    if (!IsLocalDirectory(folderPath)) return {};
+    const auto wideFolder = OrganizerWide(folderPath);
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(wideFolder, std::filesystem::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end; it.increment(ec)) {
+        const auto itemPath = it->path().wstring();
+        WIN32_FILE_ATTRIBUTE_DATA data{};
+        if (!GetFileAttributesExW(itemPath.c_str(), GetFileExInfoStandard, &data)) continue;
+        if (data.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
+        const auto normalized = organizer::NormalizeLocalPath(OrganizerUtf8(itemPath));
+        if (!normalized) continue;
+        const std::uint64_t mtime = (static_cast<std::uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) |
+                                    data.ftLastWriteTime.dwLowDateTime;
+        entries.emplace_back(mtime, *normalized);
+        if (entries.size() >= maxEntries * 4) break;
+    }
+    std::stable_sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+        return a.first > b.first;
+    });
+    if (entries.size() > maxEntries) entries.resize(maxEntries);
+    std::vector<std::string> out;
+    out.reserve(entries.size());
+    for (auto& e : entries) out.push_back(std::move(e.second));
+    return out;
+}
+
 bool SwitchKeyboardLayout(HWND target) {
     InvalidateTipCache();
     if (SendWinChord(VK_SPACE)) return true;
@@ -717,15 +850,33 @@ std::string ShortcutTarget(const std::string& path) {
     return result;
 }
 
+namespace {
+std::mutex gRunningAppsMutex;
+std::mutex gProgramWindowsMutex;
+
+struct CachedDescription {
+    std::uint64_t mtime = 0;
+    std::wstring text;
+};
+std::uint64_t FileLastWriteStamp(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) return 0;
+    return (static_cast<std::uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) |
+           data.ftLastWriteTime.dwLowDateTime;
+}
+}  // namespace
+
 std::vector<dock::RunningApp> RunningApps() {
     // Windows() is top-down Z-order and changes whenever a window is
     // activated. Assign each executable a stable first-seen sequence instead,
     // so the Dock does not reshuffle running icons on every foreground change.
     static std::map<std::string, std::uint64_t> firstSeen;
     static std::uint64_t nextSequence = 1;
+    static std::map<std::string, CachedDescription> descriptions;
     std::vector<std::pair<std::uint64_t, dock::RunningApp>> ordered;
     std::map<std::string, std::size_t> seen;
     const auto windows = Windows();
+    std::lock_guard<std::mutex> lock(gRunningAppsMutex);
     for (const auto& window : windows) {
         wchar_t titleBuf[256]{};
         GetWindowTextW(window.handle, titleBuf, ARRAYSIZE(titleBuf));
@@ -756,14 +907,17 @@ std::vector<dock::RunningApp> RunningApps() {
                 parsedProgress.value, parsedProgress.state}});
             continue;
         }
-        // Version resources are file reads; the Dock refreshes every few seconds.
-        static std::map<std::string, std::wstring> descriptions;
+        // Version resources are disk reads: cache by (exePath, mtime) so updated
+        // binaries refresh cleanly while unchanged processes incur 0 PE reads.
+        const auto wideTarget = OrganizerWide(window.target);
+        const auto stamp = FileLastWriteStamp(wideTarget);
         auto cached = descriptions.find(window.target);
-        if (cached == descriptions.end()) {
+        if (cached == descriptions.end() || cached->second.mtime != stamp) {
             if (descriptions.size() > 512) descriptions.clear();
-            cached = descriptions.emplace(window.target, Description(OrganizerWide(window.target))).first;
+            descriptions[window.target] = {stamp, Description(wideTarget)};
+            cached = descriptions.find(window.target);
         }
-        const auto& name = cached->second;
+        const auto& name = cached->second.text;
         dock::RunningApp app{window.target, name.empty() ? dock::EntryName(window.target) : OrganizerUtf8(name), false, frontWindow, {frontWindow},
             parsedProgress.value, parsedProgress.state};
         ordered.push_back({sequence->second, std::move(app)});
@@ -784,7 +938,9 @@ std::vector<dock::ProgramWindow> ProgramWindowsFor(const std::string& executable
     static std::uint64_t nextSequence = 1;
     std::vector<std::pair<std::uint64_t, dock::ProgramWindow>> ordered;
     std::map<HWND, std::uint64_t> still;
-    for (const auto& window : Windows()) {
+    const auto windows = Windows();
+    std::lock_guard<std::mutex> lock(gProgramWindowsMutex);
+    for (const auto& window : windows) {
         const auto found = since.find(window.handle);
         const auto sequence = found != since.end() ? found->second : nextSequence++;
         still[window.handle] = sequence;
@@ -1159,7 +1315,88 @@ void ResetLiveAudioCache() {
     ResetThreadAudioCache(true);
 }
 
+namespace {
+// Win11 24H2 (Germanium) GUID_ENERGY_SAVER_STATUS: {550E8400-E29B-41D4-A716-446655440000}
+constexpr GUID kGuidEnergySaverStatus = {
+    0x550e8400, 0xe29b, 0x41d4, {0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00}
+};
+// Legacy GUID_POWER_SAVING_STATUS: {E00958C0-C213-4ACE-AC77-FECCED2EEEA5}
+constexpr GUID kGuidPowerSavingStatus = {
+    0xe00958c0, 0xc213, 0x4ace, {0xac, 0x77, 0xfe, 0xcc, 0xed, 0x2e, 0xee, 0xa5}
+};
+std::atomic<int> gEnergySaverStatus{-1};  // -1 unknown, 0 off, 1 on (Win11 24H2)
+std::atomic<int> gPowerSavingStatus{-1};  // -1 unknown, 0 off, 1 on (legacy)
+
+struct EnergySaverMonitor {
+    HMODULE powrprof = nullptr;
+    PVOID regEnergy = nullptr;
+    PVOID regLegacy = nullptr;
+    using RegisterFn = DWORD(WINAPI*)(LPCGUID, DWORD, HANDLE, PVOID*);
+    using UnregisterFn = DWORD(WINAPI*)(PVOID);
+    UnregisterFn unregisterFn = nullptr;
+
+    struct DeviceNotifyParams {
+        ULONG(CALLBACK* Callback)(PVOID, ULONG, PVOID);
+        PVOID Context;
+    };
+
+    static ULONG CALLBACK OnPowerSetting(PVOID context, ULONG type, PVOID setting) {
+        if (type == PBT_POWERSETTINGCHANGE && setting) {
+            const auto* pbs = reinterpret_cast<const POWERBROADCAST_SETTING*>(setting);
+            if (pbs->DataLength >= sizeof(DWORD)) {
+                DWORD value = 0;
+                std::memcpy(&value, pbs->Data, sizeof(value));
+                const bool active = value != 0;
+                if (context == reinterpret_cast<PVOID>(1)) {
+                    gEnergySaverStatus.store(active ? 1 : 0, std::memory_order_release);
+                } else {
+                    gPowerSavingStatus.store(active ? 1 : 0, std::memory_order_release);
+                }
+            }
+        }
+        return ERROR_SUCCESS;
+    }
+
+    EnergySaverMonitor() {
+        powrprof = LoadLibraryW(L"powrprof.dll");
+        if (!powrprof) return;
+        const auto reg = reinterpret_cast<RegisterFn>(
+            reinterpret_cast<void*>(GetProcAddress(powrprof, "PowerSettingRegisterNotification")));
+        unregisterFn = reinterpret_cast<UnregisterFn>(
+            reinterpret_cast<void*>(GetProcAddress(powrprof, "PowerSettingUnregisterNotification")));
+        if (!reg) return;
+        constexpr ULONG kDeviceNotifyCallback = 2;
+        DeviceNotifyParams energyParams{OnPowerSetting, reinterpret_cast<PVOID>(1)};
+        reg(&kGuidEnergySaverStatus, kDeviceNotifyCallback, &energyParams, &regEnergy);
+        DeviceNotifyParams legacyParams{OnPowerSetting, reinterpret_cast<PVOID>(2)};
+        reg(&kGuidPowerSavingStatus, kDeviceNotifyCallback, &legacyParams, &regLegacy);
+    }
+    ~EnergySaverMonitor() {
+        if (unregisterFn) {
+            if (regEnergy) unregisterFn(regEnergy);
+            if (regLegacy) unregisterFn(regLegacy);
+        }
+        if (powrprof) FreeLibrary(powrprof);
+    }
+};
+
+void EnsureEnergySaverMonitor() {
+    static EnergySaverMonitor monitor;
+    (void)monitor;
+}
+}  // namespace
+
+const GUID& EnergySaverStatusGuid() { return kGuidEnergySaverStatus; }
+const GUID& PowerSavingStatusGuid() { return kGuidPowerSavingStatus; }
+void NotifyEnergySaverStatus(bool active) {
+    gEnergySaverStatus.store(active ? 1 : 0, std::memory_order_release);
+}
+void NotifyPowerSavingStatus(bool active) {
+    gPowerSavingStatus.store(active ? 1 : 0, std::memory_order_release);
+}
+
 LiveBatteryStatus ReadLiveBattery() {
+    EnsureEnergySaverMonitor();
     LiveBatteryStatus out;
     SYSTEM_POWER_STATUS power{};
     if (!GetSystemPowerStatus(&power)) return out;
@@ -1168,7 +1405,18 @@ LiveBatteryStatus ReadLiveBattery() {
     out.percent = std::clamp<int>(power.BatteryLifePercent, 0, 100);
     out.acOnline = power.ACLineStatus == 1;
     out.charging = (power.BatteryFlag & BATTERY_FLAG_CHARGING) != 0;
-    out.powerSaver = (power.SystemStatusFlag & 1) != 0;
+    const int energy24H2 = gEnergySaverStatus.load(std::memory_order_acquire);
+    const int legacySaver = gPowerSavingStatus.load(std::memory_order_acquire);
+    // Win11 24H2 allows Energy Saver while plugged into AC where
+    // SYSTEM_POWER_STATUS.SystemStatusFlag can remain 0; prefer
+    // GUID_ENERGY_SAVER_STATUS when available, combined with legacy signals.
+    if (energy24H2 >= 0) {
+        out.powerSaver = (energy24H2 > 0) || ((power.SystemStatusFlag & 1) != 0);
+    } else if (legacySaver >= 0) {
+        out.powerSaver = (legacySaver > 0) || ((power.SystemStatusFlag & 1) != 0);
+    } else {
+        out.powerSaver = (power.SystemStatusFlag & 1) != 0;
+    }
     if (power.BatteryLifeTime != BATTERY_LIFE_UNKNOWN && power.BatteryLifeTime > 0 && !out.acOnline) {
         out.remainingMinutes = static_cast<int>(power.BatteryLifeTime / 60);
     }

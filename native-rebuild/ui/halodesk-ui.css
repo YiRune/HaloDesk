@@ -214,11 +214,11 @@
   }
 }
 
-/* Native 8-edge border resize handles */
+/* Native 8-edge border resize handles (under titlebar controls z-index 9999 so close button is never blocked) */
 .hd-resize-handles {
   position: fixed;
   inset: 0;
-  z-index: 10002;
+  z-index: 9998;
   pointer-events: none;
 }
 #app.fullscreen .hd-resize-handles {
@@ -234,7 +234,7 @@
 .hd-resize-handles [data-resize-edge="w"]  { left: 0; top: 10px; bottom: 10px; width: 6px; cursor: ew-resize; }
 .hd-resize-handles [data-resize-edge="e"]  { right: 0; top: 10px; bottom: 10px; width: 6px; cursor: ew-resize; }
 .hd-resize-handles [data-resize-edge="nw"] { top: 0; left: 0; width: 10px; height: 10px; cursor: nwse-resize; }
-.hd-resize-handles [data-resize-edge="ne"] { top: 0; right: 0; width: 9px; height: 9px; cursor: nesw-resize; }
+.hd-resize-handles [data-resize-edge="ne"] { top: 0; right: 0; width: 5px; height: 5px; cursor: nesw-resize; }
 .hd-resize-handles [data-resize-edge="sw"] { bottom: 0; left: 0; width: 12px; height: 12px; cursor: nesw-resize; }
 .hd-resize-handles [data-resize-edge="se"] { bottom: 0; right: 0; width: 12px; height: 12px; cursor: nwse-resize; }
 #app:has(.hd-shell) [data-lume-shared-titlebar] .lume-titlebar__launcher[data-titlebar-settings],
@@ -2015,7 +2015,6 @@ button:focus-visible {
   background: var(--hd-surface);
   color: var(--hd-text);
   box-shadow: var(--hd-shadow-lg);
-  backdrop-filter: blur(24px);
 }
 .lume-modal__brand svg {
   color: var(--hd-accent);
@@ -2043,7 +2042,6 @@ button:focus-visible {
   background: var(--hd-surface-raised);
   color: var(--hd-text);
   box-shadow: var(--hd-shadow-md);
-  backdrop-filter: blur(18px);
 }
 
 /* ==========================================================================
@@ -2492,4 +2490,183 @@ button:focus-visible {
   margin: 0;
   font-size: 12px;
   color: var(--hd-text-muted);
+}
+
+/* ==========================================================================
+   Performance, Global Hotkeys, Whitelist & Config Backup Cards (Dual Theme)
+   ========================================================================== */
+.hd-backup-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.hd-backup-btn--primary {
+  border-color: var(--hd-accent) !important;
+  background: var(--hd-accent) !important;
+  color: var(--hd-accent-ink) !important;
+  font-weight: 600;
+}
+.hd-backup-btn--primary:hover:not([aria-disabled="true"]) {
+  background: var(--hd-accent-strong) !important;
+  border-color: var(--hd-accent-strong) !important;
+}
+.hd-backup-status {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--hd-text-secondary);
+}
+.hd-backup-status.is-success {
+  color: var(--hd-success);
+}
+.hd-backup-status.is-error {
+  color: var(--hd-danger);
+}
+.hd-hotkey-list,
+.hd-perf-grid,
+.hd-game-list {
+  display: grid;
+  gap: 12px;
+}
+.hd-hotkey-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border: 1px solid var(--hd-line);
+  border-radius: var(--hd-radius-md);
+  background: var(--hd-control);
+}
+.hd-hotkey-row__label {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--hd-text);
+}
+.hd-hotkey-row__controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.hd-hotkey-btn {
+  min-width: 124px;
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--hd-line-strong);
+  border-radius: var(--hd-radius-sm);
+  background: var(--hd-surface);
+  color: var(--hd-text);
+  font: 600 13px/1 ui-monospace, "Cascadia Mono", Consolas, monospace;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+.hd-hotkey-btn:hover:not([aria-disabled="true"]) {
+  border-color: var(--hd-accent);
+  color: var(--hd-accent);
+}
+.hd-hotkey-btn.is-capturing {
+  border-color: var(--hd-accent);
+  background: var(--hd-accent-soft);
+  color: var(--hd-accent);
+}
+.hd-hotkey-btn.is-empty {
+  color: var(--hd-text-muted);
+  font-family: inherit;
+  font-weight: 500;
+}
+.hd-hotkey-mini {
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--hd-line-strong);
+  border-radius: var(--hd-radius-sm);
+  background: var(--hd-surface);
+  color: var(--hd-text-secondary);
+  font: 600 12px/1 inherit;
+  cursor: pointer;
+}
+.hd-hotkey-mini:hover:not([aria-disabled="true"]) {
+  border-color: var(--hd-accent);
+  color: var(--hd-text);
+}
+.hd-hotkey-mini--accent {
+  border-color: var(--hd-accent);
+  background: var(--hd-accent);
+  color: var(--hd-accent-ink);
+}
+.hd-hotkey-mini--accent:hover:not([aria-disabled="true"]) {
+  background: var(--hd-accent-strong);
+  border-color: var(--hd-accent-strong);
+  color: var(--hd-accent-ink);
+}
+.hd-perf-select-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(200px, 260px);
+  align-items: center;
+  gap: 12px;
+}
+.hd-perf-select-row > span {
+  font-size: 14px;
+  color: var(--hd-text);
+}
+.hd-whitelist-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.hd-game-list__empty {
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px dashed var(--hd-line-strong);
+  border-radius: var(--hd-radius-md);
+  color: var(--hd-text-muted);
+  font-size: 13px;
+}
+.hd-game-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--hd-line);
+  border-radius: var(--hd-radius-md);
+  background: var(--hd-control);
+}
+.hd-game-row__info {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.hd-game-row__name {
+  font-size: 14px;
+  color: var(--hd-text);
+}
+.hd-game-row__path {
+  font: 12px/1.4 ui-monospace, "Cascadia Mono", Consolas, monospace;
+  color: var(--hd-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hd-game-row__remove {
+  flex: 0 0 auto;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--hd-line-strong);
+  border-radius: var(--hd-radius-sm);
+  background: var(--hd-danger-soft);
+  color: var(--hd-danger);
+  font: 600 12px/1 inherit;
+  cursor: pointer;
+}
+.hd-game-row__remove:hover:not([aria-disabled="true"]) {
+  border-color: var(--hd-danger);
+}
+@media (max-width: 720px) {
+  .hd-perf-select-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }

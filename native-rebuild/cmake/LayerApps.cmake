@@ -64,6 +64,19 @@ lume_enable_native_warnings(LumeSetupShutdown)
 if(MINGW)
   target_link_options(LumeShell PRIVATE -static)
 endif()
+if(MSVC)
+  target_link_libraries(LumeShell PRIVATE delayimp)
+  target_link_options(LumeShell PRIVATE
+    /DELAYLOAD:dbghelp.dll
+    /DELAYLOAD:wevtapi.dll
+    /DELAYLOAD:pdh.dll
+    /DELAYLOAD:winhttp.dll
+    /DELAYLOAD:wlanapi.dll
+    /DELAYLOAD:BluetoothApis.dll
+    /DELAYLOAD:gdiplus.dll
+    /IGNORE:4199
+  )
+endif()
 target_compile_definitions(LumeShell PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 lume_enable_native_warnings(LumeShell)
 target_link_libraries(LumeShell PRIVATE lume-core)

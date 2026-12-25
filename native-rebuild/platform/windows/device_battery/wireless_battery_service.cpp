@@ -195,12 +195,12 @@ struct WirelessBatteryService::Impl final : public ::IRefreshSink {
         {
             std::lock_guard lock(scheduleMutex);
             if (!force && lastPollCompletedTick > 0) {
-                // Genuine USB plug/unplug gets a short 3s cooldown; noisy HID activity
-                // and DBT_DEVNODES_CHANGED bursts respect a 20s/35s cooldown so sleeping
-                // peripherals never wake repeated 5s HID timeouts.
+                // Genuine USB plug/unplug gets a short 1.5s cooldown; noisy HID activity
+                // and DBT_DEVNODES_CHANGED bursts respect a 5s/10s cooldown so updates stay
+                // responsive without hammering sleeping peripherals.
                 const std::uint64_t minCooldownMs = hardwareArrival
-                    ? 3000ULL
-                    : (lastPollDurationMs >= 2500ULL ? 35000ULL : 20000ULL);
+                    ? 1500ULL
+                    : (lastPollDurationMs >= 2500ULL ? 10000ULL : 5000ULL);
                 const std::uint64_t earliest = lastPollCompletedTick + minCooldownMs;
                 if (target < earliest) target = earliest;
             }
@@ -432,13 +432,12 @@ struct WirelessBatteryService::Impl final : public ::IRefreshSink {
         const int base = std::clamp(prefs.pollIntervalSeconds,
                                     device_battery::kMinPollSeconds,
                                     device_battery::kMaxPollSeconds);
-        // When any visible wireless peripheral is charging, poll moderately faster (25 s)
-        // so reaching 100% is detected promptly while USB unplug events already trigger
-        // an immediate poll via WM_DEVICECHANGE without hammering HID/Bluetooth every 8 s.
+        // When any visible wireless peripheral is charging, poll faster (10 s)
+        // so battery progress and reaching 100% are detected promptly.
         if (snapshot) {
             for (const auto& d : snapshot->devices) {
                 if (!d.isSystemBattery && d.connected && d.charging) {
-                    return std::min(base, 25);
+                    return std::min(base, 10);
                 }
             }
         }

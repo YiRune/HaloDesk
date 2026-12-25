@@ -1,6 +1,9 @@
 #include "core/dock/dock_model.h"
 #include "vendor/nlohmann/json.hpp"
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -1052,5 +1055,351 @@ bool Removable(const Item& item) { return Movable(item); }
 std::string MotionKey(const Item& item) {
     return std::to_string(static_cast<int>(item.kind)) + "|" + item.path +
            (item.kind == Kind::Window && item.window ? "#" + std::to_string(item.window) : std::string{});
+}
+
+namespace {
+class ExpressionParser final {
+public:
+    explicit ExpressionParser(std::string_view text) : s_(text) {}
+
+    bool Parse(double& out, bool& usedOperator, bool& usedRadix) {
+        SkipSpace();
+        if (pos_ >= s_.size()) return false;
+        double val = 0.0;
+        if (!ParseAddSub(val, 0)) return false;
+        SkipSpace();
+        if (pos_ != s_.size() || !std::isfinite(val)) return false;
+        out = val;
+        usedOperator = usedOp_;
+        usedRadix = usedRadix_;
+        return true;
+    }
+
+private:
+    static constexpr int MaxDepth = 64;
+    std::string_view s_;
+    std::size_t pos_ = 0;
+    bool usedOp_ = false;
+    bool usedRadix_ = false;
+
+    void SkipSpace() {
+        while (pos_ < s_.size() && (s_[pos_] == ' ' || s_[pos_] == '\t' || s_[pos_] == '\r' || s_[pos_] == '\n'))
+            ++pos_;
+    }
+    bool Match(char c) {
+        SkipSpace();
+        if (pos_ < s_.size() && s_[pos_] == c) {
+            ++pos_;
+            return true;
+        }
+        return false;
+    }
+    bool ParseAddSub(double& out, int depth) {
+        if (depth > MaxDepth || !ParseMulDiv(out, depth + 1)) return false;
+        for (;;) {
+            SkipSpace();
+            if (pos_ >= s_.size()) break;
+            const char op = s_[pos_];
+            if (op != '+' && op != '-') break;
+            ++pos_;
+            usedOp_ = true;
+            double rhs = 0.0;
+            if (!ParseMulDiv(rhs, depth + 1)) return false;
+            out = (op == '+') ? (out + rhs) : (out - rhs);
+            if (!std::isfinite(out)) return false;
+        }
+        return true;
+    }
+    bool ParseMulDiv(double& out, int depth) {
+        if (depth > MaxDepth || !ParsePower(out, depth + 1)) return false;
+        for (;;) {
+            SkipSpace();
+            if (pos_ >= s_.size()) break;
+            const char op = s_[pos_];
+            if (op != '*' && op != '/' && op != '%') break;
+            ++pos_;
+            usedOp_ = true;
+            double rhs = 0.0;
+            if (!ParsePower(rhs, depth + 1)) return false;
+            if (op == '*') {
+                out *= rhs;
+            } else if (op == '/') {
+                if (rhs == 0.0) return false;
+                out /= rhs;
+            } else {
+                if (rhs == 0.0) return false;
+                out = std::fmod(out, rhs);
+            }
+            if (!std::isfinite(out)) return false;
+        }
+        return true;
+    }
+    bool ParsePower(double& out, int depth) {
+        if (depth > MaxDepth || !ParseUnary(out, depth + 1)) return false;
+        SkipSpace();
+        if (pos_ < s_.size() && s_[pos_] == '^') {
+            ++pos_;
+            usedOp_ = true;
+            double exp = 0.0;
+            if (!ParsePower(exp, depth + 1)) return false;
+            if (std::abs(exp) > 1024.0) return false;
+            out = std::pow(out, exp);
+            if (!std::isfinite(out)) return false;
+        }
+        return true;
+    }
+    bool ParseUnary(double& out, int depth) {
+        if (depth > MaxDepth) return false;
+        SkipSpace();
+        if (pos_ < s_.size() && (s_[pos_] == '+' || s_[pos_] == '-')) {
+            const char sign = s_[pos_++];
+            usedOp_ = true;
+            double val = 0.0;
+            if (!ParseUnary(val, depth + 1)) return false;
+            out = (sign == '-') ? -val : val;
+            return std::isfinite(out);
+        }
+        return ParsePrimary(out, depth + 1);
+    }
+    bool ParsePrimary(double& out, int depth) {
+        if (depth > MaxDepth) return false;
+        if (Match('(')) {
+            usedOp_ = true;
+            if (!ParseAddSub(out, depth + 1) || !Match(')')) return false;
+            return true;
+        }
+        return ParseNumber(out);
+    }
+    bool ParseNumber(double& out) {
+        SkipSpace();
+        if (pos_ >= s_.size()) return false;
+        if (pos_ + 2 <= s_.size() && s_[pos_] == '0' && (s_[pos_ + 1] == 'x' || s_[pos_ + 1] == 'X')) {
+            pos_ += 2;
+            std::uint64_t acc = 0;
+            std::size_t digits = 0;
+            while (pos_ < s_.size()) {
+                const char c = s_[pos_];
+                unsigned digit = 0;
+                if (c >= '0' && c <= '9') digit = static_cast<unsigned>(c - '0');
+                else if (c >= 'a' && c <= 'f') digit = static_cast<unsigned>(c - 'a' + 10);
+                else if (c >= 'A' && c <= 'F') digit = static_cast<unsigned>(c - 'A' + 10);
+                else break;
+                if (digits >= 16) return false;
+                acc = (acc << 4) | digit;
+                ++digits;
+                ++pos_;
+            }
+            if (!digits) return false;
+            usedRadix_ = true;
+            out = static_cast<double>(acc);
+            return true;
+        }
+        if (pos_ + 2 <= s_.size() && s_[pos_] == '0' && (s_[pos_ + 1] == 'b' || s_[pos_ + 1] == 'B')) {
+            pos_ += 2;
+            std::uint64_t acc = 0;
+            std::size_t digits = 0;
+            while (pos_ < s_.size() && (s_[pos_] == '0' || s_[pos_] == '1')) {
+                if (digits >= 63) return false;
+                acc = (acc << 1) | static_cast<std::uint64_t>(s_[pos_] - '0');
+                ++digits;
+                ++pos_;
+            }
+            if (!digits) return false;
+            usedRadix_ = true;
+            out = static_cast<double>(acc);
+            return true;
+        }
+        const std::size_t start = pos_;
+        bool seenDigit = false, seenDot = false;
+        while (pos_ < s_.size()) {
+            const char c = s_[pos_];
+            if (c >= '0' && c <= '9') { seenDigit = true; ++pos_; }
+            else if (c == '.' && !seenDot) { seenDot = true; ++pos_; }
+            else break;
+        }
+        if (!seenDigit) return false;
+        try {
+            out = std::stod(std::string(s_.substr(start, pos_ - start)));
+        } catch (...) {
+            return false;
+        }
+        return std::isfinite(out);
+    }
+};
+
+std::string FormatCalcValue(double value) {
+    if (!std::isfinite(value)) return {};
+    if (std::abs(value) < 1e-12) value = 0.0;
+    if (std::abs(value) < 9e15 && std::abs(value - std::round(value)) < 1e-9) {
+        return std::to_string(static_cast<long long>(std::llround(value)));
+    }
+    char buf[64]{};
+    std::snprintf(buf, sizeof(buf), "%.6f", value);
+    std::string text(buf);
+    if (text.find('.') != std::string::npos) {
+        while (!text.empty() && text.back() == '0') text.pop_back();
+        if (!text.empty() && text.back() == '.') text.pop_back();
+    }
+    if (text == "-0") text = "0";
+    return text;
+}
+
+std::string_view TrimAsciiView(std::string_view text) {
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\r' || text.front() == '\n'))
+        text.remove_prefix(1);
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\r' || text.back() == '\n'))
+        text.remove_suffix(1);
+    return text;
+}
+
+std::string LowerAsciiToken(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (const char c : text)
+        out.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c);
+    return out;
+}
+}  // namespace
+
+CalcResult EvaluateExpression(std::string_view input) {
+    CalcResult result;
+    std::string_view trimmed = TrimAsciiView(input);
+    if (trimmed.empty() || trimmed.size() > 256) return result;
+    bool explicitEquals = false;
+    if (trimmed.front() == '=') {
+        explicitEquals = true;
+        trimmed.remove_prefix(1);
+        trimmed = TrimAsciiView(trimmed);
+        if (trimmed.empty()) return result;
+    }
+    ExpressionParser parser(trimmed);
+    double value = 0.0;
+    bool usedOperator = false, usedRadix = false;
+    if (!parser.Parse(value, usedOperator, usedRadix)) return result;
+    if (!explicitEquals && !usedOperator && !usedRadix) return result;
+    auto formatted = FormatCalcValue(value);
+    if (formatted.empty()) return result;
+    result.valid = true;
+    result.value = (std::abs(value) < 1e-12) ? 0.0 : value;
+    result.formatted = std::move(formatted);
+    result.expression = std::string(trimmed);
+    return result;
+}
+
+const std::vector<QuickCommand>& AllQuickCommands() {
+    static const std::vector<QuickCommand> commands{
+        {QuickCommandId::Lock, u8">锁屏", u8"锁屏", u8"锁定当前 Windows 会话", u8"lock suoping 锁屏 锁定"},
+        {QuickCommandId::Sleep, u8">休眠", u8"休眠", u8"使电脑进入休眠或睡眠状态", u8"sleep hibernate xiumian shuimian 休眠 睡眠"},
+        {QuickCommandId::RestartExplorer, u8">重启资源管理器", u8"重启资源管理器", u8"重新启动 Windows Explorer 桌面外壳",
+         u8"restart explorer chongqi ziyuanguanliqi 重启资源管理器 资源管理器"},
+        {QuickCommandId::Settings, u8">设置", u8"系统设置", u8"打开 Windows 系统设置", u8"settings shezhi 设置 系统设置"},
+        {QuickCommandId::TaskManager, u8">任务管理器", u8"任务管理器", u8"打开 Windows 任务管理器",
+         u8"taskmgr task manager renwuguanliqi 任务管理器 进程"},
+    };
+    return commands;
+}
+
+std::vector<QuickCommand> MatchQuickCommands(std::string_view query, const TextKey& searchKey) {
+    std::string_view trimmed = TrimAsciiView(query);
+    if (trimmed.empty()) return {};
+    if (trimmed.front() == '>') {
+        trimmed.remove_prefix(1);
+    } else if (trimmed.size() >= 3 &&
+               static_cast<unsigned char>(trimmed[0]) == 0xEF &&
+               static_cast<unsigned char>(trimmed[1]) == 0xBC &&
+               static_cast<unsigned char>(trimmed[2]) == 0x9E) {
+        // Fullwidth '＞' (U+FF1E) for Chinese IME convenience.
+        trimmed.remove_prefix(3);
+    } else {
+        return {};
+    }
+    trimmed = TrimAsciiView(trimmed);
+    const auto& all = AllQuickCommands();
+    if (trimmed.empty()) return all;
+    const auto normalize = [&](std::string_view text) {
+        return searchKey ? searchKey(text) : LowerAsciiToken(text);
+    };
+    const auto terms = Terms(normalize(trimmed));
+    if (terms.empty()) return all;
+    std::vector<QuickCommand> matched;
+    for (const auto& cmd : all) {
+        const auto haystack = normalize(cmd.command + " " + cmd.title + " " + cmd.subtitle + " " + cmd.keywords);
+        if (std::all_of(terms.begin(), terms.end(), [&](const std::string& term) {
+            return haystack.find(term) != std::string::npos;
+        })) {
+            matched.push_back(cmd);
+        }
+    }
+    return matched;
+}
+
+HotkeySpec ParseHotkeyString(std::string_view text) {
+    HotkeySpec spec;
+    const auto trimmed = TrimAsciiView(text);
+    if (trimmed.empty() || trimmed.size() > 64) return spec;
+    const auto loweredWhole = LowerAsciiToken(trimmed);
+    if (loweredWhole == "none" || loweredWhole == "off" || loweredWhole == "disabled") return spec;
+    unsigned mods = 0;
+    unsigned vk = 0;
+    std::size_t start = 0;
+    while (start <= trimmed.size()) {
+        auto end = trimmed.find('+', start);
+        if (end == std::string_view::npos) end = trimmed.size();
+        const auto token = LowerAsciiToken(TrimAsciiView(trimmed.substr(start, end - start)));
+        start = end + 1;
+        if (token.empty()) return {};
+        if (token == "alt" || token == "option") { mods |= 1u; continue; }
+        if (token == "ctrl" || token == "control") { mods |= 2u; continue; }
+        if (token == "shift") { mods |= 4u; continue; }
+        if (token == "win" || token == "super" || token == "meta" || token == "cmd") { mods |= 8u; continue; }
+        if (vk != 0) return {};  // duplicate key token
+        if (token.size() == 1) {
+            const char c = token[0];
+            if (c >= 'a' && c <= 'z') vk = static_cast<unsigned>('A' + (c - 'a'));
+            else if (c >= '0' && c <= '9') vk = static_cast<unsigned>(c);
+            else if (c == ';') vk = 0xBA;
+            else if (c == '=') vk = 0xBB;
+            else if (c == ',') vk = 0xBC;
+            else if (c == '-') vk = 0xBD;
+            else if (c == '.') vk = 0xBE;
+            else if (c == '/') vk = 0xBF;
+            else if (c == '`') vk = 0xC0;
+            else if (c == '[') vk = 0xDB;
+            else if (c == '\\') vk = 0xDC;
+            else if (c == ']') vk = 0xDD;
+            else if (c == '\'') vk = 0xDE;
+            else return {};
+        } else if (token == "space") vk = 0x20;
+        else if (token == "tab") vk = 0x09;
+        else if (token == "enter" || token == "return") vk = 0x0D;
+        else if (token == "esc" || token == "escape") vk = 0x1B;
+        else if (token == "backspace" || token == "back") vk = 0x08;
+        else if (token == "insert" || token == "ins") vk = 0x2D;
+        else if (token == "delete" || token == "del") vk = 0x2E;
+        else if (token == "home") vk = 0x24;
+        else if (token == "end") vk = 0x23;
+        else if (token == "pageup" || token == "pgup") vk = 0x21;
+        else if (token == "pagedown" || token == "pgdn") vk = 0x22;
+        else if (token == "left") vk = 0x25;
+        else if (token == "up") vk = 0x26;
+        else if (token == "right") vk = 0x27;
+        else if (token == "down") vk = 0x28;
+        else if (token[0] == 'f' && token.size() >= 2 && token.size() <= 3) {
+            unsigned num = 0;
+            for (std::size_t i = 1; i < token.size(); ++i) {
+                if (token[i] < '0' || token[i] > '9') return {};
+                num = num * 10u + static_cast<unsigned>(token[i] - '0');
+            }
+            if (num < 1 || num > 24) return {};
+            vk = 0x70u + (num - 1u);
+        } else {
+            return {};
+        }
+    }
+    if (!vk || !(mods & (1u | 2u | 8u))) return {};
+    spec.modifiers = mods;
+    spec.vk = vk;
+    spec.valid = true;
+    return spec;
 }
 }  // namespace lume::dock

@@ -26,13 +26,15 @@ function relativeBox(element,group,line=false){
   const y=(box.top-parent.top)/sy+group.scrollTop-group.clientTop;
   return {x,y:line?y+box.height/sy-1:y,width:box.width/sx,height:line?1:box.height/sy};
 }
-const frame=box=>({transform:`translate(${box.x}px,${box.y}px)`,width:`${box.width}px`,height:`${box.height}px`});
+const staticStyle=box=>({transform:`translate3d(${box.x}px,${box.y}px,0)`,width:`${box.width}px`,height:`${box.height}px`});
+const scaledFrame=(from,to)=>({transform:`translate3d(${from.x}px,${from.y}px,0) scale(${from.width/Math.max(to.width,1)},${from.height/Math.max(to.height,1)})`});
+const settledFrame=to=>({transform:`translate3d(${to.x}px,${to.y}px,0) scale(1,1)`});
 const distance=(a,b)=>Math.abs(a.x-b.x)+Math.abs(a.y-b.y)+Math.abs(a.width-b.width)+Math.abs(a.height-b.height);
 
 export function mountInteractionMotion(root){
   const document=root.ownerDocument,window=document.defaultView;
   const reduced=window.matchMedia('(prefers-reduced-motion: reduce)');
-  let disposed=false,queued=false,initial=true;
+  let disposed=false,queued=false,initial=true,resizeRaf=0;
   const states=new Map(),menus=new Map();
   const canAnimate=()=>!reduced.matches&&typeof root.animate==='function'&&!document.hidden;
   function cancel(state){state.animation?.cancel();state.animation=null;}
@@ -70,7 +72,8 @@ export function mountInteractionMotion(root){
         const indicator=document.createElement('span');indicator.dataset.lumeMotionIndicator='';indicator.setAttribute('aria-hidden','true');
         Object.assign(indicator.style,{background:spec.line?paint.borderBottomColor:(spec.fill||paint.backgroundColor),
           borderRadius:spec.line?'1px':paint.borderRadius,boxShadow:spec.line?'none':paint.boxShadow,
-          border:spec.paint?`${paint.borderTopWidth} solid ${paint.borderTopColor}`:'none'});
+          border:spec.paint?`${paint.borderTopWidth} solid ${paint.borderTopColor}`:'none',
+          transformOrigin:'0 0',willChange:'transform'});
         state={group,indicator,selected:selectedId,box:next,animation:null};states.set(key,state);
         group.toggleAttribute('data-lume-motion-static',window.getComputedStyle(group).position==='static');
         group.append(indicator);group.dataset.lumeMotionGroup=spec.line?'underline':'fill';
@@ -80,10 +83,10 @@ export function mountInteractionMotion(root){
       });
       // Host polling and busy-state updates must not restart a running slide.
       if(!changed&&state.animation&&motion)return;
-      cancel(state);Object.assign(state.indicator.style,frame(next));
+      cancel(state);Object.assign(state.indicator.style,staticStyle(next));
       state.selected=selectedId;state.box=next;
       if(motion&&changed&&from&&distance(from,next)>.3&&canAnimate())
-        animate(state,state.indicator,[frame(from),frame(next)],{duration:spec.duration,easing},()=>{state.box=next;});
+        animate(state,state.indicator,[scaledFrame(from,next),settledFrame(next)],{duration:spec.duration,easing},()=>{state.box=next;});
     });
     for(const [key,state] of states)if(!live.has(key)){releaseGroup(state);states.delete(key);}
   }
@@ -170,7 +173,12 @@ export function mountInteractionMotion(root){
     event.preventDefault();state.removeAfterClose=true;menu.hidden=true;schedule();
   };
   document.addEventListener('lume-menu-close',closePortal);
-  const resize=()=>sync(false);
+  const resize=()=>{
+    if(disposed||resizeRaf)return;
+    if(typeof window.requestAnimationFrame==='function'){
+      resizeRaf=window.requestAnimationFrame(()=>{resizeRaf=0;if(!disposed)sync(false);});
+    }else sync(false);
+  };
   const preference=()=>{
     if(reduced.matches){for(const state of states.values())cancel(state);for(const state of menus.values()){
       cancel(state);restoreMenu(state);if(state.removeAfterClose)state.menu.remove();
@@ -182,7 +190,9 @@ export function mountInteractionMotion(root){
   document.fonts?.addEventListener('loadingdone',resize);
   sync(false);
   return {capture,sync,dispose(){
-    if(disposed)return;disposed=true;observer.disconnect();portalObserver.disconnect();
+    if(disposed)return;disposed=true;
+    if(resizeRaf&&typeof window.cancelAnimationFrame==='function'){window.cancelAnimationFrame(resizeRaf);resizeRaf=0;}
+    observer.disconnect();portalObserver.disconnect();
     document.removeEventListener('lume-menu-close',closePortal);
     root.removeEventListener('click',capture,true);root.removeEventListener('keydown',capture,true);
     window.removeEventListener('resize',resize);reduced.removeEventListener('change',preference);

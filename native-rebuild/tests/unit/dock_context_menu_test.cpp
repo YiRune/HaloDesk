@@ -126,7 +126,9 @@ LPARAM At(DockSession& session, float x, float y) {
     RECT bar{}, icons{};
     Check(GetWindowRect(Find(L"LumeNativeDesktopDockBar"), &bar) &&
           GetWindowRect(session.Handle(), &icons), "find Dock layers");
-    const double scale = GetDpiForWindow(session.Handle()) / 96.0;
+    const double scale = (bar.bottom > bar.top)
+        ? static_cast<double>(bar.bottom - bar.top) / static_cast<double>(DockWindow::BarHeight)
+        : GetDpiForWindow(session.Handle()) / 96.0;
     return MAKELPARAM(bar.left - icons.left + static_cast<int>(std::lround(x * scale)),
                      bar.top - icons.top + static_cast<int>(std::lround(y * scale)));
 }
@@ -1249,7 +1251,11 @@ void ManagerCompatScenario() {
     GetModuleFileNameW(nullptr, module, 32768);
     const auto lumePath = lume::platform::windows::OrganizerUtf8(module);
     const auto itemsNow = [&] {
-        return lume::dock::DockItemsFor(session.Snapshot(), {}, {},
+        auto running = lume::platform::windows::dock_sources::RunningApps();
+        running.erase(std::remove_if(running.begin(), running.end(), [](const lume::dock::RunningApp& app) {
+            return lume::platform::windows::dock_sources::IsRecycleBin(app.executable);
+        }), running.end());
+        return lume::dock::DockItemsFor(session.Snapshot(), {}, running,
             lume::platform::windows::dock_sources::PathKey, lumePath, isShown());
     };
     const auto clickKind = [&](dock::Kind kind) {

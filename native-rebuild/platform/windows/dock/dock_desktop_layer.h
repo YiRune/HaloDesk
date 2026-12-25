@@ -10,7 +10,7 @@ public:
     static constexpr UINT Message = WM_APP + 0x7c2;
     static constexpr UINT_PTR FallbackTimer = 0x7c2;
     static constexpr UINT_PTR LocationTimer = 0x7c5;
-    static constexpr UINT LocationDebounceMs = 60;
+    static constexpr UINT LocationDebounceMs = 12;
     DockDesktopLayer() = default;
     DockDesktopLayer(const DockDesktopLayer&) = delete;
     DockDesktopLayer& operator=(const DockDesktopLayer&) = delete;

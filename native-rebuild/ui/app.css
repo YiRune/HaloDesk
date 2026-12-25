@@ -728,8 +728,6 @@ select {
   border-radius: 7px;
   background: #17191f;
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.38);
-  backdrop-filter: blur(18px) saturate(1.2);
-  -webkit-backdrop-filter: blur(18px) saturate(1.2);
 }
 .wallpaper-select-option {
   width: 100%;
@@ -1478,7 +1476,6 @@ select {
   border-radius: 20px;
   background: rgba(20, 24, 30, 0.92);
   border: 1px solid rgba(255, 255, 255, 0.22);
-  backdrop-filter: blur(18px);
   font-size: 13px;
   max-width: calc(100% - 32px);
   box-sizing: border-box;

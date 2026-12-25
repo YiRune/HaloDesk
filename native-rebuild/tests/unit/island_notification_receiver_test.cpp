@@ -1,6 +1,8 @@
 #include "platform/windows/dynamic_island/notification_receiver.h"
+#include "core/dynamic_island/expanded_widgets.h"
 #include <windows.h>
 #include <appmodel.h>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <cwchar>
@@ -10,7 +12,11 @@
 using namespace lume::platform::windows;
 namespace {
 void CheckAt(bool condition, int line) {
-    if (!condition) { std::cerr << "notification receiver invariant failed at line " << line << '\n'; throw std::runtime_error("notification receiver invariant failed"); }
+    if (!condition) {
+        const DWORD err = GetLastError();
+        std::cerr << "notification receiver invariant failed at line " << line << " (lastError=" << err << ")\n";
+        throw std::runtime_error("notification receiver invariant failed");
+    }
 }
 #define Check(condition) CheckAt((condition), __LINE__)
 void PumpMessages() {
@@ -89,20 +95,70 @@ struct AttentionFixture {
             CloseHandle(process.hProcess);
         }
         if (process.hThread) CloseHandle(process.hThread);
-        if (!executable.empty()) DeleteFileW(executable.c_str());
-        if (!directory.empty()) RemoveDirectoryW(directory.c_str());
+        if (!executable.empty()) {
+            for (int attempt = 0; attempt < 10; ++attempt) {
+                if (DeleteFileW(executable.c_str()) != FALSE || GetLastError() == ERROR_FILE_NOT_FOUND) break;
+                Sleep(20);
+            }
+        }
+        if (!directory.empty()) {
+            for (int attempt = 0; attempt < 10; ++attempt) {
+                if (RemoveDirectoryW(directory.c_str()) != FALSE || GetLastError() == ERROR_FILE_NOT_FOUND) break;
+                Sleep(20);
+            }
+        }
     }
     void Start(const wchar_t* name = L"QQ.exe") {
-        wchar_t temporary[MAX_PATH]{}, source[32768]{};
-        Check(GetTempPathW(MAX_PATH, temporary) != 0);
+        std::vector<std::wstring> baseDirs;
+        std::wstring tempDir(32768, L'\0');
+        const DWORD tempLen = GetTempPathW(static_cast<DWORD>(tempDir.size()), tempDir.data());
+        if (tempLen != 0 && tempLen < tempDir.size()) {
+            tempDir.resize(tempLen);
+            if (!tempDir.empty() && tempDir.back() != L'\\' && tempDir.back() != L'/') tempDir.push_back(L'\\');
+            baseDirs.push_back(std::move(tempDir));
+        }
+        wchar_t source[32768]{};
         Check(GetModuleFileNameW(nullptr, source, static_cast<DWORD>(std::size(source))) != 0);
-        directory = std::wstring(temporary) + L"LumeAttentionTest-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
-        Check(CreateDirectoryW(directory.c_str(), nullptr) != FALSE);
+        std::wstring sourceStr(source);
+        if (const auto slash = sourceStr.find_last_of(L"\\/"); slash != std::wstring::npos) {
+            baseDirs.push_back(sourceStr.substr(0, slash + 1));
+        }
+        static std::atomic<unsigned> uniqueCounter{0};
+        bool created = false;
+        for (const auto& base : baseDirs) {
+            for (int attempt = 0; attempt < 8 && !created; ++attempt) {
+                const unsigned seq = uniqueCounter.fetch_add(1, std::memory_order_relaxed);
+                directory = base + L"LumeAttentionTest-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                    std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(seq);
+                if (CreateDirectoryW(directory.c_str(), nullptr) != FALSE) {
+                    created = true;
+                } else if (GetLastError() != ERROR_ALREADY_EXISTS) {
+                    break;
+                }
+            }
+            if (created) break;
+        }
+        Check(created);
         executable = directory + L"\\" + name;
-        Check(CopyFileW(source, executable.c_str(), TRUE) != FALSE);
+        bool copied = false;
+        for (int attempt = 0; attempt < 6 && !copied; ++attempt) {
+            if (CopyFileW(source, executable.c_str(), FALSE) != FALSE) copied = true;
+            else Sleep(25);
+        }
+        Check(copied);
         auto command = L"\"" + executable + L"\" --attention-fixture";
         STARTUPINFOW startup{}; startup.cb = sizeof(startup); startup.dwFlags = STARTF_USESHOWWINDOW; startup.wShowWindow = SW_HIDE;
-        Check(CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, directory.c_str(), &startup, &process) != FALSE);
+        bool started = false;
+        for (int attempt = 0; attempt < 6 && !started; ++attempt) {
+            auto cmdCopy = command;
+            if (CreateProcessW(executable.c_str(), cmdCopy.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                               nullptr, directory.c_str(), &startup, &process) != FALSE) {
+                started = true;
+            } else {
+                Sleep(30);
+            }
+        }
+        Check(started);
         Eventually([&] { window = FindWindowForProcess(process.dwProcessId, L"LumeNotificationAttentionFixture"); return window != nullptr; });
     }
 };
@@ -271,12 +327,34 @@ int main(int argc, char** argv) {
         PumpMessages(); Check(probe.count == 2);
         receiver.SetWakeTarget(nullptr, 0, 0);
         const auto shutdown = std::chrono::steady_clock::now();
-        receiver.Shutdown();
+        // Verify ExpandedWidget::Focus layout round-trip encoding/decoding.
+    {
+        using W = lume::dynamic_island::ExpandedWidget;
+        const std::vector<W> layout{W::Music, W::Focus, W::Todos};
+        const unsigned code = lume::dynamic_island::EncodeExpandedLayout(layout);
+        Check(code <= lume::dynamic_island::ExpandedLayoutMaximum);
+        std::vector<W> decoded;
+        Check(lume::dynamic_island::DecodeExpandedLayout(code, decoded));
+        Check(decoded == layout);
+        Check(lume::dynamic_island::HasExpandedWidget(decoded, W::Focus));
+    }
+    receiver.Shutdown();
         Check(std::chrono::steady_clock::now() - shutdown < std::chrono::seconds(2));
         receiver.SetWakeTarget(probe.window, ReceiverWakeMessage, 41);
         receiver.Configure({true, false, true, false});
         PumpMessages(); Check(probe.count == 2);
         Check(FindWindowForProcess(GetCurrentProcessId(), L"LumeIslandNotificationReceiver") == nullptr);
+    }
+    // Verify ExpandedWidget::Focus layout round-trip encoding/decoding.
+    {
+        using W = lume::dynamic_island::ExpandedWidget;
+        const std::vector<W> layout{W::Music, W::Focus, W::Todos};
+        const unsigned code = lume::dynamic_island::EncodeExpandedLayout(layout);
+        Check(code <= lume::dynamic_island::ExpandedLayoutMaximum);
+        std::vector<W> decoded;
+        Check(lume::dynamic_island::DecodeExpandedLayout(code, decoded));
+        Check(decoded == layout);
+        Check(lume::dynamic_island::HasExpandedWidget(decoded, W::Focus));
     }
     receiver.Shutdown();
     Check(receiver.Drain().empty());

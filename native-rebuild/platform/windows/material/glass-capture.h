@@ -104,6 +104,10 @@ public:
     // place, so this is the only sign that the picture changed; a glass above
     // remembers the value it composed and is woken through `notifications`.
     std::atomic<ULONGLONG> revision{0};
+    // Lazy feed demand: lower glass allocates/copies feedTexture only while an
+    // upper glass lens actively overlaps it.
+    std::atomic<ULONGLONG> lastRequested{0};
+    std::shared_ptr<lume_glass::WakeSignal> producerWake;
     std::shared_ptr<lume_glass::FrameNotifications> notifications = std::make_shared<lume_glass::FrameNotifications>();
   };
 
@@ -200,13 +204,44 @@ public:
     }
   }
 
-  void RegisterSurface(HWND surface, HWND owner) {
+  void RegisterSurface(HWND surface, HWND owner, std::shared_ptr<lume_glass::WakeSignal> wake = nullptr) {
     if (!surface) return;
     std::lock_guard<std::mutex> lock(mutex_);
     auto& feed = surfaces_[surface];
     if (!feed) feed = std::make_shared<SurfaceFeed>();
     feed->surface = surface;
     feed->owner = owner;
+    if (wake) feed->producerWake = std::move(wake);
+  }
+
+  void RequestSurfaceFeed(HWND surface) {
+    if (!surface) return;
+    std::shared_ptr<lume_glass::WakeSignal> wakeToNotify;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const auto found = surfaces_.find(surface);
+      if (found == surfaces_.end() || !found->second) return;
+      auto& feed = found->second;
+      feed->lastRequested.store(GetTickCount64(), std::memory_order_relaxed);
+      if (!feed->view && feed->producerWake) wakeToNotify = feed->producerWake;
+    }
+    if (wakeToNotify) wakeToNotify->Notify();
+  }
+
+  bool SurfaceFeedNeeded(HWND surface, ULONGLONG ttlMs = 2000) const {
+    if (!surface) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto found = surfaces_.find(surface);
+    if (found == surfaces_.end() || !found->second) return false;
+    const ULONGLONG last = found->second->lastRequested.load(std::memory_order_relaxed);
+    return last != 0 && (GetTickCount64() - last) <= ttlMs;
+  }
+
+  void ClearSurfaceFeed(HWND surface) {
+    if (!surface) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto found = surfaces_.find(surface);
+    if (found != surfaces_.end() && found->second) found->second->view.Reset();
   }
 
   void PublishSurface(HWND surface, const RECT& bounds, ID3D11ShaderResourceView* view) {

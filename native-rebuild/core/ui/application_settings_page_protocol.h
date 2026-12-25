@@ -9,7 +9,9 @@ enum class ApplicationSettingsAction {
     Snapshot, Language, UiTheme, BalancedMode, PerformanceSettings, Autostart,
     EnableHighPriorityStartup, DisableHighPriorityStartup, UpdateReminders,
     CheckUpdate, DownloadUpdate, InstallUpdate,
-    ChooseWallpaperDirectory, SetWallpaperDirectory, ChooseDataDirectory, InterfaceScale, PreviewInterfaceScale, ChooseGame, RemoveGame
+    ChooseWallpaperDirectory, SetWallpaperDirectory, ChooseDataDirectory, InterfaceScale, PreviewInterfaceScale, ChooseGame, RemoveGame,
+    SetLaunchpadHotkey, SetClipboardHotkey, SetScreenshotHotkey,
+    ExportConfigBackup, ImportConfigBackup, TriggerScreenshot
 };
 struct ApplicationSettingsPageCommand {
     ApplicationSettingsAction action = ApplicationSettingsAction::Snapshot;
@@ -21,6 +23,7 @@ struct ApplicationSettingsPageCommand {
     unsigned gameIndex = 0;
     std::string uiTheme{};
     application_settings::Preferences::PerformanceSettings performanceSettings;
+    std::string hotkey{};
 };
 std::optional<ApplicationSettingsPageCommand> ParseApplicationSettingsPageJson(
     std::wstring_view json) noexcept;

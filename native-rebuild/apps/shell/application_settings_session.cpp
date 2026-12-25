@@ -1,6 +1,7 @@
 #include "apps/shell/application_settings_session.h"
 #include "platform/windows/application_settings/application_settings_ports.h"
 #include "platform/windows/application_settings/startup_task.h"
+#include "platform/windows/user_data_files.h"
 #include <condition_variable>
 #include <algorithm>
 #include <mutex>
@@ -31,7 +32,10 @@ bool SavesPreferences(const Job& job) {
         job.command.action == ApplicationSettingsAction::Autostart ||
         job.command.action == ApplicationSettingsAction::UpdateReminders ||
         job.command.action == ApplicationSettingsAction::ChooseDataDirectory ||
-        job.command.action == ApplicationSettingsAction::SetWallpaperDirectory);
+        job.command.action == ApplicationSettingsAction::SetWallpaperDirectory ||
+        job.command.action == ApplicationSettingsAction::SetLaunchpadHotkey ||
+        job.command.action == ApplicationSettingsAction::SetClipboardHotkey ||
+        job.command.action == ApplicationSettingsAction::SetScreenshotHotkey);
 }
 struct UpdateCompletion {
     bool manual = true;
@@ -81,13 +85,57 @@ std::string ChooseSettingsPath(HWND owner, const wchar_t* title, const std::stri
     if (SUCCEEDED(initialized)) CoUninitialize();
     return chosen;
 }
+std::string ChooseBackupZipPath(HWND owner, const wchar_t* title, bool save) {
+    std::string chosen;
+    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    IFileDialog* dialog = nullptr;
+    const CLSID clsid = save ? CLSID_FileSaveDialog : CLSID_FileOpenDialog;
+    if (SUCCEEDED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) {
+        DWORD options = 0;
+        if (SUCCEEDED(dialog->GetOptions(&options))) {
+            DWORD flags = options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+            flags |= save ? FOS_OVERWRITEPROMPT : FOS_FILEMUSTEXIST;
+            dialog->SetOptions(flags);
+        }
+        const COMDLG_FILTERSPEC filter{L"HaloDesk Backup (*.zip)", L"*.zip"};
+        dialog->SetFileTypes(1, &filter);
+        dialog->SetDefaultExtension(L"zip");
+        if (save) dialog->SetFileName(L"HaloDesk-Backup.zip");
+        dialog->SetTitle(title);
+        if (SUCCEEDED(dialog->Show(owner))) {
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(dialog->GetResult(&item))) {
+                PWSTR path = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+                    const int bytes = WideCharToMultiByte(CP_UTF8, 0, path, -1, nullptr, 0, nullptr, nullptr);
+                    if (bytes > 0) {
+                        chosen.resize(static_cast<std::size_t>(bytes));
+                        if (WideCharToMultiByte(CP_UTF8, 0, path, -1, chosen.data(), bytes, nullptr, nullptr))
+                            chosen.pop_back();
+                        else chosen.clear();
+                    }
+                    CoTaskMemFree(path);
+                }
+                item->Release();
+            }
+        }
+        dialog->Release();
+    }
+    if (SUCCEEDED(initialized)) CoUninitialize();
+    return chosen;
+}
 struct DirectoryChoice {
     std::string pending, error;
+};
+struct BackupChoice {
+    std::string status, error;
+    std::size_t fileCount = 0;
 };
 struct Completion {
     Snapshot snapshot;
     std::optional<UpdateCompletion> update;
     std::optional<DirectoryChoice> directory;
+    std::optional<BackupChoice> backup;
 };
 struct UpdateCallbacks {
     bool active = true;
@@ -129,6 +177,7 @@ struct ApplicationSettingsSession::Impl {
     // Resolved once per preference change; the page reads them from every state.
     std::string dataRoot, wallpaperRoot;
     DirectoryChoice dataChoice;
+    BackupChoice backupChoice;
     std::function<std::string(const std::string&)> wallpaperResolver;
     std::function<std::string(const std::string&)> chooseDataDirectory;
     std::function<std::string(const std::string&, std::string&)> setDataDirectory;
@@ -142,6 +191,9 @@ struct ApplicationSettingsSession::Impl {
         value.dataDirectoryError = dataChoice.error;
         value.wallpaperDirectory = wallpaperRoot;
         value.highPriorityStartup = highPriorityStartup;
+        value.backupStatus = backupChoice.status;
+        value.backupError = backupChoice.error;
+        value.backupFileCount = backupChoice.fileCount;
         return value;
     }
 
@@ -226,7 +278,7 @@ struct ApplicationSettingsSession::Impl {
             std::lock_guard<std::mutex> lock(mutex);
             if (cancellation.cancelled || (!completed && !progressSnapshot)) return;
             const auto revision = snapshot.revision + 1;
-            const bool dataSelection = completed && completed->directory;
+            const bool dataSelection = completed && (completed->directory || completed->backup);
             if (completed) {
                 if (completed->directory) {
                     // This setting lives outside the preferences file. Keep the
@@ -234,6 +286,8 @@ struct ApplicationSettingsSession::Impl {
                     auto& result = *completed->directory;
                     if (result.error.empty()) dataChoice.pending = std::move(result.pending);
                     dataChoice.error = std::move(result.error);
+                } else if (completed->backup) {
+                    backupChoice = std::move(*completed->backup);
                 } else snapshot = std::move(completed->snapshot);
                 update = std::move(completed->update);
                 completed.reset();
@@ -367,6 +421,42 @@ struct ApplicationSettingsSession::Impl {
             service->SetWallpaperDirectory(job.command.directory); break;
         case ApplicationSettingsAction::InterfaceScale:
             service->SetInterfaceScale(job.command.scalePercent); break;
+        case ApplicationSettingsAction::SetLaunchpadHotkey:
+            service->SetLaunchpadHotkey(job.command.hotkey); break;
+        case ApplicationSettingsAction::SetClipboardHotkey:
+            service->SetClipboardHotkey(job.command.hotkey); break;
+        case ApplicationSettingsAction::SetScreenshotHotkey:
+            service->SetScreenshotHotkey(job.command.hotkey); break;
+        case ApplicationSettingsAction::ExportConfigBackup: {
+            auto& status = completedJob.backup.emplace();
+            try {
+                const auto res = platform::windows::user_data::ExportConfigBackupZip(
+                    std::filesystem::u8path(dataRoot), std::filesystem::u8path(job.command.directory));
+                status.status = res.ok ? "exported" : "error";
+                status.error = res.error;
+                status.fileCount = res.fileCount;
+            } catch (...) {
+                status.status = "error";
+                status.error = "backup-write";
+            }
+            return completedJob;
+        }
+        case ApplicationSettingsAction::ImportConfigBackup: {
+            auto& status = completedJob.backup.emplace();
+            try {
+                const auto res = platform::windows::user_data::ImportConfigBackupZip(
+                    std::filesystem::u8path(dataRoot), std::filesystem::u8path(job.command.directory));
+                status.status = res.ok ? "imported" : "error";
+                status.error = res.error;
+                status.fileCount = res.fileCount;
+            } catch (...) {
+                status.status = "error";
+                status.error = "backup-read";
+            }
+            return completedJob;
+        }
+        case ApplicationSettingsAction::TriggerScreenshot:
+            break;
         case ApplicationSettingsAction::CheckUpdate: {
             if (!service->BeginCheck()) break;
             const auto response = updates->Fetch(cancellation);
@@ -550,6 +640,24 @@ std::optional<std::wstring> ApplicationSettingsSession::HandlePage(const ui::App
         if (!next.directory.empty()) impl_->Enqueue({false,std::move(next)});
         return State();
     }
+    case ApplicationSettingsAction::ExportConfigBackup: {
+        if (impl_->dataRoot.empty() || HasWork()) return State();
+        auto next = command;
+        next.directory = ChooseBackupZipPath(owner ? owner : impl_->window,
+            Preferences().language == "en" ? L"Export HaloDesk configuration backup" : L"导出 HaloDesk 配置备份", true);
+        if (!next.directory.empty()) impl_->Enqueue({false, std::move(next)});
+        return State();
+    }
+    case ApplicationSettingsAction::ImportConfigBackup: {
+        if (impl_->dataRoot.empty() || HasWork()) return State();
+        auto next = command;
+        next.directory = ChooseBackupZipPath(owner ? owner : impl_->window,
+            Preferences().language == "en" ? L"Import HaloDesk configuration backup" : L"导入 HaloDesk 配置备份", false);
+        if (!next.directory.empty()) impl_->Enqueue({false, std::move(next)});
+        return State();
+    }
+    case ApplicationSettingsAction::TriggerScreenshot:
+        return State();
     case ApplicationSettingsAction::PreviewInterfaceScale:
     case ApplicationSettingsAction::BalancedMode:
         return {};
@@ -559,6 +667,9 @@ std::optional<std::wstring> ApplicationSettingsSession::HandlePage(const ui::App
     case ApplicationSettingsAction::SetWallpaperDirectory:
     case ApplicationSettingsAction::InterfaceScale:
     case ApplicationSettingsAction::PerformanceSettings:
+    case ApplicationSettingsAction::SetLaunchpadHotkey:
+    case ApplicationSettingsAction::SetClipboardHotkey:
+    case ApplicationSettingsAction::SetScreenshotHotkey:
     case ApplicationSettingsAction::Autostart:
     case ApplicationSettingsAction::EnableHighPriorityStartup:
     case ApplicationSettingsAction::DisableHighPriorityStartup:

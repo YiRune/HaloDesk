@@ -31,7 +31,8 @@ struct Media {
     bool positionKnown = false;
 };
 enum class Action { Toggle, Previous, Next, Focus, CancelFocus, Settings, Close, Tick, ExpansionChanged,
-                    MaterialNone, MaterialLiquid, MaterialFrosted, Reset, WeatherSettings, PerformanceSettings, MaterialAcrylic };
+                    MaterialNone, MaterialLiquid, MaterialFrosted, Reset, WeatherSettings, PerformanceSettings, MaterialAcrylic,
+                    FocusPresetNext, FocusPresetPrev, FocusDuration5, FocusDuration15, FocusDuration25, FocusDuration45 };
 
 // Current weather as the island needs it: a bounded projection of the weather
 // component's reading. The island never fetches, locates or stores weather.
@@ -59,12 +60,16 @@ public:
     void StartFocus(std::uint64_t now);
     void CancelFocus();
     bool Tick(std::uint64_t now);
+    void SetFocusDuration(unsigned seconds);
+    void CycleFocusDuration(int step);
+    unsigned FocusDurationSeconds() const { return focusDuration_; }
     unsigned RemainingSeconds() const { return remaining_; }
     bool Focusing() const { return deadline_ != 0; }
     bool Finished() const { return finished_; }
 private:
     Media media_;
     std::uint64_t deadline_ = 0;
+    unsigned focusDuration_ = 25 * 60;
     unsigned remaining_ = 0;
     bool finished_ = false;
 };

@@ -320,6 +320,8 @@ int QueryTrayPromotionState(std::string_view source) {
     return found;
 }
 
+std::atomic<std::uint64_t> g_taskbarCreatedGeneration{0};
+
 struct TrayUiaSession {
     Microsoft::WRL::ComPtr<IUIAutomation> automation;
     Microsoft::WRL::ComPtr<IUIAutomationCondition> byNotifyId;
@@ -327,10 +329,21 @@ struct TrayUiaSession {
     Microsoft::WRL::ComPtr<IUIAutomationCacheRequest> cache;
     Microsoft::WRL::ComPtr<IUIAutomationInvokePattern> cachedChevron;
     HWND cachedTray = nullptr;
+    HWND cachedBridge = nullptr;
+    DWORD cachedTrayPid = 0;
+    std::uint64_t cachedTaskbarGen = 0;
+    RECT cachedChevronRect{};
 
-    void Reset() {
+    void InvalidateChevron() {
         cachedChevron.Reset();
+        cachedBridge = nullptr;
+        cachedChevronRect = {};
+    }
+    void Reset() {
+        InvalidateChevron();
         cachedTray = nullptr;
+        cachedTrayPid = 0;
+        cachedTaskbarGen = 0;
         cache.Reset();
         bySystemTrayIcon.Reset();
         byNotifyId.Reset();
@@ -345,8 +358,8 @@ struct TrayUiaSession {
             return false;
         ComPtr<IUIAutomation2> limits;
         if (SUCCEEDED(automation.As(&limits)) && limits) {
-            limits->put_ConnectionTimeout(300);
-            limits->put_TransactionTimeout(450);
+            limits->put_ConnectionTimeout(250);
+            limits->put_TransactionTimeout(250);
         }
         auto makeCond = [&](PROPERTYID prop, const wchar_t* text) -> ComPtr<IUIAutomationCondition> {
             ComPtr<IUIAutomationCondition> cond;
@@ -366,6 +379,7 @@ struct TrayUiaSession {
             Reset();
             return false;
         }
+        cache->AddProperty(UIA_BoundingRectanglePropertyId);
         return true;
     }
 };
@@ -377,10 +391,9 @@ bool InvokeTrayNotificationIconWithSession(TrayUiaSession& uia, std::string_view
 
     const HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
     if (!tray) return false;
-    if (uia.cachedTray != tray) {
-        uia.cachedChevron.Reset();
-        uia.cachedTray = tray;
-    }
+    DWORD trayPid = 0;
+    GetWindowThreadProcessId(tray, &trayPid);
+    const auto taskbarGen = g_taskbarCreatedGeneration.load(std::memory_order_acquire);
     std::vector<HWND> hosts;
     EnumChildWindows(tray, [](HWND child, LPARAM data) -> BOOL {
         wchar_t cls[96]{};
@@ -391,24 +404,58 @@ bool InvokeTrayNotificationIconWithSession(TrayUiaSession& uia, std::string_view
         return TRUE;
     }, reinterpret_cast<LPARAM>(&hosts));
     if (hosts.empty()) hosts.push_back(tray);
+    const bool bridgeStillValid = !uia.cachedBridge ||
+        (IsWindow(uia.cachedBridge) && std::find(hosts.begin(), hosts.end(), uia.cachedBridge) != hosts.end());
+    if (uia.cachedTray != tray || uia.cachedTrayPid != trayPid || uia.cachedTaskbarGen != taskbarGen || !bridgeStillValid) {
+        uia.InvalidateChevron();
+        uia.cachedTray = tray;
+        uia.cachedTrayPid = trayPid;
+        uia.cachedTaskbarGen = taskbarGen;
+    }
 
     struct ScanOutcome {
         bool invoked = false;
         int itemCount = 0;
+        ULONGLONG findMs = 0;
+        ULONGLONG invokeMs = 0;
     };
+
+    ULONGLONG chevronMs = 0;
+    ULONGLONG waitOvMs = 0;
+    bool usedCachedChevron = false;
+    bool staleChevron = false;
+    const int promotedForLog = QueryTrayPromotionState(source);
 
     auto tryInvokeInHost = [&](HWND host, const char* tag, ULONGLONG deadline) -> ScanOutcome {
         ScanOutcome out;
         if (!host || GetTickCount64() >= deadline) return out;
+        const auto scanStarted = GetTickCount64();
         ComPtr<IUIAutomationElement> root;
         ComPtr<IUIAutomationElementArray> items;
         int count = 0;
         if (FAILED(uia.automation->ElementFromHandle(host, &root)) || !root ||
             FAILED(root->FindAllBuildCache(TreeScope_Descendants, uia.byNotifyId.Get(), uia.cache.Get(), &items)) || !items ||
-            FAILED(items->get_Length(&count)))
+            FAILED(items->get_Length(&count))) {
+            out.findMs = GetTickCount64() - scanStarted;
             return out;
+        }
+        out.findMs = GetTickCount64() - scanStarted;
         out.itemCount = count;
         if (count <= 0) return out;
+
+        auto logInvoke = [&](int pass, ULONGLONG invMs) {
+            diag::Log("island-notifications", std::string(tag) + " source=" + std::string(source) +
+                " pass=" + std::to_string(pass) +
+                " elapsedMs=" + std::to_string(GetTickCount64() - started) +
+                " chevronMs=" + std::to_string(chevronMs) +
+                " cachedChv=" + (usedCachedChevron ? "1" : "0") +
+                (staleChevron ? " staleChv=1" : "") +
+                " waitOvMs=" + std::to_string(waitOvMs) +
+                " findMs=" + std::to_string(out.findMs) +
+                " invokeMs=" + std::to_string(invMs) +
+                " items=" + std::to_string(count) +
+                " promoted=" + std::to_string(promotedForLog));
+        };
 
         struct Candidate {
             std::wstring name;
@@ -426,9 +473,12 @@ bool InvokeTrayNotificationIconWithSession(TrayUiaSession& uia, std::string_view
             ComPtr<IUIAutomationInvokePattern> invoke;
             if (FAILED(item->GetCachedPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(&invoke))) || !invoke) continue;
             if (MatchesTrayIconName(source, name, false)) {
-                if (SUCCEEDED(invoke->Invoke())) {
-                    diag::Log("island-notifications", std::string(tag) + " source=" + std::string(source) +
-                        " pass=1 elapsedMs=" + std::to_string(GetTickCount64() - started));
+                const auto invStarted = GetTickCount64();
+                const HRESULT hr = invoke->Invoke();
+                const auto invMs = GetTickCount64() - invStarted;
+                if (SUCCEEDED(hr)) {
+                    out.invokeMs = invMs;
+                    logInvoke(1, invMs);
                     out.invoked = true;
                     return out;
                 }
@@ -439,9 +489,12 @@ bool InvokeTrayNotificationIconWithSession(TrayUiaSession& uia, std::string_view
         if (source == "qq") {
             for (auto& c : candidates) {
                 if (!MatchesTrayIconName(source, c.name, true)) continue;
-                if (SUCCEEDED(c.invoke->Invoke())) {
-                    diag::Log("island-notifications", std::string(tag) + " source=qq pass=2 elapsedMs=" +
-                        std::to_string(GetTickCount64() - started));
+                const auto invStarted = GetTickCount64();
+                const HRESULT hr = c.invoke->Invoke();
+                const auto invMs = GetTickCount64() - invStarted;
+                if (SUCCEEDED(hr)) {
+                    out.invokeMs = invMs;
+                    logInvoke(2, invMs);
                     out.invoked = true;
                     return out;
                 }
@@ -466,7 +519,7 @@ bool InvokeTrayNotificationIconWithSession(TrayUiaSession& uia, std::string_view
 
     // 1. Check NotifyIconSettings promotion state: if Promoted == 0 (Win11 default),
     //    skip scanning the main taskbar bridges completely and jump straight to overflow.
-    const int promoted = QueryTrayPromotionState(source);
+    const int promoted = promotedForLog;
     if (promoted != 0) {
         const ULONGLONG mainDeadline = started + 350;
         for (HWND host : hosts) {
@@ -491,13 +544,37 @@ bool InvokeTrayNotificationIconWithSession(TrayUiaSession& uia, std::string_view
             win10Chevron = btn;
     }
 
+    ComPtr<IUIAutomationInvokePattern> activeChevron;
     auto invokeChevron = [&]() -> bool {
+        const auto chvStarted = GetTickCount64();
+        auto finish = [&](bool ok, bool usedCache) {
+            chevronMs = GetTickCount64() - chvStarted;
+            usedCachedChevron = usedCache;
+            return ok;
+        };
         if (win10Chevron) {
-            return SendMessageTimeoutW(win10Chevron, BM_CLICK, 0, 0, SMTO_ABORTIFHUNG, 400, nullptr) != 0;
+            return finish(SendMessageTimeoutW(win10Chevron, BM_CLICK, 0, 0, SMTO_ABORTIFHUNG, 400, nullptr) != 0, false);
         }
-        if (uia.cachedChevron && SUCCEEDED(uia.cachedChevron->Invoke())) return true;
-        uia.cachedChevron.Reset();
-        if (!uia.bySystemTrayIcon) return false;
+        if (uia.cachedChevron) {
+            const HRESULT hr = uia.cachedChevron->Invoke();
+            const auto cachedMs = GetTickCount64() - chvStarted;
+            const bool opened = findVisibleOverflow() != nullptr;
+            if (SUCCEEDED(hr) && (cachedMs <= 300 || opened)) {
+                activeChevron = uia.cachedChevron;
+                if (cachedMs > 300) {
+                    // Proxy stalled (>300ms) even though it eventually opened the flyout;
+                    // invalidate cache so the next wake acquires a fresh proxy.
+                    staleChevron = true;
+                    uia.InvalidateChevron();
+                }
+                return finish(true, true);
+            }
+            // Cached proxy failed or timed out without opening overflow: drop it
+            // immediately and re-acquire a fresh chevron once.
+            staleChevron = true;
+            uia.InvalidateChevron();
+        }
+        if (!uia.bySystemTrayIcon) return finish(false, false);
         const ULONGLONG chevronDeadline = GetTickCount64() + 550;
         for (HWND host : hosts) {
             if (!host || GetTickCount64() >= chevronDeadline) break;
@@ -521,13 +598,31 @@ bool InvokeTrayNotificationIconWithSession(TrayUiaSession& uia, std::string_view
                     lower.find(L"隐藏的图标") == std::wstring::npos) continue;
                 ComPtr<IUIAutomationInvokePattern> inv;
                 if (SUCCEEDED(item->GetCachedPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(&inv))) && inv) {
+                    RECT bounds{};
+                    if (SUCCEEDED(item->get_CachedBoundingRectangle(&bounds))) uia.cachedChevronRect = bounds;
                     uia.cachedChevron = inv;
-                    if (SUCCEEDED(inv->Invoke())) return true;
-                    uia.cachedChevron.Reset();
+                    uia.cachedBridge = host;
+                    uia.cachedTray = tray;
+                    uia.cachedTrayPid = trayPid;
+                    uia.cachedTaskbarGen = taskbarGen;
+                    activeChevron = inv;
+                    if (SUCCEEDED(inv->Invoke())) return finish(true, false);
+                    uia.InvalidateChevron();
+                    activeChevron.Reset();
+                    // Fallback when tray is visible and UIA invoke fails: post client click at cached bounds.
+                    if (IsWindowVisible(tray) && !IsRectEmpty(&bounds)) {
+                        POINT pt{(bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2};
+                        if (ScreenToClient(host, &pt)) {
+                            const LPARAM lp = MAKELPARAM(pt.x, pt.y);
+                            PostMessageW(host, WM_LBUTTONDOWN, MK_LBUTTON, lp);
+                            PostMessageW(host, WM_LBUTTONUP, 0, lp);
+                            return finish(true, false);
+                        }
+                    }
                 }
             }
         }
-        return false;
+        return finish(false, false);
     };
 
     auto findAnyOverflow = []() -> HWND {
@@ -602,12 +697,14 @@ bool InvokeTrayNotificationIconWithSession(TrayUiaSession& uia, std::string_view
     auto closeOverflowSilently = [&]() {
         if (!findVisibleOverflow()) return;
         if (win10Chevron) SendMessageTimeoutW(win10Chevron, BM_CLICK, 0, 0, SMTO_ABORTIFHUNG, 300, nullptr);
+        else if (activeChevron) activeChevron->Invoke();
         else if (uia.cachedChevron) uia.cachedChevron->Invoke();
         const auto closeDeadline = GetTickCount64() + 260;
         while (findVisibleOverflow() && GetTickCount64() < closeDeadline) Sleep(10);
     };
 
-    const ULONGLONG overflowDeadline = GetTickCount64() + 850;
+    const ULONGLONG waitOvStarted = GetTickCount64();
+    const ULONGLONG overflowDeadline = waitOvStarted + 850;
     int lastCount = 0;
     ULONGLONG populatedAt = 0;
     bool invokedOk = false;
@@ -616,6 +713,7 @@ bool InvokeTrayNotificationIconWithSession(TrayUiaSession& uia, std::string_view
             if (const HWND anyOv = findAnyOverflow()) cloak.Attach(anyOv);
         }
         if (const HWND overflow = findVisibleOverflow()) {
+            if (!waitOvMs) waitOvMs = GetTickCount64() - waitOvStarted;
             const auto outcome = tryInvokeInHost(overflow, "open-app-tray-overflow", overflowDeadline);
             if (outcome.invoked) {
                 invokedOk = true;
@@ -865,6 +963,7 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
     bool done = false;
     bool qqAttention = false, qqDenied = false, qqAccessAllowed = false;
     UINT shellMessage = 0;
+    UINT taskbarCreatedMessage = 0;
     ULONGLONG lastWechat = 0, lastQQ = 0;
     HWND lastWechatWindow = nullptr, lastQQWindow = nullptr;
     DWORD lastWechatPid = 0, lastQQPid = 0;
@@ -951,11 +1050,19 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
         diag::Log("island-notifications", "open-app-no-window source=" + req.source +
             " running=" + (search.anyProcessRunning ? "1" : "0"));
         if (search.anyProcessRunning) return;
-        if (req.origin == NotificationOpenOrigin::History) OpenInstalledApp(req.source);
+        if (req.origin == NotificationOpenOrigin::History) {
+            // IShellDispatch requires STA; run on a short joined STA thread so
+            // our persistent UIA worker stays MTA without unpumped STA queues.
+            try {
+                std::thread([src = req.source] { OpenInstalledApp(src); }).join();
+            } catch (...) {}
+        }
     }
 
     void RunOpenWorker() {
-        const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        // UI Automation clients should run in MTA to avoid unpumped STA RPC
+        // stalls (Win11 2s timeout on cold cached chevron proxies).
+        const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         const bool needUninit = SUCCEEDED(init);
         TrayUiaSession uia;
         for (;;) {
@@ -1106,6 +1213,9 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
             SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
         }
         if (self && message == self->shellMessage && wparam == HSHELL_FLASH) self->Attention(reinterpret_cast<HWND>(lparam));
+        if (self && self->taskbarCreatedMessage && message == self->taskbarCreatedMessage) {
+            g_taskbarCreatedGeneration.fetch_add(1, std::memory_order_acq_rel);
+        }
         return DefWindowProcW(window, message, wparam, lparam);
     }
     HWND CreateAttentionWindow() {
@@ -1114,6 +1224,7 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
         type.lpszClassName = L"LumeIslandNotificationReceiver";
         if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return nullptr;
         shellMessage = RegisterWindowMessageW(L"SHELLHOOK");
+        taskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
         const auto window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, type.lpszClassName, L"", WS_POPUP,
                                             0, 0, 0, 0, nullptr, nullptr, instance, this);
         if (window && shellMessage && RegisterShellHookWindow(window)) return window;

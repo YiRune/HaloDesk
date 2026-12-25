@@ -6,6 +6,26 @@ const text = (value, max) => typeof value === "string" && value.length <= max &&
   !/[\u0000-\u001f\u007f-\u009f]/u.test(value) &&
   ![...value].some((character) => /^[\ud800-\udfff]$/u.test(character));
 const errorCode = (value) => typeof value === "string" && /^[a-z0-9-]{0,64}$/.test(value);
+const validHotkeyString = (value) => {
+  if (typeof value !== "string" || value.length > 48) return false;
+  if (value === "") return true;
+  const parts = value.split("+");
+  if (parts.length < 2) return false;
+  let hasModifier = false;
+  let hasKey = false;
+  for (const part of parts) {
+    if (!/^[A-Za-z0-9]{1,16}$/.test(part)) return false;
+    const lower = part.toLowerCase();
+    if (["ctrl", "control", "alt", "shift", "win"].includes(lower)) {
+      if (hasKey) return false;
+      hasModifier = true;
+    } else {
+      if (hasKey) return false;
+      hasKey = true;
+    }
+  }
+  return hasModifier && hasKey;
+};
 const performanceSettingsKeys = ["fullscreenBehavior", "focusBehavior", "batteryBehavior",
   "powerSaverBehavior", "remoteDesktopBehavior", "restartAfterLockScreen", "displayPausePolicy", "algorithm"];
 const validPerformanceSettings = (value) => exact(value, performanceSettingsKeys) &&
@@ -40,9 +60,12 @@ export function validApplicationSettingsCommand(action, fields) {
     return exact(fields, ["value"]) && typeof fields.value === "boolean";
   if (action === "autostart")
     return exact(fields, ["value"]) && typeof fields.value === "boolean";
+  if (["launchpadHotkey", "clipboardHotkey", "screenshotHotkey"].includes(action))
+    return exact(fields, ["value"]) && validHotkeyString(fields.value);
   return ["snapshot", "checkUpdate", "downloadUpdate", "installUpdate",
     "chooseWallpaperDirectory", "chooseDataDirectory", "chooseGame",
-    "enableHighPriorityStartup", "disableHighPriorityStartup"].includes(action) && exact(fields, []);
+    "enableHighPriorityStartup", "disableHighPriorityStartup",
+    "exportConfigBackup", "importConfigBackup", "triggerScreenshot"].includes(action) && exact(fields, []);
 }
 
 function validAvatar(value) {
@@ -74,6 +97,24 @@ export function validApplicationSettingsState(message) {
   if (Object.hasOwn(message||{},"highPriorityStartup")) {
     if (typeof message.highPriorityStartup !== "boolean") return false;
     base.push("highPriorityStartup");
+  }
+  for (const key of ["launchpadHotkey", "clipboardHotkey", "screenshotHotkey"]) {
+    if (Object.hasOwn(message || {}, key)) {
+      if (!validHotkeyString(message[key])) return false;
+      base.push(key);
+    }
+  }
+  if (Object.hasOwn(message || {}, "backupStatus")) {
+    if (!["exported", "imported", "error"].includes(message.backupStatus)) return false;
+    base.push("backupStatus");
+  }
+  if (Object.hasOwn(message || {}, "backupError")) {
+    if (!errorCode(message.backupError)) return false;
+    base.push("backupError");
+  }
+  if (Object.hasOwn(message || {}, "backupFileCount")) {
+    if (!integer(message.backupFileCount)) return false;
+    base.push("backupFileCount");
   }
   const settingsKeys=Object.hasOwn(message||{},"updateReminders")?[...base,"updateReminders"]:base;
   const withPaths = [...settingsKeys, "dataDirectory", "wallpaperDirectory"];

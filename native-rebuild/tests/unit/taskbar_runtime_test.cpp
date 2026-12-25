@@ -193,6 +193,13 @@ public:
         if (shared.failAutoHide) return Error::ApplyAutoHide;
         shared.autoHide = value; return Error::None;
     }
+    Error ReadVisibility(std::vector<Visibility>& out) override {
+        Visibility v; v.window = 401; v.process = 20; v.processCreated = 30;
+        out = {v};
+        return Error::None;
+    }
+    Error Hide(const Visibility&) override { return Error::None; }
+    RestoreResult RestoreVisibility(const Visibility&) override { return RestoreResult::Restored; }
     Error ReadClassic(std::vector<Appearance>&) override { Check(false, "Windows 11 never applies Win10 accent"); return Error::None; }
     Error MakeTransparent(const Appearance&) override { return Error::ApplyAppearance; }
     RestoreResult RestoreAppearance(const Appearance&) override { return RestoreResult::Failed; }
@@ -939,6 +946,30 @@ int main(int count, char** args) {
         const int stopped = writes;
         Sleep(250);
         Check(writes == stopped, "classic maintenance stops after shutdown");
+    }
+    {
+        Files gateFiles; Shared gateState;
+        TaskbarRuntime gated(paths, {}, &gateFiles,
+            [&](const auto&, const auto& cancel) { return std::make_unique<Port>(gateState, cancel); });
+        Preferences fullHidden; fullHidden.enabled = true; fullHidden.transparentTaskbar = true;
+        fullHidden.autoHideTaskbar = true; fullHidden.hideBehavior = HideBehavior::FullyHidden;
+        Check(gated.Apply(fullHidden) && Wait([&] {
+            const auto s = gated.Snapshot();
+            return s.state.running && s.state.fullyHidden && !s.applying;
+        }), "runtime applies FullyHidden without launching transparency core");
+        Check(gateState.starts == 0 && gated.Snapshot().transparency.effectStatus == "applied" &&
+              gated.Snapshot().transparency.stage == "deferred-fully-hidden",
+              "FullyHidden defers core launch and reports deferred-fully-hidden applied status");
+        Preferences autoHide = fullHidden; autoHide.hideBehavior = HideBehavior::AutoHide;
+        Check(gated.Apply(autoHide) && Wait([&] {
+            const auto s = gated.Snapshot();
+            return s.state.running && !s.state.fullyHidden && gateState.starts == 1;
+        }), "switching back to AutoHide launches transparency core");
+        Check(gated.Apply(fullHidden) && Wait([&] {
+            const auto s = gated.Snapshot();
+            return s.state.running && s.state.fullyHidden && gateState.stops == 1;
+        }), "switching back to FullyHidden stops transparency core");
+        Check(gated.Shutdown() && !gateState.autoHide, "gated runtime shuts down cleanly");
     }
     std::cout << "taskbar runtime passed\n";
 }

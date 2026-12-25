@@ -1,28 +1,78 @@
 #pragma once
+#include "core/application_settings/application_settings.h"
 #include "platform/windows/widget_ui/window_layer_policy.h"
+#include <algorithm>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace lume::shell {
 // UI-thread transient state. Only query the executable when the foreground
-// identity changes. There is no scan of installed or running applications.
+// identity changes, and sample power/battery status at most every 5 seconds.
 class BalancedGamePolicy {
 public:
     void Configure(bool enabled,const std::vector<std::string>& paths) {
-        balancedEnabled=enabled;
+        fullscreenPause=enabled;
+        batteryPause=false;
+        powerSaverPause=false;
+        remoteDesktopPause=false;
         gamePrograms.clear();
         for(const auto& path:paths) gamePrograms.push_back(std::filesystem::u8path(path).wstring());
         gameForeground=nullptr;
+        lastPowerCheck=0;
+        if(!enabled) {
+            idle=wasGameIdle=inFront=selectedGame=powerThrottled=false;
+            resumeDesktopAt=0;
+        }
+    }
+    void Configure(const application_settings::Preferences::PerformanceSettings& settings,
+                   const std::vector<std::string>& paths) {
+        fullscreenPause=settings.fullscreenBehavior=="pause";
+        batteryPause=settings.batteryBehavior=="pause";
+        powerSaverPause=settings.powerSaverBehavior=="pause";
+        remoteDesktopPause=settings.remoteDesktopBehavior=="pause";
+        gamePrograms.clear();
+        for(const auto& path:paths) gamePrograms.push_back(std::filesystem::u8path(path).wstring());
+        gameForeground=nullptr;
+        lastPowerCheck=0;
+        if(!fullscreenPause) {
+            wasGameIdle=inFront=selectedGame=false;
+            resumeDesktopAt=0;
+        }
     }
     bool Observe(const platform::windows::window_layer::Context& state,ULONGLONG now) {
-        inFront=balancedEnabled && state.foreignForeground &&
-            (state.exclusive || !state.fullscreen.empty() || SelectedGame(state.foreground));
+        const bool fullscreenHit=fullscreenPause && state.foreignForeground &&
+            (state.exclusive || !state.fullscreen.empty());
+        const bool gameHit=fullscreenPause && state.foreignForeground && SelectedGame(state.foreground);
+        inFront=fullscreenHit || gameHit;
         if(inFront) resumeDesktopAt=now+2000;
-        idle=balancedEnabled && (inFront || (idle && now<resumeDesktopAt));
+        const bool gameIdle=fullscreenPause && (inFront || (wasGameIdle && now<resumeDesktopAt));
+        wasGameIdle=gameIdle;
+        UpdatePowerState(now);
+        idle=gameIdle || powerThrottled;
         return idle;
     }
     bool InFront() const {return inFront;}
+    bool PowerThrottled() const {return powerThrottled;}
 private:
+    void UpdatePowerState(ULONGLONG now) {
+        if(!batteryPause && !powerSaverPause && !remoteDesktopPause) {
+            powerThrottled=false;
+            return;
+        }
+        if(lastPowerCheck && now-lastPowerCheck<5000) return;
+        lastPowerCheck=now;
+        bool throttled=false;
+        if(remoteDesktopPause && GetSystemMetrics(SM_REMOTESESSION)!=0) throttled=true;
+        if(!throttled && (batteryPause || powerSaverPause)) {
+            SYSTEM_POWER_STATUS status{};
+            if(GetSystemPowerStatus(&status)) {
+                if(batteryPause && status.ACLineStatus==0) throttled=true;
+                if(powerSaverPause && (status.SystemStatusFlag&1)!=0) throttled=true;
+            }
+        }
+        powerThrottled=throttled;
+    }
     bool SelectedGame(HWND foreground) {
         if(gamePrograms.empty() || !foreground)return false;
         DWORD pid=0;GetWindowThreadProcessId(foreground,&pid);
@@ -39,10 +89,11 @@ private:
         }
         return selectedGame;
     }
-    bool balancedEnabled=true,idle=false,inFront=false,selectedGame=false;
+    bool fullscreenPause=true,batteryPause=false,powerSaverPause=false,remoteDesktopPause=false;
+    bool idle=false,wasGameIdle=false,inFront=false,selectedGame=false,powerThrottled=false;
     HWND gameForeground=nullptr;
     DWORD gamePid=0;
-    ULONGLONG resumeDesktopAt=0;
+    ULONGLONG resumeDesktopAt=0,lastPowerCheck=0;
     std::vector<std::wstring> gamePrograms;
 };
 }

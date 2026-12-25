@@ -1,4 +1,5 @@
 #include "platform/windows/calendar/calendar_todo_ui.h"
+#include "platform/windows/widget_ui/gdiplus_runtime.h"
 #include "platform/windows/widget_ui/window_layer_policy.h"
 #include "platform/windows/text_util.h"
 #include "platform/windows/lume_window_ids.h"
@@ -411,13 +412,13 @@ void Fence(const std::vector<HWND> &items,HWND current,bool backwards) {
     SetFocus(enabled[static_cast<std::size_t>(i)]);
 }
 Surface::Surface(unsigned d,const calendar::Preferences &p):dpi(d),foreground(Rgb(p.TextColor().rgb)),accent(Rgb(p.HighlightColor().rgb)),preferences_(p){
-    Gdiplus::GdiplusStartupInput input;Gdiplus::GdiplusStartup(&graphicsToken_,&input,nullptr);
+    (void)lume::widget_ui::EnsureGdiplusStarted();
     // The native EDIT keeps input semantics and font metrics. Its visible text
     // is painted by the DirectWrite adapter, including the glass matte passes.
     font=CreateFontW(-Px(13,d),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,ui_font::Family(L"日程"));
     background=CreateSolidBrush(RGB(31,33,38));editBackground=CreateSolidBrush(RGB(28,30,34));
 }
-Surface::~Surface(){material_.reset();if(font)DeleteObject(font);if(background)DeleteObject(background);if(editBackground)DeleteObject(editBackground);if(graphicsToken_)Gdiplus::GdiplusShutdown(graphicsToken_);}
+Surface::~Surface(){material_.reset();if(font)DeleteObject(font);if(background)DeleteObject(background);if(editBackground)DeleteObject(editBackground);}
 void Surface::Attach(HWND window,bool popoverShadow){popoverShadow_=popoverShadow;material_=std::make_unique<MaterialLayer>(*this);material_->Attach(window);}
 void Surface::AttachOpaque(HWND window,float radius){opaque_=true;opaqueRadius_=std::max(0.f,radius);material_=std::make_unique<MaterialLayer>(*this);material_->Attach(window);}
 void Surface::Show(HWND initialFocus){if(material_)material_->Show(initialFocus);}

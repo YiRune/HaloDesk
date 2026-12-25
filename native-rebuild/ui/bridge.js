@@ -377,7 +377,7 @@ export function validHostMessage(m) {
     (!Object.hasOwn(m,"present") || typeof m.present === "boolean");
   if (m.type === "window") return typeof m.fullscreen === "boolean";
   if (m.type === "navigate") return m.page === "applicationSettings"
-    ? exactKeys(m,["version","type","page","section"]) && ["general","about"].includes(m.section)
+    ? exactKeys(m,["version","type","page","section"]) && ["general","performance","about"].includes(m.section)
     : m.page==='dynamicIsland'?exactKeys(m,['version','type','page'],['section'])&&
       (!Object.hasOwn(m,'section')||m.section==='notifications'||islandStyleWidgets.includes(m.section))
     : m.page==="music"&&m.section==="desktop"?exactKeys(m,["version","type","page","section"])
