@@ -329,7 +329,7 @@ void DrawOrganizer(WidgetCanvas& canvas,float width,float height,const organizer
             Outline(canvas,tile,5,.62f,1,rgb);
         }
         if(!canvas.ImageBitmap(image?image(item):nullptr,icon,1.f,0.f,highQualityIcons))Fallback(canvas,icon,item.kind);
-        if(layout.collapsed||!showName||!collection.showNames)return;
+        if(layout.collapsed||!showName||!collection.showNames||(view.editingItem&&*view.editingItem==index))return;
         if(list)
             Name(canvas,OrganizerWide(item.name),{r.x+21+24*iconScale,r.y+1,r.width-38-24*iconScale,r.height-2},
                 14,WidgetTextAlign::Left,true);

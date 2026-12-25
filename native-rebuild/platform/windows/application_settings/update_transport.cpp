@@ -102,7 +102,7 @@ public:
         if (verification_) return {{}, "update-verification"};
         try {
             const auto deadline = Clock::now() + std::chrono::seconds(15);
-            InternetHandle session(WinHttpOpen(L"HaloDesk/2.1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            InternetHandle session(WinHttpOpen(L"HaloDesk/2.1.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC));
             if (!session.value || !WinHttpSetTimeouts(session.value, 5000, 5000, 5000, 5000))
                 return {{}, "update-network"};
@@ -249,7 +249,7 @@ public:
             NativeFile file;
             file.value = CreateFileW(partial.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (file.value == INVALID_HANDLE_VALUE) return {{}, "update-cache"};
-            InternetHandle session(WinHttpOpen(L"HaloDeskUpdate/2.1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            InternetHandle session(WinHttpOpen(L"HaloDeskUpdate/2.1.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC));
             if (!session.value || !WinHttpSetTimeouts(session.value, 5000, 10000, 15000, 15000)) return {{}, "update-network"};
             const auto deadline = Clock::now() + std::chrono::minutes(10);

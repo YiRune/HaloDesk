@@ -16,6 +16,7 @@ struct OrganizerHit {
 };
 struct OrganizerViewState {
     bool searchOpen=false,filtered=false,temporaryExpanded=false,titleEditing=false,searchEditing=false;
+    std::optional<std::size_t> editingItem;
     std::string query;
     std::vector<std::size_t> visible;
     std::optional<std::size_t> selected;

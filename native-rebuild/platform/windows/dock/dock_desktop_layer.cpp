@@ -281,16 +281,17 @@ void DockDesktopLayer::Stop() {
     if (bar_) window_layer::SetAboveApplications(bar_, false);
     for (auto& hook : hooks_) { if (hook) UnhookWinEvent(hook); hook = nullptr; }
     if (locationHook_) { UnhookWinEvent(locationHook_); locationHook_ = nullptr; }
-    locationPid_ = locationTid_ = 0;
+    locationPid_ = 0;
     if (icons_) {
         KillTimer(icons_, FallbackTimer);
         KillTimer(icons_, LocationTimer);
+        KillTimer(icons_, DragPollTimer);
     }
     watchers.erase(std::remove(watchers.begin(), watchers.end(), this), watchers.end());
     icons_ = bar_ = nullptr;
     restBounds_ = {};
     hasRestBounds_ = false;
-    pending_ = locationPending_ = covered_ = fallback_ = summoned_ = false;
+    pending_ = locationPending_ = dragPolling_ = covered_ = fallback_ = summoned_ = false;
 }
 void DockDesktopLayer::SetRestBounds(const RECT& bounds) {
     restBounds_ = bounds;
@@ -326,7 +327,8 @@ void DockDesktopLayer::SetSmartHide(bool enabled) {
 void DockDesktopLayer::UpdateLocationHook(HWND foreground) {
     if (!smartHide_ || summoned_ || !icons_) {
         if (locationHook_) { UnhookWinEvent(locationHook_); locationHook_ = nullptr; }
-        locationPid_ = locationTid_ = 0;
+        locationPid_ = 0;
+        StopDragPoll();
         return;
     }
     if (foreground) {
@@ -336,25 +338,38 @@ void DockDesktopLayer::UpdateLocationHook(HWND foreground) {
                 foreground = owner;
         }
     }
-    if (!foreground) {
-        if (locationHook_) { UnhookWinEvent(locationHook_); locationHook_ = nullptr; }
-        locationPid_ = locationTid_ = 0;
-        return;
-    }
+    if (!foreground) return;
     DWORD pid = 0;
-    const DWORD tid = GetWindowThreadProcessId(foreground, &pid);
-    if (!pid || !tid || pid == GetCurrentProcessId() ||
+    GetWindowThreadProcessId(foreground, &pid);
+    // Keep the existing process hook intact when focus briefly touches our own
+    // overlays, the desktop host, or shell surfaces so dragging never goes blind.
+    if (!pid || pid == GetCurrentProcessId() ||
         foreground == desktop_level::Host() || window_layer::ShellSurface(foreground)) {
-        if (locationHook_) { UnhookWinEvent(locationHook_); locationHook_ = nullptr; }
-        locationPid_ = locationTid_ = 0;
         return;
     }
-    if (locationHook_ && pid == locationPid_ && tid == locationTid_) return;
+    if (locationHook_ && pid == locationPid_) return;
     if (locationHook_) { UnhookWinEvent(locationHook_); locationHook_ = nullptr; }
+    // Bind to the entire foreground process (tid = 0) so multi-threaded apps
+    // (Chromium/Electron/Explorer) never miss EVENT_OBJECT_LOCATIONCHANGE.
     locationHook_ = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr, Event,
-                                    pid, tid, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+                                    pid, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     locationPid_ = locationHook_ ? pid : 0;
-    locationTid_ = locationHook_ ? tid : 0;
+}
+void DockDesktopLayer::StartDragPoll() {
+    if (!smartHide_ || summoned_ || !icons_ || dragPolling_) return;
+    dragPolling_ = SetTimer(icons_, DragPollTimer, DragPollMs, nullptr) != 0;
+}
+void DockDesktopLayer::StopDragPoll() {
+    if (dragPolling_ && icons_) KillTimer(icons_, DragPollTimer);
+    dragPolling_ = false;
+}
+void DockDesktopLayer::DragPollTimerElapsed() {
+    if (!smartHide_ || summoned_ || !icons_ || (GetAsyncKeyState(VK_LBUTTON) >= 0 && GetAsyncKeyState(VK_RBUTTON) >= 0)) {
+        StopDragPoll();
+        Request();
+        return;
+    }
+    Request();
 }
 void DockDesktopLayer::Request() {
     if (locationPending_ && icons_) {
@@ -400,9 +415,18 @@ void CALLBACK DockDesktopLayer::Event(HWINEVENTHOOK hook, DWORD event, HWND wind
             for (auto* watcher : watchers)
                 if (std::find(watcher->hooks_.begin(), watcher->hooks_.end(), hook) != watcher->hooks_.end()) {
                     watcher->UpdateLocationHook(window);
+                    watcher->StartDragPoll();
                     watcher->Request();
                 }
         }
+        return;
+    }
+    if (event == EVENT_SYSTEM_MOVESIZEEND) {
+        for (auto* watcher : watchers)
+            if (std::find(watcher->hooks_.begin(), watcher->hooks_.end(), hook) != watcher->hooks_.end()) {
+                watcher->StopDragPoll();
+                watcher->Request();
+            }
         return;
     }
     if (event == EVENT_SYSTEM_FOREGROUND) {
@@ -428,7 +452,7 @@ void CALLBACK DockDesktopLayer::Event(HWINEVENTHOOK hook, DWORD event, HWND wind
             else watcher->Request();
         }
 }
-void DockDesktopLayer::Place() {
+void DockDesktopLayer::Place(bool allowHide) {
     if (!icons_ || !bar_) return;
     if (summoned_ && !summonFullscreenBypass_ && FullscreenProtected(bar_, hasRestBounds_ ? &restBounds_ : nullptr)) {
         Restore();
@@ -482,7 +506,7 @@ void DockDesktopLayer::Place() {
     const RECT* rest = hasRestBounds_ ? &restBounds_ : nullptr;
     const bool fullscreen = window_layer::Suppressed(icons_) || FullscreenProtected(bar_, rest);
     const DesktopScan scan = fullscreen ? DesktopScan{} : ScanDesktop(bar_, host, rest, smartHide_, true);
-    const bool covered = fullscreen || scan.overlapped;
+    const bool covered = fullscreen || (allowHide && scan.overlapped);
     if (smartHide_ && !locationHook_) UpdateLocationHook(GetForegroundWindow());
     if (covered != covered_) {
         covered_ = covered;

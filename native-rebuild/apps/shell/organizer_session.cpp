@@ -47,7 +47,7 @@ constexpr int ExpandedMaxWidth=1200;
 constexpr int ExpandedMaxHeight=720;
 constexpr int DefaultWidth=420,DefaultHeight=392;
 constexpr widget::Limits Limits{DefaultWidth,DefaultHeight,ExpandedMinWidth,OrganizerCollapsedHeight,ExpandedMaxWidth,ExpandedMaxHeight,true};
-constexpr UINT SearchEditor=43101,TitleEditor=43102,CheckFocus=43103;
+constexpr UINT SearchEditor=43101,TitleEditor=43102,CheckFocus=43103,ItemEditor=43105;
 constexpr UINT PresentEditorMessage=WM_APP+0x6b1;
 constexpr UINT_PTR EditorCaretTimer=43104;
 constexpr UINT_PTR MotionTimer=43105;
@@ -829,7 +829,7 @@ struct OrganizerSession::Impl {
             if(old&&IsWindow(old)){KillTimer(old,EditorCaretTimer);DestroyWindow(old);}
             if(font){DeleteObject(font);font=nullptr;}
             editorBlack.Release();editorWhite.Release();
-            view.titleEditing=false;view.searchEditing=false;composing=false;
+            view.titleEditing=false;view.searchEditing=false;view.editingItem.reset();composing=false;
             editorDpi=0;editorCaretInterval=0;editorPaintPending=false;editorPainting=false;editorCaretVisible=true;
         }
         void RequestEditorPaint(bool resetCaret=false){
@@ -869,7 +869,7 @@ struct OrganizerSession::Impl {
             }
             editorPainting=false;GdiFlush();
             const float scale=static_cast<float>(editorDpi?editorDpi:96)/96;
-            const float radius=editorKind==TitleEditor?std::min({5.f*scale,width*.5f,height*.5f}):0.f;
+            const float radius=(editorKind==TitleEditor||editorKind==ItemEditor)?std::min({5.f*scale,width*.5f,height*.5f}):0.f;
             if(radius<=0.f){
                 const std::size_t count=static_cast<std::size_t>(width)*height;
                 for(std::size_t index=0;index<count;++index){
@@ -913,7 +913,30 @@ struct OrganizerSession::Impl {
         void PositionEditor(){
             if(!editor||!window.Handle())return;
             const auto layout=Layout();
-            const auto rect=editorKind!=TitleEditor?layout.searchInput:layout.tabs.empty()?layout.title:layout.tabStrip;
+            WidgetRect rect{};
+            if(editorKind==ItemEditor){
+                const auto found=std::find_if(layout.cells.begin(),layout.cells.end(),
+                    [&](const auto& cell){return renameItemIndex&&cell.index==*renameItemIndex;});
+                if(found==layout.cells.end()){FinishItemRename(false);return;}
+                const float eh=24.f;
+                const bool isList=found->bounds.width>found->bounds.height*1.8f;
+                float ex=0.f,ey=0.f,ew=0.f;
+                if(isList){
+                    const float lead=std::min(found->bounds.height+12.f,found->bounds.width*.4f);
+                    ex=found->bounds.x+lead;
+                    ew=std::max(80.f,found->bounds.width-lead-8.f);
+                    ey=found->bounds.y+(found->bounds.height-eh)*.5f;
+                }else{
+                    ew=std::max(found->bounds.width+12.f,92.f);
+                    ex=std::clamp(found->bounds.x+(found->bounds.width-ew)*.5f,
+                        layout.viewport.x+4.f,std::max(layout.viewport.x+4.f,layout.viewport.x+layout.viewport.width-ew-4.f));
+                    ey=std::clamp(found->bounds.y+found->bounds.height-32.f,
+                        layout.viewport.y+2.f,std::max(layout.viewport.y+2.f,layout.viewport.y+layout.viewport.height-eh-2.f));
+                }
+                rect={ex,ey,ew,eh};
+            }else{
+                rect=editorKind!=TitleEditor?layout.searchInput:layout.tabs.empty()?layout.title:layout.tabStrip;
+            }
             const auto dpi=GetDpiForWindow(window.Handle());const auto scale=static_cast<float>(dpi?dpi:96)/96.f;
             POINT origin{static_cast<LONG>(rect.x*scale),static_cast<LONG>(rect.y*scale)};
             ClientToScreen(window.Handle(),&origin);
@@ -931,10 +954,103 @@ struct OrganizerSession::Impl {
                     if(font)DeleteObject(font);
                     font=replacement;
                 }
-                const int padding=editorKind==TitleEditor?MulDiv(3,static_cast<int>(editorDpi),96):0;
+                const int padding=(editorKind==TitleEditor||editorKind==ItemEditor)?MulDiv(3,static_cast<int>(editorDpi),96):0;
                 SendMessageW(editor,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,MAKELPARAM(padding,padding));
             }
             RequestEditorPaint();
+        }
+        bool BeginItemRename(std::size_t index){
+            if(!window.Handle()||Collapsed())return false;
+            const auto* c=Collection();
+            if(!c||index>=c->items.size())return false;
+            const auto& item=c->items[index];
+            if(IsManagedShellLocationShortcut(item.path))return false;
+            const std::filesystem::path oldPath(Wide(item.path));
+            std::error_code ec;
+            if(oldPath.empty()||!std::filesystem::exists(oldPath,ec)||ec)return false;
+            const bool isDir=std::filesystem::is_directory(oldPath,ec)&&!ec;
+            const std::wstring filename=oldPath.filename().wstring();
+            if(filename.empty())return false;
+            std::wstring editText=filename;
+            std::wstring hiddenExt;
+            int selectEnd=static_cast<int>(editText.size());
+            if(!isDir){
+                const std::wstring ext=oldPath.extension().wstring();
+                if(_wcsicmp(ext.c_str(),L".lnk")==0||_wcsicmp(ext.c_str(),L".url")==0){
+                    editText=oldPath.stem().wstring();
+                    hiddenExt=ext;
+                    selectEnd=static_cast<int>(editText.size());
+                }else if(!ext.empty()&&ext.size()<filename.size()){
+                    selectEnd=static_cast<int>(filename.size()-ext.size());
+                }
+            }
+            view.unfold=1.f;
+            FinishTitle(true);FinishItemRename(false);DestroyEditor();
+            editorKind=ItemEditor;
+            renameItemIndex=index;
+            view.editingItem=index;
+            renameItemId=item.id;
+            renameOldPath=oldPath.wstring();
+            renameHiddenExt=std::move(hiddenExt);
+            editor=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_LAYERED,L"EDIT",editText.c_str(),
+                WS_POPUP|ES_AUTOHSCROLL|ES_CENTER,0,0,1,1,window.Handle(),nullptr,owner.instance,nullptr);
+            if(!editor){renameItemIndex.reset();renameItemId.clear();renameOldPath.clear();renameHiddenExt.clear();owner.error="editor";return false;}
+            window_layer::Register(editor,window_layer::Kind::Editor,window.Handle());
+            if(!direct_write_edit::Attach(editor)){DestroyWindow(editor);editor=nullptr;renameItemIndex.reset();renameItemId.clear();renameOldPath.clear();renameHiddenExt.clear();owner.error="editor";return false;}
+            SetPropW(editor,L"LumeOrganizerEditor",reinterpret_cast<HANDLE>(this));
+            editorProcedure=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(editor,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(EditProcedure)));
+            SendMessageW(editor,EM_SETLIMITTEXT,220,0);
+            PositionEditor();
+            if(!PresentEditor()){FinishItemRename(false);owner.error="editor";return false;}
+            ShowWindow(editor,SW_SHOW);desktop_level::KeepAbove(editor,window.Handle());SetFocus(editor);
+            SendMessageW(editor,EM_SETSEL,0,selectEnd);
+            window.Paint();return true;
+        }
+        void FinishItemRename(bool commit){
+            if(!editor||editorKind!=ItemEditor)return;
+            std::wstring entered=WindowText(editor);
+            const auto itemId=renameItemId;
+            const auto oldWide=renameOldPath;
+            const auto hiddenExt=renameHiddenExt;
+            renameItemIndex.reset();renameItemId.clear();renameOldPath.clear();renameHiddenExt.clear();
+            DestroyEditor();
+            if(commit){
+                while(!entered.empty()&&(entered.front()==L' '||entered.front()==L'\t'))entered.erase(entered.begin());
+                while(!entered.empty()&&(entered.back()==L' '||entered.back()==L'\t'||entered.back()==L'.'))entered.pop_back();
+                bool badName=entered.empty()||entered==L"."||entered==L"..";
+                for(const wchar_t ch:entered){
+                    if(ch<32||wcschr(L"\\/:*?\"<>|",ch)){badName=true;break;}
+                }
+                if(!badName&&!oldWide.empty()){
+                    const std::filesystem::path oldPath(oldWide);
+                    const std::wstring targetName=entered+hiddenExt;
+                    const std::filesystem::path newPath=oldPath.parent_path()/targetName;
+                    if(CompareStringOrdinal(oldPath.c_str(),-1,newPath.c_str(),-1,TRUE)!=CSTR_EQUAL){
+                        if(MoveFileExW(oldPath.c_str(),newPath.c_str(),0)){
+                            const auto newUtf8=OrganizerUtf8(newPath.wstring());
+                            const auto normalized=organizer::NormalizeLocalPath(newUtf8);
+                            if(normalized){
+                                const auto content=ContentId();
+                                const std::string normalizedPath=*normalized;
+                                const bool ok=owner.Apply([&](organizer::State& state){
+                                    if(auto* col=organizer::Find(state,content)){
+                                        for(auto& it:col->items){
+                                            if(it.id==itemId){
+                                                it.path=normalizedPath;
+                                                it.name=organizer::DisplayName(normalizedPath,it.kind);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                });
+                                RefreshIcons();
+                                owner.Publish(!ok);
+                            }
+                        }
+                    }
+                }
+            }
+            window.Paint();
         }
         bool BeginEditor(UINT kind){
             if(!window.Handle())return false;
@@ -972,12 +1088,14 @@ struct OrganizerSession::Impl {
             if(message==WM_IME_ENDCOMPOSITION)e->composing=false;
             if(message==WM_KEYDOWN&&!e->composing&&(w==VK_RETURN||w==VK_ESCAPE)){
                 if(e->editorKind==TitleEditor)e->FinishTitle(w==VK_RETURN);
+                else if(e->editorKind==ItemEditor)e->FinishItemRename(w==VK_RETURN);
                 else{e->CloseSearch();const auto* c=e->Collection();if(w==VK_RETURN&&c&&!c->items.empty())e->view.selected=0;}
                 if(e->window.Handle()){SetFocus(e->window.Handle());e->window.Paint();}
                 return 0;
             }
             if(message==WM_KILLFOCUS){
                 if(e->editorKind==TitleEditor)e->FinishTitle(true);
+                else if(e->editorKind==ItemEditor)e->FinishItemRename(true);
                 if(e->window.Handle())PostMessageW(e->window.Handle(),WM_COMMAND,CheckFocus,0);
                 if(!IsWindow(hwnd))return 0;
             }
@@ -1835,6 +1953,7 @@ struct OrganizerSession::Impl {
                 if(w=='F'&&(GetKeyState(VK_CONTROL)&0x8000)){if(!view.searchOpen)ToggleSearch();else if(editor)SetFocus(editor);return 0;}
                 if(w==VK_APPS||(w==VK_F10&&(GetKeyState(VK_SHIFT)&0x8000))){Menu(MAKELPARAM(-1,-1));return 0;}
                 if((w==VK_RETURN||w==VK_F2)&&titleFocused){BeginEditor(TitleEditor);return 0;}
+                if(w==VK_F2&&view.selected){BeginItemRename(*view.selected);return 0;}
                 if((w==VK_RETURN||w==VK_SPACE)&&view.selected){Open(*view.selected);return 0;}
                 if(w==VK_DELETE&&!interaction.Selected().empty()){RemoveSelection();return 0;}
                 if(w==VK_TAB&&(GetKeyState(VK_CONTROL)&0x8000)){CycleTab((GetKeyState(VK_SHIFT)&0x8000)!=0);return 0;}
@@ -1915,6 +2034,9 @@ struct OrganizerSession::Impl {
         bool dropExpanded=false,dropHoverPending=false;std::string dropHoverTarget;
         ULONGLONG dropHoverDue=0;
         float searchRestoreScroll=0;std::map<std::string,float> tabScrollPositions;
+        std::optional<std::size_t> renameItemIndex;
+        std::string renameItemId;
+        std::wstring renameOldPath,renameHiddenExt;
         float visualScroll=0.f,scrollVelocity=0.f,visualTabScroll=0.f,tabScrollVelocity=0.f;
         bool scrollAnimating=false,tabScrollAnimating=false;
         float scrollBarAlpha=0.f,scrollBarDragOffset=0.f;

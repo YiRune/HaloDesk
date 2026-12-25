@@ -10,14 +10,16 @@ public:
     static constexpr UINT Message = WM_APP + 0x7c2;
     static constexpr UINT_PTR FallbackTimer = 0x7c2;
     static constexpr UINT_PTR LocationTimer = 0x7c5;
+    static constexpr UINT_PTR DragPollTimer = 0x7c6;
     static constexpr UINT LocationDebounceMs = 12;
+    static constexpr UINT DragPollMs = 16;
     DockDesktopLayer() = default;
     DockDesktopLayer(const DockDesktopLayer&) = delete;
     DockDesktopLayer& operator=(const DockDesktopLayer&) = delete;
     ~DockDesktopLayer() { Stop(); }
     void Start(HWND icons, HWND bar);
     void Stop();
-    void Place();
+    void Place(bool allowHide = true);
     void SetSmartHide(bool enabled);
     void SetRestBounds(const RECT& bounds);
     bool ShouldCover() const;
@@ -28,6 +30,7 @@ public:
     void Restore();
     void Consumed() { pending_ = false; }
     void LocationTimerElapsed();
+    void DragPollTimerElapsed();
     // True during shared foreground fullscreen/exclusive protection, or when
     // smart auto-hide steps aside for an overlapping application window.
     bool SmartHide() const { return smartHide_; }
@@ -38,14 +41,16 @@ private:
     void Request();
     void RequestDebounced();
     void UpdateLocationHook(HWND foreground);
+    void StartDragPoll();
+    void StopDragPoll();
     static void CALLBACK Event(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
     HWND icons_ = nullptr, bar_ = nullptr;
     std::array<HWINEVENTHOOK, 5> hooks_{};
     HWINEVENTHOOK locationHook_ = nullptr;
-    DWORD locationPid_ = 0, locationTid_ = 0;
+    DWORD locationPid_ = 0;
     RECT restBounds_{};
     bool hasRestBounds_ = false;
-    bool pending_ = false, locationPending_ = false, covered_ = false, fallback_ = false, summoned_ = false, summonFullscreenBypass_ = false;
+    bool pending_ = false, locationPending_ = false, dragPolling_ = false, covered_ = false, fallback_ = false, summoned_ = false, summonFullscreenBypass_ = false;
     bool retractingBehindTaskbar_ = false;
     bool smartHide_ = false;
 };

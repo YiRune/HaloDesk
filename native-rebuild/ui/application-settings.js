@@ -3,6 +3,7 @@ import { syncSettingsControlBusy, syncSettingsPending } from "./settings-frame.j
 import { validApplicationSettingsState } from "./settings-account-protocol.js";
 import { localizeChinese } from "./localization.js";
 import { HALODESK_LOGO, hdIcon } from "./halodesk-icons.js";
+import { openWhatsNew } from "./whats-new.js";
 
 export { validApplicationSettingsState as isApplicationSettingsSnapshot };
 
@@ -88,6 +89,7 @@ const text = {
     "hotkey-invalid": "快捷键格式无效，请使用修饰键加普通按键（如 Alt+Space）。",
     version: "版本",
     aboutSubtitle: "轻量本地桌面美化工作台（开源、零账号、零弹窗、零后台推送）",
+    whatsNewBtn: "查看更新亮点",
     updateHeading: "在线更新",
     updateSafeNote: "从 GitHub Releases 安全下载并校验 SHA-256，更新后完整保留你的全部设置与待办数据。",
     updateCheck: "检查更新",
@@ -188,6 +190,7 @@ const text = {
     "hotkey-invalid": "Invalid shortcut format. Use a modifier plus a key (e.g. Alt+Space).",
     version: "Version",
     aboutSubtitle: "Lightweight local Windows desktop suite (open-source, no login, no popups, no cloud feeds)",
+    whatsNewBtn: "What's New",
     updateHeading: "Software Update",
     updateSafeNote: "Downloaded from GitHub Releases with SHA-256 verification. All your settings and tasks are preserved across updates.",
     updateCheck: "Check for Updates",
@@ -398,9 +401,9 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
     </div></div></div>
     <div class="application-settings__panel application-settings__about" data-settings-panel="about" hidden>
     <div class="application-settings__brand"><div class="application-settings__logo">${HALODESK_LOGO}</div><div class="application-settings__brand-name">HaloDesk</div>
-    <div class="application-settings__version"><span data-settings-text="version"></span> 2.1.0</div>
+    <div class="application-settings__version"><span data-settings-text="version"></span> 2.1.1</div>
     <p class="application-settings__description" data-settings-text="aboutSubtitle"></p>
-    <div class="hd-about-pills"><span>AGPL-3.0</span><span>Local-first</span><span>120Hz Ready</span></div></div>
+    <div class="hd-about-pills"><span>AGPL-3.0</span><span>Local-first</span><span>240Hz Ready</span><button type="button" class="hd-about-whats-new-btn" data-open-whats-new data-settings-text="whatsNewBtn"></button></div></div>
     <div class="application-settings__field hd-update-card" data-update-card>
     <div class="hd-update-card__row">
     <div class="hd-update-card__info">
@@ -596,7 +599,7 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
     const updProgress = $("[data-update-progress]");
     const updBar = $("[data-update-progress-bar]");
     if (updStatusEl && updBtn && updProgress && updBar) {
-      const fmt = (tpl) => (tpl || "").replace("{version}", upd.version || "2.1.0").replace("{progress}", String(upd.progress ?? 0));
+      const fmt = (tpl) => (tpl || "").replace("{version}", upd.version || "2.1.1").replace("{progress}", String(upd.progress ?? 0));
       let statusText = t.updateIdle;
       let btnLabel = t.updateCheck;
       let btnAction = "checkUpdate";
@@ -798,6 +801,10 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
     if (button.dataset.removeGame !== undefined && !button.disabled && button.getAttribute("aria-disabled") !== "true") {
       const index = Number(button.dataset.removeGame);
       if (Number.isInteger(index) && index >= 0 && index < 16) request("removeGame", { value: index });
+      return;
+    }
+    if (button.hasAttribute("data-open-whats-new")) {
+      openWhatsNew();
       return;
     }
     if (button.dataset.settingsAction && !button.disabled && button.getAttribute("aria-disabled") !== "true") {

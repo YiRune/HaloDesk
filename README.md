@@ -31,9 +31,9 @@
 <br />
 
 <p>
-  <a href="https://github.com/YiRune/HaloDesk/releases/latest"><b>⬇️ 立即下载 v2.1.0</b></a>
+  <a href="https://github.com/YiRune/HaloDesk/releases/latest"><b>⬇️ 立即下载 v2.1.1</b></a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="RELEASE-NOTES-v2.1.0.md"><b>🚀 发行说明</b></a>
+  <a href="RELEASE-NOTES-v2.1.1.md"><b>🚀 发行说明</b></a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="CHANGELOG.md"><b>📝 更新日志</b></a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
@@ -300,7 +300,7 @@ Dock 右侧独立悬浮胶囊，随系统浅/深色自适应；集合原生 `^` 
 | **最新安装包** | **`HaloDesk-Setup-2.0.0.exe`** · `28.48 MB` |
 | **SHA-256** | `EA9BE96A57E9F9402A714B94DF65E71F132DB009D5EB8A7DA425688A5B03D027` |
 
-1. 前往 [**Releases**](https://github.com/YiRune/HaloDesk/releases/latest) 下载 `HaloDesk-Setup-2.1.0.exe`
+1. 前往 [**Releases**](https://github.com/YiRune/HaloDesk/releases/latest) 下载 `HaloDesk-Setup-2.1.1.exe`
 2. 校验 SHA-256：`EA9BE96A57E9F9402A714B94DF65E71F132DB009D5EB8A7DA425688A5B03D027`
 3. 直接运行安装程序即可——**覆盖升级 100% 保留 `.json` 偏好、多屏布局、`Data\` 待办数据与日志**
 4. **从 Lume SE / Lume 迁移**：首次运行自动只读复制 `%LOCALAPPDATA%\LumeSE`（或 `\Lume`）至 `%LOCALAPPDATA%\HaloDesk`，原目录不动
@@ -317,8 +317,8 @@ chcp 65001
 cmake -S native-rebuild -B build-artifacts/native-rebuild/release --preset windows-release
 cmake --build build-artifacts/native-rebuild/release --target LumeShell LumeIconHost LumeSetupShutdown lume-material-dll
 
-# 2. 打包生成安装程序（输出至 release\HaloDesk-Setup-2.1.0.exe）
-pwsh -NoProfile -ExecutionPolicy Bypass -File native-rebuild/tools/build-installer.ps1 -Version 2.1.0
+# 2. 打包生成安装程序（输出至 release\HaloDesk-Setup-2.1.1.exe）
+pwsh -NoProfile -ExecutionPolicy Bypass -File native-rebuild/tools/build-installer.ps1 -Version 2.1.1
 ```
 
 详细依赖与测试命令见 [**BUILDING.md**](BUILDING.md)。

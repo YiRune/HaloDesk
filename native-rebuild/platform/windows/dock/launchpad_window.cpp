@@ -821,10 +821,11 @@ struct LaunchpadWindow::Impl {
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.lpszClassName = compact ? lume::window_ids::CollectionPopupClass : ClassName;
         if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
-        window = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, wc.lpszClassName, compact ? L"Lume 收纳" : L"Lume 应用", WS_POPUP,
+        window = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wc.lpszClassName, compact ? L"Lume 收纳" : L"Lume 应用", WS_POPUP,
                                  0, 0, 1, 1, nullptr, nullptr, instance, this);
         if (!window) return false;
         window_layer::Register(window,window_layer::Kind::Popup);
+        window_layer::SetAboveApplications(window,true);
         // Drop files or Windows shell items onto a collection or the flat grid.
         // The target is attached to this window only; it never touches Explorer.
         dropTarget.Attach(window,
@@ -1264,7 +1265,8 @@ struct LaunchpadWindow::Impl {
             spreadY = {DropletY, 0};
             return true;
         }
-        SetWindowPos(window, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        window_layer::SetAboveApplications(window, true);
+        SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
         ShowWindow(window, SW_SHOW);
         holdUntil = AnimationSeconds() + .12;
         SetForegroundWindow(window);

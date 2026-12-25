@@ -909,8 +909,13 @@ struct DockWindow::Impl {
         // Explorer can hide either layered window during a desktop-host
         // restart. Reinsert both windows as one pair and explicitly show
         // them so a refresh can recover without restarting Lume.
-        desktopLayer.Place();
+        const bool allowDirectHide = desktopLayer.Summoned() || suppressed || reducedMotion || window_layer::balancedIdle || wasCovered;
+        desktopLayer.Place(allowDirectHide);
         SyncPreviewZOrder();
+        if (!allowDirectHide && !desktopLayer.Covered() && desktopLayer.ShouldCover()) {
+            BeginHideAnimation(false);
+            return;
+        }
         if (desktopLayer.Covered() == wasCovered) return;
         if (desktopLayer.Covered()) {
             // Fullscreen protection or smart auto-hide: release the glass too.
@@ -933,7 +938,11 @@ struct DockWindow::Impl {
                 pendingRestore = false;
                 UpdateOverlayOrigin();
             }
-            if (Paint()) desktopLayer.Place();  // The new glass surface joins the pair.
+            if (Paint()) desktopLayer.Place(false);  // The new glass surface joins the pair.
+            if (!desktopLayer.Covered() && !suppressed && !reducedMotion && !window_layer::balancedIdle && desktopLayer.ShouldCover()) {
+                BeginHideAnimation(false);
+                return;
+            }
             if (hideProgress > 0.f) Animate();
         }
     }
@@ -2745,6 +2754,10 @@ struct DockWindow::Impl {
         if (hwnd != self->icons) return DefWindowProcW(hwnd, message, w, l);
         if (message == WM_TIMER && w == DockDesktopLayer::LocationTimer) {
             self->desktopLayer.LocationTimerElapsed();
+            return 0;
+        }
+        if (message == WM_TIMER && w == DockDesktopLayer::DragPollTimer) {
+            self->desktopLayer.DragPollTimerElapsed();
             return 0;
         }
         if (message == DockDesktopLayer::Message || (message == WM_TIMER && w == DockDesktopLayer::FallbackTimer)) {

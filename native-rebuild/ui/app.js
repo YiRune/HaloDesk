@@ -29,6 +29,7 @@ import {mountExpandedWidgetPicker} from './expanded-widgets.js';
 import {mountTodoBoards} from './todo-board.js';
 import {mountIslandNotifications,syncIslandNotifications} from './island-notifications.js';
 import {mountIslandTools} from './island-tools.js';
+import {showWhatsNewIfNeeded, closeWhatsNew} from './whats-new.js';
 import {mountGlassSettings} from './glass-settings.js';
 import { modules, widgets, localizedItem } from "./catalog.js";
 import { isWindowDragTarget, isWindowMaximizeBarTarget } from "./window-interaction.js";
@@ -505,6 +506,7 @@ const unsubscribe = bridge.subscribe((message) => {
   } else dispatch({ type: "host", message });
 });
 window.addEventListener("beforeunload", () => {
+  closeWhatsNew(false);
   islandTools.dispose(); glass.dispose();
   clearTimeout(islandNotificationTimeout); unmountIslandNotifications();
   interactionMotion.dispose();
@@ -529,6 +531,7 @@ initialized = true;
 prepareInitialView(content).then(() => {
   if (!bridge.send("ready")) dispatch({ type: "unavailable", scope: "all" });
   else applicationSettings.requestSnapshot();
+  showWhatsNewIfNeeded();
 }).catch(() => {
   showNotice(t("首页资源加载失败，请检查安装包内的界面资源。", "Could not load home page resources. Check the UI resources in the installation package."));
 });

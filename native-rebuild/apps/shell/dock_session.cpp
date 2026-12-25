@@ -17,6 +17,7 @@
 #include "platform/windows/organizer/organizer_text.h"
 #include "platform/windows/widget_ui/LumeWidgetMenu.h"
 #include "platform/windows/widget_ui/gdiplus_runtime.h"
+#include "platform/windows/widget_ui/window_layer_policy.h"
 #include "vendor/nlohmann/json.hpp"
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -2727,8 +2728,21 @@ struct DockSession::Impl {
         }
         return dockRect;
     }
+    bool LaunchpadHotkeyBlocked() const {
+        namespace wl = platform::windows::window_layer;
+        if (gameIdle || wl::balancedIdle) return true;
+        const RECT dockArea = ActiveDock().ScreenBounds();
+        const auto ctx = wl::ReadContext();
+        if (ctx.exclusive || ctx.allDisplays) return true;
+        if (!IsRectEmpty(&dockArea)) {
+            if (wl::Protected(dockArea, ctx, true)) return true;
+            if (wl::MaximizedOn(dockArea, ctx)) return true;
+        }
+        return false;
+    }
     void TriggerLaunchpad() {
         if (stopped || !ready || !prefs.enabled || !prefs.launchpadEnabled) return;
+        if (!launchpad.Visible() && LaunchpadHotkeyBlocked()) return;
         ToggleLaunchpad();
     }
     void SetWirelessBatterySummary(const std::wstring& tooltipSummary, std::optional<int> primaryPercent,

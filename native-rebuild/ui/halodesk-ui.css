@@ -2670,3 +2670,201 @@ button:focus-visible {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* Version What's New guide modal */
+.hd-about-whats-new-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 12px;
+  border: 1px solid var(--hd-accent);
+  border-radius: 999px;
+  background: var(--hd-accent-soft, rgba(99, 102, 241, 0.14));
+  color: var(--hd-text);
+  font: 600 12px/1.2 inherit;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+.hd-about-whats-new-btn:hover {
+  background: var(--hd-accent);
+  color: #ffffff;
+}
+.hd-whats-new-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9000;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(8, 10, 18, 0.62);
+}
+.hd-whats-new {
+  width: min(680px, 100%);
+  max-height: min(82vh, 660px);
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--hd-line-strong);
+  border-radius: 20px;
+  background: var(--hd-surface-elevated, var(--hd-surface, #151722));
+  color: var(--hd-text);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.42);
+  overflow: hidden;
+}
+.hd-whats-new__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 22px 24px 16px;
+  border-bottom: 1px solid var(--hd-line);
+}
+.hd-whats-new__brand {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+}
+.hd-whats-new__logo {
+  flex: 0 0 42px;
+  width: 42px;
+  height: 42px;
+  display: grid;
+  place-items: center;
+}
+.hd-whats-new__logo svg {
+  width: 38px;
+  height: 38px;
+}
+.hd-whats-new__header h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--hd-text);
+}
+.hd-whats-new__header p {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--hd-text-secondary);
+}
+.hd-whats-new__close {
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--hd-line);
+  border-radius: 10px;
+  background: var(--hd-control);
+  color: var(--hd-text);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+.hd-whats-new__close:hover {
+  border-color: var(--hd-line-strong);
+}
+.hd-whats-new__body {
+  flex: 1 1 auto;
+  overflow: auto;
+  padding: 18px 24px 20px;
+  display: grid;
+  gap: 20px;
+}
+.hd-whats-new__release {
+  display: grid;
+  gap: 10px;
+}
+.hd-whats-new__release-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.hd-whats-new__ver {
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--hd-accent);
+  color: #ffffff;
+  font: 700 12px/1.4 ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+.hd-whats-new__badge {
+  padding: 2px 8px;
+  border: 1px solid var(--hd-line-strong);
+  border-radius: 999px;
+  background: var(--hd-control);
+  color: var(--hd-text-secondary);
+  font: 600 11px/1.4 inherit;
+}
+.hd-whats-new__release-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--hd-text);
+}
+.hd-whats-new__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.hd-whats-new__item {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--hd-line);
+  border-radius: 14px;
+  background: var(--hd-control);
+}
+.hd-whats-new__item-icon {
+  flex: 0 0 28px;
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  background: var(--hd-accent-soft, rgba(99, 102, 241, 0.14));
+  color: var(--hd-accent);
+}
+.hd-whats-new__item-icon svg {
+  width: 16px;
+  height: 16px;
+}
+.hd-whats-new__item-body {
+  min-width: 0;
+}
+.hd-whats-new__item-body strong {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--hd-text);
+}
+.hd-whats-new__item-body p {
+  margin: 3px 0 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--hd-text-secondary);
+}
+.hd-whats-new__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 24px;
+  border-top: 1px solid var(--hd-line);
+}
+.hd-whats-new__hint {
+  font-size: 12px;
+  color: var(--hd-text-secondary);
+}
+.hd-whats-new__cta {
+  height: 36px;
+  padding: 0 20px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--hd-accent);
+  color: #ffffff;
+  font: 600 13px/1 inherit;
+  cursor: pointer;
+}
+.hd-whats-new__cta:hover {
+  filter: brightness(1.08);
+}
