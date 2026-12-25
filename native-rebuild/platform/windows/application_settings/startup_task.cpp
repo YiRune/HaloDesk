@@ -28,49 +28,6 @@ std::wstring QualifiedUser() {
     if (user.empty()) return {};
     return length && length < 256 ? std::wstring(domain) + L"\\" + user : user;
 }
-void ClearRunAsAdminCompatibilityLayer(const std::wstring& executable) {
-    if (executable.empty()) return;
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER,
-            L"Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers",
-            0, KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS) return;
-    DWORD type = 0, bytes = 0;
-    if (RegQueryValueExW(key, executable.c_str(), nullptr, &type, nullptr, &bytes) == ERROR_SUCCESS &&
-        (type == REG_SZ || type == REG_EXPAND_SZ) && bytes >= sizeof(wchar_t) && bytes <= 8192) {
-        std::wstring value(bytes / sizeof(wchar_t), L'\0');
-        if (RegQueryValueExW(key, executable.c_str(), nullptr, &type,
-                reinterpret_cast<BYTE*>(value.data()), &bytes) == ERROR_SUCCESS) {
-            while (!value.empty() && value.back() == L'\0') value.pop_back();
-            std::vector<std::wstring> kept;
-            bool removed = false;
-            std::size_t pos = 0;
-            while (pos < value.size()) {
-                while (pos < value.size() && value[pos] == L' ') ++pos;
-                const auto start = pos;
-                while (pos < value.size() && value[pos] != L' ') ++pos;
-                if (start == pos) break;
-                const auto token = value.substr(start, pos - start);
-                if (_wcsicmp(token.c_str(), L"RUNASADMIN") == 0) removed = true;
-                else kept.push_back(token);
-            }
-            if (removed) {
-                if (kept.empty() || (kept.size() == 1 && kept[0] == L"~")) {
-                    RegDeleteValueW(key, executable.c_str());
-                } else {
-                    std::wstring rebuilt;
-                    for (std::size_t i = 0; i < kept.size(); ++i) {
-                        if (i) rebuilt += L' ';
-                        rebuilt += kept[i];
-                    }
-                    RegSetValueExW(key, executable.c_str(), 0, REG_SZ,
-                        reinterpret_cast<const BYTE*>(rebuilt.c_str()),
-                        static_cast<DWORD>((rebuilt.size() + 1) * sizeof(wchar_t)));
-                }
-            }
-        }
-    }
-    RegCloseKey(key);
-}
 bool Connect(ComPtr<ITaskService>& service, ComPtr<ITaskFolder>& root) {
     if (FAILED(CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&service))))
         return false;
@@ -105,10 +62,6 @@ bool EnsureStartupTask(const std::wstring& executable, const std::wstring& argum
     try {
         const auto name = StartupTaskName(), user = QualifiedUser();
         if (name.empty() || user.empty() || executable.empty()) return false;
-        // HaloDesk is asInvoker; a lingering RUNASADMIN compat flag makes the
-        // LUA logon task fail with ERROR_ELEVATION_REQUIRED (0x800702E4) and
-        // breaks Explorer XAML taskbar COM access (0x800401E3).
-        ClearRunAsAdminCompatibilityLayer(executable);
         ComScope com;
         if (!com.Usable()) return false;
         ComPtr<ITaskService> service;

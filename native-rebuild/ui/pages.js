@@ -144,9 +144,9 @@ export function overview(state, options = {}) {
   const modEnabled = countEnabled(mods, state);
   const widEnabled = countEnabled(wids, state);
 
-  // Show all enabled widgets first, then fill up to 8 featured slots.
+  // Always show every enabled widget on the overview page, then fill up to at least 8 slots.
   const sortedWidgets = [...wids].sort((a, b) => Number(itemRuntime(b, state).enabled) - Number(itemRuntime(a, state).enabled));
-  const featuredWidgets = sortedWidgets.slice(0, 8);
+  const featuredWidgets = sortedWidgets.slice(0, Math.max(8, widEnabled));
 
   const body = `
     <section class="hd-status-strip" aria-label="${t("工作台概览", "Studio overview")}">

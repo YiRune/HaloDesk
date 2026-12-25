@@ -57,7 +57,11 @@ VersionInfoProductVersion={#AppVersion}.0
 Name: "chinesesimp"; MessagesFile: "{#SourcePath}\installer-languages\ChineseSimplified.isl"
 
 [Dirs]
+Name: "{app}"; Permissions: users-modify
 Name: "{app}\Data"; Permissions: users-modify; Flags: uninsneveruninstall
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"; ValueType: string; ValueName: "{app}\HaloDesk.exe"; ValueData: "~ RUNASADMIN"; Flags: uninsdeletevalue
 
 [Files]
 Source: "{#ShutdownHelperFile}"; DestDir: "{tmp}"; DestName: "HaloDeskSetupShutdown.exe"; Flags: dontcopy
@@ -99,7 +103,7 @@ Name: "{autodesktop}\HaloDesk"; Filename: "{app}\HaloDesk.exe"; WorkingDir: "{ap
 
 [Run]
 Filename: "{app}\HaloDesk.exe"; Description: "运行 HaloDesk"; Flags: postinstall nowait skipifsilent; Check: IsVerifiedHaloDeskStart
-Filename: "{app}\HaloDesk.exe"; Flags: nowait runasoriginaluser; Check: IsSilentUpdateAutoRestart
+Filename: "{app}\HaloDesk.exe"; Flags: nowait; Check: IsSilentUpdateAutoRestart
 
 [Code]
 function GetDefaultInstallDir(Param: String): String;

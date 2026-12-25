@@ -646,7 +646,7 @@ LRESULT CALLBACK NativeClockWindow::WindowProc(HWND window,UINT message,WPARAM w
             return 0;
         }
         break;
-    case WM_CLOSE: self->Dispatch({clock::ActionType::Enable,0}); return 0;
+    case WM_CLOSE: return 0;
     case WM_NCDESTROY:
         ForgetAcrylicWindow(window);
         self->resize_.reset();

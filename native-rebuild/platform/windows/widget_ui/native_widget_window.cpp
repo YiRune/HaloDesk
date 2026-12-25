@@ -608,7 +608,7 @@ struct NativeWidgetWindow::State {
                     return 0;
                 }
                 break;
-            case WM_CLOSE:s->Action(WidgetAction::Close);return 0;
+            case WM_CLOSE:return 0;
             case WM_DROPFILES:DragFinish(reinterpret_cast<HDROP>(w));return 0;
             case WM_NCDESTROY:KillTimer(hwnd,TopologySettleTimer);s->snap.Clear();RemovePropW(hwnd,lume::window_ids::DesktopWidgetProp);RemovePropW(hwnd,lume::window_ids::DesktopBottomProp);
                 RemovePropW(hwnd,lume::window_ids::DesktopShelfProp);RemovePropW(hwnd,lume::window_ids::FileDropProp);RemovePropW(hwnd,widget_snap::Capability);RemovePropW(hwnd,widget_snap::ActiveEdges);

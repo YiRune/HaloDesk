@@ -736,7 +736,7 @@ LRESULT CALLBACK NativeCalendarWindow::WindowProc(HWND w,UINT message,WPARAM wp,
             return 0;
         }
         break;
-    case WM_CLOSE:self->Dispatch({calendar::ActionType::Enable,0});return 0;
+    case WM_CLOSE:return 0;
     case WM_NCDESTROY:
         self->dayTooltip_.Stop();
         self->material_.Detach();

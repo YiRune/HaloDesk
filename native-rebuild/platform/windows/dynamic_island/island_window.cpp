@@ -3940,7 +3940,7 @@ struct IslandWindow::Impl {
                 return 0;
             }
             break;
-        case WM_CLOSE: if (self->act) self->act(dynamic_island::Action::Close); return 0;
+        case WM_CLOSE: return 0;
         case WM_NCDESTROY:
             ForgetAcrylicWindow(hwnd);
             if (!self->display.topmost) desktop_level::Forget(hwnd);
