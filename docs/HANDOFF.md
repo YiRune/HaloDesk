@@ -1,11 +1,11 @@
 # HaloDesk 新功能开发交接
 
-更新于 2026-12-27。本机 03:43:04 部署 scylla 的 `8c1f6ca`，安装及运行状态已核验，用户手测通过。下文保留重构阶段的历史基线。
+更新于 2026-12-27。换回反重力请先读 [反重力接手说明](ANTIGRAVITY-HANDOFF.md)。v2.2.0 正式版为 `6ac4919`，本机安装包已手动换成 `4eff5af` 对应的程序。修复版 `0df6377` 已构建，交接时尚未安装或发版。下文保留历史记录。
 
 ## 新会话从哪里开始
 
 1. 先读仓库根目录的 [AGENTS.md](../AGENTS.md)，再读本文。构建环境见 [BUILDING.md](../BUILDING.md)。
-2. 主工作区为 `scylla`，新功能分支为 `YiRune/feature-next`。本地 `YiRune/chore-tech-debt-audit` 保留重构代码和交接文档。代码提交为 `ad1c064`，其父提交 `c9c4888` 是交接时的 `main`。新功能请从包含 `ad1c064` 的分支开始。
+2. 新主工作区为 `D:\lume_se-antigravity`，分支为 `YiRune/antigravity-next`。原 Orca 工作区为 `scylla`，分支为 `YiRune/feature-next`。两者共享 `D:\lume_se\.git`，切勿删除主仓库。主仓库的本地 `main` 仍在较早的 `c9c4888`。
 3. 新功能以 `cd1a026` 为起点。`saithe`、`albacore`、`periwinkle` 分别使用 `YiRune/feature-next-<工作区名>`，调色板与 Rust 构建模块来自 `YiRune/smooth-palette`。这些工作区的改动已按文件整合到主控，继续开发前先核对实际 Git 状态，避免用旧文件覆盖集成修正。只让一个会话负责主工作区的编译、桌面测试和集成。
 
 在当前工作区根目录运行以下只读检查。最后一条命令返回 0 表示当前分支已包含重构代码。
@@ -19,7 +19,12 @@ git merge-base --is-ancestor ad1c064 HEAD
 
 ## Smooth 移植进度
 
-### 2026-12-27 后台应用缺图标
+### 2026-12-27 按 Windows 实时清单补齐后台应用
+
+- 用户验证 `4eff5af` 后，原生 13 项、Smooth 11 项。NVIDIA 和火绒都没有补齐。`0df6377` 在应用原始注册之外，通过 Explorer 隐藏窗口的 XAML 子窗口读取实时托盘按钮，逐一合并。只使用 UIA 实际存在的按钮，注册表的 PNG 仅提供图像。补充项通过实时目标校验后交由系统执行默认操作与右键菜单。
+- 在本机只读取得 13 项，包含缺失两项对应的图像。78 种模拟漏两项组合及隔离测试通过。新程序尚未部署，手测重点见接手说明。
+
+### 2026-12-27 后台应用缺图标的首次修复记录
 
 - v2.2.0 更新后，Windows 仍能按窗口和编号查到两个面板缺失的图标。旧版没有记录首次注册的具体去向。现在确认 Smooth 成为接收窗口后才请求注册，Explorer 晚启动或重建也会处理。
 - `rust/tray_recovery.rs` 在后台核对缺失的数字编号。Windows 11 的 `NotifyIconSettings` 只提供候选，必须通过 `Shell_NotifyIconGetRect` 确认实时注册，随后只向缺项所属窗口请求重发。应用原始消息仍决定图标、回调和可见性。只有 GUID 的注册仍依靠正常注册和任务栏重建通知。
