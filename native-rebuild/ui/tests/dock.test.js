@@ -90,7 +90,7 @@ test('dock state reducer tracks saving, results and errors',()=>{
   let state=reduce(initialState(),{type:'request',scope:'dock',key:'enabled',value:true});
   assert.equal(state.dockStatus,'saving');
   state=reduce(state,{type:'host',message:snapshot({enabled:true,running:true,pinned:2,result:'applied',saved:true,loadStatus:'loaded'})});
-  assert.equal(state.dockStatus,'saved');assert.deepEqual(state.dock,{screen:1,screenCount:1,enabled:true,running:true,material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,showRunning:true,runningPreview:false,showStartMenu:true,startMenuAction:'smooth',launchpadEnabled:true,edge:'bottom',systemTray:false,showNotificationArea:true,nativeSystemPanel:false,showStatusNetwork:true,showStatusVolume:true,showStatusBattery:true,showImeIndicator:true,showClock:true,topmost:false,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,iconScale:100,position:50,positionMode:'center',positionOffset:0,bottomOffset:0,iconSpacing:10,launchpadScale:100,launchpadIconScale:100,launchpadTheme:'dark',pinned:2,added:0});
+  assert.equal(state.dockStatus,'saved');assert.deepEqual(state.dock,{screen:1,screenCount:1,enabled:true,running:true,material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,showRunning:true,runningPreview:false,showStartMenu:true,startMenuAction:'smooth',bounce:1,launchpadEnabled:true,edge:'bottom',systemTray:false,showNotificationArea:true,nativeSystemPanel:false,showStatusNetwork:true,showStatusVolume:true,showStatusBattery:true,showImeIndicator:true,showClock:true,topmost:false,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,iconScale:100,position:50,positionMode:'center',positionOffset:0,bottomOffset:0,iconSpacing:10,launchpadScale:100,launchpadIconScale:100,launchpadTheme:'dark',pinned:2,added:0});
   state=reduce(state,{type:'host',message:snapshot({error:'limit'})});
   assert.equal(state.dockStatus,'error');assert.match(dockStatus(state),/上限/);
   assert.equal(reduce(initialState(),{type:'unavailable',scope:'all'}).dockStatus,'unavailable');
@@ -228,6 +228,51 @@ test('Dock IME indicator, clock and start button action validate and render in b
         const btn=hiddenHtml.match(new RegExp(`<button[^>]*data-dock-start-action="${mode}"[^>]*>`))?.[0]||'';
         assert.ok(btn && !/\sdisabled\b/.test(btn));
       }
+    }
+  } finally {setLanguage('zh-CN');}
+});
+
+test('Dock animation bounce defaults to gentle (1), validates 0-2, sends numeric commands and renders in both languages',()=>{
+  assert.equal(initialState().dock.bounce,1);
+  assert.equal(validHostMessage(snapshot()),true,'older host may omit bounce');
+  assert.equal(reduce(initialState(),{type:'host',message:snapshot()}).dock.bounce,1);
+  const sent=[],bridge=createBridge({postMessage:value=>sent.push(value)});
+  for(const bounce of [0,1,2]){
+    assert.equal(validDockState(snapshot({bounce})),true);
+    assert.equal(validHostMessage(snapshot({bounce})),true);
+    assert.equal(reduce(initialState(),{type:'host',message:snapshot({bounce})}).dock.bounce,bounce);
+    assert.equal(bridge.send('dock','bounce',bounce),true);
+  }
+  for(const value of [-1,3,1.5,'1',true,null,undefined,{},[]]){
+    assert.equal(validDockState(snapshot({bounce:value})),false,String(value));
+    assert.equal(validHostMessage(snapshot({bounce:value})),false,String(value));
+    assert.equal(bridge.send('dock','bounce',value),false,String(value));
+  }
+  assert.equal(bridge.send('dock','bounce'),false);
+  assert.equal(bridge.send('dock','bounce',1,'extra'),false);
+  assert.deepEqual(sent,['v1|dock|bounce|0','v1|dock|bounce|1','v1|dock|bounce|2']);
+  let state=reduce(initialState(),{type:'host',message:snapshot({bounce:1})});
+  state=reduce(state,{type:'request',scope:'dock',key:'bounce',value:0});
+  assert.equal(state.dockStatus,'saving');assert.equal(state.dock.bounce,1);
+  state=reduce(state,{type:'host',message:snapshot({bounce:1})});
+  assert.equal(state.dockStatus,'saving');assert.equal(state.dock.bounce,1,'snapshot does not finalize bounce save');
+  state=reduce(state,{type:'host',message:snapshot({bounce:0,result:'applied',saved:true,loadStatus:'loaded'})});
+  assert.equal(state.dockStatus,'saved');assert.equal(state.dock.bounce,0);
+  try {
+    for(const [language,labels,note] of [
+      ['zh-CN',['无','小','大'],/开始.*启动台.*收纳.*控制中心.*Smooth/],
+      ['en',['None','Low','High'],/Start.*Launchpad.*groups.*Control Center.*Smooth/],
+    ]){
+      setLanguage(language);
+      const html=dockPage(state,'settings');
+      assert.match(html,/data-dock-bounce-row/);
+      assert.match(html,note);
+      for(const [value,label] of labels.entries()){
+        const btn=html.match(new RegExp(`<button[^>]*data-dock-bounce="${value}"[^>]*>${label}</button>`))?.[0]||'';
+        assert.match(btn,new RegExp(`aria-pressed="${value===0}"`));
+      }
+      assert.match(dockPage({...state,dockStatus:'saving'},'settings'),/<button[^>]*data-dock-bounce="0"[^>]*disabled/);
+      assert.doesNotMatch(dockPage(state,'details'),/data-dock-bounce=/);
     }
   } finally {setLanguage('zh-CN');}
 });

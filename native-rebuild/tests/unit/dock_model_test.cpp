@@ -1,5 +1,6 @@
 #include "core/dock/dock_model.h"
 #include "core/ui/page_bridge.h"
+#include "core/ui/smooth_motion.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -491,6 +492,22 @@ int main() {
     appearance.position = 0; appearance.bottomOffset = 160; appearance.iconSpacing = 24;
     Check(Encode(appearance, text) && Decode(text, decoded, key) && decoded.position == 0 &&
           decoded.bottomOffset == 160 && decoded.iconSpacing == 24, "Dock position and spacing survive save/reopen");
+    {
+        using namespace lume::smooth;
+        Check(Preferences{}.bounce == 1 && WithBounce(Panel, 0).zeta == 1.f &&
+              WithBounce(Panel, 1).zeta > Panel.zeta && WithBounce(Panel, 1).zeta < 1.f &&
+              WithBounce(Panel, 2).zeta == Panel.zeta && WithBounce(Retreat, 1).zeta == 1.f,
+              "no, small and large bounce preserve the closing curve");
+        for (int level = 0; level <= 2; ++level) {
+            Preferences value; value.bounce = level;
+            Check(Encode(value,text) && Decode(text,decoded,key) && decoded.bounce == level, "bounce round trip");
+        }
+        Check(lume::ui::ParsePageCommand(L"v1|dock|bounce|0") == lume::ui::PageCommand::DockBounceFirst &&
+              lume::ui::ParsePageCommand(L"v1|dock|bounce|2") == lume::ui::PageCommand::DockBounceLast &&
+              lume::ui::ParsePageCommand(L"v1|dock|bounce|3") == lume::ui::PageCommand::Invalid, "bounded bounce commands");
+        Preferences invalid; invalid.bounce = 3;
+        Check(!Encode(invalid,text), "invalid bounce cannot be saved");
+    }
     appearance.launchpadScale=83;appearance.launchpadIconScale=50;
     Check(Encode(appearance,text)&&Decode(text,decoded,key)&&decoded.launchpadScale==83&&decoded.launchpadIconScale==50,"launchpad size and icons persist independently");
     for(const auto* invalid:{"\"launchpadScale\":59","\"launchpadScale\":141","\"launchpadIconScale\":49","\"launchpadIconScale\":121","\"launchpadScale\":4294967396"})

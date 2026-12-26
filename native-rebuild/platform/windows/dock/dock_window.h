@@ -30,6 +30,7 @@ struct DockAppearance {
     int iconSpacing = dock::DefaultIconSpacing;
     std::optional<DisplayMonitor> monitor;
     bool topmost = false;
+    int bounce = 1;
 };
 struct DockSystemTrayStatus {
     std::wstring time;

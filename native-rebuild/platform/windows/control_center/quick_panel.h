@@ -34,6 +34,7 @@ struct PanelAnchor {
     std::function<bool(const std::vector<std::string>&)> saveQuickTiles;
     std::shared_ptr<StartGestures> startGestures;
     WPARAM startPress = 0;
+    unsigned bounce = 1;
 };
 class QuickPanel {
 public:

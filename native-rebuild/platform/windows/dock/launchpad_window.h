@@ -73,6 +73,7 @@ public:
     bool Visible() const;
     // Re-reads entries, keeping the query and clamping the page.
     void Refresh();
+    void SetBounce(int level);
     void SetFrosted(bool);
     void SetMaterial(bool frosted, bool transparent, bool acrylic = false);
     void SetBackdropTransparent(bool plain);

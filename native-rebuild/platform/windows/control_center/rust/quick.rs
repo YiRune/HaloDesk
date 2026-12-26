@@ -138,16 +138,14 @@ fn wide(ui: &mut Ui, r: Rect, glyph: char, title: &str, sub: &str, on: bool, act
     ui.text(sub, rect(a.x, a.cy() + 1.0, a.w, 16.0), 11.5, 400, c.dim);
 }
 
-fn small(ui: &mut Ui, r: Rect, glyph: char, label: &str, on: Option<bool>, act: Act) {
+pub(crate) type TileFace = (char, &'static str, Option<bool>, Act);
+
+pub(crate) fn paint_tile(ui: &mut Ui, r: Rect, (glyph, label, on, _): TileFace) {
     let c = ui.c;
     let lit = on == Some(true);
     ui.p.fill(r, 15.0, if lit { c.accent } else { c.card });
     ui.p.icon(glyph, rect(r.x, r.y + 9.0, r.w, 24.0), 17.0, if lit { c.on_accent } else { c.text });
     ui.center(label, rect(r.x + 3.0, r.bottom() - 25.0, r.w - 6.0, 16.0), 10.8, 400, if lit { c.on_accent } else { c.dim });
-    let s = ui.spot(r, label, 15.0, act);
-    if let Some(v) = on {
-        s.role = Role::Toggle(v);
-    }
 }
 
 pub fn mode_name(m: Mode) -> &'static str {
@@ -272,9 +270,9 @@ fn active(st: &State, cmd: Command) -> Option<bool> {
     st.toggles.iter().find(|t| t.0 == cmd as u32).map(|t| t.1)
 }
 
-fn shortcuts(ui: &mut Ui, mut a: Rect) {
-    let (st, c) = (ui.st, ui.c);
-    let tiles: [(char, &str, Option<bool>, Act); 16] = [
+pub(crate) fn tile_faces(st: &State) -> [TileFace; 16] {
+    let c = st.pal;
+    [
         (g::BELL, "勿扰", Some(st.quiet), Command::Quiet.at(0)),
         (g::FOCUS, "专注", Some(st.focus), Command::Focus.at(0)),
         (g::BRUSH, if c.dark { "深色" } else { "浅色" }, Some(c.dark), Command::Appearance.at(0)),
@@ -291,7 +289,12 @@ fn shortcuts(ui: &mut Ui, mut a: Rect) {
         ('\u{E7F0}', "实时字幕", None, Command::Captions.at(0)),
         ('\u{EBC6}', "投影", None, Command::Project.at(0)),
         ('\u{E755}', "旋转锁定", active(st, Command::Rotation), Command::Rotation.at(0)),
-    ];
+    ]
+}
+
+fn shortcuts(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let tiles = tile_faces(st);
     let pager = a.cut_bottom(12.0).center(56.0, 12.0);
     for (i, button) in pager.columns(2, 0.0).into_iter().enumerate() {
         let selected = st.tile_page as usize == i;
@@ -301,12 +304,12 @@ fn shortcuts(ui: &mut Ui, mut a: Rect) {
     let mut it = st.quick_tiles.iter();
     for _ in 0..2 {
         for r in a.cut_top(65.0).columns(4, 8.0) {
-            if let Some(&(owner, preview, state)) = it.next() {
-                // During a swap only the artwork moves. Keep the original hit identities
-                // under the pointer until release, even across an asynchronous repaint.
-                let find = |id: u32| tiles.iter().find(|t| t.3.command as u32 == id).copied();
-                if let (Some((gl, label, on, _)), Some((_, _, _, act))) = (find(preview), find(owner)) {
-                    small(ui, r, gl, label, on, act);
+            if let Some(&(owner, _, state)) = it.next() {
+                // Spots, accessibility labels and toggle roles stay with the original
+                // command until commit. Only the compositor moves the artwork.
+                if let Some(&(_, label, on, act)) = tiles.iter().find(|t| t.3.command as u32 == owner) {
+                    let spot = ui.spot(r, label, 15., act);
+                    if let Some(v) = on { spot.role = Role::Toggle(v); }
                     if state == 1 || state == 2 {
                         ui.p.stroke(r.inset(1., 1.), 14., 2., if state == 2 { c.accent } else { c.faint });
                     }

@@ -11,13 +11,17 @@ use smooth_compose::parts::{glide, soft_edges, Frame};
 use smooth_compose::play;
 use smooth_compose::{Gfx, Glass, GlassStyle, Layer, Shape};
 use smooth_shapes::{rect, Rect};
-use smooth_motion::{Motion, Spring};
+use crate::motion::Motion;
+use smooth_motion::Spring;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::UI::Composition::*;
 use windows_numerics::{Vector2, Vector3};
+
+#[path = "quick_tiles.rs"]
+mod quick_tiles;
 
 /// What painting needs to know.
 pub struct Cx<'a> {
@@ -46,6 +50,7 @@ struct Body {
     clip: ContainerVisual,
     scroller: ContainerVisual,
     strips: BTreeMap<i32, Layer>,
+    shortcuts: quick_tiles::Grid,
     hover: Frame,
     ring: Option<Frame>,
     focus: Option<Frame>,
@@ -74,7 +79,8 @@ impl Body {
         thumb.SetOpacity(0.0)?;
         clip.Children()?.InsertAtTop(&thumb)?;
         host.Children()?.InsertAtTop(&clip)?;
-        Ok(Body { clip, scroller, strips: BTreeMap::new(), hover, ring: None, focus: None, thumb, area, total, scroll: 0.0, out: Out::default() })
+        Ok(Body { clip, scroller, strips: BTreeMap::new(), shortcuts: quick_tiles::Grid::default(),
+            hover, ring: None, focus: None, thumb, area, total, scroll: 0.0, out: Out::default() })
     }
     fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
         let k = cx.scale;
@@ -116,6 +122,9 @@ impl Body {
                 }
                 kids.InsertAtBottom(&l.visual)?;
             }
+        }
+        if *w == What::Quick(Quick::Main) && !cx.st.mixer {
+            self.shortcuts.sync(cx, &self.out.spots, &self.scroller, &self.hover.visual.cast()?)?;
         }
         match self.out.ring {
             Some((r, q)) => {
@@ -362,8 +371,9 @@ impl Page {
                     if swap {
                         b.scroll = 0.0;
                         fade(&b.clip, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
-                        if let Some(old) = was {
+                        if let Some(mut old) = was {
                             if let (Some(prev), Some(next)) = (last_tile, self.tile_page) {
+                                b.shortcuts.carry(cx, &mut old.shortcuts, &old.scroller)?;
                                 turn(cx, h!("Offset.X"), next as i32 - prev as i32, &b.scroller, &old.scroller)?;
                             }
                             self.retire(cx, old)?;
@@ -657,11 +667,18 @@ pub struct Surface {
 }
 
 impl Surface {
+    fn style_glass(glass: &Glass, cx: &Cx, style: &GlassStyle, what: &What) -> Result<()> {
+        let mut palette = cx.st.pal;
+        if matches!(what, What::Menu(_)) && matches!(style.backdrop, smooth_compose::Backdrop::Live) {
+            palette = crate::menu::stacked_palette(palette);
+        }
+        glass.style(style, &palette)
+    }
     /// `anchor`: the point that stays while the glass grows.
     pub fn new(cx: &Cx, style: &GlassStyle, overlay: (f32, f32), what: &What, r: Rect, anchor: (f32, f32)) -> Result<Surface> {
         let glass = Glass::new(cx.gfx, overlay)?;
         if matches!(what, What::Category | What::Menu(_)) { glass.over()?; }
-        glass.style(style, &cx.st.pal)?;
+        Self::style_glass(&glass, cx, style, what)?;
         glass.set_anchor(anchor.0, anchor.1)?;
         let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
         s.glass.move_to(s.shape(cx, r), None)?;
@@ -722,7 +739,7 @@ impl Surface {
     }
     /// Colours or sizes changed: start over, without a transition.
     pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {
-        self.glass.style(style, &cx.st.pal)?;
+        Self::style_glass(&self.glass, cx, style, &self.what)?;
         for (p, _) in self.old.drain(..) {
             p.remove(&self.glass);
         }

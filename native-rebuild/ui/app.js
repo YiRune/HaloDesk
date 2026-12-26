@@ -396,6 +396,9 @@ content.addEventListener("click", (event) => {
   } else if (button.dataset.dockLayer) {
     const topmost = button.dataset.dockLayer === 'above';
     if (['desktop', 'above'].includes(button.dataset.dockLayer) && topmost !== !!state.dock.topmost) request('dock', 'topmost', topmost);
+  } else if (button.dataset.dockBounce !== undefined) {
+    const bounce = Number(button.dataset.dockBounce);
+    if (Number.isInteger(bounce) && bounce >= 0 && bounce <= 2 && bounce !== (state.dock.bounce ?? 1)) request('dock', 'bounce', bounce);
   } else if (button.dataset.dockLaunchpadTheme) {
     if (button.dataset.dockLaunchpadTheme !== (state.dock.launchpadTheme ?? 'dark')) request('dock', 'launchpadTheme', button.dataset.dockLaunchpadTheme);
   } else if (button.dataset.dockPosition) {

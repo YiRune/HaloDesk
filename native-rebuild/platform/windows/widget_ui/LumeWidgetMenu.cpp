@@ -8,13 +8,13 @@
 #include "platform/windows/widget_ui/icon_art.h"
 #include "platform/windows/widget_ui/windows_theme.h"
 #include "platform/windows/widget_ui/dock_menu_glass.h"
-#include "platform/windows/widget_ui/layered_surface.h"
 #include "platform/windows/material/smooth_launchpad.h"
 #include "vendor/nlohmann/json.hpp"
 
 #include "resource.h"
 
 #include <vector>
+#include <utility>
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -281,11 +281,46 @@ struct MaterialMenu {
     }
 };
 
+// Like the Smooth panel, keep the rounded input HWND separate from its
+// click-through visual. Glass and text are submitted in the same first frame.
+extern "C" {
+HRESULT hd_popup_create(HWND window, unsigned width, unsigned height, unsigned margin,
+                        float scale, unsigned accent, void** popup);
+HRESULT hd_popup_draw(const void* popup, const BYTE* pixels, std::size_t size);
+void hd_popup_destroy(void* popup);
+}
+constexpr wchar_t kGlassClass[] = L"HaloDesk.MenuGlass";
+struct MenuGlass {
+    HWND visual = nullptr;
+    void* popup = nullptr;
+    std::vector<BYTE> pixels;
+
+    bool Create(HWND owner, POINT origin, int width, int height, float scale, unsigned accent) {
+        const int margin = lume::smooth_launchpad::Margin(scale);
+        const DWORD ex = WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED |
+                         WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+        visual = CreateWindowExW(ex, kGlassClass, L"", WS_POPUP, origin.x - margin, origin.y - margin,
+            width + 2 * margin, height + 2 * margin, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!visual || !SetLayeredWindowAttributes(visual, 0, 255, LWA_ALPHA)) return false;
+        const BOOL yes = TRUE;
+        if (FAILED(DwmSetWindowAttribute(visual, DWMWA_USE_HOSTBACKDROPBRUSH, &yes, sizeof(yes)))) return false;
+        DwmSetWindowAttribute(visual, DWMWA_EXCLUDED_FROM_PEEK, &yes, sizeof(yes));
+        if (FAILED(hd_popup_create(visual, width, height, margin, scale, accent, &popup))) return false;
+        pixels.resize(static_cast<std::size_t>(width) * height * 4);
+        return true;
+    }
+    void Reset() {
+        if (popup) hd_popup_destroy(std::exchange(popup, nullptr));
+        if (visual && IsWindow(visual)) DestroyWindow(visual);
+        visual = nullptr;
+    }
+    ~MenuGlass() { Reset(); }
+};
+
 struct MenuState
 {
     bool dock = false, layered = false, contrast = false;
-    lume::platform::windows::WidgetMaterialRuntime glass;
-    lume::platform::windows::LayeredSurface foreground;
+    MenuGlass glass;
 	HWND window = nullptr;
 	HWND owner = nullptr;
 	MenuKind kind = MenuKind::Root;
@@ -607,12 +642,26 @@ void DrawIcon(Gdiplus::Graphics& graphics, MenuIcon icon, float x, float y, bool
     }
     lume::platform::windows::icon_art::Draw(graphics, art, x, y, 18.0f, ink);
 }
+void Fallback(MenuState* state) {
+    state->layered = false;
+    state->glass.Reset();
+    const auto ex = GetWindowLongPtrW(state->window, GWL_EXSTYLE);
+    SetWindowLongPtrW(state->window, GWL_EXSTYLE, ex & ~static_cast<LONG_PTR>(WS_EX_NOREDIRECTIONBITMAP));
+    SetWindowPos(state->window, nullptr, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    InvalidateRect(state->window, nullptr, FALSE);
+}
+
 void DrawMenu(MenuState* state, HDC hdc, bool present = false)
 {
 	RECT client;
 	GetClientRect(state->window, &client);
-    const bool layered = present && state->layered;
-    auto* pixels = layered ? static_cast<BYTE*>(state->foreground.LockTarget(client.right, client.bottom)) : nullptr;
+    const bool layered = present && state->layered && state->glass.popup;
+    if (layered && (client.right != state->width || client.bottom != state->height)) {
+        Fallback(state);
+        return;
+    }
+    auto* pixels = layered ? state->glass.pixels.data() : nullptr;
     Gdiplus::Bitmap buffer(client.right, client.bottom, pixels ? client.right * 4 : 0, PixelFormat32bppPARGB, pixels);
 	Gdiplus::Graphics graphics(&buffer);
 	graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
@@ -632,11 +681,8 @@ void DrawMenu(MenuState* state, HDC hdc, bool present = false)
         theme.hover = theme.divider = 0xffffff;
         theme.foreground = 0xf6f6f8;
         theme.secondary = 0xacacb0;
-        const bool live = pixels && state->glass.State() == lume::platform::windows::WidgetMaterialState::Ready;
-        // Keep transparent rows hit-testable. Profile 7 supplies the blur,
-        // graded rim and shadow on the click-through surface below them.
-        graphics.Clear(live ? color(0, 1) : color(palette.solid));
-        if (!live) {
+        graphics.Clear(layered ? color(0, 0) : color(palette.solid));
+        if (!layered) {
             const float w = static_cast<float>(client.right / state->scale);
             const float h = static_cast<float>(client.bottom / state->scale);
             const Gdiplus::PointF top(0.f, 0.f), bottom(0.f, h);
@@ -741,11 +787,7 @@ void DrawMenu(MenuState* state, HDC hdc, bool present = false)
 
     if (layered) {
         graphics.Flush(Gdiplus::FlushIntentionSync);
-        if (pixels && state->foreground.PresentLocked(state->window)) return;
-        state->layered = false;
-        state->glass.Detach();
-        SetWindowLongPtrW(state->window, GWL_EXSTYLE, GetWindowLongPtrW(state->window, GWL_EXSTYLE) & ~static_cast<LONG_PTR>(WS_EX_LAYERED));
-        InvalidateRect(state->window, nullptr, FALSE);
+        if (FAILED(hd_popup_draw(state->glass.popup, pixels, state->glass.pixels.size()))) Fallback(state);
         return;
     }
 	Gdiplus::Graphics target(hdc);
@@ -823,9 +865,6 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
 	case WM_PRINTCLIENT:
 		DrawMenu(state, reinterpret_cast<HDC>(wParam));
 		return 0;
-    case LumeMaterialStatusChangedMessage:
-        if (state->layered) InvalidateRect(window, nullptr, FALSE);
-        return 0;
 	case WM_PAINT:
 	{
 		PAINTSTRUCT paint;
@@ -1024,6 +1063,10 @@ bool RegisterWindowClass()
 	if (registered) return true;
 	WNDCLASSEX windowClass{};
 	windowClass.cbSize = sizeof(windowClass);
+    windowClass.hInstance = GetModuleHandle(nullptr);
+    windowClass.lpfnWndProc = DefWindowProcW;
+    windowClass.lpszClassName = kGlassClass;
+    if (!RegisterClassExW(&windowClass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
 	windowClass.style = CS_DROPSHADOW;
 	windowClass.lpfnWndProc = WindowProc;
 	windowClass.hInstance = GetModuleHandle(nullptr);
@@ -1140,7 +1183,7 @@ UINT ShowPopup(HWND owner, POINT position, MenuKind kind,
 
 	state.window = CreateWindowEx(
 		WS_EX_TOOLWINDOW | WS_EX_TOPMOST | (state.keepOwnerFocus ? WS_EX_NOACTIVATE : 0) |
-            (state.layered ? WS_EX_LAYERED : 0),
+            (state.layered ? WS_EX_NOREDIRECTIONBITMAP : 0),
 		kWindowClass,
 		L"",
 		WS_POPUP,
@@ -1167,17 +1210,20 @@ UINT ShowPopup(HWND owner, POINT position, MenuKind kind,
 	SetWindowRgn(state.window, CreateRoundRectRgn(0, 0,
 		state.width + 1, state.height + 1, diameter, diameter), TRUE);
     if (state.layered) {
-        LumeMaterialParameters params{};
-        params.size = sizeof(params);
-        params.owner = state.window;
-        params.frosted = 1;
-        params.opticalProfile = lume::smooth_launchpad::Profile;
-        params.cornerRadius = 10.f;
-        params.lightForeground = params.reducedMotion = 1;
-        DrawMenu(&state, nullptr, true);
-        if (state.layered) state.glass.Attach(params);
+        if (state.glass.Create(state.window, position, state.width, state.height, static_cast<float>(state.scale),
+                               lume::platform::windows::WindowsTheme().accent)) {
+            DrawMenu(&state, nullptr, true);
+        } else {
+            Fallback(&state);
+        }
     }
 	ShowWindow(state.window, state.keepOwnerFocus ? SW_SHOWNOACTIVATE : SW_SHOWNORMAL);
+    if (state.layered) {
+        // The first complete image was already uploaded before the input HWND
+        // became visible. Do not upload the same text again on its show paint.
+        ValidateRect(state.window, nullptr);
+        ShowWindow(state.glass.visual, SW_SHOWNOACTIVATE);
+    }
 	if (!state.keepOwnerFocus) SetForegroundWindow(state.window);
 	SetCapture(state.window);
 
@@ -1197,7 +1243,7 @@ UINT ShowPopup(HWND owner, POINT position, MenuKind kind,
 	}
 	if (GetCapture() == state.window)
 		ReleaseCapture();
-    state.glass.Detach();
+    state.glass.Reset();
 	DestroyWindow(state.window);
     if(quit)PostQuitMessage(static_cast<int>(message.wParam));
 	return state.result;

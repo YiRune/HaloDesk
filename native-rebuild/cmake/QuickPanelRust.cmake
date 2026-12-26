@@ -217,8 +217,10 @@ function(lume_add_quick_panel_rust target)
     add_custom_target(lume-quick-panel-rust-build DEPENDS "${_lib}")
   endif()
 
-  add_dependencies("${target}" lume-quick-panel-rust-build)
-  target_link_libraries("${target}" PRIVATE
-    "${_lib}"
-    ws2_32 userenv bcrypt ntdll advapi32 synchronization kernel32)
+  # Both the panel and short-lived Dock menus use this one composition library.
+  foreach(_client IN ITEMS "${target}" ${ARGN})
+    add_dependencies("${_client}" lume-quick-panel-rust-build)
+    target_link_libraries("${_client}" PRIVATE "${_lib}"
+      ws2_32 userenv bcrypt ntdll advapi32 synchronization kernel32 windowsapp CoreMessaging)
+  endforeach()
 endfunction()

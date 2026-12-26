@@ -7,7 +7,7 @@ use crate::surface::{Cx, Place, Surface};
 use crate::ui::Ctx;
 use crate::views;
 use smooth_compose::GlassStyle;
-use smooth_motion::Motion;
+use crate::motion::Motion;
 use smooth_shapes::{rect, Rect};
 use std::time::Instant;
 use windows::core::Result;
@@ -16,10 +16,8 @@ use windows::UI::Composition::ContainerVisual;
 // Upstream crates/shell/src/layout.rs & crates/shell/src/views/bar.rs.
 pub const MARGIN: f32 = 8.0;
 pub const PILL_H: f32 = 46.0;
-// Upstream crates/shell/src/overlay.rs (non-magnified target gap) & input.rs (normal rest delay).
+// Upstream crates/shell/src/overlay.rs (non-magnified target gap). Timing is owned by quick_panel.cpp.
 pub const TIP_GAP: f32 = 9.0;
-#[allow(dead_code)]
-pub const TIP_DELAY_MS: u32 = 450;
 
 /// Upstream `layout::above`: a panel of size `s` that floats next to `from`, away from the edge.
 pub fn above(bottom: bool, ctx: Ctx, from: Rect, s: (f32, f32), gap: f32) -> Rect {

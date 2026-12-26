@@ -122,6 +122,7 @@ PageCommand ParsePageCommand(std::wstring_view message) noexcept {
         {L"v1|dock|positionOffset|",0,50,PageCommand::DockPositionOffsetFirst},
         {L"v1|dock|bottomOffset|",0,160,PageCommand::DockBottomOffsetFirst},
         {L"v1|dock|iconSpacing|",4,24,PageCommand::DockIconSpacingFirst},
+        {L"v1|dock|bounce|",0,2,PageCommand::DockBounceFirst},
         {L"v1|dock|launchpadScale|",60,140,PageCommand::DockLaunchpadScaleFirst},
         {L"v1|dock|launchpadIconScale|",50,120,PageCommand::DockLaunchpadIconScaleFirst},
         {L"v1|dock|reflectionRatio|",0,100,PageCommand::DockReflectionRatioFirst},

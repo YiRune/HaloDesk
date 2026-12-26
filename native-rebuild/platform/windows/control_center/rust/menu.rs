@@ -1,7 +1,16 @@
 // Smooth contributors, GPL-3.0-only. Adapted from 54532c4, shell/src/views/menu.rs
 // and layout::at. Keep the entire menu inside the panel's rounded input window.
 use crate::{state::*, surface::Cx, ui::{g, Ui}};
-use smooth_shapes::{rect, Rect};
+use smooth_shapes::{color::Palette, rect, Rect};
+
+// Glass::over already blurs the tinted panel underneath. Applying the full
+// outer tint twice crushes the backdrop, especially over a dark Start page.
+pub fn stacked_palette(mut p: Palette) -> Palette {
+    let gain = if p.dark { 0.60 } else { 0.72 };
+    p.tint.0.a *= gain;
+    p.tint.1.a *= gain;
+    p
+}
 
 const ROW: f32 = 34.;
 const GAP: f32 = 9.;
@@ -72,6 +81,16 @@ pub fn draw(ui: &mut Ui, menu: Menu) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stacked_menu_lightens_only_the_tint() {
+        for dark in [true, false] {
+            let panel = Palette::new(dark, smooth_shapes::color::rgb(0x589af0), 0.62);
+            let menu = stacked_palette(panel);
+            assert!(menu.tint.0.a < menu.tint.1.a && menu.tint.1.a < panel.tint.0.a);
+            assert_eq!(Palette { tint: panel.tint, ..menu }, panel);
+        }
+    }
 
     #[test]
     fn menu_flips_and_stays_inside_its_parent_away_from_the_opener() {

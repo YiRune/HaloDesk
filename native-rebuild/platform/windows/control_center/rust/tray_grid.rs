@@ -9,7 +9,8 @@ use crate::ui::letter;
 use smooth_compose::glass::{fade, go, scale, ui_color};
 use smooth_compose::parts::glide;
 use smooth_compose::{Bitmap, Layer};
-use smooth_motion::{Motion, Spring};
+use crate::motion::Motion;
+use smooth_motion::Spring;
 use smooth_shapes::{rect, Rect};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -542,7 +543,7 @@ mod tests {
         let mut t = DragTracker::default();
         assert!(t.begin(7, slot, (slot.cx(), slot.cy())));
         assert!(t.request_release());
-        let reduced = Motion { reduced: true, ..Default::default() };
+        let reduced = Motion::new(true, 1);
         assert!(t.start_release(7, Instant::now(), reduced).is_none());
         assert_eq!(settle_duration(reduced.follow()), Duration::ZERO);
     }

@@ -49,5 +49,5 @@ target_link_libraries(lume-control-center PRIVATE lume-core lume-platform-window
   user32 ole32 oleaut32 dwmapi uuid windowscodecs runtimeobject advapi32 propsys wlanapi powrprof wbemuuid rasapi32 imm32 windowsapp CoreMessaging gdi32 comctl32 shell32)
 lume_enable_native_warnings(lume-control-center)
 include(cmake/QuickPanelRust.cmake)
-lume_add_quick_panel_rust(lume-control-center)
+lume_add_quick_panel_rust(lume-control-center lume-widget-ui)
 target_link_libraries(lume-dock-session PRIVATE lume-control-center)

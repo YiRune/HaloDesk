@@ -1308,6 +1308,7 @@ struct DockSession::Impl {
     static DockAppearance Look(const dock::Preferences& value) {
         DockAppearance look;
         look.frosted = value.frosted;
+        look.bounce = value.bounce;
         look.transparent = value.transparent;
         look.acrylic = value.acrylic;
         look.reflection = value.reflection;
@@ -1350,6 +1351,7 @@ struct DockSession::Impl {
         value.iconSpacing = dock::DefaultIconSpacing;
         value.launchpadScale=dock::DefaultLaunchpadScale;
         value.launchpadIconScale=dock::DefaultLaunchpadIconScale;
+        value.bounce = 1;
         value.launchpadMaximized = false;
         value.launchpadTransparent = false;
         value.topmost = false;
@@ -1392,7 +1394,7 @@ struct DockSession::Impl {
             {"summonEnabled",prefs.summonEnabled}, {"summonShortcutCode",prefs.summonShortcutCode},
             {"summonMode",dock::SummonModeName(prefs.summonMode)},
             {"summonHotkeyRegistered",summonHotkeyRegistered},
-            {"launchpadScale",prefs.launchpadScale},{"launchpadIconScale",prefs.launchpadIconScale},
+            {"bounce", prefs.bounce}, {"launchpadScale",prefs.launchpadScale},{"launchpadIconScale",prefs.launchpadIconScale},
             {"launchpadMaximized",prefs.launchpadMaximized},{"launchpadTheme",prefs.launchpadTransparent?"transparent":"dark"},{"launchpadRemoved",prefs.removed.size()},
             {"position", prefs.position},
             {"positionMode",prefs.positionMode==dock::PositionLeft?"left":prefs.positionMode==dock::PositionRight?"right":"center"},
@@ -2603,6 +2605,8 @@ struct DockSession::Impl {
             diag::Log("dock", "Unable to start Smooth notification area");
             if (applying) return false;
         }
+        launchpad.SetBounce(value.bounce);
+        collectionPopup.SetBounce(value.bounce);
         if (value.launchpadEnabled) {
             launchpad.SetMaterial(value.frosted, value.transparent, value.acrylic);
             launchpad.SetBackdropTransparent(value.launchpadTransparent);
@@ -2988,6 +2992,7 @@ struct DockSession::Impl {
         origin.edge = prefs.edge;
         origin.dpi = GetDpiForWindow(window.Handle());
         origin.background = background;
+        origin.bounce = static_cast<unsigned>(prefs.bounce);
         if (!start && slot < statusLayouts.size()) origin.layout = statusLayouts[slot];
         if (IsRectEmpty(&origin.capsule) && index < items.size()) origin.capsule = window.IconBounds(index);
         if (IsRectEmpty(&origin.capsule)) origin.capsule = origin.bar;
@@ -4088,6 +4093,10 @@ struct DockSession::Impl {
         }
         if (command >= PageCommand::DockPositionOffsetFirst && command <= PageCommand::DockPositionOffsetLast) {
             next.positionOffset = numeric - static_cast<int>(PageCommand::DockPositionOffsetFirst);
+            const bool saved = Apply(next); return State(saved, saved);
+        }
+        if (command >= PageCommand::DockBounceFirst && command <= PageCommand::DockBounceLast) {
+            next.bounce = numeric - static_cast<int>(PageCommand::DockBounceFirst);
             const bool saved = Apply(next); return State(saved, saved);
         }
         if (command >= PageCommand::DockReflectionRatioFirst && command <= PageCommand::DockReflectionRatioLast) {

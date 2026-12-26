@@ -60,9 +60,9 @@ pub struct StatusLayout {
 #[repr(C)]
 pub struct Geometry {
     pub capsule: Bounds, pub panel: Bounds, pub width: f32, pub height: f32,
-    pub scale: f32, pub ax: f32, pub ay: f32, pub reduced: u32,
+    pub scale: f32, pub ax: f32, pub ay: f32, pub reduced: u32, pub bounce: u32,
 }
-const _: () = assert!(size_of::<Row>() == 48 && size_of::<Snapshot>() == 232 && size_of::<StatusLayout>() == 144 && size_of::<Geometry>() == 56);
+const _: () = assert!(size_of::<Row>() == 48 && size_of::<Snapshot>() == 232 && size_of::<StatusLayout>() == 144 && size_of::<Geometry>() == 60);
 
 fn toggle(value: i32) -> Option<bool> { (value >= 0).then_some(value != 0) }
 

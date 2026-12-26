@@ -36,7 +36,7 @@ Copyright (c) 2026 Smooth contributors. HaloDesk 于 2026-12-26 接入以下 Rus
 | `surface.rs` | Smooth `54532c4`，`GPL-3.0-only`（2026-12-26） | 单一玻璃容器、合成器动画、分页与列表交叉淡入（使用 `smooth_compose::{glass,parts,play}`、`smooth_motion`、`smooth_shapes`）。 |
 | `ui.rs` | Smooth `54532c4`，`GPL-3.0-only`（2026-12-26） | 控件绘制、点击热区声明与 Segoe Fluent Icons 字形常量（使用 `smooth_compose`、`smooth_shapes`）。 |
 | `views.rs` | Smooth `54532c4`，`crates/shell/src/views/mod.rs`，`GPL-3.0-only`（2026-12-26 / 2026-12-27） | `Surface` 路由（原地更新/内容切换/整页切换），以及 `What::Tip` 尺寸、色块、圆角与绘制。 |
-| `tip.rs` | Smooth `54532c4`，`crates/shell/src/{layout,overlay,input}.rs` 与 `views/bar.rs`，`GPL-3.0-only`（2026-12-27） | 原版托盘悬浮提示（`What::Tip`）的 450ms 时延、9 DIP 间距、`layout::above` 定位、进出场动效与离开队列清理。 |
+| `tip.rs` | Smooth `54532c4`，`crates/shell/src/{layout,overlay,input}.rs` 与 `views/bar.rs`，`GPL-3.0-only`（2026-12-27） | 保留上游托盘提示 `What::Tip`、9 DIP 间距、`layout::above` 定位、进出场动效与离开队列清理。宿主首次悬停等待 150 ms，提示可见时换图标等待 65 ms。 |
 | `lib.rs` | HaloDesk 桥接源码（未标注上游文件头） | 单一 UI 线程合成目标与 C ABI 导出，异常转 `HRESULT`。 |
 | `snapshot.rs` | HaloDesk 桥接源码（未标注上游文件头） | 单次同步调用有效的 UTF-16 与预乘 BGRA 快照解码。 |
 | `state.rs` | HaloDesk 桥接源码（未标注上游文件头） | 静态库内部自有视图数据与 `Command` 枚举。 |
@@ -76,7 +76,9 @@ Copyright (c) 2026 Smooth contributors. HaloDesk 于 2026-12-26 接入以下 Rus
 | `platform/windows/dynamic_island/island_window.cpp`（L213、L1056） | `crates/shell/src/surface.rs`、`crates/compose/src/glass.rs`、`crates/shell/src/views/{bar,home}.rs` | `GPL-3.0-only`；采样曲线与媒体 HUD 适配。 |
 | `platform/windows/dock/dock_sources.cpp` | `crates/platform/src/net.rs` | `GPL-3.0-only`，按当前 Windows Internet 连接配置读取网络类型与信号。 |
 
-启动台、收纳和 Dock 自绘菜单使用的 `platform/windows/material/smooth_launchpad.h` 与 `materials/frosted-glass.h` 参考 `crates/shapes/src/color.rs` 的深色调色板及 `crates/compose/src/glass.rs` 的边缘和阴影。两处上游来源均为 `MIT OR Apache-2.0`，本地适配到现有材质渲染通道。
+启动台和收纳使用的 `platform/windows/material/smooth_launchpad.h` 与 `materials/frosted-glass.h` 参考 `crates/shapes/src/color.rs` 的深色调色板及 `crates/compose/src/glass.rs` 的边缘和阴影。两处上游来源均为 `MIT OR Apache-2.0`，本地适配到现有材质渲染通道。
+
+`platform/windows/control_center/rust/popup.rs` 直接用 `smooth-compose` 的 `Glass` 和 `Backdrop::Live` 合成 Dock 自绘菜单及其 Win32 前景。`quick_tiles.rs` 用同一合成库为每个快捷命令保留独立图层。`motion.rs` 在 `smooth-motion` 的弹簧参数上适配三档弹性设置。以上两个上游库的许可均为 `MIT OR Apache-2.0`。
 
 ## 4. 随附许可文本
 

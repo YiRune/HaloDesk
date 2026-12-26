@@ -24,7 +24,7 @@ constexpr UINT Frame = WM_APP + 0x71a, Results = WM_APP + 0x71b, TrayChanged = W
 constexpr wchar_t ClassName[] = L"HaloDesk.QuickPanel";
 constexpr UINT_PTR RefreshWifi = 0x287, Settle = 0x288, TrayRefresh = 0x289, TrayScroll = 0x28a;
 constexpr UINT_PTR TrayMenu = 0x28b, TrayTip = 0x28c;
-constexpr UINT TrayTipDelayMs = 450; // Upstream Smooth input.rs rest delay.
+constexpr UINT TrayTipDelayMs = 150, TrayTipSwitchMs = 65;
 constexpr UINT_PTR TileHover = 0x29e;
 enum class MenuStep : unsigned { KeepWaiting, TrackOwner, WaitForExit, Clear, Close, Restore };
 extern "C" MenuStep hd_tray_menu_step(HWND input, bool settled);
@@ -51,6 +51,7 @@ struct QuickPanel::Impl {
     HMONITOR monitor = nullptr;
     PanelView view;
     StartPage start;
+    bool pendingStartIcons = false;
     bool suppressPopupChar = false;
     Target categoryFocus, menuFocus;
     HIMC defaultIme = nullptr;
@@ -133,7 +134,7 @@ struct QuickPanel::Impl {
     void EndInput() {
         // ImmNotifyIME and ReleaseCapture may synchronously dispatch more
         // messages. Stop accepting input before unwinding the composition.
-        entering = false;
+        entering = pendingStartIcons = false;
         if (!std::exchange(open, false)) return;
         if (anchor.startGestures) anchor.startGestures->Closed();
         CancelComposition();
@@ -275,7 +276,7 @@ struct QuickPanel::Impl {
         geometry = {{(a.left - screen.left)/scale, (a.top - screen.top)/scale,
                      (a.right - a.left)/scale, (a.bottom - a.top)/scale},
                     {(x - screen.left)/scale, (y - screen.top)/scale, w, h},
-                    static_cast<float>(roomX), static_cast<float>(roomY), scale, ax, ay, reduced};
+                    static_cast<float>(roomX), static_cast<float>(roomY), scale, ax, ay, reduced, anchor.bounce};
         if (!visible && !SetWindowPos(visual, HWND_TOPMOST, screen.left, screen.top, roomX, roomY,
                                       SWP_NOACTIVATE | SWP_NOOWNERZORDER)) return false;
         if (!visible || !SameRect(next, destination)) {
@@ -842,7 +843,12 @@ struct QuickPanel::Impl {
             return [this, data = std::move(icons)]() mutable {
                 if (!open || view.page != Page::Start) return;
                 start.Supply(view, std::move(data));
-                Invalidate();
+                // The hit map did not change. Keep filling it in the background,
+                // but never re-rasterize the entire opening grid for every batch.
+                if (entering && AnimationSeconds() - changedAt < .145) {
+                    pendingStartIcons = true;
+                    LoadIcons();
+                } else Invalidate();
             };
         });
     }
@@ -983,13 +989,16 @@ struct QuickPanel::Impl {
         backend->Begin();
         if (!surface.Attach(visual) || !Layout()) { Hide(); return false; }
         if (!open || window_layer::Suppressed(hwnd)) { Hide(); return true; }
+        // Submit the first composed frame while both HWNDs are still hidden.
+        // Text layout or a cold graphics device must not consume a visible frame.
+        changedAt = AnimationSeconds();
+        if (!Paint(true)) { Hide(); return false; }
+        if (!open) return true;
         visible = true;
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW);
         if (!open) return true;
         SetWindowPos(visual, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
         if (!open) return true;
-        changedAt = AnimationSeconds();
-        if (!Paint(true)) { Hide(); return false; }
         SetForegroundWindow(hwnd);
         if (!open) return true;
         if (!IsWindowVisible(hwnd) || !IsWindowVisible(visual)) { Hide(); return true; }
@@ -1005,6 +1014,7 @@ struct QuickPanel::Impl {
         queued = false;
         if (!open) return true;
         if ((!arranged && !Layout()) || !open || !surface.Present(view, geometry)) return false;
+        pendingStartIcons = false;
         if (composing && SearchActive()) PositionCandidates();
         LoadIcons();
         if (keyFocus.command != Cmd::Empty) surface.Input(Feedback::Focus, view.Place(keyFocus));
@@ -1024,6 +1034,7 @@ struct QuickPanel::Impl {
         if (moving < 0) { Hide(); return; }
         if (!open && (!moving || AnimationSeconds() - changedAt > .65)) { Hide(); return; }
         if (moving) SetTimer(hwnd, Settle, open ? 260 : 45, nullptr);
+        if (pendingStartIcons && open && view.page == Page::Start) Invalidate();
         if (wasEntering && open && ShowsTray() && GetCapture() != hwnd && !trackingMenu) {
             POINT cursor{};
             if (GetCursorPos(&cursor) && PtInRect(&destination, cursor)) Pointer(WM_MOUSEMOVE, cursor);
@@ -1303,9 +1314,10 @@ struct QuickPanel::Impl {
             if (!drag.Started() && !(view.hovered == hit)) {
                 view.hovered = hit;
                 surface.Input(Feedback::Hover, view.Place(hit));
+                const UINT delay = tipShown ? TrayTipSwitchMs : TrayTipDelayMs;
                 CancelTip();
                 if (open && ShowsTray() && hit.command == Cmd::Tray && !trackingMenu && GetCapture() != hwnd)
-                    SetTimer(hwnd, TrayTip, TrayTipDelayMs, nullptr);
+                    SetTimer(hwnd, TrayTip, delay, nullptr);
             }
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
             TrackMouseEvent(&track);

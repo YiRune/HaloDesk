@@ -56,6 +56,9 @@ const systemTrayAvailable=true;
 
 const materials=()=>[['liquid-glass',t('液态玻璃','Liquid glass')],['frosted-glass',t('磨砂玻璃','Frosted glass')],['acrylic',t('亚克力材质','Acrylic')],['none',t('无材质','No material')]];
 export const dockReflectionDefaults={reflectionRatio:50,reflectionTransparency:50};
+export const dockBounceDefault=1;
+export const validDockBounce=value=>inRange(value,0,2);
+const bounceOptions=()=>[[0,t('无','None')],[1,t('小','Low')],[2,t('大','High')]];
 export const dockSummonShortcutDefault=2093;
 export const dockSummonModeDefault='shortcut';
 export const validDockSummonMode=mode=>mode==='shortcut'||mode==='edge';
@@ -78,7 +81,7 @@ export function validDockState(message) {
   const keys=['version','type','enabled','running','material','reflection','systemTray',
     'iconScale','position','bottomOffset','iconSpacing','pinned','added',
     'materialStatus','loadStatus','error','result','saved'];
-  const optional=['screen','screenCount','screenNames','reflectionRatio','reflectionTransparency','showRunning','runningPreview','showStartMenu','startMenuAction','launchpadEnabled','edge','showNotificationArea','nativeSystemPanel','showStatusNetwork','showStatusVolume','showStatusBattery','showImeIndicator','showClock','topmost','summonEnabled','summonMode','summonShortcutCode','summonHotkeyRegistered','visibleItems','layersVisible','missingIcons','iconCachePaths','launchpadScale','launchpadIconScale','launchpadMaximized','launchpadTheme','launchpadRemoved','positionMode','positionOffset'];
+  const optional=['screen','screenCount','screenNames','reflectionRatio','reflectionTransparency','showRunning','runningPreview','showStartMenu','startMenuAction','bounce','launchpadEnabled','edge','showNotificationArea','nativeSystemPanel','showStatusNetwork','showStatusVolume','showStatusBattery','showImeIndicator','showClock','topmost','summonEnabled','summonMode','summonShortcutCode','summonHotkeyRegistered','visibleItems','layersVisible','missingIcons','iconCachePaths','launchpadScale','launchpadIconScale','launchpadMaximized','launchpadTheme','launchpadRemoved','positionMode','positionOffset'];
   return !!message&&typeof message==='object'&&!Array.isArray(message)&&
     keys.every(key=>Object.hasOwn(message,key))&&Object.keys(message).every(key=>keys.includes(key)||optional.includes(key))&&
     message.version===1&&message.type==='dock-state'&&
@@ -91,6 +94,7 @@ export function validDockState(message) {
     (!Object.hasOwn(message,'showImeIndicator')||typeof message.showImeIndicator==='boolean')&&
     (!Object.hasOwn(message,'showClock')||typeof message.showClock==='boolean')&&
     (!Object.hasOwn(message,'startMenuAction')||['smooth','launchpad','windows'].includes(message.startMenuAction))&&
+    (!Object.hasOwn(message,'bounce')||validDockBounce(message.bounce))&&
     (!Object.hasOwn(message,'topmost')||typeof message.topmost==='boolean')&&
     (message.screen===undefined||inRange(message.screen,0,64))&&
     (message.screenCount===undefined||inRange(message.screenCount,0,64))&&
@@ -285,6 +289,8 @@ export function dockPage(state,tab='dock') {
     `<div class="setting-row"><label>${t('开始菜单','Start menu')}</label>${toggle(state.dock.showStartMenu??true,t('开始菜单','Start menu'),'dock-show-start-menu',disabled)}</div>`+
     `<div class="setting-row dock-display-row" data-dock-start-action-row><span class="setting-row__label"><span id="dock-start-action-label">${t('开始按钮行为','Start button action')}</span><small>${t('选择 Smooth 后，单按 Win 也打开新版开始菜单。其他选项保留系统 Win 键行为。组合键不变。','Smooth also opens when you press Win alone. Other options keep Windows Start on Win. Shortcuts stay the same.')}</small></span><div class="island-appearance__segments" role="group" aria-labelledby="dock-start-action-label">${[['smooth',t('Smooth 开始','Smooth Start')],['windows',t('系统开始','Windows Start')],['launchpad',t('应用启动台','Apps')]].map(([value,label])=>
       `<button type="button" data-dock-start-action="${value}" aria-pressed="${(state.dock.startMenuAction??'smooth')===value}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div></div>`+
+    `<div class="setting-row dock-display-row" data-dock-bounce-row><span class="setting-row__label"><span id="dock-bounce-label">${t('动画弹性','Animation bounce')}</span><small>${t('作用于开始、启动台、收纳、控制中心等 Smooth 弹窗。','Applies to Start, Launchpad, groups, Control Center and other Smooth popups.')}</small></span><div class="island-appearance__segments" id="dock-bounce" role="group" aria-labelledby="dock-bounce-label">${bounceOptions().map(([value,label])=>
+      `<button type="button" data-dock-bounce="${value}" aria-pressed="${(state.dock.bounce??dockBounceDefault)===value}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div></div>`+
     `<div class="setting-row"><label>${t('运行区','Running apps')}</label>${toggle(state.dock.showRunning??true,t('运行区','Running apps'),'dock-show-running',disabled)}</div>`+
     `<div class="setting-row dock-display-row" data-dock-running-style${state.dock.showRunning===false?' hidden':''}><span id="dock-running-style-label">${t('显示方式','Display style')}</span><div class="island-appearance__segments" role="group" aria-labelledby="dock-running-style-label">${[[false,t('图标','Icon')],[true,t('预览','Preview')]].map(([preview,label])=>
       `<button type="button" data-dock-running-preview="${preview}" aria-pressed="${preview===(state.dock.runningPreview??false)}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div></div>`+
@@ -405,6 +411,11 @@ export function syncDockControls(root,state) {
       syncSettingsControlBusy(button,disabled);
     });
   }
+  const bounce=state.dock.bounce??dockBounceDefault;
+  root.querySelectorAll('[data-dock-bounce]').forEach(button=>{
+    button.setAttribute('aria-pressed',String(Number(button.dataset.dockBounce)===bounce));
+    syncSettingsControlBusy(button,disabled);
+  });
   root.querySelectorAll('[data-action="dock-show-running"]').forEach(button=>{
     const shown=state.dock.showRunning??true;
     button.classList.toggle('checked',shown);

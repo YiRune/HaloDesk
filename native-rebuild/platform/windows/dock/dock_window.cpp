@@ -325,7 +325,8 @@ struct StatusGlass {
                 const float d = Distance(x, y, w, h, radius) * unit;
                 const float cover = std::clamp(.5f - d, 0.f, 1.f);
                 const float border = (cover - std::clamp(-.5f - d, 0.f, 1.f)) * rim;
-                const float shade = Shadow(Distance(x, y - Fall, w, h, radius)) * (light ? .55f : 1.f);
+                // Match Smooth's floating panels without dimming foreground or tint.
+                const float shade = Shadow(Distance(x, y - Fall, w, h, radius)) * (light ? .36f : .65f);
                 // The backdrop covers the contact shadow inside the lens.
                 const float body = (cover - border) * tint;
                 const float alpha = body + border + shade * (1.f - cover);
@@ -1023,7 +1024,7 @@ struct DockWindow::Impl {
                 // start time would jump ahead on its previous trajectory.
                 const double start = m.away.Settled(now) ? now + delay + stagger : now;
                 m.away.Go(start, show ? 0.f : 1.f,
-                          show ? smooth::Emerge(1.f - distance / 400.f) : smooth::Sink);
+                          show ? smooth::WithBounce(smooth::Emerge(1.f - distance / 400.f), look.bounce) : smooth::Sink);
                 m.departure = m.away.Value(now);
             }
         } else apps.Snap(show);
@@ -1441,9 +1442,9 @@ struct DockWindow::Impl {
         const bool downStatus = usagePressed || (pressIndex < items.size() && StatusZoneItem(items[pressIndex].kind));
         const bool effectsOff = reducedMotion || window_layer::balancedIdle;
         moving |= statusLift.Step(onStatus && feedback && !effectsOff ? smooth::Lift : 0.f,
-                                  dt, smooth::Follow, .01f, effectsOff);
+                                  dt, smooth::WithBounce(smooth::Follow, look.bounce), .01f, effectsOff);
         moving |= statusPress.Step(downStatus && feedback && !effectsOff ? smooth::PressScale : 1.f,
-                                   dt, downStatus ? smooth::Feedback : smooth::Bounce, .0005f, effectsOff);
+                                   dt, downStatus ? smooth::Feedback : smooth::WithBounce(smooth::Bounce, look.bounce), .0005f, effectsOff);
         moving |= usageHighlight.Step(feedback && usageHover ? 1.f : 0.f,
                                       dt, smooth::Feedback, .005f, effectsOff);
         if (bloom.item != None) {
@@ -1475,8 +1476,8 @@ struct DockWindow::Impl {
             const bool down = feedback && i == pressIndex && !downStatus && !effectsOff;
             const float lift = hot && !onStatus && !effectsOff ? smooth::Lift : 0.f;
             if (i == dragged) moving |= m.lift.Step(DragLift, dt, SlideOmega, SlideZeta, .05f, reducedMotion);
-            else moving |= m.lift.Step(lift, dt, smooth::Follow, .02f, effectsOff);
-            moving |= m.press.Step(down ? smooth::PressScale : 1.f, dt, down ? smooth::Feedback : smooth::Bounce, .0005f, effectsOff);
+            else moving |= m.lift.Step(lift, dt, smooth::WithBounce(smooth::Follow, look.bounce), .02f, effectsOff);
+            moving |= m.press.Step(down ? smooth::PressScale : 1.f, dt, down ? smooth::Feedback : smooth::WithBounce(smooth::Bounce, look.bounce), .0005f, effectsOff);
             moving |= m.highlight.Step(hot ? 1.f : 0.f, dt, smooth::Feedback, .005f, effectsOff);
             m.attention = 0;
             if (items[i].attention && !effectsOff && now < attentionPulseUntil) {

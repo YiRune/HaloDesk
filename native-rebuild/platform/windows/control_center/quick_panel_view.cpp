@@ -60,7 +60,7 @@ struct Hits {
     }
 };
 static_assert(sizeof(Row) == 48 && sizeof(Snapshot) == 232 && sizeof(Counts) == 32);
-static_assert(sizeof(DockStatusLayout) == 144 && sizeof(PanelGeometry) == 56);
+static_assert(sizeof(DockStatusLayout) == 144 && sizeof(PanelGeometry) == 60);
 static_assert(std::is_trivially_copyable_v<Spot> && sizeof(Spot) == 32 && sizeof(Hits) == 48);
 
 extern "C" {

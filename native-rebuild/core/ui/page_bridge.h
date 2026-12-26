@@ -238,6 +238,7 @@ enum class PageCommand {
     DockStatusBatteryOn, DockStatusBatteryOff,
     DockNativeSystemPanelOn, DockNativeSystemPanelOff,
     DockStartMenuSmooth,
+    DockBounceFirst, DockBounceLast = DockBounceFirst + 2,
 };
 
 // Only the exact, versioned page protocol is accepted; no normalization.

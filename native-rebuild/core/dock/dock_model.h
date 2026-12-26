@@ -98,6 +98,7 @@ struct Preferences {
     int iconSpacing = DefaultIconSpacing;  // DIPs before iconScale is applied
     int launchpadScale=DefaultLaunchpadScale;
     int launchpadIconScale=DefaultLaunchpadIconScale;
+    int bounce = 1; // 0 critical damping, 1 gentle, 2 original Smooth springs
     bool launchpadMaximized = false;      // the launchpad fills the work area above the Dock
     bool launchpadTransparent = false;    // keep original fully transparent Launchpad without dark backdrop
     bool lumeVisible = true;              // whether the Lume manager icon is shown

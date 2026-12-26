@@ -52,9 +52,9 @@ constexpr ULONGLONG EdgeDwellMs = 550;
 // Use the same integrator for VBlank, the material timeline and reversals.
 struct PanelMotion {
     float value = 0, velocity = 0, content = -smooth::ContentOut * .5f / smooth::ContentIn;
-    bool Step(bool open, float dt, bool reduced) {
+    bool Step(bool open, float dt, bool reduced, int bounce) {
         const float target = open ? 1.f : 0.f;
-        const auto spring = open ? smooth::Panel : smooth::Retreat;
+        const auto spring = open ? smooth::WithBounce(smooth::Panel, bounce) : smooth::Retreat;
         const auto sample = spring.At(value, velocity, target, dt);
         if (reduced || (std::abs(sample.value - target) <= .002f && std::abs(sample.velocity) <= .03f)) {
             *this = {target, 0, target};
@@ -343,6 +343,7 @@ struct LaunchpadWindow::Impl {
     bool maximized = false;
     bool Full() const { return MaximizeAvailable && maximized && !compact; }
     float Radius() const { return Full() ? 0.f : CornerRadius; }
+    int bounce = 1;
     PanelMotion presence, collectionExpand;
     WidgetRect collectionFrom;
     std::shared_ptr<const WidgetBitmap> collectionBackground, collectionSharp;
@@ -702,7 +703,7 @@ struct LaunchpadWindow::Impl {
         timeline.push_back(Keyframe(state));
         timelineSprings.push_back(state);
         for (int i = 0; i < 1500; ++i) {
-            const bool moving = state.Step(!closingMotion, dt, false);
+            const bool moving = state.Step(!closingMotion, dt, false, bounce);
             timeline.push_back(Keyframe(state));
             timelineSprings.push_back(state);
             if (!moving) break;
@@ -1011,7 +1012,7 @@ struct LaunchpadWindow::Impl {
         if (visible) {
             SetFocus(window);
             collectionMoving = collectionView && !reducedMotion;
-            if (reducedMotion) collectionExpand.Step(collectionView, 0, true);
+            if (reducedMotion) collectionExpand.Step(collectionView, 0, true, bounce);
             Animate();
             Paint();
             if (SearchReady()) BeginSearch();
@@ -1454,7 +1455,7 @@ struct LaunchpadWindow::Impl {
     }
     void ReleasePress() {
         if (pressHit.kind == HitKind::None || squeeze.Target() == 0) return;
-        squeeze.Go(AnimationSeconds(), 0.f, smooth::Bounce, reducedMotion);
+        squeeze.Go(AnimationSeconds(), 0.f, smooth::WithBounce(smooth::Bounce, bounce), reducedMotion);
         dirty = true;
         Animate();
     }
@@ -1493,7 +1494,7 @@ struct LaunchpadWindow::Impl {
         const auto layout = CurrentLayout();
         const auto items = PageEntries();
         const float omega = pageTurning ? pageTurnOmega : smooth::Follow.omega;
-        const float zeta = pageTurning ? pageTurnZeta : smooth::Follow.zeta;
+        const float zeta = smooth::WithBounce({omega, pageTurning ? pageTurnZeta : smooth::Follow.zeta}, bounce).zeta;
         const float posEpsilon = pageTurning ? .25f : .05f;
         bool moving = false;
         for (std::size_t i = 0; i < items.size(); ++i) {
@@ -1509,7 +1510,7 @@ struct LaunchpadWindow::Impl {
             moving |= m.x.Step(cell.x, dt, omega, zeta, posEpsilon, reducedMotion);
             moving |= m.y.Step(cell.y, dt, omega, zeta, posEpsilon, reducedMotion);
             moving |= m.scale.Step(IsDragged(items[i]) ? 1.12f : hovered ? 1.06f : 1.f, dt,
-                                   smooth::Follow.omega, smooth::Follow.zeta, .0005f,
+                                   smooth::WithBounce(smooth::Follow, bounce), .0005f,
                                    reducedMotion);
         }
         if (!moving) pageTurning = false;
@@ -1522,7 +1523,7 @@ struct LaunchpadWindow::Impl {
         lastFrame = now;
         itemsMoving = false;
         // Closing depends only on the panel spring, so it always finishes.
-        if (closing) return presence.Step(false, dt, reducedMotion);
+        if (closing) return presence.Step(false, dt, reducedMotion, bounce);
         if (!started) {
             const auto status = material.Status();
             if (!status.failed && !status.frameReady && now < holdUntil) return true;
@@ -1534,11 +1535,11 @@ struct LaunchpadWindow::Impl {
             if (stage) BuildTimeline(false);
             else if (LiveGlass() && paintedLayer != Backdrop()) Paint();
         }
-        presenceMoving = presence.Step(true, dt, reducedMotion);
+        presenceMoving = presence.Step(true, dt, reducedMotion, bounce);
         bool moving = presenceMoving;
         moving |= StepPress(now);
         const bool wasMoving = collectionMoving;
-        collectionMoving = collectionExpand.Step(collectionView && !collectionClosing, dt, reducedMotion);
+        collectionMoving = collectionExpand.Step(collectionView && !collectionClosing, dt, reducedMotion, bounce);
         if (wasMoving && !collectionMoving) dirty = true;
         moving |= collectionMoving;
         if (collectionClosing && !collectionMoving) { FinishCollectionClose(); dirty = true; }
@@ -1556,7 +1557,7 @@ struct LaunchpadWindow::Impl {
         presenceMoving = false;
         started = true;
         if (collectionClosing) FinishCollectionClose();
-        collectionExpand.Step(collectionView, 0, true);
+        collectionExpand.Step(collectionView, 0, true, bounce);
         collectionMoving = false;
         pageTurning = false;
         const auto layout = CurrentLayout();
@@ -1886,6 +1887,12 @@ struct LaunchpadWindow::Impl {
             timelineSprings.clear();
         }
         const bool staging = stage && visible && !closing;
+        // Once submitted, the material thread samples this timeline at vblank.
+        // No layout, icon lookup or foreground upload until content changes.
+        if (staging && presenceMoving && stageForeground && !timeline.empty() &&
+            composedGeneration == bitmapGeneration && lastMaterial.timelineStart == timelineStart &&
+            lastMaterial.timelineCount == timeline.size() && lastMaterial.contentGeneration == bitmapGeneration)
+            return true;
         bool glassContent = staging || stageHandoff;
         if (staging) {
             const POINT at{final.left, final.top};
@@ -1909,6 +1916,11 @@ struct LaunchpadWindow::Impl {
             }
         } else if (stageHandoff) {
             stageHandoff = glassContent = false;  // the foreground already shows it
+        } else if (!started && !closing && !full && opacity <= 1 && surfaceGeneration == bitmapGeneration) {
+            // The capture hold only needs an HWND at the starting bounds.
+            // Reuse the initial upload instead of allocating and scaling a
+            // full-resolution animation canvas for an invisible frame.
+            if (!surface.Compose(window, origin, size, {}, opacity)) return false;
         } else if (!full) {
             if (!animationSource) animationSource = std::make_shared<const WidgetBitmap>(bitmap);
             if (!animationCanvas) animationCanvas = std::make_unique<WidgetCanvas>();
@@ -2766,6 +2778,9 @@ struct LaunchpadWindow::Impl {
             }
             self->TraceFrame();
             const bool moving = self->Step();
+            // Show already submitted the hold frame. The material worker wakes
+            // independently, so avoid identical D2D and layered-window uploads.
+            if (!self->started && !self->closing && moving) return 0;
             // Only item motion and drags need a re-render; the open/close spring
             // just recomposes the retained frame. A drag repaints only when the
             // gap moves: its icon lives in the ghost window. Other repaints
@@ -3085,6 +3100,7 @@ void LaunchpadWindow::Refresh() {
     if (impl_->clock.Running() && impl_->presenceMoving && !impl_->closing) { impl_->refreshPending = true; return; }
     impl_->Refresh(); impl_->Animate(); impl_->Paint();
 }
+void LaunchpadWindow::SetBounce(int level) { impl_->bounce = std::clamp(level, 0, 2); }
 void LaunchpadWindow::SetFrosted(bool frosted) { SetMaterial(frosted, false); }
 void LaunchpadWindow::SetMaterial(bool frosted, bool transparent, bool acrylic) {
     impl_->frosted = frosted;

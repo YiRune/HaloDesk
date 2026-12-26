@@ -131,6 +131,7 @@ struct PanelGeometry {
     WidgetRect capsule, panel; // Relative to the fixed composition host, in DIPs.
     float width, height, scale, ax, ay;
     std::uint32_t reduced;
+    std::uint32_t bounce = 1;
 };
 enum class Feedback : unsigned { Hover, Press, Release, Focus, Scroll, TrayDrag = 5, FocusApp = 6 };
 

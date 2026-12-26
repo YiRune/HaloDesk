@@ -374,7 +374,7 @@ bool Valid(const Preferences& value, const TextKey& pathKey) {
         !ValidStartPins(value.startPins, value.startHiddenPins)) return false;
     for (const auto& id : value.dockCollections)
         if (!FindCollection(value, id) || !dockIds.insert(id).second) return false;
-    return ValidScreen(value) && value.iconScale >= MinIconScale && value.iconScale <= MaxIconScale &&
+    return value.bounce >= 0 && value.bounce <= 2 && ValidScreen(value) && value.iconScale >= MinIconScale && value.iconScale <= MaxIconScale &&
            value.reflectionRatio >= 0 && value.reflectionRatio <= 100 &&
            value.reflectionTransparency >= 0 && value.reflectionTransparency <= 100 &&
            value.launchpadScale>=MinLaunchpadScale&&value.launchpadScale<=MaxLaunchpadScale&&
@@ -390,7 +390,7 @@ bool Valid(const Preferences& value, const TextKey& pathKey) {
 }
 
 bool Encode(const Preferences& value, std::string& output) {
-    if (!ValidScreen(value) || !ValidDockSlots(value) || !ValidQuickTiles(value.quickTileOrder) || !ValidTrayOrder(value.trayOrder) ||
+    if (value.bounce < 0 || value.bounce > 2 || !ValidScreen(value) || !ValidDockSlots(value) || !ValidQuickTiles(value.quickTileOrder) || !ValidTrayOrder(value.trayOrder) ||
         !ValidStartPins(value.startPins, value.startHiddenPins)) return false;
     try {
         Json collections = Json::array();
@@ -402,7 +402,7 @@ bool Encode(const Preferences& value, std::string& output) {
                          {"systemTray", value.systemTray}, {"controlCenter", value.controlCenter}, {"showRunning", value.showRunning}, {"runningPreview", value.runningPreview},
                          {"screen", value.screen}, {"summonEnabled", value.summonEnabled}, {"summonShortcutCode", value.summonShortcutCode},
                          {"iconScale", value.iconScale},
-                         {"launchpadScale",value.launchpadScale},{"launchpadIconScale",value.launchpadIconScale},
+                         {"bounce",value.bounce},{"launchpadScale",value.launchpadScale},{"launchpadIconScale",value.launchpadIconScale},
                          {"launchpadMaximized", value.launchpadMaximized}, {"removed", value.removed},
                          {"position", value.position}, {"positionMode", value.positionMode}, {"positionOffset", value.positionOffset},
                          {"edge", static_cast<int>(value.edge)}, {"showStartMenu", value.showStartMenu}, {"launchpadEnabled", value.launchpadEnabled},
@@ -503,7 +503,7 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
         optional += json.contains("startHiddenPins") ? 1 : 0;
         optional += json.contains("topmost") ? 1 : 0;
         optional += json.contains("launchpadTransparent") ? 1 : 0;
-        for (const auto* key : {"transparent", "acrylic", "reflection", "systemTray", "controlCenter", "showRunning", "runningPreview", "launchpadEnabled", "summonEnabled", "summonShortcutCode", "iconScale", "position", "positionMode", "positionOffset", "bottomOffset", "iconSpacing","launchpadScale","launchpadIconScale",
+        for (const auto* key : {"transparent", "acrylic", "reflection", "systemTray", "controlCenter", "showRunning", "runningPreview", "launchpadEnabled", "summonEnabled", "summonShortcutCode", "iconScale", "position", "positionMode", "positionOffset", "bottomOffset", "iconSpacing","launchpadScale","launchpadIconScale","bounce",
                                 "screen", "screenIdentity", "lumeVisible", "lumePosition", "reflectionRatio", "reflectionTransparency"})
             optional += json.contains(key) ? 1 : 0;
         if (json.size() != 5u + optional || !json.contains("version") || json.at("version") != 1 ||
@@ -609,6 +609,7 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
         for (const auto& field : {std::pair{"position", &value.position},
                                   std::pair{"reflectionRatio", &value.reflectionRatio},
                                   std::pair{"reflectionTransparency", &value.reflectionTransparency},
+                                  std::pair{"bounce", &value.bounce},
                                   std::pair{"launchpadScale", &value.launchpadScale},
                                   std::pair{"launchpadIconScale", &value.launchpadIconScale},
                                   std::pair{"bottomOffset", &value.bottomOffset},

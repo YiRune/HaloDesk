@@ -63,6 +63,21 @@ HWND Find(const wchar_t* name, HWND owner = nullptr) {
     return search.result;
 }
 enum class Action { Cancel, Settings, LastSettings, UnpinAfterRefresh, DisableWhileOpen, NewCollection, Rename, Delete, ActivateLume, AddStart, MaterialLiquid };
+unsigned glassFrames = 0, fallbackFrames = 0;
+void CheckMenuFrame(HWND menu) {
+    const auto visual = Find(L"HaloDesk.MenuGlass", menu);
+    const bool composed = (GetWindowLongPtrW(menu, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0;
+    Check(composed == (visual != nullptr), "menu commits both layers or a single fallback");
+    if (!visual) { ++fallbackFrames; return; }
+    RECT input{}, glass{};
+    const auto style = GetWindowLongPtrW(visual, GWL_EXSTYLE);
+    const auto expected = WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_LAYERED;
+    Check(IsWindowVisible(visual) && (style & expected) == expected &&
+          GetWindowRect(menu, &input) && GetWindowRect(visual, &glass) &&
+          glass.left < input.left && glass.top < input.top && glass.right > input.right && glass.bottom > input.bottom,
+          "Smooth glass is visible on the first input turn and its shadow never intercepts input");
+    ++glassFrames;
+}
 struct Drive { DockSession* session; Action action; unsigned opened = 0; HWND rootMenu = nullptr; };
 Drive* drive = nullptr;
 void CALLBACK MenuTimer(HWND, UINT, UINT_PTR timer, DWORD) {
@@ -70,6 +85,7 @@ void CALLBACK MenuTimer(HWND, UINT, UINT_PTR timer, DWORD) {
         if (!drive->rootMenu) {
             const HWND root = Find(L"LumeWidgetMenuWindow");
             if (!root) return;
+            CheckMenuFrame(root);
             drive->rootMenu = root;
             ++drive->opened;
             PostMessageW(root, WM_KEYDOWN, VK_HOME, 0);
@@ -79,6 +95,7 @@ void CALLBACK MenuTimer(HWND, UINT, UINT_PTR timer, DWORD) {
         }
         const HWND child = Find(L"LumeWidgetMenuWindow", drive->rootMenu);
         if (!child) return;
+        CheckMenuFrame(child);
         KillTimer(nullptr, timer);
         PostMessageW(child, WM_KEYDOWN, VK_HOME, 0); // Liquid is first in Dock's material submenu.
         PostMessageW(child, WM_KEYDOWN, VK_RETURN, 0);
@@ -86,6 +103,7 @@ void CALLBACK MenuTimer(HWND, UINT, UINT_PTR timer, DWORD) {
     }
     const HWND menu = Find(L"LumeWidgetMenuWindow");
     if (!menu) return;
+    CheckMenuFrame(menu);
     KillTimer(nullptr, timer);
     ++drive->opened;
     switch (drive->action) {
@@ -602,6 +620,7 @@ unsigned iconMenuCount = 0;
 void CALLBACK DriveIconMenu(HWND, UINT, UINT_PTR, DWORD) {
     const HWND popup = Find(L"LumeWidgetMenuWindow");
     if (!popup) return;
+    CheckMenuFrame(popup);
     if (++iconMenuCount == 1) {
         // Open, New collection, Material, More options. Only More options may call Explorer.
         PostMessageW(popup, WM_KEYDOWN, VK_HOME, 0);
@@ -1401,6 +1420,8 @@ int wmain(int argc, wchar_t** argv) {
     if (argc > 1 && wcscmp(argv[1], L"--scenario") == 0) {
         StartupRecoveryScenario();
         SummonEdgeScenario(); Scenario(); PopupProbe(false); DragGhostProbe();
+        Check(!Find(L"HaloDesk.MenuGlass"), "no menu surface survives dismissal");
+        std::printf("Menu first frames: %u composed, %u fallback\n", glassFrames, fallbackFrames);
         std::puts("PASS Dock collection lifecycle, transactional dragging, popup paging and launch, menu crash regressions and the launchpad drag pointer window");
         return 0;
     }

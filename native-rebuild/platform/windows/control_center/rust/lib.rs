@@ -6,6 +6,8 @@ mod bar;
 mod home;
 mod flyouts;
 mod menu;
+mod popup;
+mod motion;
 mod quick;
 mod start;
 mod usage;
@@ -26,7 +28,7 @@ use state::{Act, State, What};
 use surface::{Cx, Place, Surface};
 use ui::Ctx;
 use smooth_compose::{Backdrop, Gfx, GlassStyle};
-use smooth_motion::Motion;
+use crate::motion::Motion;
 use smooth_shapes::{rect, Rect};
 use std::{panic::{catch_unwind, AssertUnwindSafe}, rc::Rc, time::Instant};
 use windows::core::{Error, Interface, Result};
@@ -51,6 +53,29 @@ impl Drop for Queue {
     }
 }
 
+// Share one device and dispatcher across concurrent targets on the same STA.
+// The weak slot cannot keep a hidden menu, frame buffer or graphics device alive.
+struct Device {
+    gfx: Rc<Gfx>,
+    _queue: Queue,
+}
+impl Device {
+    fn current() -> Result<Rc<Self>> {
+        thread_local! {
+            static DEVICE: std::cell::RefCell<std::rc::Weak<Device>> = const {
+                std::cell::RefCell::new(std::rc::Weak::new())
+            };
+        }
+        if let Some(device) = DEVICE.with(|d| d.borrow().upgrade()) {
+            return Ok(device);
+        }
+        let queue = Queue::current()?;
+        let device = Rc::new(Self { gfx: Gfx::new()?, _queue: queue });
+        DEVICE.with(|d| *d.borrow_mut() = Rc::downgrade(&device));
+        Ok(device)
+    }
+}
+
 // The target and its visuals must go away before the owned dispatcher queue.
 struct Scene {
     flyouts: flyouts::Flyouts,
@@ -71,13 +96,14 @@ pub struct Host {
     scene: Option<Scene>,
     root: ContainerVisual,
     _target: DesktopWindowTarget,
-    gfx: Rc<Gfx>,
-    _queue: Queue,
+    device: Rc<Device>,
 }
 
 fn context<'a>(st: &'a State, gfx: &'a Rc<Gfx>, scale: f32, motion: Motion) -> Cx<'a> {
     Cx { st, gfx, motion, scale, ctx: context_size() }
 }
+// Keep Smooth's rounded falloff and reach, with a lighter edge on floating UI.
+fn shadow_strength(dark: bool) -> f32 { if dark { 0.65 } else { 0.36 } }
 fn context_size() -> Ctx {
     // The host scales the complete panel to fit the monitor and provides a single monitor's devices.
     Ctx { apps: 0, monitor: 0, w: 384., h: 16384. }
@@ -85,29 +111,28 @@ fn context_size() -> Ctx {
 
 impl Host {
     fn new(hwnd: HWND) -> Result<Self> {
-        let queue = Queue::current()?;
-        let gfx = Gfx::new()?;
-        let compositor = &gfx.compositor;
+        let device = Device::current()?;
+        let compositor = &device.gfx.compositor;
         let target = unsafe { compositor.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, false)? };
         let root = compositor.CreateContainerVisual()?;
         target.SetRoot(&root)?;
-        Ok(Self { scene: None, root, _target: target, gfx, _queue: queue })
+        Ok(Self { scene: None, root, _target: target, device })
     }
     fn reset(&mut self) -> Result<()> {
         self.root.Children()?.RemoveAll()?;
         self.scene = None;
-        self.gfx.trim();
+        self.device.gfx.trim();
         Ok(())
     }
     fn style(&self, live: bool, scale: f32, dark: bool) -> Result<GlassStyle> {
         let backdrop = if live { Backdrop::Live } else { Backdrop::Solid };
-        GlassStyle::new(&self.gfx, backdrop, scale, if dark { 1.0 } else { 0.55 })
+        GlassStyle::new(&self.device.gfx, backdrop, scale, shadow_strength(dark))
     }
     fn present(&mut self, m: &Snapshot, g: &Geometry, closing: bool) -> Result<()> {
         let st = m.read(self.scene.as_ref().map(|s| &s.state));
         let live = m.transparent != 0;
         let scale = g.scale;
-        let motion = Motion { reduced: g.reduced != 0, ..Default::default() };
+        let motion = Motion::new(g.reduced != 0, g.bounce);
         let overlay = (g.width, g.height);
         let bottom = g.ay != 0.0;
         let capsule: Rect = g.capsule.into();
@@ -117,7 +142,7 @@ impl Host {
         let fresh = self.scene.is_none();
         if fresh {
             let style = self.style(live, scale, st.pal.dark)?;
-            let cx = context(&st, &self.gfx, scale, motion);
+            let cx = context(&st, &self.device.gfx, scale, motion);
             let surface = Surface::new(&cx, &style, overlay, &What::Status, capsule, (g.ax, g.ay))?;
             self.root.Children()?.InsertAtTop(&surface.glass.root)?;
             surface.glass.show()?;
@@ -139,7 +164,7 @@ impl Host {
             if let Some(style) = style {
                 scene.style = style;
                 scene.live = live;
-                let cx = context(&scene.state, &self.gfx, scale, motion);
+                let cx = context(&scene.state, &self.device.gfx, scale, motion);
                 if scene.surface.what == what { scene.surface.rect = r; }
                 scene.surface.redo(&cx, &scene.style)?;
                 scene.tip.redo(&cx, &self.root, &scene.style)?;
@@ -147,7 +172,7 @@ impl Host {
             }
         }
         let scene = self.scene.as_mut().unwrap();
-        let cx = context(&scene.state, &self.gfx, scale, motion);
+        let cx = context(&scene.state, &self.device.gfx, scale, motion);
         let top = scene.flyouts.top_mut(&mut scene.surface);
         let before = top.what.clone();
         if scene.hover.take().is_some() { top.page.hover(&cx, None)?; }
@@ -185,7 +210,7 @@ impl Host {
     }
     fn input(&mut self, op: u32, code: u32, x: f32, y: f32) -> Result<()> {
         let s = self.scene.as_mut().ok_or_else(|| Error::from_hresult(E_FAIL))?;
-        let cx = context(&s.state, &self.gfx, s.scale, s.motion);
+        let cx = context(&s.state, &self.device.gfx, s.scale, s.motion);
         let (dx, dy) = s.flyouts.offset(&s.surface, s.scale);
         let top = s.flyouts.top_mut(&mut s.surface);
         let page = &mut top.page;
@@ -368,7 +393,7 @@ pub extern "C" fn hd_status_image(host: &Host, m: &Snapshot, width: u32, height:
         let st = m.read(None);
         if out.is_null() || width == 0 || height == 0 || width > 8192 || height > 8192 ||
             width * height > 4_194_304 || st.layout.dpi == 0 { return Err(Error::from_hresult(E_FAIL)); }
-        let bytes = host.gfx.offscreen(width, height, st.layout.dpi as f32 / 96., |p| {
+        let bytes = host.device.gfx.offscreen(width, height, st.layout.dpi as f32 / 96., |p| {
             bar::status(&mut ui::Ui::new(p, &st, context_size()));
         })?;
         // SAFETY: the caller allocated width * height premultiplied BGRA pixels.

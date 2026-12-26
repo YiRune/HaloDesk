@@ -6,7 +6,7 @@ import {
   validApplicationSettingsCommand, validApplicationSettingsState,
 } from "./settings-account-protocol.js";
 import {validMusicDesktopCommand,validMusicDesktopMessage} from './music-desktop.js';
-import {validDockState,validDockSummonMode,validDockSummonShortcut} from './dock.js';
+import {validDockBounce,validDockState,validDockSummonMode,validDockSummonShortcut} from './dock.js';
 import {validIslandState} from './dynamic-island.js';
 import {validIslandNotificationCommand,validIslandNotificationState} from './island-notifications-protocol.js';
 import {validExpandedLayout} from './expanded-widgets.js';
@@ -458,6 +458,7 @@ export function createBridge(webview = globalThis.window?.chrome?.webview) {
         (kind === 'dock' && ((parts.length===2 && action==='reset') ||
           (parts.length===3 && ((['enabled','reflection','showRunning','runningPreview','showStartMenu','launchpadEnabled','systemTray','showNotificationArea','nativeSystemPanel','showStatusNetwork','showStatusVolume','showStatusBattery','showImeIndicator','showClock','topmost','summonEnabled','summonCapture'].includes(action) && typeof value==='boolean') ||
             (action==='startMenuAction' && ['smooth','launchpad','windows'].includes(value)) ||
+            (action==='bounce' && validDockBounce(value)) ||
             (action==='screen' && integerIn(value,0,64)) ||
             (action==='summonMode' && validDockSummonMode(value)) ||
             (action==='summonShortcut' && validDockSummonShortcut(value)) ||

@@ -138,7 +138,7 @@ float4 launchpadGlass(float2 screenPoint, float2 p, float dpi, float inside, flo
       min(-effect.z, min(lensSize.x, lensSize.y) * 0.5));
   float wide = 1.0 - saturate(d / reach + 0.12);
   float tight = 1.0 - saturate(d / (reach * 0.22));
-  float shadow = saturate(wide * wide * wide * 0.62 + tight * tight * 0.30);
+  float shadow = 0.65 * saturate(wide * wide * wide * 0.62 + tight * tight * 0.30);
   [branch] if (mask <= 0.0) return float4(0, 0, 0, shadow);
 
   // Mips already belong to the shared captured scene. A separable binomial

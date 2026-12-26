@@ -37,6 +37,13 @@ struct Spring {
         return -std::log(.0005f) / (omega * decay);
     }
 };
+// Scale the underdamped part, retaining the original angular frequency.
+// Critical and overdamped motion (such as closing) is left alone.
+inline constexpr Spring WithBounce(Spring spring, int level) {
+    if (spring.zeta < 1.f && level < 2)
+        spring.zeta = level == 0 ? 1.f : (spring.zeta + 1.f) * .5f;
+    return spring;
+}
 inline constexpr Spring Panel{15.f, .78f}, Retreat{19.f, 1.f}, Follow{22.f, .82f};
 inline constexpr Spring Feedback{32.f, 1.f}, Bounce{25.f, .42f}, Sink{24.f, 1.f};
 inline constexpr float ContentIn = .150f, ContentOut = .080f, Popover = .140f, Bloom = .420f;
