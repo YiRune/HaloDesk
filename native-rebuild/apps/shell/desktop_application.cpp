@@ -244,10 +244,31 @@ struct DesktopApplication::State {
             });
     }
     // Music from another player, for its minimized window in the Dock.
+    std::shared_ptr<const WidgetBitmap> SharedCover(const dynamic_island::Media& media) {
+        if(media.artwork.empty())return {};
+        if(media.artwork!=dockCoverKey){dockCoverKey=media.artwork;dockCover=DecodeMediaArtwork(dockCoverKey);}
+        return dockCover;
+    }
+    MediaTrack ClockTrack() {
+        MediaTrack track;
+        if(exiting||options.verification)return track;
+        const auto media=systemMedia.Snapshot(&track.controls);
+        if(!media||!media->available)return {};
+        track.session=media->session;
+        track.id=media->id;
+        track.title=media->title;
+        track.artist=media->artist;
+        track.playing=media->playing;
+        track.cover=SharedCover(*media);
+        if(media->positionKnown&&media->duration>0&&media->duration<=604800) {
+            track.duration=static_cast<int>(std::ceil(media->duration));
+            track.position=static_cast<int>(std::clamp(media->position,0.,media->duration));
+        }
+        return track;
+    }
     std::optional<NowPlaying> NowPlayingCover() {
         const auto media=systemMedia.Snapshot();
-        if(!media||media->app.empty()||media->artwork.empty())return std::nullopt;
-        if(media->artwork!=dockCoverKey){dockCoverKey=media->artwork;dockCover=platform::windows::DecodeMediaArtwork(dockCoverKey);}
+        if(!media||media->app.empty()||!SharedCover(*media))return std::nullopt;
         if(!dockCover)return std::nullopt;
         return NowPlaying{media->app,dockCover};
     }
@@ -260,6 +281,21 @@ struct DesktopApplication::State {
         FeedMusicWidgets();
         Wake();
         return updated;
+    }
+    IslandTodoSource SharedTodos() {
+        IslandTodoSource source;
+        // Same store as the calendar and today todo widgets: reads go to it on
+        // demand and toggles dispatch through it, so every view stays in sync.
+        source.forDay=[this](calendar::Date day){return exiting?std::vector<platform::windows::IslandTodo>{}:islandTodos.ForDay(day);};
+        source.find=[this](const std::string& id)->std::optional<platform::windows::IslandTodo>{if(exiting)return std::nullopt;return islandTodos.Find(id);};
+        source.hasTodos=[this](calendar::Date day){return !exiting&&islandTodos.HasTodos(day);};
+        source.toggle=[this](const platform::windows::IslandTodo& row){if(!exiting)islandTodos.Toggle(row);};
+        source.openCalendar=[this]{if(!exiting)Open(ManagerPage::Calendar);};
+        source.openTask=[this](const std::string& id){if(!exiting&&!calendar->OpenTodo(id))Open(ManagerPage::Calendar);};
+        source.writable=[this]{return !exiting&&todos&&todos->Read().writable;};
+        source.edit=[this](const std::string& id,calendar::Date day){OpenIslandTodoEditor(id,day);};
+        source.remove=[this](const platform::windows::IslandTodo& row){if(!exiting)islandTodos.Remove(row);};
+        return source;
     }
     DynamicIslandSessionOptions IslandOptions() {
         DynamicIslandSessionOptions value;
@@ -301,17 +337,7 @@ struct DesktopApplication::State {
             if(!length||length>=32768)return std::wstring{};
             return (std::filesystem::path(executable).parent_path()/L"ui/assets/island-preview/forest.jpg").wstring();
         };
-        // Same store as the calendar and today todo widgets: reads go to it on
-        // demand and toggles dispatch through it, so every view stays in sync.
-        value.todos.forDay=[this](calendar::Date day){return exiting?std::vector<platform::windows::IslandTodo>{}:islandTodos.ForDay(day);};
-        value.todos.find=[this](const std::string& id)->std::optional<platform::windows::IslandTodo>{if(exiting)return std::nullopt;return islandTodos.Find(id);};
-        value.todos.hasTodos=[this](calendar::Date day){return !exiting&&islandTodos.HasTodos(day);};
-        value.todos.toggle=[this](const platform::windows::IslandTodo& row){if(!exiting)islandTodos.Toggle(row);};
-        value.todos.openCalendar=[this]{if(!exiting)Open(ManagerPage::Calendar);};
-        value.todos.openTask=[this](const std::string& id){if(!exiting&&!calendar->OpenTodo(id))Open(ManagerPage::Calendar);};
-        value.todos.writable=[this]{return !exiting&&todos&&todos->Read().writable;};
-        value.todos.edit=[this](const std::string& id,calendar::Date day){OpenIslandTodoEditor(id,day);};
-        value.todos.remove=[this](const platform::windows::IslandTodo& row){if(!exiting)islandTodos.Remove(row);};
+        value.todos=SharedTodos();
         // Weather page: a bounded projection of the weather component's current
         // reading. Reads are on demand, so the island adds no fetching of its own.
         value.weather=[this]{return exiting?dynamic_island::Weather{}:IslandWeather(weather->Reading());};
@@ -460,6 +486,11 @@ struct DesktopApplication::State {
                 value.presentManager=[this]{if(!exiting&&window.Handle())window.Present();};
                 value.taskbarFullyHidden=[this]{return taskbar.FullyHidden();};
                 value.suppressTaskbarForStartMenu=[this]{return taskbar.SuppressForStartMenu();};
+                value.todos=SharedTodos();
+                value.media.read=[this]{return ClockTrack();};
+                value.media.control=[this](const MediaTrack& track,MediaButton button){
+                    if(!exiting&&!this->options.verification)systemMedia.Transport(track,button);
+                };
                 value.openTrayApp=[this](std::string_view source){return !exiting&&dynamicIsland.OpenNotificationApp(source);};
                 value.toggleSystemTaskbar=[this]{
                     if(exiting)return;

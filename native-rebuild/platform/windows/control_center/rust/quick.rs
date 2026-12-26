@@ -5,17 +5,20 @@ use smooth_shapes::{rect, Rect};
 use super::bar::{battery_glyph, net_glyph, percent, volume_glyph};
 use crate::state::*;
 use crate::ui::*;
+use crate::tray_grid::{tray_slot, TRAY_COLS, TRAY_ICON_SIZE};
 const W: f32 = 384.0;
 const PAD: f32 = 16.0;
-const TRAY_COLS: usize = 8;
 
-fn tray_label(st: &State, i: usize) -> String {
-    let tip = &st.tray[i].tip;
-    if tip.is_empty() {
+pub(super) fn tray_label_for(item: &Tray) -> String {
+    if item.tip.is_empty() {
         "后台应用".to_string()
     } else {
-        tip.replace(['\r', '\n'], " ")
+        item.tip.replace(['\r', '\n'], " ")
     }
+}
+
+fn tray_label(st: &State, i: usize) -> String {
+    tray_label_for(&st.tray[i])
 }
 
 pub(super) fn tray_icon(ui: &mut Ui, i: usize, q: Rect) {
@@ -23,7 +26,9 @@ pub(super) fn tray_icon(ui: &mut Ui, i: usize, q: Rect) {
     let s = ui.spot(q, &tip, 11.0, Command::Tray.at(i));
     s.alt = Command::Tray.at(i);
     s.tip = Some(s.label.clone());
-    ui.picture(&IconRef::Tray(i), q.center(16.0, 16.0));
+    if ui.st.tray[i].id == 0 {
+        ui.picture(&IconRef::Tray(i), q.center(TRAY_ICON_SIZE, TRAY_ICON_SIZE));
+    }
 }
 fn brightness(st: &State, ctx: Ctx) -> Option<&Screen> {
     st.screens.iter().find(|s| s.monitor == ctx.monitor)
@@ -38,6 +43,7 @@ pub struct Counts {
 pub fn size(n: &Counts, ctx: Ctx, q: Quick) -> (f32, f32) {
     let h = match q {
         Quick::Start => return (640., 620.),
+        Quick::Clock => return (456., 692.),
         Quick::Usage => 396.,
         Quick::Main => {
             let sliders = 2.0; // Reserve the display row before the worker reports brightness.
@@ -55,6 +61,7 @@ pub fn draw(ui: &mut Ui, q: Quick) {
     let a = ui.p.area().inset(PAD, PAD);
     match q {
         Quick::Start => crate::start::draw(ui),
+        Quick::Clock => crate::home::draw(ui),
         Quick::Usage => crate::usage::draw(ui, a),
         Quick::Main => main(ui, a),
         Quick::Background => {
@@ -246,7 +253,9 @@ fn footer(ui: &mut Ui, mut a: Rect) {
     ui.icon_button(foot.cut_right(36.0), g::POWER, "电源", Command::SessionMenu.at(0));
     ui.icon_button(foot.cut_right(36.0), g::SETTINGS, "设置", Command::Settings.at(0));
     ui.icon_button(foot.cut_right(36.0), g::LOCK, "锁定", Command::Lock.at(0));
-    if !st.message.is_empty() {
+    if st.quick_tiles.iter().any(|t| t.2 != 0) {
+        ui.text("拖到按钮换位 · 滚轮翻页 · Esc 取消", foot, 12., 400, c.dim);
+    } else if !st.message.is_empty() {
         ui.text(&st.message, foot, 12.5, 400, c.dim);
     } else if let Some(b) = &st.battery {
         ui.p.icon(battery_glyph(b), foot.cut_left(24.0), 18.0, c.text);
@@ -263,7 +272,7 @@ fn active(st: &State, cmd: Command) -> Option<bool> {
 
 fn shortcuts(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
-    let tiles: [(char, &str, Option<bool>, Act); 8] = if st.tile_page == 0 { [
+    let tiles: [(char, &str, Option<bool>, Act); 16] = [
         (g::BELL, "勿扰", Some(st.quiet), Command::Quiet.at(0)),
         (g::FOCUS, "专注", Some(st.focus), Command::Focus.at(0)),
         (g::BRUSH, if c.dark { "深色" } else { "浅色" }, Some(c.dark), Command::Appearance.at(0)),
@@ -272,7 +281,6 @@ fn shortcuts(ui: &mut Ui, mut a: Rect) {
         (g::NIGHT, "夜间模式", active(st, Command::Night), Command::Night.at(0)),
         (g::CAST, "投屏", None, Command::Cast.at(0)),
         (g::ACCESS, "辅助功能", None, Command::Accessibility.at(0)),
-    ] } else { [
         ('\u{E709}', "飞行模式", active(st, Command::Airplane), Command::Airplane.at(0)),
         ('\u{ECAD}', "移动热点", active(st, Command::Hotspot), Command::Hotspot.at(0)),
         ('\u{E705}', "VPN", None, Command::Vpn.at(0)),
@@ -281,18 +289,26 @@ fn shortcuts(ui: &mut Ui, mut a: Rect) {
         ('\u{E7F0}', "实时字幕", None, Command::Captions.at(0)),
         ('\u{EBC6}', "投影", None, Command::Project.at(0)),
         ('\u{E755}', "旋转锁定", active(st, Command::Rotation), Command::Rotation.at(0)),
-    ] };
+    ];
     let pager = a.cut_bottom(12.0).center(56.0, 12.0);
     for (i, button) in pager.columns(2, 0.0).into_iter().enumerate() {
         let selected = st.tile_page as usize == i;
         ui.p.fill(button.center(if selected { 14.0 } else { 5.0 }, 5.0), 2.5, if selected { c.accent } else { c.faint });
         ui.spot(button, if i == 0 { "第一页" } else { "第二页" }, 6.0, Command::TilePage.at(i)).role = Role::Radio(selected);
     }
-    let mut it = tiles.into_iter();
+    let mut it = st.quick_tiles.iter();
     for _ in 0..2 {
         for r in a.cut_top(65.0).columns(4, 8.0) {
-            if let Some((gl, l, on, act)) = it.next() {
-                small(ui, r, gl, l, on, act);
+            if let Some(&(owner, preview, state)) = it.next() {
+                // During a swap only the artwork moves. Keep the original hit identities
+                // under the pointer until release, even across an asynchronous repaint.
+                let find = |id: u32| tiles.iter().find(|t| t.3.command as u32 == id).copied();
+                if let (Some((gl, label, on, _)), Some((_, _, _, act))) = (find(preview), find(owner)) {
+                    small(ui, r, gl, label, on, act);
+                    if state == 1 || state == 2 {
+                        ui.p.stroke(r.inset(1., 1.), 14., 2., if state == 2 { c.accent } else { c.faint });
+                    }
+                }
             }
         }
         if a.h >= 8.0 { a.cut_top(8.0); }
@@ -401,11 +417,8 @@ pub fn body(ui: &mut Ui, q: Quick) {
     let mut a = ui.p.area();
     match q {
         Quick::Background => {
-            for start in (0..st.tray.len()).step_by(TRAY_COLS) {
-                let row = start..(start + TRAY_COLS).min(st.tray.len());
-                for (i, r) in row.zip(a.cut_top(42.0).columns(TRAY_COLS, 0.0)) {
-                    tray_icon(ui, i, r.center(38.0, 38.0));
-                }
+            for i in 0..st.tray.len() {
+                tray_icon(ui, i, tray_slot(a.w, i));
             }
         }
         Quick::Wifi => {
@@ -469,6 +482,7 @@ pub fn body(ui: &mut Ui, q: Quick) {
             }
         }
         Quick::Start => crate::start::body(ui, a),
+        Quick::Clock => crate::home::body(ui),
         Quick::Usage => crate::usage::body(ui, a),
         Quick::Main if st.mixer => sessions(ui, a),
         Quick::Main => shortcuts(ui, a),

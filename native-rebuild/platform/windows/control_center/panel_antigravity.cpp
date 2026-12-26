@@ -118,6 +118,8 @@ std::int64_t ParseRfc3339(std::string_view text) noexcept {
 }
 
 std::int64_t ParseWindowDuration(std::string_view text) noexcept {
+    if (text == "weekly") return 7 * 86400;
+    if (text == "daily") return 86400;
     if (text.empty()) return 0;
     std::int64_t total = 0;
     std::size_t pos = 0;

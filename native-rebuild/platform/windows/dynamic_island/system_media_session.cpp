@@ -59,11 +59,15 @@ struct SystemMediaSession::Impl {
     std::mutex mutex;
     std::condition_variable wake;
     std::optional<dynamic_island::Media> latest;
+    MediaControls capabilities;
+    ULONGLONG panelUntil = 0;
+    bool refresh = false;
     struct Request {
         dynamic_island::Action action = dynamic_island::Action::Toggle;
         std::optional<ExternalMediaTarget> target;
         bool playing = false;
         std::uint64_t revision = 0;
+        std::optional<MediaButton> button;
     };
     std::deque<Request> controls;
     ExternalMediaPlaybackIntent playbackIntent;
@@ -86,6 +90,7 @@ struct SystemMediaSession::Impl {
             bool wasPlaying = false;
             for (;;) {
                 std::deque<Request> pending;
+                bool panel = false;
                 {
                     std::unique_lock lock(mutex);
                     const auto now = GetTickCount64();
@@ -95,11 +100,16 @@ struct SystemMediaSession::Impl {
                         : wasPlaying ? std::chrono::milliseconds(1000)
                         : hadSession ? std::chrono::milliseconds(2000)
                         : std::chrono::milliseconds(2500);
-                    wake.wait_for(lock, interval, [this] { return stop || !controls.empty(); });
+                    wake.wait_for(lock, interval, [this] { return stop || refresh || !controls.empty(); });
                     if (stop) break;
+                    refresh = false;
+                    panel = GetTickCount64() < panelUntil;
                     pending.swap(controls);
                     if (pending.empty() && GetTickCount64() - requested > 3000) {
                         latest.reset();
+                        artwork.clear();
+                        artwork.shrink_to_fit();
+                        session = nullptr;
                         hadSession = false;
                         wasPlaying = false;
                         continue;
@@ -108,14 +118,17 @@ struct SystemMediaSession::Impl {
                 try {
                     if (!manager) manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
                     session = manager ? manager.GetCurrentSession() : nullptr;
+                    MediaControls caps;
                     for (const auto& request : pending) {
-                        if (request.target) {
+                        if (request.button) {
+                            if (session && request.target == TargetOf(session)) Control(session, request);
+                        } else if (request.target) {
                             const auto target = TargetOf(session);
                             const auto now = GetTickCount64();
                             bool current = false;
                             {
                                 std::lock_guard lock(mutex);
-                                current = target && playbackIntent.IsCurrent(
+                                current = target && *target == *request.target && playbackIntent.IsCurrent(
                                     {request.revision, *request.target, request.playing}, now);
                             }
                             if (current) Control(session, request);
@@ -125,10 +138,16 @@ struct SystemMediaSession::Impl {
                     }
                     if (!pending.empty()) { std::lock_guard lock(mutex); fastUntil = GetTickCount64() + 1500; }
                     auto media = Read(session, artworkKey, artwork);
+                    if (media && panel) {
+                        const auto supported = session.GetPlaybackInfo().Controls();
+                        caps.previous = supported.IsPreviousEnabled();
+                        caps.next = supported.IsNextEnabled();
+                    }
                     hadSession = media && media->available;
                     wasPlaying = hadSession && media->playing;
                     std::lock_guard lock(mutex);
                     latest = std::move(media);
+                    capabilities = caps;
                     latestAt = GetTickCount64();
                     const auto target = latest && latest->available
                         ? std::optional<ExternalMediaTarget>(Target(*latest)) : std::nullopt;
@@ -231,9 +250,17 @@ SystemMediaSession::~SystemMediaSession() {
     if (finished) worker_.join();
     else worker_.detach();
 }
-std::optional<dynamic_island::Media> SystemMediaSession::Snapshot() {
+std::optional<dynamic_island::Media> SystemMediaSession::Snapshot(MediaControls* controls) {
     std::lock_guard lock(impl_->mutex);
     impl_->requested = GetTickCount64();
+    if (controls) {
+        *controls = impl_->capabilities;
+        if (impl_->requested >= impl_->panelUntil) {
+            impl_->refresh = true;
+            impl_->wake.notify_one();
+        }
+        impl_->panelUntil = impl_->requested + 2500;
+    }
     auto media = impl_->latest;
     const auto target = media && media->available
         ? std::optional<ExternalMediaTarget>(Impl::Target(*media)) : std::nullopt;
@@ -252,6 +279,19 @@ std::optional<dynamic_island::Media> SystemMediaSession::Snapshot() {
             media->positionKnown = true;
         }
     return media;
+}
+void SystemMediaSession::Transport(const MediaTrack& track, MediaButton button) {
+    if (button == MediaButton::Toggle) {
+        SetPlaying(track.session, track.id, !track.playing);
+        return;
+    }
+    const auto target = ExternalMediaTargetOf(track.session, track.id);
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->stop || !impl_->latest || target != Impl::Target(*impl_->latest) ||
+        GetTickCount64() - impl_->latestAt > 3000 || impl_->controls.size() >= 32) return;
+    const auto action = button == MediaButton::Previous ? dynamic_island::Action::Previous : dynamic_island::Action::Next;
+    impl_->controls.push_back({action, target, false, 0, button});
+    impl_->wake.notify_one();
 }
 void SystemMediaSession::Control(dynamic_island::Action action) {
     if (action == dynamic_island::Action::Toggle) return;
@@ -272,7 +312,7 @@ std::optional<dynamic_island::Media> SystemMediaSession::SetPlaying(
         if (target != observed) return {};
 
         impl_->controls.erase(std::remove_if(impl_->controls.begin(), impl_->controls.end(),
-            [](const auto& request) { return request.target.has_value(); }), impl_->controls.end());
+            [](const auto& request) { return request.target.has_value() && !request.button; }), impl_->controls.end());
         if (impl_->controls.size() >= 32) return {};
         const auto now = GetTickCount64();
         const auto intent = impl_->playbackIntent.Set(target, observed, playing, now);

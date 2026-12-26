@@ -16,10 +16,14 @@ public:
 
     void Project(const PanelAnchor& anchor, PanelView& view) const;
     const StartApp* Resolve(const PanelView& view, std::size_t slot) const;
+    bool OpenCategory(PanelView& view, std::uint32_t header);
+    bool OpenAppMenu(PanelView& view, std::uint32_t slot) const;
+    bool MatchesAppMenu(const PanelView& view, std::uint32_t slot) const;
     bool TogglePin(PanelAnchor& anchor, const PanelView& view, std::size_t slot) const;
     Request MissingIcons(PanelView& view);
     void Supply(PanelView& view, Icons icons);
 private:
     std::unordered_map<std::size_t, Image> cache_;
+    std::vector<std::size_t> overviewIcons_;
 };
 } // namespace lume::platform::windows::control_center

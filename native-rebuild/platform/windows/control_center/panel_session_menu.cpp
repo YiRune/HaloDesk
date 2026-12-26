@@ -2,24 +2,15 @@
 // crates/shell/src/views/menu.rs (Menu::Power), acts.rs, and crates/platform/src/util.rs.
 #include "platform/windows/control_center/panel_session_menu.h"
 
-#include "platform/windows/widget_ui/LumeWidgetMenu.h"
+#include "platform/windows/control_center/quick_panel_view.h"
 
 #include <reason.h>
 
 #include <string>
 #include <thread>
-#include <vector>
 
 namespace lume::platform::windows::control_center {
 namespace {
-
-enum SessionCommand : UINT {
-    kLock = 1,
-    kSleep = 2,
-    kSignOut = 3,
-    kRestart = 4,
-    kShutDown = 5,
-};
 
 using SetSuspendStateFn = BOOLEAN(WINAPI*)(BOOLEAN bHibernate, BOOLEAN bForce, BOOLEAN bWakeupEventsDisabled);
 
@@ -70,39 +61,26 @@ void RequestSleep() {
 
 }  // namespace
 
-void ShowSessionMenu(HWND owner, POINT anchor) {
+void ExecuteSessionCommand(HWND owner, Command selected) {
     if (owner && !IsWindow(owner)) return;
-
-    const std::vector<LumeWidgetMenu::Action> actions{
-        {L"锁定", kLock},
-        {L"睡眠", kSleep},
-        {L"注销…", kSignOut},
-        {L"", 0},  // Separator matching Smooth Menu::Power.
-        {L"重启…", kRestart},
-        {L"关机…", kShutDown},
-    };
-
-    const UINT selected = LumeWidgetMenu::ShowItems(
-        owner, anchor, actions, true, LumeWidgetMenu::Scope::Application, true);
-
     switch (selected) {
-    case kLock:
+    case Command::SessionLock:
         LockWorkStation();
         break;
-    case kSleep:
+    case Command::SessionSleep:
         RequestSleep();
         break;
-    case kSignOut:
+    case Command::SessionSignOut:
         if (ConfirmAction(owner, L"注销", L"确定要注销当前 Windows 会话吗？\n未保存的内容可能会丢失。")) {
             ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_FLAG_PLANNED);
         }
         break;
-    case kRestart:
+    case Command::SessionRestart:
         if (ConfirmAction(owner, L"重启", L"确定要重启电脑吗？\n未保存的内容可能会丢失。")) {
             RunSystemShutdown(L"/r /t 0");
         }
         break;
-    case kShutDown:
+    case Command::SessionShutDown:
         if (ConfirmAction(owner, L"关机", L"确定要关闭电脑吗？\n未保存的内容可能会丢失。")) {
             RunSystemShutdown(L"/s /hybrid /t 0");
         }

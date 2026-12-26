@@ -5,6 +5,8 @@
 #include "core/ui/page_bridge.h"
 #include "platform/windows/widget_ui/widget_canvas.h"
 #include "platform/windows/display_monitors.h"
+#include "platform/windows/dynamic_island/island_todo_source.h"
+#include "platform/windows/dynamic_island/media_transport.h"
 #include "platform/windows/organizer/dock_shell_menu.h"
 #include <windows.h>
 #include <functional>
@@ -33,6 +35,8 @@ struct DockSessionOptions {
     std::function<bool(std::string_view)> openTrayApp;
     // Optional: toggle Windows system taskbar visibility from the Dock blank-area menu.
     std::function<void()> toggleSystemTaskbar;
+    platform::windows::IslandTodoSource todos;
+    platform::windows::MediaTransport media;
 };
 // The Dock bar and its launchpad: pinned and running programs, the Lume
 // manager, and a searchable grid of desktop items plus user-added paths.

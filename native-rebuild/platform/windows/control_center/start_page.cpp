@@ -12,9 +12,13 @@ bool Matches(const std::wstring& value, const std::wstring& query) {
 }
 
 void StartPage::Project(const PanelAnchor& anchor, PanelView& view) const {
+    // A pending frame must never dispatch old hit indices against a new catalog or query.
+    view.spots.clear();
     view.start.clear();
     view.synced = catalog.synced;
     const auto& apps = catalog.apps;
+    if (apps.empty() || !view.search.empty()) view.category.clear();
+    if (view.menu.owner.command == Command::LaunchApp) view.menu = {};
     if (apps.empty()) return;
     std::map<std::wstring, std::vector<std::size_t>> groups;
     std::unordered_set<std::wstring> hidden(anchor.hidden.begin(), anchor.hidden.end());
@@ -56,14 +60,16 @@ void StartPage::Project(const PanelAnchor& anchor, PanelView& view) const {
             rest.insert(rest.end(), other.begin(), other.end());
         }
     }
-    if (view.search.empty() && view.category.empty()) {
+    if (!view.category.empty() && groups.find(view.category) == groups.end()) view.category.clear();
+    // A category floats above this same projection. Keep the pins, group headers
+    // and app identities available to both surfaces, including after a pin edit.
+    if (view.search.empty()) {
         header(pins.empty() ? L"已固定   ·   右键应用可固定到这里" : L"已固定");
         std::sort(pins.begin(), pins.end());
         for (const auto& pin : pins) add(pin.second);
     }
     for (auto& group : groups) {
-        if (view.search.empty() && !view.category.empty() && view.category != group.first) continue;
-        header(view.category.empty() || !view.search.empty() ? group.first : L"全部应用   /   " + group.first);
+        header(group.first);
         auto& ids = group.second;
         std::stable_sort(ids.begin(), ids.end(), [&](std::size_t a, std::size_t b) {
             return CompareStringEx(LOCALE_NAME_USER_DEFAULT, NORM_IGNORECASE | SORT_DIGITSASNUMBERS,
@@ -77,6 +83,19 @@ const StartApp* StartPage::Resolve(const PanelView& view, std::size_t slot) cons
     if (slot >= view.start.size()) return nullptr;
     const auto& tile = view.start[slot];
     return !tile.header && tile.app < catalog.apps.size() ? &catalog.apps[tile.app] : nullptr;
+}
+
+bool StartPage::OpenAppMenu(PanelView& view, std::uint32_t slot) const {
+    const auto* app = Resolve(view, slot);
+    if (!app || view.menu.Open() || view.page != Page::Start || !view.Find({Command::LaunchApp, slot})) return false;
+    view.menu = {{Command::LaunchApp, slot}, 0, 0, app->id, view.start[slot].pinned};
+    return true;
+}
+
+bool StartPage::MatchesAppMenu(const PanelView& view, std::uint32_t slot) const {
+    const auto* app = Resolve(view, slot);
+    return app && view.page == Page::Start && view.menu.owner == Target{Command::LaunchApp, slot} &&
+           view.menu.appId == app->id && view.menu.pinned == view.start[slot].pinned;
 }
 
 bool StartPage::TogglePin(PanelAnchor& anchor, const PanelView& view, std::size_t slot) const {
@@ -106,11 +125,20 @@ void VisibleStartApps(const PanelView& view, Visit visit) {
         if (spot.target.command != Command::OpenCategory || !view.start[i].header) continue;
         auto end = i + 1;
         while (end < view.start.size() && end < i + 8 && !view.start[end].header) ++end;
-        if (end > i + 5) {
-            for (auto j = i + 4; j < end; ++j) visit(view.start[j].app);
-        }
+        for (auto j = i + 4; j < end; ++j) visit(view.start[j].app);
     }
 }
+}
+bool StartPage::OpenCategory(PanelView& view, std::uint32_t header) {
+    if (view.page != Page::Start || view.HasPopup() || !view.search.empty() || !header ||
+        header >= view.start.size() || !view.start[header].header ||
+        (!view.Find({Command::OpenCategory, header}) && !view.Find({Command::CategoryTitle, header}))) return false;
+    const auto next = static_cast<std::size_t>(header) + 1;
+    if (next >= view.start.size() || view.start[next].header) return false;
+    overviewIcons_.clear();
+    VisibleStartApps(view, [&](std::size_t i) { overviewIcons_.push_back(i); });
+    view.category = view.start[header].name;
+    return true;
 }
 StartPage::Request StartPage::MissingIcons(PanelView& view) {
     Request request;
@@ -134,6 +162,7 @@ void StartPage::Supply(PanelView& view, Icons icons) {
     if (cache_.size() > 108) {
         std::unordered_set<std::size_t> visible;
         VisibleStartApps(view, [&](std::size_t i) { visible.insert(i); });
+        if (!view.category.empty()) visible.insert(overviewIcons_.begin(), overviewIcons_.end());
         for (auto it = cache_.begin(); it != cache_.end() && cache_.size() > 84; )
             if (!visible.count(it->first)) it = cache_.erase(it);
             else ++it;

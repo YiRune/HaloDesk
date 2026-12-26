@@ -1,5 +1,6 @@
 #pragma once
 #include "core/organizer/organizer_model.h"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -8,6 +9,10 @@
 #include <vector>
 
 namespace lume::dock {
+// Persist stable names independently of translated labels and command numbers.
+inline constexpr std::array<std::string_view, 16> QuickTileIds{
+    "quiet", "focus", "appearance", "screenshot", "picker", "night", "cast", "accessibility",
+    "airplane", "hotspot", "vpn", "energySaver", "nearby", "captions", "project", "rotation"};
 // The control center at the Dock's right end (Kind::SystemTray), shown while
 // Preferences::controlCenter is on. Paired with systemTrayAvailable in ui/dock.js.
 inline constexpr bool SystemTrayAvailable = true;
@@ -109,6 +114,7 @@ struct Preferences {
     std::vector<std::string> trayOrder;  // opaque tray-item order keys (no titles/paths)
     std::vector<std::wstring> startPins;        // manually pinned Start stable app IDs
     std::vector<std::wstring> startHiddenPins;  // hidden native Start pinned stable app IDs (mutually exclusive)
+    std::vector<std::string> quickTileOrder;
 };
 using TextKey = organizer::TextKey;
 bool Valid(const Preferences&, const TextKey& pathKey);

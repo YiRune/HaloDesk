@@ -11,7 +11,12 @@ struct Text {
     std::size_t size;
     Text(const std::wstring& text) : data(text.data()), size(text.size()) {}
 };
-enum class RowKind : unsigned { Tray, Network, Paired, Output, Session, Plan, Option, Toggle, Usage, Limit, Reset, Search, Group, App };
+enum class RowKind : unsigned {
+    Tray, Network, Paired, Output, Session, Plan, Option, Toggle, Usage, Limit, Reset, Search, Group, App,
+    PowerMenu = 20, AppMenu,
+    Calendar = 40, Greeting, LongDate, Summary, Cell, Task, TaskTime, Notes, Sender, Subject, Body, Timestamp,
+    Track, Artist, Timer, QuickTile = 70
+};
 struct Row {
     Text name;
     const void* pixels = nullptr;
@@ -80,9 +85,12 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
     const auto& d = v.devices;
     const auto& s = v.status;
     rows.reserve(d.tray.size() + d.wireless.networks.size() + d.paired.size() +
-                 d.outputs.size() + d.mixer.size() + d.power.plans.size() + v.options.size() + v.toggles.size());
+                 d.outputs.size() + d.mixer.size() + d.power.plans.size() + v.options.size() + v.toggles.size() +
+                 PanelView::TilesPerPage + v.usage.rings.size());
     if (v.page == Page::Background) for (const auto& item : d.tray) {
-        Row r{item.label, nullptr, 0, 0, RowKind::Tray, 0, 0, 0};
+        const auto reg = item.registration;
+        Row r{item.label, nullptr, 0, 0, RowKind::Tray, 0,
+              static_cast<unsigned>(reg & 0xffffffffu), static_cast<unsigned>(reg >> 32)};
         const auto& image = item.image;
         if (HasPixels(image)) {
             r.pixels = image->pixels.data();
@@ -104,10 +112,22 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
     auto radio = [](std::optional<bool> state) { return state ? static_cast<int>(*state) : -1; };
     for (const auto& option : v.options)
         rows.push_back({option.label, nullptr, 0, 0, RowKind::Option, radio(option.enabled), 0, 0});
+    static const std::wstring empty;
+    const auto visibleTiles = v.CurrentTiles();
+    if (v.page == Page::Main && !v.mixer) {
+        for (unsigned i = 0; i < visibleTiles.size(); ++i) {
+            const unsigned slot = v.tilePage * PanelView::TilesPerPage + i;
+            const auto preview = slot == v.tileTo ? v.tileFrom : slot == v.tileFrom ? v.tileTo : slot;
+            const auto image = preview < v.tileOrder.size() ? v.tileOrder[preview] : visibleTiles[i];
+            rows.push_back({empty, nullptr, 0, 0, RowKind::QuickTile, static_cast<int>(visibleTiles[i]),
+                            v.MovingTile() ? (slot == v.tileTo ? 2u : slot == v.tileFrom ? 1u : 3u) : 0u,
+                            static_cast<unsigned>(image)});
+        }
+    }
     if (v.page == Page::Main || v.page == Page::Sound) {
-        static const std::wstring empty;
         for (std::size_t i = 0; i < v.toggles.size(); ++i) {
-            if (v.toggles[i]) rows.push_back({empty, nullptr, 0, 0, RowKind::Toggle,
+            if (v.toggles[i] && std::find(visibleTiles.begin(), visibleTiles.end(), PanelView::Toggles[i]) != visibleTiles.end())
+                rows.push_back({empty, nullptr, 0, 0, RowKind::Toggle,
                 static_cast<int>(PanelView::Toggles[i]), *v.toggles[i], 0});
         }
     }
@@ -120,11 +140,56 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
             rows.push_back({line.reset, nullptr, 0, 0, RowKind::Reset, 0, 0, 0});
         }
     }
+    if (v.page == Page::Clock) {
+        const auto& clock = v.clock;
+        const auto add = [&](RowKind kind, const std::wstring& text, int value = 0, unsigned flags = 0, unsigned key = 0) {
+            rows.push_back({text, nullptr, 0, 0, kind, value, flags, key});
+        };
+        add(RowKind::Calendar, clock.title, static_cast<int>(clock.level),
+            (clock.expanded ? 1u : 0u) | (clock.agenda ? 2u : 0u) | (clock.writable ? 4u : 0u),
+            static_cast<unsigned>(clock.weekStart));
+        add(RowKind::Greeting, clock.greeting, clock.minutes);
+        add(RowKind::LongDate, clock.date);
+        add(RowKind::Summary, clock.summary);
+        add(RowKind::Timer, emptyName, clock.remaining, clock.timerTotal);
+        const auto& track = clock.track;
+        if (!track.id.empty()) {
+            const auto& c = track.controls;
+            const auto flags = (track.playing ? 1u : 0u) | (c.previous ? 2u : 0u) | (c.next ? 4u : 0u);
+            Row row{track.title, nullptr, 0, 0, RowKind::Track, track.position, flags, static_cast<unsigned>(track.duration)};
+            if (HasPixels(track.cover)) {
+                row.pixels = track.cover->pixels.data();
+                row.width = track.cover->width;
+                row.height = track.cover->height;
+            }
+            rows.push_back(row);
+            add(RowKind::Artist, track.artist);
+        }
+        if (clock.expanded) for (const auto& cell : clock.cells) {
+            add(RowKind::Cell, cell.label, calendar::IsValidDate(cell.date) ? cell.date.day : 0,
+                (cell.current ? 1u : 0u) | (cell.today ? 2u : 0u) | (cell.selected ? 4u : 0u) | (cell.scheduled ? 8u : 0u));
+        }
+        for (const auto& task : clock.tasks) {
+            add(RowKind::Task, task.title, 0, task.completed);
+            add(RowKind::TaskTime, task.time);
+        }
+        if (clock.notes) {
+            add(RowKind::Notes, emptyName, static_cast<int>(clock.notes->access));
+            for (const auto& item : clock.notes->items) {
+                add(RowKind::Sender, item.app, 0, 0, item.id);
+                add(RowKind::Subject, item.title);
+                add(RowKind::Body, item.body);
+                add(RowKind::Timestamp, item.time);
+            }
+        }
+    }
     if (v.page == Page::Start) {
-        rows.reserve(rows.size() + v.start.size() + 1);
-        rows.push_back({v.search, nullptr, 0, 0, RowKind::Search, 0, v.synced, !v.category.empty() && v.search.empty()});
+        rows.reserve(rows.size() + v.start.size() + 2);
+        rows.push_back({v.search, nullptr, 0, 0, RowKind::Search, 0, v.synced, 0});
         for (const auto& tile : v.start) {
-            Row row{tile.name, nullptr, 0, 0, tile.header ? RowKind::Group : RowKind::App, 0, tile.pinned, 0};
+            const bool selected = tile.header && &tile != &v.start.front() && v.search.empty() &&
+                                  !v.category.empty() && tile.name == v.category;
+            Row row{tile.name, nullptr, 0, 0, tile.header ? RowKind::Group : RowKind::App, 0, tile.pinned, selected};
             if (HasPixels(tile.image)) {
                 row.pixels = tile.image->pixels.data();
                 row.width = tile.image->width;
@@ -133,6 +198,10 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
             rows.push_back(row);
         }
     }
+    if (v.menu.owner.command == Command::SessionMenu && (v.page == Page::Main || v.page == Page::Start))
+        rows.push_back({emptyName, nullptr, 0, 0, RowKind::PowerMenu, 0, v.menu.x, v.menu.y});
+    if (v.menu.owner.command == Command::LaunchApp && v.page == Page::Start && v.menu.owner.index < v.start.size())
+        rows.push_back({emptyName, nullptr, 0, 0, RowKind::AppMenu, static_cast<int>(v.menu.owner.index), v.menu.x, v.menu.y});
     return {v.networkName, s.date, s.time, s.imeBadge, s.capsLock ? caps : s.input.empty() ? english : s.input,
             v.message, s.batteryLabel, &v.layout,
             rows.data(), rows.size(), static_cast<unsigned>(v.page), v.theme.accent, v.theme.dark,
@@ -188,6 +257,18 @@ bool SmoothSurface::Present(PanelView& v, const PanelGeometry& geometry, bool cl
 void SmoothSurface::Input(Feedback op, std::uint32_t place, float x, float y) {
     if (host_) hd_panel_input(host_, op, place, x, y, nullptr);
 }
+bool SmoothSurface::Focus(PanelView& v, Target t) {
+    if (!host_) return false;
+    const auto place = v.Place(t);
+    const bool seek = !place && !v.menu.Open() && !v.category.empty() && t.command == Command::LaunchApp;
+    if (!place && !seek) return false;
+    // Smooth may bring a keyboard target into view. Export its updated scroll and hit map together.
+    Hits hits(v);
+    const auto result = hd_panel_input(host_, seek ? Feedback::FocusApp : Feedback::Focus,
+                                       seek ? t.index : place, 0, 0, &hits);
+    hits.Apply(v);
+    return SUCCEEDED(result) && v.Find(t);
+}
 bool SmoothSurface::Scroll(PanelView& v, float delta) {
     if (!host_ || delta == 0 || (delta < 0 ? v.scroll <= 0 : v.scroll >= v.scrollLimit)) return false;
     Hits hits(v);
@@ -199,12 +280,55 @@ bool SmoothSurface::Scroll(PanelView& v, float delta) {
     return true;
 }
 
+void PanelView::RestoreTiles(const std::vector<std::string>& ids) {
+    static_assert(dock::QuickTileIds.size() == DefaultTiles.size());
+    auto out = tileOrder.begin();
+    const auto append = [&](Command cmd) {
+        if (std::find(tileOrder.begin(), out, cmd) == out) *out++ = cmd;
+    };
+    for (const auto& id : ids) {
+        const auto& names = dock::QuickTileIds;
+        const auto it = std::find(names.begin(), names.end(), std::string_view(id));
+        if (it != names.end()) append(DefaultTiles[static_cast<std::size_t>(it - names.begin())]);
+    }
+    for (const auto cmd : DefaultTiles) append(cmd);
+    CancelTile();
+}
+PanelView::VisibleTiles PanelView::CurrentTiles() const {
+    VisibleTiles result{};
+    if (page == Page::Sound) result[0] = Command::Microphone;
+    else if (page == Page::Main && !mixer && tilePage < 2)
+        std::copy_n(tileOrder.begin() + tilePage * TilesPerPage, TilesPerPage, result.begin());
+    return result;
+}
+unsigned PanelView::TileSlot(Target t) const {
+    if (page != Page::Main || mixer || menu.Open() || t.index != 0 || !Find(t)) return NoTile;
+    const auto it = std::find(tileOrder.begin(), tileOrder.end(), t.command);
+    const auto i = static_cast<unsigned>(it - tileOrder.begin());
+    return i / TilesPerPage == tilePage ? i : NoTile;
+}
+bool PanelView::DropTile(unsigned slot, const std::function<bool(const std::vector<std::string>&)>& save) {
+    const auto from = tileFrom;
+    CancelTile();
+    if (from >= NoTile || slot >= NoTile || from == slot) return true;
+    auto next = tileOrder;
+    std::swap(next[from], next[slot]);
+    std::vector<std::string> ids;
+    for (const auto cmd : next) {
+        const auto it = std::find(DefaultTiles.begin(), DefaultTiles.end(), cmd);
+        if (it == DefaultTiles.end()) return false;
+        ids.emplace_back(dock::QuickTileIds[static_cast<std::size_t>(it - DefaultTiles.begin())]);
+    }
+    if (!save || !save(ids)) return false;
+    tileOrder = next;
+    return true;
+}
 bool PanelView::InTiles(float x, float y) const {
-    if (page != Page::Main || mixer) return false;
+    if (page != Page::Main || mixer || menu.Open()) return false;
     return x >= body.x && x < body.x + body.width && y >= body.y && y < body.y + body.height;
 }
 bool PanelView::ChangeTiles(int direction) {
-    if (page != Page::Main || mixer || !direction) return false;
+    if (page != Page::Main || mixer || menu.Open() || !direction) return false;
     const auto next = static_cast<unsigned>(std::clamp(static_cast<int>(tilePage) + direction, 0, 1));
     if (tilePage == next) return false;
     tilePage = next;
@@ -216,7 +340,7 @@ float PanelView::Height() const {
                    static_cast<unsigned>(d.tray.size()), static_cast<unsigned>(d.outputs.size()),
                    static_cast<unsigned>(d.mixer.size()), static_cast<unsigned>(d.power.plans.size()),
                    d.brightness.has_value(), status.batteryAvailable, d.power.mode.has_value()};
-    return hd_panel_height(&n);
+    return hd_panel_height(&n) + (page == Page::Clock && !clock.track.id.empty() ? 126.f : 0.f);
 }
 std::uint32_t PanelView::Place(Target t) const {
     const auto* s = Find(t);
@@ -230,6 +354,31 @@ int Spot::Percentage(float x) const {
 const Spot* PanelView::Find(Target target) const {
     for (const auto& spot : spots) if (spot.target == target) return &spot;
     return nullptr;
+}
+Target PanelView::CategoryFocus(Target from, WPARAM key, bool shift) const {
+    if (menu.Open() || category.empty()) return {};
+    const Target close{Command::CloseCategory};
+    auto app = [](const Spot& s) { return s.target.command == Command::LaunchApp; };
+    const auto first = std::find_if(spots.begin(), spots.end(), app);
+    if (first == spots.end() || first->target.index >= start.size()) return close;
+    std::size_t begin = first->target.index, end = begin + 1;
+    while (begin && !start[begin - 1].header) --begin;
+    while (end < start.size() && !start[end].header) ++end;
+    if (key == VK_HOME) return {Command::LaunchApp, static_cast<unsigned>(begin)};
+    if (key == VK_END) return {Command::LaunchApp, static_cast<unsigned>(end - 1)};
+    const bool prev = key == VK_UP || key == VK_LEFT || (key == VK_TAB && shift);
+    if (from == close) return {Command::LaunchApp, static_cast<unsigned>(prev ? end - 1 : begin)};
+    if (from.command != Command::LaunchApp || from.index < begin || from.index >= end)
+        return prev ? std::find_if(spots.rbegin(), spots.rend(), app)->target : first->target;
+    // Read the column count from the painted row so keyboard and pointer geometry agree.
+    std::size_t step = 1;
+    if (key == VK_UP || key == VK_DOWN) {
+        step = static_cast<std::size_t>(std::count_if(first, spots.end(), [&](const Spot& s) {
+            return app(s) && s.bounds.y == first->bounds.y;
+        }));
+    }
+    if (prev ? from.index - begin < step : end - from.index <= step) return close;
+    return {Command::LaunchApp, static_cast<unsigned>(prev ? from.index - step : from.index + step)};
 }
 Target PanelView::Hit(float x, float y) const {
     // Smooth adds smaller targets (e.g. a chevron) after their containing tile.

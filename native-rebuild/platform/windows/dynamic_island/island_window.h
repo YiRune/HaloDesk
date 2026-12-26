@@ -4,7 +4,7 @@
 #include "core/dynamic_island/compact_widgets.h"
 #include "core/dynamic_island/expanded_widgets.h"
 #include "core/widget/widget_preferences.h"
-#include "core/calendar/calendar_date.h"
+#include "platform/windows/dynamic_island/island_todo_source.h"
 #include "core/performance/performance_metrics.h"
 #include "core/device_battery/device_battery_model.h"
 #include "platform/windows/widget_ui/widget_canvas.h"
@@ -73,27 +73,6 @@ struct IslandHistoryEntry {
     bool update = false;
     std::uint64_t id = 0;
     std::string icon{};
-};
-struct IslandTodo {
-    std::string id;
-    std::wstring title, time;
-    bool completed = false, projected = false;
-    std::uint32_t color = 0;  // RGB of the todo's colour label; 0 for none.
-    std::wstring notes;
-};
-// The shared calendar todo store, read on demand (no copy is kept by the window).
-struct IslandTodoSource {
-    std::function<std::vector<IslandTodo>(calendar::Date)> forDay;
-    std::function<bool(calendar::Date)> hasTodos;
-    std::function<void(const IslandTodo&)> toggle;
-    std::function<void()> openCalendar;
-    std::function<void(const std::string&)> openTask;
-    // Shared todo editor (same form as the calendar); an empty id creates one on the day.
-    std::function<void(const std::string&, calendar::Date)> edit;
-    std::function<void(const IslandTodo&)> remove;
-    std::function<bool()> writable;
-    // Current state of one todo, for the reminder page; empty when deleted.
-    std::function<std::optional<IslandTodo>(const std::string&)> find;
 };
 // None keeps the classic opaque black capsule.
 enum class IslandMaterial { None, Liquid, Frosted, Acrylic };

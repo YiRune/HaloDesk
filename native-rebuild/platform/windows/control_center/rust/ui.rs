@@ -9,6 +9,13 @@ use smooth_shapes::{rect, Rect};
 
 pub mod g {
     //! Glyphs of Segoe Fluent Icons.
+    pub const PLAY: char = '\u{F5B0}';
+    pub const PAUSE: char = '\u{F8AE}';
+    pub const NEXT: char = '\u{F8AD}';
+    pub const PREV: char = '\u{F8AC}';
+    pub const CLOSE: char = '\u{E711}';
+    pub const TIMER: char = '\u{E916}';
+    pub const TODO: char = '\u{E9D5}';
     pub const SETTINGS: char = '\u{E713}';
     pub const WIFI: [char; 5] = ['\u{EB5E}', '\u{E872}', '\u{E873}', '\u{E874}', '\u{E701}'];
     pub const ETHERNET: char = '\u{E839}';

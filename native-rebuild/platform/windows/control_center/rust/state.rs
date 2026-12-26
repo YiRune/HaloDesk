@@ -13,7 +13,13 @@ pub enum Command {
     Privacy, Network, Output, Mode, Plan, ChannelMute, Appearance,
     TilePage, RetryBrightness, Connect, CancelConnect, Pair, Airplane, Hotspot,
     Vpn, EnergySaver, Nearby, Captions, Project, Rotation, Option, Microphone,
-    RefreshUsage, LaunchApp, StartSearch, ClearSearch, StartPin, OpenCategory, CloseCategory
+    RefreshUsage, LaunchApp, StartSearch, ClearSearch, StartPin, OpenCategory, CloseCategory,
+    DismissPopup = 70, MenuLaunch, MenuPin, SessionLock, SessionSleep, SessionSignOut, SessionRestart, SessionShutDown,
+    CategoryTitle,
+    CalendarStep = 90, CalendarZoom, CalendarToday, CalendarPick, CalendarExpand, ClockTab,
+    TimeSettings, FocusMinutes, NotificationCenter, NotificationAccess, NotificationPrivacy,
+    NoteOpen, NoteDismiss, NotesClear, TaskToggle, TaskEdit, TaskAdd,
+    Transport, TimerStart, TimerPause, TimerEnd
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
@@ -24,9 +30,11 @@ impl Command {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Quick { Main, Wifi, Bluetooth, Sound, Power, Background, Vpn, Access, Project, Usage, Start }
+pub enum Quick { Main, Wifi, Bluetooth, Sound, Power, Background, Vpn, Access, Project, Usage, Start, Clock }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum What { Status, Quick(Quick) }
+pub enum Menu { Power, App(usize) }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum What { Status, Quick(Quick), Tip(String), Category, Menu(Menu) }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mode { Efficiency, Balanced, Performance }
@@ -47,7 +55,7 @@ pub struct Sound {
     pub available: bool, pub volume: f32, pub muted: bool,
     pub device: usize, pub devices: Vec<Output>, pub sessions: Vec<Session>,
 }
-pub struct Tray { pub tip: String, pub image: Option<Rc<Bitmap>> }
+pub struct Tray { pub id: u64, pub tip: String, pub image: Option<Rc<Bitmap>> }
 pub enum IconRef { Tray(usize), App(usize) }
 pub struct AppTile {
     pub name: String,
@@ -59,9 +67,13 @@ pub struct Limit { pub title: String, pub reset: String, pub used: f32 }
 #[derive(Default)]
 pub struct Usage { pub rings: [Option<f32>; 3], pub refreshing: bool, pub cli_unavailable: bool, pub lines: Vec<Limit> }
 #[derive(Default)]
-pub struct Start { pub query: String, pub category: bool, pub synced: bool, pub tiles: Vec<AppTile> }
+pub struct Start { pub query: String, pub category: Option<usize>, pub synced: bool, pub tiles: Vec<AppTile> }
 
 pub struct State {
+    pub clock: crate::home::Clock,
+    // Original hit command, preview command and drag highlight for the visible page.
+    pub quick_tiles: Vec<(u32, u32, u32)>,
+    pub menu: Option<(Menu, f32, f32)>,
     pub usage: Usage, pub start: Start, pub page: Quick,
     pub tile_page: u32, pub reading_brightness: bool, pub password_length: Option<usize>,
     pub options: Vec<(String, Option<bool>)>, pub toggles: Vec<(u32, bool)>,

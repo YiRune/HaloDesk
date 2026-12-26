@@ -1,6 +1,7 @@
 #pragma once
 #include "core/dynamic_island/island_model.h"
 #include "platform/windows/dynamic_island/player_position.h"
+#include "platform/windows/dynamic_island/media_transport.h"
 #include <optional>
 #include <memory>
 #include <cstdint>
@@ -14,7 +15,8 @@ public:
     ~SystemMediaSession();
     SystemMediaSession(const SystemMediaSession&) = delete;
     SystemMediaSession& operator=(const SystemMediaSession&) = delete;
-    std::optional<dynamic_island::Media> Snapshot();
+    std::optional<dynamic_island::Media> Snapshot(MediaControls* controls = nullptr);
+    void Transport(const MediaTrack&, MediaButton);
     void Control(dynamic_island::Action);
     // Play or pause the exact session and track shown by the caller. The
     // returned snapshot includes the shared optimistic state immediately.

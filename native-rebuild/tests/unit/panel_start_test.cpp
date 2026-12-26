@@ -11,6 +11,7 @@
 namespace {
 using lume::platform::windows::WidgetBitmap;
 using lume::platform::windows::control_center::Command;
+using lume::platform::windows::control_center::Page;
 using lume::platform::windows::control_center::PanelAnchor;
 using lume::platform::windows::control_center::PanelView;
 using lume::platform::windows::control_center::StartApp;
@@ -271,30 +272,33 @@ void TestGroupingAndBilingualSearch() {
               SectionIds(view, page, L"其他应用").size() == 4,
           "categories with fewer than 3 apps merge into 其他应用");
 
-    // Enter a category: only that category, header has group name + 全部应用, no pinned section.
-    view.category = L"B组";
-    page.Project(anchor, view);
-    Check(PinnedIds(view, page).empty(), "category view omits pinned section");
+    // Opening a folder keeps the same immutable slots and the underlying overview.
+    view.page = Page::Start;
     const auto categoryHeader = std::find_if(view.start.begin(), view.start.end(), [](const auto& tile) {
-        return tile.header && tile.name.find(L"B组") != std::wstring::npos &&
-               tile.name.find(L"全部应用") != std::wstring::npos;
+        return tile.header && tile.name == L"B组";
     });
-    Check(categoryHeader != view.start.end() &&
-              SectionIds(view, page, L"B组") ==
-                  std::vector<std::wstring>{L"app.item1", L"app.item2", L"app.item10"},
-          "category view shows only the selected category under full group + 全部应用 header");
-
-    // Enter merged 其他应用 category.
+    const auto header = static_cast<std::uint32_t>(categoryHeader - view.start.begin());
+    Check(!page.OpenCategory(view, 0) && !page.OpenCategory(view, header),
+          "pinned and off-screen headers cannot be activated");
+    view.spots.push_back({{Command::CategoryTitle, header}, {}});
+    const auto before = view.start.size();
+    view.scroll = 83.f;
+    Check(page.OpenCategory(view, header) && view.category == L"B组" && !page.OpenCategory(view, header) &&
+          view.start.size() == before && view.scroll == 83.f, "title opens a single overlay without reprojecting");
+    page.Project(anchor, view);
+    Check(view.category == L"B组" && PinnedIds(view, page) == std::vector<std::wstring>{L"app.calc"} &&
+          SectionIds(view, page, L"B组") == std::vector<std::wstring>{L"app.item1", L"app.item2", L"app.item10"} &&
+          SectionIds(view, page, L"其他应用").size() == 4, "refresh keeps the overview behind the selected group");
     view.category = L"其他应用";
     page.Project(anchor, view);
-    Check(PinnedIds(view, page).empty() && SectionIds(view, page, L"其他应用").size() == 4,
-          "entering 其他应用 shows the merged apps without pinned section");
+    Check(view.category == L"其他应用" && view.start.size() == before,
+          "merged groups share the same folder projection");
 
     // Search takes priority over view.category and matches original raw app.group.
     view.category = L"B组";
     view.search = L"开发";
     page.Project(anchor, view);
-    Check(SectionIds(view, page, L"搜索结果") ==
+    Check(view.category.empty() && SectionIds(view, page, L"搜索结果") ==
               std::vector<std::wstring>{L"app.git", L"app.code"} &&
               PinnedIds(view, page).empty(),
           "search overrides category and matches original merged group name");
@@ -328,9 +332,37 @@ void TestGroupingAndBilingualSearch() {
           "clearing category and search restores overview with pinned and grouped sections");
 }
 
+void TestAppMenuIdentity() {
+    StartPage page;
+    page.catalog.apps = {{L"one", L"同名", L"工具", -1}, {L"two", L"同名", L"工具", -1}};
+    PanelAnchor anchor;
+    int saves = 0;
+    anchor.savePins = [&](const auto&, const auto&) { ++saves; return true; };
+    PanelView view;
+    view.page = Page::Start;
+    page.Project(anchor, view);
+    const auto one = static_cast<std::uint32_t>(FindTile(view, page, L"one", false));
+    const auto two = static_cast<std::uint32_t>(FindTile(view, page, L"two", false));
+    Check(!page.OpenAppMenu(view, one), "a covered or invisible app cannot open a menu");
+    view.spots = {{{Command::LaunchApp, one}, {}}, {{Command::LaunchApp, two}, {}}};
+    Check(page.OpenAppMenu(view, one) && !page.OpenAppMenu(view, two) && page.MatchesAppMenu(view, one) &&
+          !page.MatchesAppMenu(view, two) && saves == 0, "right click only opens a menu bound to one app");
+    view.start[one].pinned = true;
+    Check(!page.MatchesAppMenu(view, one), "a changed pin state invalidates the offered action");
+    view.start[one].pinned = false;
+    std::swap(view.start[one], view.start[two]);
+    Check(!page.MatchesAppMenu(view, one), "slot reuse with an identical caption cannot redirect a menu choice");
+    page.Project(anchor, view);
+    Check(!view.HasPopup() && view.spots.empty() && !page.MatchesAppMenu(view, one) && saves == 0 && anchor.pins.empty(),
+          "refresh cancels stale menu actions without pinning");
+    view.menu.owner = {Command::SessionMenu};
+    page.Project(anchor, view);
+    Check(view.menu.Open() && !page.MatchesAppMenu(view, one), "catalog completion preserves the power submenu");
+}
+
 void TestCategoryPreviewIconsAndEviction() {
     StartPage page;
-    // SmallGroup has 4 items (no preview thumbnails needed beyond LaunchApp 0..2 / item 3).
+    // SmallGroup has 4 items, with its fourth app in the preview.
     // BigGroup has 8 items (0..7); OpenCategory should request preview indices 3..6 only.
     for (int i = 0; i < 4; ++i) {
         page.catalog.apps.push_back({L"small." + std::to_wstring(i), L"Small " + std::to_wstring(i), L"SmallGroup", -1});
@@ -354,11 +386,12 @@ void TestCategoryPreviewIconsAndEviction() {
     Check(smallHeader != static_cast<std::size_t>(-1) && bigHeader != static_cast<std::size_t>(-1),
           "both category headers exist in overview");
 
-    // SmallGroup (<=4 items): OpenCategory alone must request no preview icons.
     view.spots.clear();
     view.spots.push_back({{Command::OpenCategory, static_cast<std::uint32_t>(smallHeader)}, {}});
-    Check(page.MissingIcons(view).empty() && !page.fetching,
-          "group with 4 items requests no extra OpenCategory preview thumbnails");
+    const auto smallBatch = page.MissingIcons(view);
+    Check(smallBatch.size() == 1 && smallBatch.front().second == L"small.3",
+          "the fourth app is loaded as a preview even in a four-item group");
+    page.Supply(view, {});
 
     // BigGroup (>4 items): OpenCategory requests positions 3..6 only, deduplicated with duplicate spots & LaunchApp.
     const std::size_t bigSlot3 = FindTile(view, page, L"big.3", false);
@@ -404,10 +437,14 @@ void TestCategoryPreviewIconsAndEviction() {
         for (const auto& item : req) next.emplace_back(item.first, MakeBitmap(0xff000001u));
         page.Supply(view, std::move(next));
     }
-    // Now cache holds 4 (big.3..6) + 108 (pad.0..107) = 112 entries (>108).
-    // Supply one fresh pad app with ONLY BigGroup's OpenCategory header + that pad app visible.
+    // The parent grid is still painted, but only the folder owns input and visible spots.
     view.spots.clear();
     view.spots.push_back({{Command::OpenCategory, static_cast<std::uint32_t>(bigHeaderAfter)}, {}});
+    view.page = Page::Start;
+    const auto padHeader = static_cast<std::uint32_t>(findHeader(L"PadGroup"));
+    view.spots.push_back({{Command::OpenCategory, padHeader}, {}});
+    Check(page.OpenCategory(view, padHeader), "preview opens the scrolling group");
+    view.spots.clear();
     view.spots.push_back({{Command::LaunchApp, static_cast<std::uint32_t>(padSlots[119])}, {}});
     auto triggerReq = page.MissingIcons(view);
     Check(triggerReq.size() == 1, "one uncached pad app triggers eviction wave");
@@ -513,6 +550,7 @@ int main() {
     TestEmptyAndOrder();
     TestUnpinRestoreAndSameNameIdentity();
     TestGroupingAndBilingualSearch();
+    TestAppMenuIdentity();
     TestCategoryPreviewIconsAndEviction();
     TestIconBatchDedupLimitAndEviction();
     if (failures) return 1;

@@ -27,6 +27,7 @@ struct UsageWindow {
 //   - T3 Code provider caches under %T3CODE_HOME%\caches or %USERPROFILE%\.t3\caches
 // Never reads credentials, session bodies, or network endpoints.
 std::vector<UsageWindow> ReadUsage();
+std::wstring UsageCaption(const UsageWindow& window);
 
 // Pure parsing helpers (no filesystem, credential, or network access).
 // Exposed for deterministic synthetic unit tests and internal reuse.

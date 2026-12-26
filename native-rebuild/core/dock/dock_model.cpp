@@ -219,6 +219,16 @@ static bool ValidScreen(const Preferences& value) {
            (value.screen > 0 || value.screenIdentity.empty()) &&
            value.screenIdentity.size() <= 1024 && value.screenIdentity.find('\0') == std::string::npos;
 }
+static bool ValidQuickTiles(const std::vector<std::string>& ids) {
+    if (ids.size() > QuickTileIds.size()) return false;
+    std::set<std::string_view> seen;
+    for (const auto& id : ids) {
+        const std::string_view key(id);
+        if (std::find(QuickTileIds.begin(), QuickTileIds.end(), key) == QuickTileIds.end() ||
+            !seen.insert(key).second) return false;
+    }
+    return true;
+}
 static bool ValidTrayOrderKey(std::string_view key) {
     constexpr std::string_view prefix = "tray:v1:";
     if (key.size() != prefix.size() + 32 || key.substr(0, prefix.size()) != prefix) return false;
@@ -360,7 +370,8 @@ static bool ReadStartPins(const Json& value, std::vector<std::wstring>& output) 
 bool Valid(const Preferences& value, const TextKey& pathKey) {
     std::set<std::string> dockIds;
     if (value.dockCollections.size() > MaxCollections || !ValidDockSlots(value) ||
-        !ValidTrayOrder(value.trayOrder) || !ValidStartPins(value.startPins, value.startHiddenPins)) return false;
+        !ValidQuickTiles(value.quickTileOrder) || !ValidTrayOrder(value.trayOrder) ||
+        !ValidStartPins(value.startPins, value.startHiddenPins)) return false;
     for (const auto& id : value.dockCollections)
         if (!FindCollection(value, id) || !dockIds.insert(id).second) return false;
     return ValidScreen(value) && value.iconScale >= MinIconScale && value.iconScale <= MaxIconScale &&
@@ -379,7 +390,7 @@ bool Valid(const Preferences& value, const TextKey& pathKey) {
 }
 
 bool Encode(const Preferences& value, std::string& output) {
-    if (!ValidScreen(value) || !ValidDockSlots(value) || !ValidTrayOrder(value.trayOrder) ||
+    if (!ValidScreen(value) || !ValidDockSlots(value) || !ValidQuickTiles(value.quickTileOrder) || !ValidTrayOrder(value.trayOrder) ||
         !ValidStartPins(value.startPins, value.startHiddenPins)) return false;
     try {
         Json collections = Json::array();
@@ -401,6 +412,7 @@ bool Encode(const Preferences& value, std::string& output) {
                          {"collections", collections}, {"dockCollections", value.dockCollections}};
         if (!value.dockCollectionSlots.empty()) text["dockCollectionSlots"] = value.dockCollectionSlots;
         if (!value.trayOrder.empty()) text["trayOrder"] = value.trayOrder;
+        if (!value.quickTileOrder.empty()) text["quickTileOrder"] = value.quickTileOrder;
         if (!value.startPins.empty()) {
             Json arr = Json::array();
             for (const auto& id : value.startPins) {
@@ -461,6 +473,8 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
         const bool hasLegacyTrayPins = json.contains("trayPins");
         if (hasTrayOrder && hasLegacyTrayPins) return false;
         optional += (hasTrayOrder || hasLegacyTrayPins) ? 1 : 0;
+        const auto quickTiles = json.find("quickTileOrder");
+        optional += quickTiles != json.end() ? 1 : 0;
         optional += json.contains("removed") ? 1 : 0;
         optional += json.contains("launchpadMaximized") ? 1 : 0;
         optional += json.contains("showStartMenu") ? 1 : 0;
@@ -495,6 +509,8 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
         if (json.size() != 5u + optional || !json.contains("version") || json.at("version") != 1 ||
             !json.at("enabled").is_boolean() || !json.at("frosted").is_boolean()) return false;
         Preferences value;
+        if (quickTiles != json.end() && (quickTiles->size() > QuickTileIds.size() ||
+            !ReadPaths(*quickTiles, value.quickTileOrder))) return false;
         value.enabled = json.at("enabled").get<bool>();
         value.frosted = json.at("frosted").get<bool>();
         for (const auto* key : {"transparent", "acrylic", "reflection", "systemTray", "controlCenter", "showRunning", "runningPreview", "launchpadEnabled", "summonEnabled"})

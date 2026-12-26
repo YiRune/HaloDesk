@@ -2,9 +2,12 @@
 #include "platform/windows/control_center/quick_panel.h"
 #include "platform/windows/dynamic_island/island_motion.h"
 #include <objbase.h>
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 using namespace lume::platform::windows;
@@ -69,6 +72,151 @@ void Draw(SmoothSurface& surface, PanelView& view, unsigned dpi) {
             Check(spot.Percentage(r.x - 10) == 0 && spot.Percentage(r.x + r.width / 2) == 50 &&
                   spot.Percentage(r.x + r.width + 10) == 100, "slider range");
     }
+}
+
+void TestPowerMenu(SmoothSurface& surface, PanelView& view, unsigned dpi) {
+    const auto* owner = view.Find({Command::SessionMenu});
+    Check(owner != nullptr, "power opener is visible");
+    const auto button = owner->bounds;
+    const auto savedScroll = view.scroll;
+    view.menu.owner = {Command::SessionMenu};
+    view.menu.x = static_cast<unsigned>(button.x + button.width * .5f);
+    view.menu.y = static_cast<unsigned>(button.y);
+    Draw(surface, view, dpi);
+    Check(view.spots.size() == 5 && !view.Find({Command::SessionMenu}) && !view.Find({Command::Lock}) &&
+          !view.Find({Command::StartSearch}) && !view.Find({Command::Volume}) &&
+          !view.ChangeTiles(1) && !surface.Scroll(view, 56.f), "only the power menu accepts input");
+    for (const auto cmd : {Command::SessionLock, Command::SessionSleep, Command::SessionSignOut,
+                           Command::SessionRestart, Command::SessionShutDown})
+        Check(view.Find({cmd}) && view.Find({cmd})->bounds.height == 34.f, "Smooth power menu rows");
+    float x = button.x + button.width * .5f, y = button.y + button.height * .5f;
+    Check(surface.Hit(x, y).command == Command::DismissPopup, "repeat click on power can only dismiss");
+    Check(surface.Focus(view, {Command::SessionLock}), "keyboard can focus the power menu");
+    view.menu = {};
+    Draw(surface, view, dpi);
+    Check(view.scroll == savedScroll && view.Find({Command::SessionMenu}) &&
+          SameRect(view.Find({Command::SessionMenu})->bounds, button), "dismissing power restores the same panel");
+}
+
+void TestAppMenu(SmoothSurface& surface, PanelView& view, unsigned dpi, std::uint32_t slot) {
+    const auto* owner = view.Find({Command::LaunchApp, slot});
+    Check(owner != nullptr, "app menu opener is visible");
+    const auto tile = owner->bounds;
+    const auto scroll = view.scroll;
+    view.menu.owner = {Command::LaunchApp, slot};
+    view.menu.x = static_cast<unsigned>(tile.x + tile.width * .5f);
+    view.menu.y = static_cast<unsigned>(tile.y + tile.height * .5f);
+    Draw(surface, view, dpi);
+    Check(view.spots.size() == 2 && view.Find({Command::MenuLaunch, slot}) &&
+          view.Find({Command::MenuPin, slot}) && !view.Find({Command::CloseCategory}) &&
+          !view.Find({Command::LaunchApp, slot}) && !surface.Scroll(view, -56.f),
+          "app menu blocks the folder, search and overview");
+    float x = static_cast<float>(view.menu.x), y = static_cast<float>(view.menu.y);
+    Check(surface.Hit(x, y).command == Command::DismissPopup, "right-click origin cannot trigger a menu item");
+    const auto open = view.Find({Command::MenuLaunch, slot})->bounds;
+    x = open.x + 20;
+    y = open.y + open.height + 4;
+    Check(surface.Hit(x, y).command == Command::Empty, "menu separator is inert");
+    view.menu = {};
+    Draw(surface, view, dpi);
+    Check(view.scroll == scroll && view.Find({Command::LaunchApp, slot}) &&
+          SameRect(view.Find({Command::LaunchApp, slot})->bounds, tile), "dismiss restores owner without scrolling");
+}
+
+void TestFolderEdges(SmoothSurface& surface, PanelView& view, unsigned dpi) {
+    for (const auto& edge : std::array<std::pair<float, float>, 4>{{{0.f, .5f}, {1.f, .5f}, {.5f, 0.f}, {.5f, 1.f}}}) {
+        auto g = Geometry(view, dpi);
+        g.ax = edge.first;
+        g.ay = edge.second;
+        g.width = 900.f * g.scale;
+        g.height = 760.f * g.scale;
+        g.panel.x = 8.f + (884.f - g.panel.width) * g.ax;
+        g.panel.y = 8.f + (744.f - g.panel.height) * g.ay;
+        g.capsule = {8.f + 844.f * g.ax, 8.f + 704.f * g.ay, 40.f, 40.f};
+        Check(surface.Present(view, g), "folder presented at Dock edge");
+        WidgetRect bounds{};
+        Check(surface.Tick(bounds) == 0 && view.body.width < g.panel.width &&
+              view.body.height < g.panel.height && view.body.x > 0 && view.body.y > 0,
+              "reduced motion folder is smaller than its undisturbed parent");
+        for (const auto& spot : view.spots) {
+            auto r = spot.bounds;
+            float x = r.x + r.width / 2, y = r.y + r.height / 2;
+            Check(r.x > 0 && r.y > 0 && r.x + r.width < g.panel.width && r.y + r.height < g.panel.height &&
+                  surface.Hit(x, y) == spot.target, "edge and DPI agree on popup hit coordinates");
+        }
+        float x = 80.f, y = 40.f;
+        Check(surface.Hit(x, y).command == Command::DismissPopup, "covered search field only dismisses the folder");
+    }
+}
+
+void TestQuickTileOrder(SmoothSurface& surface, unsigned dpi) {
+    PanelView v;
+    v.RestoreTiles({"vpn", "vpn", "missing", "hotspot"});
+    Check(v.tileOrder[0] == Command::Vpn && v.tileOrder[1] == Command::Hotspot &&
+          v.tileOrder[2] == Command::Quiet && v.tileOrder.back() == Command::Rotation,
+          "newly available buttons fill remaining slots exactly once");
+    v.RestoreTiles({});
+    Check(v.tileOrder == PanelView::DefaultTiles, "legacy preferences restore both default pages");
+    Draw(surface, v, dpi);
+    Check(v.TileSlot({Command::Quiet}) == 0 && v.TileSlot({Command::Night}) == 5 &&
+          v.TileSlot({Command::Vpn}) == PanelView::NoTile && v.TileSlot({Command::TilePage}) == PanelView::NoTile &&
+          v.TileSlot({Command::Bluetooth}) == PanelView::NoTile, "only visible shortcuts can start a drag");
+    const auto* night = v.Find({Command::Night});
+    Check(night != nullptr, "night mode has a hit rectangle");
+    const auto original = night->bounds;
+    int saves = 0;
+    std::vector<std::string> stored;
+    const auto save = [&](const std::vector<std::string>& order) { ++saves; stored = order; return true; };
+    v.tileFrom = v.TileSlot({Command::Night});
+    v.tileTo = v.TileSlot({Command::Quiet});
+    Draw(surface, v, dpi);
+    Check(v.TileSlot({Command::Quiet}) == 0 && v.tileOrder == PanelView::DefaultTiles && saves == 0,
+          "preview does not change command identities or write preferences");
+    v.CancelTile();
+    Check(!v.MovingTile() && v.tileOrder == PanelView::DefaultTiles && saves == 0,
+          "Escape and capture loss cancel the preview");
+    v.tileFrom = 5;
+    Check(v.DropTile(PanelView::NoTile, save) && saves == 0, "dropping outside cancels");
+    v.tileFrom = 5;
+    Check(v.DropTile(5, save) && saves == 0, "return to the original slot is a no-op");
+    v.tileFrom = 5;
+    Check(v.ChangeTiles(1), "drag can page forward");
+    Draw(surface, v, dpi);
+    v.tileTo = v.TileSlot({Command::Hotspot});
+    Check(v.tileTo == 9 && v.MovingTile(), "cross-page drag keeps the source slot");
+    Draw(surface, v, dpi);
+    Check(v.DropTile(v.TileSlot({Command::Hotspot}), save) && saves == 1 &&
+          stored.size() == 16 && stored[5] == "hotspot" && stored[9] == "night" &&
+          v.DropTile(9, save) && saves == 1, "cross-page swap saves only once");
+    Draw(surface, v, dpi);
+    Check(v.Find({Command::Night}) && !v.Find({Command::Hotspot}) && v.CurrentTiles()[1] == Command::Night,
+          "second page reads night mode after reordering");
+    const auto second = v.CurrentTiles();
+    Check(std::find(second.begin(), second.end(), Command::Hotspot) == second.end(),
+          "the moved hotspot is no longer queried from page two");
+    v.RestoreTiles(stored);
+    Check(v.ChangeTiles(-1), "go back to reordered first page");
+    Draw(surface, v, dpi);
+    Check(v.Find({Command::Hotspot}) && !v.Find({Command::Night}) && v.CurrentTiles()[5] == Command::Hotspot &&
+          SameRect(v.Find({Command::Hotspot})->bounds, original), "snapshot, hit map and persisted order agree");
+    const auto first = v.CurrentTiles();
+    Check(std::find(first.begin(), first.end(), Command::Night) == first.end(),
+          "the moved night switch is no longer queried from page one");
+    const auto kept = v.tileOrder;
+    v.tileFrom = 0;
+    Check(!v.DropTile(4, [](const auto&) { return false; }) && v.tileOrder == kept && !v.MovingTile(),
+          "failed save restores the complete arrangement");
+    v.tileFrom = 0;
+    Check(v.DropTile(7, save) && saves == 2, "same-page swap saves once");
+    Draw(surface, v, dpi);
+    Check(v.TileSlot({Command::Accessibility}) == 0 && v.TileSlot({Command::Quiet}) == 7,
+          "detail-page commands retain identity after a swap");
+    v.mixer = true;
+    Check(v.CurrentTiles() == PanelView::VisibleTiles{} && v.TileSlot({Command::Quiet}) == PanelView::NoTile,
+          "mixer hides shortcuts and requests no shortcut states");
+    v.page = Page::Sound;
+    Check(v.CurrentTiles()[0] == Command::Microphone && v.CurrentTiles()[1] == Command::Empty,
+          "sound detail still reads only the microphone switch");
 }
 
 void TestTrayIdentity() {
@@ -151,6 +299,238 @@ void TestCapsule(SmoothSurface& surface) {
     }
 }
 
+// Let the capsule spring settle independently of the shorter icon/tooltip timeline.
+void SettleExpansion(SmoothSurface& surface) {
+    WidgetRect bounds{};
+    const auto until = GetTickCount64() + 1600;
+    int active = 1;
+    while (active > 0 && GetTickCount64() < until) {
+        active = surface.Tick(bounds);
+        if (active > 0) Sleep(16);
+    }
+    Check(active == 0, "capsule spring did not settle");
+}
+void TestTrayDragMotion(SmoothSurface& surface, PanelView view) {
+    view.page = Page::Background;
+    view.scroll = 0;
+    const auto animated = Geometry(view, 96, false);
+    Check(surface.Present(view, animated), "tray drag baseline present");
+    SettleExpansion(surface);
+    const auto* s0 = view.Find({Command::Tray, 0});
+    const auto* s9 = view.Find({Command::Tray, 9});
+    Check(s0 && s9 && s0->place != 0, "tray drag slots 0 and 9");
+    const auto slot0Place = s0->place;
+    const auto slot0Bounds = s0->bounds;
+    const auto slot9Bounds = s9->bounds;
+    const auto firstId = view.devices.tray[0].registration;
+
+    // Cross-row drag reorder: slot 0 -> slot 9 with smooth displacement & release landing.
+    TrayDrag drag;
+    drag.Begin(view.devices.tray, 0);
+    surface.Input(Feedback::TrayDrag, slot0Place, slot0Bounds.x + 19.f, slot0Bounds.y + 19.f);
+    surface.Input(Feedback::TrayDrag, slot0Place, slot9Bounds.x + 19.f, slot9Bounds.y + 19.f);
+    Check(drag.Preview(view.devices.tray, 9), "tray cross-row preview");
+    Check(surface.Present(view, animated), "tray drag reorder present");
+    Check(view.devices.tray[9].registration == firstId && view.Find({Command::Tray, 9}),
+          "tray reorder keeps hit spots aligned");
+    drag.Finish(view.devices.tray, true);
+    surface.Input(Feedback::TrayDrag, 0, slot9Bounds.x + 19.f, slot9Bounds.y + 19.f);
+    Check(surface.Present(view, animated), "tray drag release present");
+    WidgetRect bounds{};
+    Check(surface.Tick(bounds) > 0, "tray release animation stays active until settled");
+    Sleep(450);
+    Check(surface.Tick(bounds) == 0, "tray release animation stops when idle");
+
+    // Cancel drag restores original order cleanly.
+    drag.Begin(view.devices.tray, 9);
+    const auto* heldAt9 = view.Find({Command::Tray, 9});
+    Check(heldAt9 && heldAt9->place != 0, "tray cancel start slot");
+    const auto cancelPlace = heldAt9->place;
+    const auto cancelBounds = heldAt9->bounds;
+    surface.Input(Feedback::TrayDrag, cancelPlace, cancelBounds.x + 19.f, cancelBounds.y + 19.f);
+    Check(drag.Preview(view.devices.tray, 0), "tray cancel preview");
+    Check(surface.Present(view, animated), "tray cancel preview present");
+    drag.Finish(view.devices.tray, false);
+    surface.Input(Feedback::TrayDrag, 0);
+    Check(surface.Present(view, animated), "tray cancel restore present");
+    Check(view.devices.tray[9].registration == firstId, "tray cancel restored original identity");
+    Sleep(450);
+    Check(surface.Tick(bounds) == 0, "tray cancel animation stops when idle");
+
+    // Reduced motion settles immediately without scheduling ticks.
+    const auto reduced = Geometry(view, 96, true);
+    Check(surface.Present(view, reduced), "tray reduced baseline present");
+    const auto* r0 = view.Find({Command::Tray, 0});
+    Check(r0 && r0->place != 0, "tray reduced start slot");
+    const auto r0Place = r0->place;
+    const auto r0Bounds = r0->bounds;
+    drag.Begin(view.devices.tray, 0);
+    surface.Input(Feedback::TrayDrag, r0Place, r0Bounds.x + 19.f, r0Bounds.y + 19.f);
+    Check(drag.Preview(view.devices.tray, 8), "tray reduced preview");
+    drag.Finish(view.devices.tray, true);
+    surface.Input(Feedback::TrayDrag, 0);
+    Check(surface.Present(view, reduced), "tray reduced release present");
+    Check(surface.Tick(bounds) == 0, "tray reduced motion settles immediately");
+
+    // Legacy items with registration == 0 still fall back cleanly to static rendering.
+    PanelView legacy;
+    legacy.page = Page::Background;
+    legacy.devices.tray.resize(2);
+    Draw(surface, legacy, 96);
+    Check(legacy.Find({Command::Tray, 0}) && legacy.Find({Command::Tray, 1}), "legacy tray fallback hits");
+}
+
+void TestTrayTip(SmoothSurface& surface, PanelView view) {
+    view.page = Page::Background;
+    view.scroll = 0;
+    WidgetRect bounds{};
+    for (const unsigned dpi : {96u, 144u, 192u}) {
+        const auto animated = Geometry(view, dpi, false);
+        Check(surface.Present(view, animated), "tray tip baseline present");
+        SettleExpansion(surface);
+        const auto* s0 = view.Find({Command::Tray, 0});
+        const auto* s1 = view.Find({Command::Tray, 1});
+        Check(s0 && s1 && s0->place != 0 && s1->place != 0, "tray tip slots");
+        const auto p0 = s0->place, p1 = s1->place;
+        const auto s1Bounds = s1->bounds;
+
+        // Show tip after rest delay via Feedback::Hover(place, 1.f, 0.f).
+        surface.Input(Feedback::Hover, p0);
+        surface.Input(Feedback::Hover, p0, 1.f, 0.f);
+        Check(surface.Tick(bounds) >= 0, "tray tip show tick");
+
+        // Moving to another icon hides the previous tip with pop-out animation and stops when idle.
+        surface.Input(Feedback::Hover, p1);
+        Check(surface.Tick(bounds) > 0, "tray tip hide animates out");
+        Sleep(220);
+        Check(surface.Tick(bounds) == 0, "tray tip hide stops when idle");
+
+        // Starting a drag hides the tip cleanly.
+        surface.Input(Feedback::Hover, p1, 1.f, 0.f);
+        surface.Input(Feedback::TrayDrag, p1, s1Bounds.x + 19.f, s1Bounds.y + 19.f);
+        surface.Input(Feedback::TrayDrag, 0);
+        Check(surface.Present(view, animated), "tray tip drag reset present");
+        Sleep(450);
+        Check(surface.Tick(bounds) == 0, "tray tip after drag stops when idle");
+    }
+
+    // Reduced motion hides immediately with zero trailing ticks.
+    const auto reduced = Geometry(view, 96, true);
+    Check(surface.Present(view, reduced), "tray tip reduced baseline");
+    const auto* r0 = view.Find({Command::Tray, 0});
+    Check(r0 && r0->place != 0, "tray tip reduced slot");
+    const auto r0Place = r0->place;
+    surface.Input(Feedback::Hover, r0Place);
+    surface.Input(Feedback::Hover, r0Place, 1.f, 0.f);
+    surface.Input(Feedback::Hover);
+    Check(surface.Tick(bounds) == 0, "tray tip reduced motion settles immediately");
+
+    // Empty tray & page switch leave no stale tip.
+    surface.Input(Feedback::Hover, r0Place);
+    surface.Input(Feedback::Hover, r0Place, 1.f, 0.f);
+    PanelView empty;
+    empty.page = Page::Background;
+    Check(surface.Present(empty, Geometry(empty, 96, true)), "tray tip empty present");
+    Check(surface.Tick(bounds) == 0, "tray tip empty idle");
+
+    Check(surface.Present(view, reduced), "tray tip page switch baseline");
+    const auto* m0 = view.Find({Command::Tray, 0});
+    Check(m0 && m0->place != 0, "tray tip page switch slot");
+    surface.Input(Feedback::Hover, m0->place);
+    surface.Input(Feedback::Hover, m0->place, 1.f, 0.f);
+    PanelView mainPage;
+    mainPage.page = Page::Main;
+    Check(surface.Present(mainPage, Geometry(mainPage, 96, true)), "tray tip page switch present");
+    Check(surface.Tick(bounds) == 0, "tray tip page switch idle");
+
+    surface.Reset();
+}
+
+void TestClock(SmoothSurface& surface, unsigned dpi) {
+    PanelView v;
+    v.page = Page::Clock;
+    v.status.time = L"12:30";
+    auto& page = v.clock;
+    using Date = ClockPage::Date;
+    using Level = ClockPage::Level;
+    SYSTEMTIME now{};
+    now.wYear = 2024;
+    now.wMonth = 1;
+    now.wDay = 31;
+    now.wHour = 12;
+    Check(page.UpdateTime(now, {}) && page.expanded && page.cells.size() == 42, "calendar opens expanded");
+    Check(!page.Wheel(-60) && page.Wheel(-60) && page.selected == Date{2024, 2, 29}, "fractional wheel and leap month");
+    now.wMonth = 2;
+    now.wDay = 1;
+    Check(page.UpdateTime(now, {}) && page.selected == Date{2024, 2, 29}, "midnight preserves a browsed date");
+    Check(page.Move(1) && page.selected == Date{2024, 3, 1}, "day navigation");
+    page.level = Level::Years;
+    Check(page.Step(1) && page.selected.year == 2034 && page.Step(-1), "decade navigation");
+    page.Refresh({});
+    Check(!page.Pick(12) && page.Pick(5) && page.level == Level::Months, "year choice");
+    page.Refresh({});
+    Check(page.Pick(1) && page.level == Level::Days, "month choice");
+    page.selected = {1, 1, 1};
+    Check(!page.Step(-1) && !page.Move(-1), "first calendar day is bounded");
+    page.selected = {9999, 12, 31};
+    Check(!page.Step(1) && !page.Move(1), "last calendar day is bounded");
+    page.Today();
+    page.Refresh({});
+    auto notes = std::make_shared<dock_sources::SystemNotes>();
+    notes->access = dock_sources::SystemNotes::Access::Ask;
+    page.notes = notes;
+    Draw(surface, v, dpi);
+    Check(v.Find({Command::CalendarPick, 41}) && v.Find({Command::NotificationAccess}) &&
+          v.Find({Command::CalendarToday}) && !v.Find({Command::Transport}), "calendar targets and permission");
+    const auto height = v.Height();
+    notes->access = dock_sources::SystemNotes::Access::Allowed;
+    for (unsigned i = 0; i < 10; ++i)
+        notes->items.push_back({0x80000000u + i, 123, L"App", L"id", L"Title", L"Text", L"12:30"});
+    page.track.id = "track";
+    page.track.title = L"Music";
+    page.track.controls = {true, true};
+    page.track.duration = 240;
+    page.track.position = 90;
+    auto cover = std::make_shared<WidgetBitmap>();
+    cover->width = cover->height = 48;
+    cover->pixels.assign(48 * 48, 0xff305ac3u);
+    page.track.cover = cover;
+    if (dpi == 144) {
+        const auto target = Geometry(v, dpi, false);
+        Check(surface.Present(v, target), "media arrival animates the open clock");
+        SettleExpansion(surface);
+        WidgetRect bounds{};
+        Check(surface.Tick(bounds) == 0 && std::abs(bounds.height - v.Height() * target.scale) < .1f,
+              "media card settles at the expanded height");
+        Check(surface.Present(v, target, true), "clock closes toward its capsule");
+        SettleExpansion(surface);
+        Check(surface.Tick(bounds) == 0 && std::abs(bounds.height - 40.f * target.scale) < .1f,
+              "clock returns to capsule height");
+    }
+    Draw(surface, v, dpi);
+    Check(v.Height() > height && v.Find({Command::Transport, 0}) && v.Find({Command::Transport, 1}) &&
+          v.Find({Command::Transport, 2}) && v.Find({Command::NoteDismiss, 0x80000000u}) &&
+          v.Find({Command::NoteOpen, 0x80000000u}) && v.scrollLimit > 0, "media controls and notification identity");
+    Check(surface.Scroll(v, v.scrollLimit), "notification list scroll");
+    Draw(surface, v, dpi);
+    Check(v.Find({Command::NoteOpen, 0x80000009u}) && v.Find({Command::CalendarPick, 41}), "calendar stays pinned");
+    page.agenda = true;
+    page.expanded = false;
+    page.track = {};
+    page.remaining = -180;
+    page.timerTotal = 300;
+    IslandTodoSource source;
+    source.edit = [](const std::string&, Date) {};
+    source.hasTodos = [](Date d) { return d.day == 1; };
+    source.forDay = [](Date) { IslandTodo todo; todo.title = L"Test"; return std::vector<IslandTodo>{todo}; };
+    page.Refresh(source);
+    Draw(surface, v, dpi);
+    Check(v.Height() == height && !v.Find({Command::CalendarPick, 0}) && v.Find({Command::CalendarExpand}) &&
+          v.Find({Command::TaskToggle}) && v.Find({Command::TaskAdd}) && v.Find({Command::TimerPause}) &&
+          v.Find({Command::TimerEnd}) && !v.Find({Command::Transport}), "shared agenda and paused timer");
+    surface.Reset();
+}
+
 void TestPanel() {
     // Do not send actions to Explorer or change any hardware in these tests.
     TestTrayIdentity();
@@ -163,6 +543,8 @@ void TestPanel() {
     SmoothSurface surface;
     Check(surface.Attach(window), "attach Smooth compositor");
     TestCapsule(surface);
+    for (const auto dpi : {96u, 144u, 192u}) TestQuickTileOrder(surface, dpi);
+    surface.Reset();
     PanelView view;
     Draw(surface, view, 96);
     Check(!view.Find({Command::Volume}) && !view.Find({Command::Wifi}) &&
@@ -177,6 +559,7 @@ void TestPanel() {
                      Command::Picker, Command::Night, Command::Cast, Command::Accessibility,
                      Command::SessionMenu, Command::Settings})
         Check(view.Find({cmd}), "missing localized Smooth command");
+    TestPowerMenu(surface, view, 96);
     view.status.networkConnected = view.status.networkWifi = true;
     view.status.audioAvailable = true;
     view.status.audioVolume = 55;
@@ -191,9 +574,12 @@ void TestPanel() {
     auto icon = std::make_shared<WidgetBitmap>();
     icon->width = icon->height = 16;
     icon->pixels.assign(256, 0xff123456u);
-    for (auto& item : view.devices.tray) {
+    for (std::size_t i = 0; i < view.devices.tray.size(); ++i) {
+        auto& item = view.devices.tray[i];
+        item.registration = static_cast<std::uint64_t>(i + 1) | (static_cast<std::uint64_t>(i + 1) << 32);
         item.label = L"Test";
         item.image = icon;
+        item.orderKey = "k" + std::to_string(i);
     }
     view.devices.tray[0].label.clear();
     view.devices.tray[1].label = L"  后台应用";
@@ -214,6 +600,7 @@ void TestPanel() {
     view.devices.paired = {{L"Test Headset", true, 85}};
 
     for (const auto dpi : {96u, 144u, 192u}) {
+        TestClock(surface, dpi);
         view.page = Page::Main;
         view.theme.dark = true;
         view.mixer = false;
@@ -361,6 +748,7 @@ void TestPanel() {
         Check(view.Find({Command::StartSearch}) && view.Find({Command::ClearSearch}) &&
               view.Find({Command::LaunchApp, 1}) && !view.Find({Command::OpenCategory}) &&
               !view.Find({Command::CloseCategory}), "start page search clear and launch");
+        TestAppMenu(surface, view, dpi, 1);
 
         view.search.clear();
         view.category.clear();
@@ -373,7 +761,7 @@ void TestPanel() {
             view.start.push_back({L"Pinned " + std::to_wstring(i), icon, false, true, id});
         }
         std::size_t nextId = 2;
-        // Category with exactly 4 apps: all 4 tiles are directly launchable.
+        // The fourth slot always opens a folder, including groups with exactly four apps.
         const auto exact4Header = static_cast<std::uint32_t>(view.start.size());
         view.start.push_back({L"刚好四项", nullptr, true, false, 0});
         for (int i = 0; i < 4; ++i) {
@@ -390,7 +778,7 @@ void TestPanel() {
         for (int group = 0; group < 10; ++group) {
             lastHeader = static_cast<std::uint32_t>(view.start.size());
             view.start.push_back({L"分类 " + std::to_wstring(group), nullptr, true, false, 0});
-            for (int item = 0; item < 5; ++item) {
+            for (int item = 0; item < (group == 9 ? 45 : 5); ++item) {
                 view.start.push_back({L"Item " + std::to_wstring(nextId), icon, false, false, nextId});
                 ++nextId;
             }
@@ -402,36 +790,71 @@ void TestPanel() {
               view.Find({Command::LaunchApp, exact4Header + 1}) &&
               view.Find({Command::LaunchApp, exact4Header + 2}) &&
               view.Find({Command::LaunchApp, exact4Header + 3}) &&
-              view.Find({Command::LaunchApp, exact4Header + 4}) &&
+              !view.Find({Command::LaunchApp, exact4Header + 4}) &&
+              view.Find({Command::OpenCategory, exact4Header}) && view.Find({Command::CategoryTitle, exact4Header}) &&
               view.Find({Command::LaunchApp, bigHeader + 1}) &&
               view.Find({Command::LaunchApp, bigHeader + 2}) &&
               view.Find({Command::LaunchApp, bigHeader + 3}) &&
               !view.Find({Command::LaunchApp, bigHeader + 4}) &&
               view.Find({Command::OpenCategory, bigHeader}) && view.scrollLimit > 0,
               "start page 3-column grouped cards");
+        view.category = view.start[exact4Header].name;
+        Draw(surface, view, dpi);
+        Check(view.Find({Command::CloseCategory}) && view.Find({Command::LaunchApp, exact4Header + 4}) &&
+              view.spots.size() == 5 && view.scrollLimit == 0, "compact single-row folder ends at the next header");
+        view.category.clear();
+        Draw(surface, view, dpi);
         Check(surface.Scroll(view, view.scrollLimit), "start overview scrolls");
         Draw(surface, view, dpi);
         Check(view.scroll > 0 && view.Find({Command::OpenCategory, lastHeader}),
               "start overview last category reachable after scrolling");
 
-        // Opened category view: simulates C++ projecting only the chosen category header and all its apps.
-        view.category = L"常用工具";
-        view.start.clear();
-        view.start.push_back({view.category, nullptr, true, false, 0});
-        for (int i = 0; i < 36; ++i) {
-            const auto id = static_cast<std::size_t>(i);
-            view.start.push_back({L"Tool " + std::to_wstring(i), icon, false, false, id});
-        }
-        view.scroll = 0;
+        TestPowerMenu(surface, view, dpi);
+        const float overview = view.scroll;
+        const auto preview = view.Find({Command::OpenCategory, lastHeader})->bounds;
+        view.category = view.start[lastHeader].name;
         Draw(surface, view, dpi);
         Check(view.Find({Command::CloseCategory}) && !view.Find({Command::OpenCategory}) &&
-              view.Find({Command::LaunchApp, 1}) && view.scrollLimit > 0,
-              "start opened category scrollable grid");
+              !view.Find({Command::StartSearch}) && !view.Find({Command::SessionMenu}) &&
+              !view.Find({Command::LaunchApp, 1}) && view.Find({Command::LaunchApp, lastHeader + 1}) &&
+              view.scroll == 0 && view.scrollLimit > 0, "folder owns the only scrollable hit map");
+        TestFolderEdges(surface, view, dpi);
+        if (dpi == 96) TestFolderEdges(surface, view, 120);
+        Draw(surface, view, dpi);
         const auto lastTile = static_cast<std::uint32_t>(view.start.size() - 1);
+        const Target first{Command::LaunchApp, lastHeader + 1}, last{Command::LaunchApp, lastTile};
+        Check(view.CategoryFocus(first, VK_DOWN, false) == Target{Command::LaunchApp, lastHeader + 5} &&
+              view.CategoryFocus(first, VK_TAB, true) == Target{Command::CloseCategory} &&
+              view.CategoryFocus(first, VK_END, false) == last && surface.Focus(view, last) &&
+              view.scroll > 0 && view.Find(last), "keyboard reaches an off-screen app and exports the new hits");
+        Check(view.CategoryFocus(last, VK_HOME, false) == first && surface.Focus(view, first) &&
+              view.scroll == 0 && view.Find(first), "keyboard returns to the first row");
         Check(surface.Scroll(view, view.scrollLimit), "start category scrolls");
         Draw(surface, view, dpi);
         Check(view.scroll > 0 && view.Find({Command::LaunchApp, lastTile}),
               "start category last tile visible after scrolling");
+        TestAppMenu(surface, view, dpi, lastTile);
+        view.category.clear();
+        Draw(surface, view, dpi);
+        Check(view.scroll == overview && view.Find({Command::OpenCategory, lastHeader}) &&
+              SameRect(preview, view.Find({Command::OpenCategory, lastHeader})->bounds),
+              "dismissing a scrolled folder preserves the original grid and scroll");
+        view.category = view.start[lastHeader].name;
+        if (dpi == 96) {
+            Check(surface.Present(view, Geometry(view, dpi, false)), "animate a folder on the existing page");
+            WidgetRect parent{};
+            Check(surface.Tick(parent) > 0 && parent.width == view.PanelWidth() && parent.height == view.Height(),
+                  "only the folder animates");
+            float x = 80.f, y = 40.f;
+            Check(surface.Hit(x, y).command == Command::Empty, "moving folder cannot pass through a pointer hit");
+            view.category.clear();
+            Check(surface.Present(view, Geometry(view, dpi, false)), "reverse an opening folder");
+            Sleep(200);
+            Check(surface.Tick(parent) == 0 && view.scroll == overview, "retired folder settles without replacing the page");
+            view.category = view.start[lastHeader].name;
+        }
+        Draw(surface, view, dpi);
+        Check(view.scroll == 0, "reopened folder has its own fresh scroll");
         const auto startGeometry = Geometry(view, dpi);
         Check(surface.Present(view, startGeometry, true), "close grouped Start to its Dock anchor");
         WidgetRect collapsed{};
@@ -451,6 +874,8 @@ void TestPanel() {
         Check(surface.Tick(bounds) >= 0 && bounds.width == 216.f * dpi / 96.f && bounds.height == 40.f * dpi / 96.f, "capsule bounds");
         surface.Reset();
     }
+    TestTrayDragMotion(surface, view);
+    TestTrayTip(surface, view);
     view.page = Page::Main;
     const auto animation = Geometry(view, 96, false);
     Check(surface.Present(view, animation), "start expansion");

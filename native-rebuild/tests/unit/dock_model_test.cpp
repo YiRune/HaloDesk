@@ -964,6 +964,25 @@ int main() {
               "ParseHotkeyString rejects empty or modifierless hotkeys");
     }
     {
+        Preferences tilePrefs, restoredTiles;
+        std::string tileJson;
+        Check(Encode(tilePrefs, tileJson) && tileJson.find("\"quickTileOrder\"") == std::string::npos &&
+              Decode(tileJson, restoredTiles, key) && restoredTiles.quickTileOrder.empty(),
+              "existing preferences keep the built-in quick button order");
+        tilePrefs.quickTileOrder = {"vpn", "quiet", "night"};
+        Check(Valid(tilePrefs, key) && Encode(tilePrefs, tileJson) && Decode(tileJson, restoredTiles, key) &&
+              restoredTiles.quickTileOrder == tilePrefs.quickTileOrder, "custom quick tiles round-trip by stable ID");
+        tilePrefs.quickTileOrder = {"vpn", "vpn"};
+        Check(!Valid(tilePrefs, key) && !Encode(tilePrefs, tileJson), "duplicate quick buttons are rejected");
+        const std::string tilePrefix = R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[],"quickTileOrder":)";
+        for (const char* badTiles : {R"(["vpn","vpn"])", R"(["invalid"])", R"([""])", R"([12])", R"("vpn")", "null"})
+            Check(!Decode(tilePrefix + badTiles + "}", restoredTiles, key), "malformed quick tile order rejected");
+        tilePrefs.quickTileOrder.clear();
+        for (auto tileIt = QuickTileIds.rbegin(); tileIt != QuickTileIds.rend(); ++tileIt) tilePrefs.quickTileOrder.emplace_back(*tileIt);
+        Check(Encode(tilePrefs, tileJson) && Decode(tileJson, restoredTiles, key) && restoredTiles.quickTileOrder == tilePrefs.quickTileOrder,
+              "both shortcut pages persist as one permutation");
+    }
+    {
         auto makeTrayKey = [](unsigned index) {
             constexpr char hex[] = "0123456789abcdef";
             std::string id = "tray:v1:";

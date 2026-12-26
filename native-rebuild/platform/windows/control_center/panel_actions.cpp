@@ -28,16 +28,14 @@ std::optional<SystemToggle> SystemSwitch(Command command) {
 }
 }  // namespace
 
-ToggleValues ReadSwitches(Page page, unsigned tilePage) {
+ToggleValues ReadSwitches(const PanelView::VisibleTiles& visible) {
     ToggleValues values{};
     for (std::size_t i = 0; i < values.size(); ++i) {
         const auto command = PanelView::Toggles[i];
-        if (page == Page::Sound) {
-            if (command == Command::Microphone) values[i] = ReadAccess(AccessAction::MicMute);
-        } else if ((command == Command::Night) == (tilePage == 0)) {
-            if (command == Command::Hotspot) values[i] = ReadHotspot();
-            else if (const auto key = SystemSwitch(command)) values[i] = ReadToggle(*key);
-        }
+        if (std::find(visible.begin(), visible.end(), command) == visible.end()) continue;
+        if (command == Command::Microphone) values[i] = ReadAccess(AccessAction::MicMute);
+        else if (command == Command::Hotspot) values[i] = ReadHotspot();
+        else if (const auto key = SystemSwitch(command)) values[i] = ReadToggle(*key);
     }
     return values;
 }

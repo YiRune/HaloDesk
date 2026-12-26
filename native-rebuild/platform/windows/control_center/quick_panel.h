@@ -9,6 +9,8 @@ struct DockSnapshot {
     std::wstring network;
     bool quiet = false, focus = false;
     UsageSummary usage{};
+    int remaining = 0;  // seconds, negative while paused
+    unsigned timerTotal = 0;
 };
 struct PanelAnchor {
     RECT capsule{}, bar{};
@@ -23,6 +25,12 @@ struct PanelAnchor {
     std::function<void(bool)> expanded;
     TrayOrder order;
     std::function<bool(const TrayOrder&)> saveOrder;
+    // DockSession owns the watcher and outlives this panel.
+    dock_sources::SystemNotificationWatcher* notifications = nullptr;
+    IslandTodoSource todos;
+    MediaTransport media;
+    std::vector<std::string> quickTileOrder;
+    std::function<bool(const std::vector<std::string>&)> saveQuickTiles;
 };
 class QuickPanel {
 public:

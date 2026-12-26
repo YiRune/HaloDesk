@@ -2,7 +2,8 @@
 // Adapted for HaloDesk, 2026-12-26. See vendor/smooth/SOURCES.md.
 //! A piece of glass together with what is in it. Painting happens only here; everything that
 //! moves is handed to the compositor.
-use crate::state::{State, What};
+use crate::state::{Command, Quick, State, What};
+use crate::tray_grid::TrayGrid;
 use crate::ui::{Ctx, Out, Spot, Ui};
 use crate::views;
 use smooth_compose::glass::{fade, zoom};
@@ -192,6 +193,7 @@ pub struct Page {
     chrome: Layer,
     size: Rect,
     body: Option<Body>,
+    tray: Option<TrayGrid>,
     hover: Option<Frame>,
     ring: Option<Frame>,
     focus: Option<Frame>,
@@ -214,6 +216,7 @@ impl Page {
             chrome,
             size: Rect::default(),
             body: None,
+            tray: None,
             hover: None,
             ring: None,
             focus: None,
@@ -268,6 +271,7 @@ impl Page {
         match self.out.body {
             Some((area, total)) => {
                 if swap || self.body.as_ref().is_none_or(|b| b.area != area || b.total != total) {
+                    if let Some(g) = &mut self.tray { g.detach_container(); }
                     let was = self.body.take();
                     let mut b = Body::new(cx, &self.root, area, total)?;
                     if swap {
@@ -296,6 +300,20 @@ impl Page {
                     }
                 }
             }
+        }
+        if *w == What::Quick(Quick::Background) && cx.st.tray.iter().any(|t| t.id != 0) {
+            if let Some(b) = &self.body {
+                if self.tray.is_none() {
+                    self.tray = Some(TrayGrid::new(cx)?);
+                }
+                if let Some(g) = &mut self.tray {
+                    g.sync(cx, &b.scroller, &b.hover.visual.cast()?, &self.above, b.area, b.scroll, &cx.st.tray)?;
+                }
+            } else if let Some(mut g) = self.tray.take() {
+                g.destroy(&self.above);
+            }
+        } else if let Some(mut g) = self.tray.take() {
+            g.destroy(&self.above);
         }
         if swap {
             // Places have new numbers: no frame may stay on the place it had.
@@ -390,6 +408,16 @@ impl Page {
     }
 
     pub fn hover(&mut self, cx: &Cx, p: Option<Place>) -> Result<()> {
+        if self.tray.as_ref().is_some_and(|g| g.dragging()) {
+            let time = cx.motion.content_in().mul_f32(0.6);
+            if let Some(f) = self.hover.as_ref() {
+                f.hide(time)?;
+            }
+            if let Some(b) = self.body.as_ref() {
+                b.hover.hide(time)?;
+            }
+            return Ok(());
+        }
         let k = cx.scale;
         let glow = p.and_then(|p| self.spot(p).and_then(|s| Some((p, s.r, s.glow?))));
         let (time, spring) = (cx.motion.content_in().mul_f32(0.6), cx.motion.feedback());
@@ -463,11 +491,46 @@ impl Page {
         }
     }
 
+    pub fn tray_drag(&mut self, cx: &Cx, place: Option<Place>, x: f32, y: f32) -> Result<()> {
+        match place {
+            Some(p) => {
+                if let Some(g) = self.tray.as_mut().filter(|g| g.dragging()) {
+                    return g.move_drag(x, y, cx.scale);
+                }
+                let Some(spot) = self.spot(p) else { return Ok(()) };
+                if spot.act.command != Command::Tray { return Ok(()); }
+                let index = spot.act.index as usize;
+                let Some(item) = cx.st.tray.get(index) else { return Ok(()) };
+                if item.id == 0 { return Ok(()); }
+                let Some(slot) = self.place(p) else { return Ok(()) };
+                if self.tray.is_none() {
+                    self.tray = Some(TrayGrid::new(cx)?);
+                }
+                if let Some(g) = &mut self.tray {
+                    g.begin_drag(cx, &self.above, item.id, slot, (x, y), item)?;
+                }
+            }
+            None => {
+                if let Some(g) = &mut self.tray {
+                    g.request_release();
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Returns whether there was anything to scroll. The pointer may be anywhere on the page.
     pub fn scroll(&mut self, cx: &Cx, w: &What, by: f32) -> Result<bool> {
         let spring = cx.motion.follow().map(|s| Spring::new(s.omega, 1.0));
         match self.body.as_mut().filter(|b| b.limit() > 0.0) {
-            Some(b) => b.go(cx, w, b.scroll + by, spring).map(|_| true),
+            Some(b) => {
+                if let Some(g) = &mut self.tray {
+                    if (b.scroll + by).clamp(0.0, b.limit()) != b.scroll {
+                        g.on_scroll(&self.above);
+                    }
+                }
+                b.go(cx, w, b.scroll + by, spring).map(|_| true)
+            }
             None => Ok(false),
         }
     }
@@ -488,7 +551,8 @@ impl Page {
             }
             now < *t
         });
-        self.gone.iter().map(|g| g.2).min()
+        let tray = self.tray.as_mut().and_then(|g| g.tick(now, &self.above));
+        self.gone.iter().map(|g| g.2).chain(tray).min()
     }
 }
 
@@ -508,6 +572,7 @@ impl Surface {
     /// `anchor`: the point that stays while the glass grows.
     pub fn new(cx: &Cx, style: &GlassStyle, overlay: (f32, f32), what: &What, r: Rect, anchor: (f32, f32)) -> Result<Surface> {
         let glass = Glass::new(cx.gfx, overlay)?;
+        if matches!(what, What::Category | What::Menu(_)) { glass.over()?; }
         glass.style(style, &cx.st.pal)?;
         glass.set_anchor(anchor.0, anchor.1)?;
         let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };

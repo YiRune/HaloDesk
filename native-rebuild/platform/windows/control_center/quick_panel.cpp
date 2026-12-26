@@ -7,7 +7,7 @@
 #include "platform/windows/widget_ui/window_layer_policy.h"
 #include "platform/windows/control_center/panel_picker.h"
 #include "platform/windows/control_center/start_page.h"
-#include "platform/windows/widget_ui/LumeWidgetMenu.h"
+#include "platform/windows/control_center/panel_session_menu.h"
 #include <dwmapi.h>
 #include <windowsx.h>
 #include <imm.h>
@@ -22,7 +22,9 @@ namespace {
 constexpr UINT Frame = WM_APP + 0x71a, Results = WM_APP + 0x71b, TrayChanged = WM_APP + 0x71c;
 constexpr wchar_t ClassName[] = L"HaloDesk.QuickPanel";
 constexpr UINT_PTR RefreshWifi = 0x287, Settle = 0x288, TrayRefresh = 0x289, TrayScroll = 0x28a;
-constexpr UINT_PTR TrayMenu = 0x28b;
+constexpr UINT_PTR TrayMenu = 0x28b, TrayTip = 0x28c;
+constexpr UINT TrayTipDelayMs = 450; // Upstream Smooth input.rs rest delay.
+constexpr UINT_PTR TileHover = 0x29e;
 enum class MenuStep : unsigned { KeepWaiting, TrackOwner, WaitForExit, Clear, Close, Restore };
 extern "C" MenuStep hd_tray_menu_step(HWND input, bool settled);
 constexpr float Margin = 8.f;
@@ -48,7 +50,8 @@ struct QuickPanel::Impl {
     HMONITOR monitor = nullptr;
     PanelView view;
     StartPage start;
-    float overviewScroll = 0, restoreScroll = 0;
+    bool suppressPopupChar = false;
+    Target categoryFocus, menuFocus;
     HIMC defaultIme = nullptr;
     PanelAnchor anchor;
     Action perform;
@@ -67,14 +70,16 @@ struct QuickPanel::Impl {
     bool sliding = false;
     UINT releaseButton = WM_LBUTTONUP;
     POINT pressedAt{};
+    int tileHoverPage = -1;
     unsigned wirelessRequest = 0;
     std::optional<bool> darkOverride;
     Target keyFocus;
     TrayCatalog tray;
     TrayDrag drag;
-    bool trayPending = false, trackingMenu = false, waitingForExit = false;
+    bool trayPending = false, trackingMenu = false, waitingForExit = false, tipShown = false;
     std::optional<UINT_PTR> deferredResults;
     std::uint64_t lastClick = 0;
+    std::uint32_t dragPlace = 0;
     ULONGLONG clickedAt = 0;
     float scrollStep = 0;
     POINT dragPoint{};
@@ -123,10 +128,12 @@ struct QuickPanel::Impl {
         return true;
     }
     void Hide() {
+        if (anchor.notifications) anchor.notifications->ShowDetails(false);
         const bool restore = visible;
         secret.reset();
         changing = trayPending = false;
         drag.Finish(view.devices.tray, false);
+        dragPlace = 0;
         scrollStep = 0;
         open = entering = sliding = visible = queued = false;
         deferredResults.reset();
@@ -136,6 +143,8 @@ struct QuickPanel::Impl {
             KillTimer(hwnd, Settle);
             KillTimer(hwnd, TrayRefresh);
             KillTimer(hwnd, TrayScroll);
+            CancelTip();
+            StopTileHover();
             EndTrayMenu();
             if (GetCapture() == hwnd) ReleaseCapture();
             for (HWND window : {visual, hwnd}) {
@@ -156,6 +165,8 @@ struct QuickPanel::Impl {
     }
     void Close(bool deactivated = false) {
         if (!open) return;
+        if (anchor.notifications) anchor.notifications->ShowDetails(false);
+        CancelTip();
         EndTrayMenu();
         secret.reset();
         changing = false;
@@ -168,6 +179,39 @@ struct QuickPanel::Impl {
         changedAt = AnimationSeconds();
         if (!surface.Present(view, geometry, true)) { Hide(); return; }
         SetTimer(hwnd, Settle, 280, nullptr);
+    }
+    bool RefreshClock(const DockSnapshot& snapshot, bool initial = false) {
+        if (view.page != Page::Clock || (!initial && GetCapture() == hwnd)) return false;
+        auto& page = view.clock;
+        if (initial) {
+            page.Open(anchor.todos);
+            if (anchor.notifications) anchor.notifications->ShowDetails(true);
+        }
+        SYSTEMTIME local{};
+        GetLocalTime(&local);
+        bool changed = page.UpdateTime(local, anchor.todos);
+        if (anchor.notifications) {
+            const auto notes = anchor.notifications->Details();
+            if (notes != page.notes) {
+                page.notes = notes;
+                changed = true;
+            }
+        }
+        const auto now = GetTickCount64();
+        if (anchor.media.read && now >= page.nextTrackRead) {
+            page.nextTrackRead = now + 850;
+            auto track = anchor.media.read();
+            if (!(page.track == track)) {
+                page.track = std::move(track);
+                changed = true;
+            }
+        }
+        if (page.remaining != snapshot.remaining || page.timerTotal != snapshot.timerTotal) {
+            page.remaining = snapshot.remaining;
+            page.timerTotal = snapshot.timerTotal;
+            changed = true;
+        }
+        return changed;
     }
     void SetStatus(const DockSnapshot& snapshot) {
         view.status = snapshot.status;
@@ -231,6 +275,7 @@ struct QuickPanel::Impl {
     void Resize() { Invalidate(); }
     void ResetInteraction() {
         if (GetCapture() == hwnd) ReleaseCapture();
+        CancelTip();
         sliding = false;
         keyFocus = view.pressed = view.hovered = {};
         view.spots.clear();
@@ -246,11 +291,17 @@ struct QuickPanel::Impl {
         const auto& previous = view.devices.tray;
         if (!std::equal(previous.begin(), previous.end(), items.begin(), items.end(),
                         [](const auto& a, const auto& b) { return a.SameIdentity(b); })) {
+            CancelTip();
             if (view.hovered.command == Cmd::Tray) view.hovered = {};
             if (keyFocus.command == Cmd::Tray) keyFocus = {};
         }
         view.devices.tray = std::move(items);
         Invalidate();
+    }
+    void CancelTip() {
+        if (hwnd) KillTimer(hwnd, TrayTip);
+        if (tipShown && hwnd && open && visible) SetTimer(hwnd, Settle, reduced ? 1 : 160, nullptr);
+        tipShown = false;
     }
     void EndTrayMenu() {
         if (trackingMenu) KillTimer(hwnd, TrayMenu);
@@ -290,14 +341,19 @@ struct QuickPanel::Impl {
             RefreshTray();
         }
     }
-    void DragTray(Target hit, POINT point, float y) {
+    void DragTray(Target hit, POINT point, float x, float y) {
         dragPoint = point;
         if (!drag.Started()) {
             if (std::abs(point.x - pressedAt.x) < GetSystemMetricsForDpi(SM_CXDRAG, dpi) &&
                 std::abs(point.y - pressedAt.y) < GetSystemMetricsForDpi(SM_CYDRAG, dpi)) return;
             lastClick = 0;
+            CancelTip();
+            dragPlace = view.Place(view.pressed);
             drag.Begin(view.devices.tray, view.pressed.index);
             surface.Input(Feedback::Release);
+            if (dragPlace) surface.Input(Feedback::TrayDrag, dragPlace, x, y);
+        } else if (dragPlace) {
+            surface.Input(Feedback::TrayDrag, dragPlace, x, y);
         }
         if (hit.command == Cmd::Tray && drag.Preview(view.devices.tray, hit.index)) Invalidate();
         const auto& body = view.body;
@@ -329,6 +385,8 @@ struct QuickPanel::Impl {
             else view.message = L"无法保存后台应用顺序";
         }
         drag.Finish(view.devices.tray, saved);
+        dragPlace = 0;
+        surface.Input(Feedback::TrayDrag, 0, x, y);
         Invalidate();
     }
     void ReadSound() {
@@ -387,13 +445,13 @@ struct QuickPanel::Impl {
     }
     void LoadControls() {
         const auto page = view.page;
-        const auto tile = view.tilePage;
+        const auto visibleTiles = view.CurrentTiles();
         if (page != Page::Main && page != Page::Sound && page != Page::Access &&
             page != Page::Project && page != Page::Vpn) return;
         const auto id = ++detailRequest;
-        backend->Async(hwnd, [this, page, tile, id] {
+        backend->Async(hwnd, [this, page, visibleTiles, id] {
             auto options = ReadOptions(page);
-            const auto toggles = page == Page::Main || page == Page::Sound ? ReadSwitches(page, tile) : ToggleValues{};
+            const auto toggles = page == Page::Main || page == Page::Sound ? ReadSwitches(visibleTiles) : ToggleValues{};
             return [this, id, toggles, options = std::move(options)]() mutable {
                 if (!open || detailRequest != id) return;
                 view.options = std::move(options);
@@ -428,8 +486,67 @@ struct QuickPanel::Impl {
         });
         Invalidate();
     }
+    void StopTileHover() {
+        KillTimer(hwnd, TileHover);
+        tileHoverPage = -1;
+    }
+    void DragQuickTile(Target hit, POINT point, bool wheel = false) {
+        if (!view.MovingTile()) {
+            if (!wheel && std::abs(point.x - pressedAt.x) < GetSystemMetricsForDpi(SM_CXDRAG, dpi) &&
+                std::abs(point.y - pressedAt.y) < GetSystemMetricsForDpi(SM_CYDRAG, dpi)) return;
+            view.tileFrom = view.TileSlot(view.pressed);
+            if (!view.MovingTile()) return;
+            view.tileWheel = 0;
+            view.hovered = {};
+            surface.Input(Feedback::Release);
+            surface.Input(Feedback::Hover);
+            Invalidate();
+        }
+        const auto slot = view.TileSlot(hit);
+        if (view.tileTo != slot) {
+            view.tileTo = slot;
+            Invalidate();
+        }
+        const int next = hit.command == Cmd::TilePage && hit.index != view.tilePage ? static_cast<int>(hit.index) : -1;
+        if (tileHoverPage == next) return;
+        StopTileHover();
+        tileHoverPage = next;
+        if (next >= 0) SetTimer(hwnd, TileHover, 360, nullptr);
+    }
+    void CommitTile(unsigned slot) {
+        StopTileHover();
+        const unsigned original = view.tileFrom / PanelView::TilesPerPage;
+        const bool saved = view.DropTile(slot, [this](const auto& ids) {
+            if (!anchor.saveQuickTiles || !anchor.saveQuickTiles(ids)) return false;
+            anchor.quickTileOrder = ids;
+            return true;
+        });
+        if (!saved || slot == PanelView::NoTile) view.tilePage = original;
+        else view.tilePage = slot / PanelView::TilesPerPage;
+        if (!saved) view.message = L"无法保存快捷按钮顺序";
+        else if (!changing && slot != PanelView::NoTile) view.message.clear();
+        view.tileWheel = 0;
+        ResetInteraction();
+        if (!Paint(true)) { Hide(); return; }
+        // Same-page swaps and cancellations keep the same set of live switches.
+        if (!changing && view.tilePage != original) LoadControls();
+    }
     void TurnTiles(int direction) {
-        if (GetCapture() == hwnd || !view.ChangeTiles(direction)) return;
+        if ((GetCapture() == hwnd && !view.MovingTile()) || !view.ChangeTiles(direction)) return;
+        if (view.MovingTile()) {
+            StopTileHover();
+            view.tileTo = PanelView::NoTile;
+            // Keep capture. Publish the destination hit map before the next button-up.
+            // Provider results are deferred during capture, so read the final page at drop.
+            if (!Paint(true)) { Hide(); return; }
+            POINT cursor{};
+            if (GetCursorPos(&cursor)) {
+                auto [x, y] = Local(cursor);
+                view.tileTo = view.TileSlot(surface.Hit(x, y));
+                Invalidate();
+            }
+            return;
+        }
         ResetInteraction();
         view.message.clear();
         changing = false;
@@ -448,6 +565,9 @@ struct QuickPanel::Impl {
         view.message.clear();
         view.reading = false;
         view.page = page;
+        view.menu = {};
+        if (page == Page::Main) view.RestoreTiles(anchor.quickTileOrder);
+        view.category.clear();
         if (ShowsTray()) {
             view.devices.tray = tray.Read(anchor.order);
             trayPending = false;
@@ -600,24 +720,85 @@ struct QuickPanel::Impl {
             return [this, ok] { if (!ok && open) ReadSound(); };
         });
     }
-    void ProjectStart(bool resetScroll = true) {
+    void ProjectStart() {
         ResetInteraction();
-        if (resetScroll && view.scroll > 0) surface.Scroll(view, -view.scrollLimit);
+        if (!view.HasPopup() && view.scroll > 0) surface.Scroll(view, -view.scrollLimit);
         start.Project(anchor, view);
         Invalidate();
     }
-    void OpenCategory(std::size_t index) {
-        if (view.page != Page::Start || !view.category.empty() || !view.search.empty() ||
-            !index || index >= view.start.size() || !view.start[index].header) return;
-        overviewScroll = view.scroll;
-        view.category = view.start[index].name;
-        ProjectStart();
+    void RefreshPopup(Target focus = {}) {
+        ResetInteraction();
+        if (view.page == Page::Start) ImmAssociateContext(hwnd, view.HasPopup() ? nullptr : defaultIme);
+        // Commit the new top layer and its hit map before another pointer or key can arrive.
+        if (!Paint(true)) { Hide(); return; }
+        if (focus.command != Cmd::Empty && view.Find(focus)) FocusTarget(focus);
     }
-    void CloseCategory() {
-        if (view.page != Page::Start || view.category.empty()) return;
-        view.category.clear();
-        restoreScroll = overviewScroll;
-        ProjectStart();
+    void DismissPopup(bool keyboard) {
+        Target parent;
+        if (view.menu.Open()) {
+            parent = menuFocus;
+            view.menu = {};
+        } else if (!view.category.empty()) {
+            if (keyboard && categoryFocus.command != Cmd::Empty) {
+                // A pin edit may have moved the header. Restore the actual opener
+                // (title or preview), without scrolling for a pointer-opened popup.
+                for (std::size_t i = 1; i < view.start.size(); ++i) {
+                    if (view.start[i].header && view.start[i].name == view.category) {
+                        parent = {categoryFocus.command, static_cast<unsigned>(i)};
+                        break;
+                    }
+                }
+            }
+            view.category.clear();
+        } else return;
+        RefreshPopup(keyboard ? parent : Target{});
+    }
+    void OpenMenu(Target owner, std::optional<POINT> point = {}) {
+        const auto* spot = view.Find(owner);
+        if (!spot || view.menu.Open() || changing) return;
+        const auto& b = spot->bounds;
+        float x = b.x + b.width * .5f, y = b.y;
+        if (owner.command == Cmd::SessionMenu) {
+            if (!view.category.empty()) return;
+            view.menu.owner = owner;
+        } else {
+            if (!start.OpenAppMenu(view, owner.index)) return;
+            if (point) {
+                const auto pos = Local(*point);
+                x = pos.first;
+                y = pos.second;
+            } else y += b.height * .5f;
+        }
+        view.menu.x = static_cast<unsigned>(std::lround(std::max(x, 0.f)));
+        view.menu.y = static_cast<unsigned>(std::lround(std::max(y, 0.f)));
+        menuFocus = point ? Target{} : owner;
+        RefreshPopup();
+    }
+    void ChooseMenu(Target choice) {
+        if (!view.Find(choice) || changing) return;
+        if (view.menu.owner.command == Cmd::SessionMenu) {
+            switch (choice.command) {
+            case Cmd::SessionLock: case Cmd::SessionSleep: case Cmd::SessionSignOut:
+            case Cmd::SessionRestart: case Cmd::SessionShutDown:
+                Hide();
+                ExecuteSessionCommand(hwnd, choice.command);
+                return;
+            default: return;
+            }
+        }
+        if (!start.MatchesAppMenu(view, choice.index)) { DismissPopup(false); return; }
+        if (choice.command == Cmd::MenuLaunch) {
+            DismissPopup(false);
+            LaunchApp(choice.index);
+        } else if (choice.command == Cmd::MenuPin) {
+            const bool pinned = view.menu.pinned;
+            view.menu = {};
+            const bool saved = start.TogglePin(anchor, view, choice.index);
+            view.message = saved ? (pinned ? L"已在 HaloDesk 中取消固定" : L"已固定到 HaloDesk 开始菜单")
+                                 : L"未能保存固定项";
+            if (saved) start.Project(anchor, view);
+            RefreshPopup();
+        }
     }
     void LoadStart() {
         backend->Async(hwnd, [this] {
@@ -647,40 +828,10 @@ struct QuickPanel::Impl {
             };
         });
     }
-    void UseApp(std::size_t slot, bool menu, std::optional<POINT> point = {}) {
+    void LaunchApp(std::size_t slot) {
         if (!open || view.page != Page::Start || changing) return;
         const auto* app = start.Resolve(view, slot);
         if (!app) return;
-        if (menu) {
-            if (!point) {
-                const auto* spot = view.Find({Cmd::LaunchApp, static_cast<unsigned>(slot)});
-                if (!spot) return;
-                const auto& b = spot->bounds;
-                point = POINT{destination.left + std::lround((b.x + b.width * .5f) * dpi / 96.f),
-                              destination.top + std::lround((b.y + b.height * .5f) * dpi / 96.f)};
-            }
-            // The menu has a nested message loop. Validate the identity and
-            // action again after it returns, even if the list was refreshed.
-            const auto id = app->id;
-            const bool pinned = view.start[slot].pinned;
-            const HWND owner = hwnd;
-            const std::vector<LumeWidgetMenu::Action> actions{
-                {L"打开", 1}, {pinned ? L"从开始菜单取消固定" : L"固定到开始菜单", 2}};
-            const auto choice = LumeWidgetMenu::ShowItems(
-                owner, *point, actions, true, LumeWidgetMenu::Scope::Application);
-            if (!choice || GetWindowLongPtrW(owner, GWLP_USERDATA) != reinterpret_cast<LONG_PTR>(this) ||
-                !open || view.page != Page::Start || changing) return;
-            app = start.Resolve(view, slot);
-            if (!app || app->id != id || view.start[slot].pinned != pinned) return;
-            if (choice == 2) {
-                const bool saved = start.TogglePin(anchor, view, slot);
-                view.message = saved ? (pinned ? L"已在 HaloDesk 中取消固定" : L"已固定到 HaloDesk 开始菜单")
-                                     : L"未能保存固定项";
-                ProjectStart(false);
-                return;
-            }
-            if (choice != 1) return;
-        }
         changing = true;
         backend->Async(hwnd, [this, id = app->id] {
             bool ok = false;
@@ -693,7 +844,7 @@ struct QuickPanel::Impl {
         });
     }
     void SearchChar(wchar_t ch) {
-        if (!open || (ch < L' ' && ch != L'\b') || ch == 127) return;
+        if (!open || view.HasPopup() || (ch < L' ' && ch != L'\b') || ch == 127) return;
         if (ch == L'\b') {
             if (view.search.empty()) return;
             if (IS_LOW_SURROGATE(view.search.back())) view.search.pop_back();
@@ -714,8 +865,12 @@ struct QuickPanel::Impl {
                                 (page == Page::Start) == (anchor.entry == Page::Start);
         if (open && sameAnchor) {
             if (anchor.entry != page) {
+                if (anchor.notifications) anchor.notifications->ShowDetails(false);
+                view.clock = {};
                 anchor = std::move(next);
                 Navigate(page);
+                SetStatus(snapshot);
+                RefreshClock(snapshot, true);
                 if (page == Page::Main) Fetch();
             } else Close();
             return true;
@@ -728,7 +883,8 @@ struct QuickPanel::Impl {
             view = {};
             start = {}; // A cancelled icon batch cannot be reused by a new snapshot.
         }
-        overviewScroll = restoreScroll = 0;
+        suppressPopupChar = false;
+        categoryFocus = menuFocus = keyFocus = {};
         anchor = std::move(next);
         monitor = target;
         perform = std::move(action);
@@ -741,10 +897,12 @@ struct QuickPanel::Impl {
             view.message = L"正在读取应用…";
         }
         view.page = page;
+        view.RestoreTiles(anchor.quickTileOrder);
         view.layout = anchor.layout;
         if (ShowsTray()) view.devices.tray = tray.Read(anchor.order);
         trayPending = false;
         SetStatus(snapshot);
+        RefreshClock(snapshot, true);
         open = true;
         entering = !reduced;
         changedAt = now;
@@ -770,10 +928,6 @@ struct QuickPanel::Impl {
         queued = false;
         if (!open) return true;
         if ((!arranged && !Layout()) || !open || !surface.Present(view, geometry)) return false;
-        if (restoreScroll > 0) {
-            surface.Scroll(view, restoreScroll - view.scroll);
-            restoreScroll = 0;
-        }
         LoadIcons();
         if (keyFocus.command != Cmd::Empty) surface.Input(Feedback::Focus, view.Place(keyFocus));
         else if (view.hovered.command != Cmd::Empty) surface.Input(Feedback::Hover, view.Place(view.hovered));
@@ -824,16 +978,117 @@ struct QuickPanel::Impl {
         }
         Invalidate();
     }
+    void RefreshCalendar(bool keyboard = false) {
+        view.clock.Refresh(anchor.todos);
+        ResetInteraction();
+        if (keyboard) {
+            for (std::size_t i = 0; i < view.clock.cells.size(); ++i)
+                if (view.clock.cells[i].selected) keyFocus = {Cmd::CalendarPick, static_cast<unsigned>(i)};
+        }
+        Invalidate();
+    }
+    void InvokeClock(Target t) {
+        auto& page = view.clock;
+        auto call = perform;
+        using Level = ClockPage::Level;
+        switch (t.command) {
+        case Cmd::CalendarStep: page.Step(t.index ? 1 : -1); break;
+        case Cmd::CalendarZoom:
+            page.level = page.level == Level::Days ? Level::Months :
+                         page.level == Level::Months ? Level::Years : Level::Days;
+            page.expanded = true;
+            break;
+        case Cmd::CalendarToday: page.Today(); break;
+        case Cmd::CalendarPick: if (!page.Pick(t.index)) return; break;
+        case Cmd::CalendarExpand: page.expanded = !page.expanded; break;
+        case Cmd::ClockTab: page.agenda = t.index != 0; break;
+        case Cmd::TimeSettings: Hide(); OpenPage(L"ms-settings:dateandtime"); return;
+        case Cmd::NotificationAccess:
+            if (dock_sources::RequestNotificationAccess()) {
+                if (anchor.notifications) anchor.notifications->Wake();
+                return;
+            }
+            [[fallthrough]];
+        case Cmd::NotificationPrivacy: Hide(); OpenPage(L"ms-settings:privacy-notifications"); return;
+        case Cmd::NotificationCenter: Hide(); if (call) call(t.command, 0); return;
+        case Cmd::NotesClear: case Cmd::NoteDismiss: case Cmd::NoteOpen: {
+            if (!page.notes || !anchor.notifications) return;
+            const auto* note = t.command == Cmd::NotesClear ? nullptr : page.notes->Find(t.index);
+            if (!note && t.command != Cmd::NotesClear) return;
+            if (note && t.command == Cmd::NoteOpen) {
+                backend->Async(hwnd, [this, id = note->appId] {
+                    const bool activated = dock_sources::ActivateNotificationApp(id);
+                    return [this, activated] {
+                        if (!open || view.page != Page::Clock) return;
+                        if (activated) Close();
+                        else InvokeClock({Cmd::NotificationCenter});
+                    };
+                });
+            } else anchor.notifications->Dismiss(*page.notes, note);
+            return;
+        }
+        case Cmd::TaskToggle:
+            if (!page.writable || !anchor.todos.toggle || t.index >= page.tasks.size()) return;
+            anchor.todos.toggle(page.tasks[t.index]);
+            if (!open || view.page != Page::Clock) return;
+            break;
+        case Cmd::TaskAdd: case Cmd::TaskEdit: {
+            auto edit = anchor.todos.edit;
+            if (!edit || !page.writable || (t.command == Cmd::TaskEdit && t.index >= page.tasks.size())) return;
+            const auto id = t.command == Cmd::TaskEdit ? page.tasks[t.index].id : std::string{};
+            const auto day = page.selected;
+            Hide();
+            edit(id, day);
+            return;
+        }
+        case Cmd::Transport:
+            if (anchor.media.control && !page.track.id.empty() && t.index <= static_cast<unsigned>(MediaButton::Next)) {
+                anchor.media.control(page.track, static_cast<MediaButton>(t.index));
+                page.nextTrackRead = 0;
+            }
+            return;
+        case Cmd::FocusMinutes:
+            page.minutes = std::clamp(page.minutes + (t.index ? 5 : -5), 5, 240);
+            Invalidate();
+            return;
+        case Cmd::TimerStart: case Cmd::TimerPause: case Cmd::TimerEnd:
+            if (call) call(t.command, t.index ? static_cast<int>(t.index) : page.minutes);
+            return;
+        default: return;
+        }
+        RefreshCalendar(keyFocus.command == Cmd::CalendarPick);
+    }
     void Invoke(Target t, TrayClick click = TrayClick::Left, std::optional<POINT> point = std::nullopt) {
         if (!open || t.IsSlider() || t.command == Cmd::Empty) return;
+        if (view.menu.Open()) {
+            if (click == TrayClick::Left) ChooseMenu(t);
+            return;
+        }
+        if (!view.category.empty() && !view.Find(t)) return;
         const auto command = t.command;
         auto call = perform;
+        if (view.page == Page::Clock && command >= Cmd::CalendarStep && command <= Cmd::TimerEnd) {
+            InvokeClock(t);
+            return;
+        }
         const auto launch = [this](const wchar_t* uri) { Hide(); OpenPage(uri); };
         switch (command) {
-        case Cmd::OpenCategory: OpenCategory(t.index); return;
-        case Cmd::CloseCategory: CloseCategory(); return;
-        case Cmd::LaunchApp: UseApp(t.index, click == TrayClick::Right, point); return;
-        case Cmd::StartPin: UseApp(t.index, true, point); return;
+        case Cmd::SessionMenu: OpenMenu(t, point); return;
+        case Cmd::OpenCategory: case Cmd::CategoryTitle:
+            if (start.OpenCategory(view, t.index)) {
+                categoryFocus = point ? Target{} : t;
+                RefreshPopup(point ? Target{} : Target{Cmd::LaunchApp, t.index + 1});
+            }
+            return;
+        case Cmd::CloseCategory: DismissPopup(!point); return;
+        case Cmd::LaunchApp:
+            if (click == TrayClick::Right) OpenMenu(t, point);
+            else LaunchApp(t.index);
+            return;
+        case Cmd::StartPin: OpenMenu({Cmd::LaunchApp, t.index}, point); return;
+        case Cmd::DismissPopup: case Cmd::MenuLaunch: case Cmd::MenuPin: case Cmd::SessionLock:
+        case Cmd::SessionSleep: case Cmd::SessionSignOut: case Cmd::SessionRestart: case Cmd::SessionShutDown:
+            return; // Never forward stale submenu actions to the Dock.
         case Cmd::StartSearch: keyFocus = {}; SetFocus(hwnd); return;
         case Cmd::ClearSearch: view.search.clear(); ProjectStart(); return;
         case Cmd::RefreshUsage:
@@ -870,7 +1125,12 @@ struct QuickPanel::Impl {
         case Cmd::Mode: case Cmd::Plan: ChangePower(t); break;
         case Cmd::Network: ChooseNetwork(t); break;
         case Cmd::ChannelMute: MuteChannel(t); break;
-        case Cmd::Mixer: ResetInteraction(); view.mixer = !view.mixer; view.scroll = 0; break;
+        case Cmd::Mixer:
+            ResetInteraction();
+            view.mixer = !view.mixer;
+            view.scroll = 0;
+            if (!view.mixer && !changing) LoadControls();
+            break;
         case Cmd::Appearance: darkOverride = view.theme.dark = !view.theme.dark; break;
         case Cmd::Bluetooth: case Cmd::Wifi: {
             auto& enabled = command == Cmd::Wifi ? view.devices.wifi : view.devices.bluetooth;
@@ -918,7 +1178,7 @@ struct QuickPanel::Impl {
         case Cmd::Option: InvokeControl(t); return;
         case Cmd::Lock: Hide(); LockWorkStation(); return;
         case Cmd::Quiet: case Cmd::Focus: case Cmd::Mute:
-            if (call) call(command, 0);
+            if (call) call(command, command == Cmd::Focus && view.page == Page::Clock ? view.clock.minutes : 0);
             break;
         default:
             Hide();
@@ -935,25 +1195,43 @@ struct QuickPanel::Impl {
         auto [x, y] = Local(point);
         const Target hit = surface.Hit(x, y);
         keyFocus = {};
+        if (message == WM_RBUTTONDOWN && view.MovingTile() && GetCapture() == hwnd) {
+            ReleaseCapture();
+            return;
+        }
+        if (hit.command == Cmd::DismissPopup && GetCapture() != hwnd &&
+            (message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN || message == WM_MBUTTONDOWN)) {
+            DismissPopup(false);
+            return; // No capture, so this gesture's button-up cannot click through.
+        }
         if (message == WM_MOUSEMOVE) {
+            if (GetCapture() == hwnd && releaseButton == WM_LBUTTONUP &&
+                (view.MovingTile() || view.TileSlot(view.pressed) != PanelView::NoTile)) {
+                DragQuickTile(hit, point);
+                if (view.MovingTile()) return;
+            }
             if (GetCapture() == hwnd && view.pressed.command == Cmd::Tray && releaseButton == WM_LBUTTONUP)
-                DragTray(hit, point, y);
+                DragTray(hit, point, x, y);
             if (sliding) {
                 if (const auto* spot = view.Find(view.pressed)) Slider(view.pressed, spot->Percentage(x));
             }
-            if (!(view.hovered == hit)) {
+            if (!drag.Started() && !(view.hovered == hit)) {
                 view.hovered = hit;
                 surface.Input(Feedback::Hover, view.Place(hit));
+                CancelTip();
+                if (open && ShowsTray() && hit.command == Cmd::Tray && !trackingMenu && GetCapture() != hwnd)
+                    SetTimer(hwnd, TrayTip, TrayTipDelayMs, nullptr);
             }
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
             TrackMouseEvent(&track);
         } else if ((message == WM_LBUTTONDOWN && hit.command != Cmd::Empty) ||
                    ((message == WM_RBUTTONDOWN || message == WM_MBUTTONDOWN) && hit.command == Cmd::Tray) ||
                    (message == WM_RBUTTONDOWN && hit.command == Cmd::LaunchApp)) {
-            if (hit.command == Cmd::LaunchApp && !view.Find(hit)) return;
+            if ((view.HasPopup() || hit.command == Cmd::LaunchApp) && !view.Find(hit)) return;
             if (GetCapture() == hwnd) return;
             releaseButton = message == WM_RBUTTONDOWN ? WM_RBUTTONUP : message == WM_MBUTTONDOWN ? WM_MBUTTONUP : WM_LBUTTONUP;
             pressedAt = point;
+            CancelTip();
             SetCapture(hwnd);
             sliding = hit.IsSlider();
             view.pressed = view.hovered = hit;
@@ -963,6 +1241,10 @@ struct QuickPanel::Impl {
                 if (const auto* spot = view.Find(hit)) Slider(hit, spot->Percentage(x));
             }
         } else if (message == releaseButton && GetCapture() == hwnd) {
+            if (view.MovingTile()) {
+                CommitTile(view.TileSlot(hit));
+                return;
+            }
             const bool invoke = view.pressed == hit && !sliding && !drag.Started();
             if (drag.Started()) DropTray(hit, x, y);
             ReleaseCapture();
@@ -970,7 +1252,24 @@ struct QuickPanel::Impl {
                                     message == WM_MBUTTONUP ? TrayClick::Middle : TrayClick::Left, point);
         }
     }
-    void Key(WPARAM key) {
+    void FocusTarget(Target t) {
+        if (view.page == Page::Start || view.menu.Open()) {
+            if (!surface.Focus(view, t)) t = {};
+            LoadIcons();
+        } else surface.Input(Feedback::Focus, view.Place(t));
+        keyFocus = view.hovered = t;
+    }
+    void Key(WPARAM key, bool repeat) {
+        if (!open) return;
+        if (repeat && key == VK_ESCAPE && view.page == Page::Main) return;
+        const bool popup = view.HasPopup();
+        const bool spaceAction = key == VK_SPACE && view.page == Page::Start &&
+                                 keyFocus.command != Cmd::StartSearch && view.Find(keyFocus);
+        // TranslateMessage queues WM_CHAR before we dismiss or activate the popup.
+        suppressPopupChar = (popup && (key == VK_BACK || key == VK_SPACE)) || spaceAction;
+        if (repeat && (popup || view.page == Page::Start) &&
+            (key == VK_ESCAPE || key == VK_RETURN || key == VK_APPS || key == VK_F10 ||
+             (key == VK_SPACE && suppressPopupChar))) return;
         if (GetCapture() == hwnd) {
             if (key == VK_ESCAPE) ReleaseCapture();
             return;
@@ -980,11 +1279,70 @@ struct QuickPanel::Impl {
             else if (key == VK_RETURN) Join(joining);
             return;
         }
-        if (open && view.page == Page::Start) {
-            if ((key == VK_ESCAPE || key == VK_BACK) && view.search.empty() && !view.category.empty()) {
-                CloseCategory();
+        if (popup && (key == VK_ESCAPE || key == VK_BACK)) { DismissPopup(true); return; }
+        if (view.page == Page::Clock && !entering) {
+            auto& calendar = view.clock;
+            if (key == VK_HOME) { InvokeClock({Cmd::CalendarToday}); return; }
+            if (key == VK_PRIOR || key == VK_NEXT) {
+                calendar.Step(key == VK_NEXT ? 1 : -1);
+                calendar.expanded = true;
+                RefreshCalendar(true);
                 return;
             }
+            if (key == VK_ESCAPE && calendar.level != ClockPage::Level::Days) {
+                calendar.level = ClockPage::Level::Days;
+                RefreshCalendar(true);
+                return;
+            }
+            if (calendar.expanded && (keyFocus.command == Cmd::CalendarPick || keyFocus.command == Cmd::Empty) &&
+                (key == VK_LEFT || key == VK_RIGHT || key == VK_UP || key == VK_DOWN)) {
+                const bool days = calendar.level == ClockPage::Level::Days;
+                const int offset = (key == VK_LEFT || key == VK_UP ? -1 : 1) *
+                    (key == VK_UP || key == VK_DOWN ? (days ? 7 : 4) : 1);
+                if (days) calendar.Move(offset);
+                else {
+                    const auto level = calendar.level;
+                    calendar.level = level == ClockPage::Level::Months ? ClockPage::Level::Days : ClockPage::Level::Months;
+                    calendar.Step(offset);
+                    calendar.level = level;
+                }
+                RefreshCalendar(true);
+                return;
+            }
+        }
+        if (GetKeyState(VK_CONTROL) < 0 && view.TileSlot(keyFocus) != PanelView::NoTile &&
+            (key == VK_LEFT || key == VK_RIGHT || key == VK_UP || key == VK_DOWN || key == VK_PRIOR || key == VK_NEXT)) {
+            if (repeat) return;
+            const Target source = keyFocus;
+            const int from = static_cast<int>(view.TileSlot(source));
+            const int step = key == VK_LEFT ? -1 : key == VK_RIGHT ? 1 : key == VK_UP ? -4 :
+                             key == VK_DOWN ? 4 : key == VK_PRIOR ? -8 : 8;
+            const int to = from + step;
+            if (to < 0 || to >= static_cast<int>(PanelView::NoTile) ||
+                ((key == VK_LEFT || key == VK_RIGHT) && from / 4 != to / 4)) return;
+            view.tileFrom = static_cast<unsigned>(from);
+            CommitTile(static_cast<unsigned>(to));
+            if (open) FocusTarget(source);
+            return;
+        }
+        const bool shift = GetKeyState(VK_SHIFT) < 0;
+        if (view.page == Page::Start && (key == VK_APPS || (key == VK_F10 && shift))) {
+            if (keyFocus.command == Cmd::LaunchApp) OpenMenu(keyFocus);
+            return;
+        }
+        if (view.menu.Open()) {
+            if (key == VK_PRIOR || key == VK_NEXT) return;
+            if ((key == VK_HOME || key == VK_END) && !view.spots.empty()) {
+                FocusTarget(key == VK_HOME ? view.spots.front().target : view.spots.back().target);
+                return;
+            }
+        } else if (!view.category.empty()) {
+            if (key == VK_TAB || key == VK_LEFT || key == VK_RIGHT || key == VK_DOWN || key == VK_UP ||
+                key == VK_HOME || key == VK_END) {
+                FocusTarget(view.CategoryFocus(keyFocus, key, shift));
+                return;
+            }
+        } else if (view.page == Page::Start) {
             if (key == VK_BACK) return; // WM_CHAR handles deletion, including UTF-16 pairs.
             if (key == VK_ESCAPE && !view.search.empty()) { view.search.clear(); ProjectStart(); return; }
             if (key == VK_RETURN && !view.Find(keyFocus)) {
@@ -993,8 +1351,7 @@ struct QuickPanel::Impl {
                 }
                 return;
             }
-            if (key == VK_APPS && keyFocus.command == Cmd::LaunchApp) { UseApp(keyFocus.index, true); return; }
-            if (key == VK_SPACE) return;
+            if (key == VK_SPACE && !spaceAction) return;
         }
         if (key == VK_ESCAPE || key == VK_BACK) {
             if (open && view.page != anchor.entry) Navigate(anchor.entry);
@@ -1007,6 +1364,7 @@ struct QuickPanel::Impl {
         }
         if (open && (key == VK_PRIOR || key == VK_NEXT) && surface.Scroll(view, key == VK_NEXT ? view.body.height : -view.body.height)) {
             keyFocus = view.hovered = {};
+            CancelTip();
             surface.Input(Feedback::Hover);
             LoadIcons();
             return;
@@ -1020,11 +1378,10 @@ struct QuickPanel::Impl {
             return;
         }
         if (key != VK_TAB && key != VK_LEFT && key != VK_RIGHT && key != VK_DOWN && key != VK_UP) return;
-        const bool prev = key == VK_UP || key == VK_LEFT || (key == VK_TAB && GetKeyState(VK_SHIFT) < 0);
+        const bool prev = key == VK_UP || key == VK_LEFT || (key == VK_TAB && shift);
         const auto count = view.spots.size();
         const auto at = spot ? static_cast<std::size_t>(spot - view.spots.data()) : prev ? 0 : count - 1;
-        view.hovered = keyFocus = view.spots[(at + (prev ? count - 1 : 1)) % count].target;
-        surface.Input(Feedback::Focus, view.Place(keyFocus));
+        FocusTarget(view.spots[(at + (prev ? count - 1 : 1)) % count].target);
     }
     static LRESULT CALLBACK Procedure(HWND window, UINT msg, WPARAM w, LPARAM l) {
         if (msg == WM_NCCREATE) {
@@ -1049,7 +1406,25 @@ struct QuickPanel::Impl {
             else if (self->backend) self->backend->Dispatch(w);
             return 0;
         case WM_TIMER:
+            if (w == TileHover) {
+                const int page = self->tileHoverPage;
+                self->StopTileHover();
+                if (page >= 0 && self->open && self->view.MovingTile() && GetCapture() == window)
+                    self->TurnTiles(page - static_cast<int>(self->view.tilePage));
+                return 0;
+            }
             if (w == TrayMenu) { self->CheckTrayMenu(true); return 0; }
+            if (w == TrayTip) {
+                KillTimer(window, TrayTip);
+                if (self->open && self->visible && self->ShowsTray() && !self->drag.Started() &&
+                    !self->trackingMenu && GetCapture() != window && self->view.hovered.command == Cmd::Tray) {
+                    if (const auto place = self->view.Place(self->view.hovered)) {
+                        self->surface.Input(Feedback::Hover, place, 1.f, 0.f);
+                        self->tipShown = true;
+                    }
+                }
+                return 0;
+            }
             if (w == TrayRefresh) {
                 KillTimer(window, TrayRefresh);
                 self->RefreshTray();
@@ -1059,6 +1434,7 @@ struct QuickPanel::Impl {
                 if (self->drag.Started() && GetCapture() == window && self->surface.Scroll(self->view, self->scrollStep)) {
                     auto [x, y] = self->Local(self->dragPoint);
                     const auto hit = self->surface.Hit(x, y);
+                    if (self->dragPlace) self->surface.Input(Feedback::TrayDrag, self->dragPlace, x, y);
                     if (hit.command == Cmd::Tray && self->drag.Preview(self->view.devices.tray, hit.index))
                         self->Invalidate();
                 } else {
@@ -1076,7 +1452,10 @@ struct QuickPanel::Impl {
             if (self->trackingMenu) self->CheckTrayMenu(false);
             else if (LOWORD(w) == WA_INACTIVE) self->Close(true);
             return 0;
-        case WM_CLOSE: case WM_CANCELMODE: case WM_DISPLAYCHANGE:
+        case WM_CANCELMODE:
+            if (self->view.MovingTile() && GetCapture() == window) { ReleaseCapture(); return 0; }
+            [[fallthrough]];
+        case WM_CLOSE: case WM_DISPLAYCHANGE:
             self->Hide(); return 0;
         case WM_DPICHANGED:
             if (self->open && IsWindowVisible(window)) self->Hide();
@@ -1085,6 +1464,13 @@ struct QuickPanel::Impl {
             if (!w && self->open) self->Hide();
             break;
         case WM_CAPTURECHANGED:
+            if (self->view.MovingTile()) {
+                self->StopTileHover();
+                self->view.tilePage = self->view.tileFrom / PanelView::TilesPerPage;
+                self->view.CancelTile();
+                self->view.tileWheel = 0;
+                self->Invalidate();
+            }
             KillTimer(window, TrayScroll);
             if (self->deferredResults) {
                 if (self->open) PostMessageW(window, Results, *self->deferredResults, 0);
@@ -1094,6 +1480,8 @@ struct QuickPanel::Impl {
             self->scrollStep = 0;
             if (self->drag.Started()) {
                 self->drag.Finish(self->view.devices.tray, false);
+                self->dragPlace = 0;
+                self->surface.Input(Feedback::TrayDrag, 0);
                 self->Invalidate();
             }
             self->view.pressed = {};
@@ -1102,6 +1490,7 @@ struct QuickPanel::Impl {
             return 0;
         case WM_MOUSELEAVE:
             self->view.hovered = {};
+            self->CancelTip();
             self->surface.Input(Feedback::Hover);
             return 0;
         case WM_MBUTTONDOWN: case WM_MBUTTONUP:
@@ -1117,7 +1506,26 @@ struct QuickPanel::Impl {
             const auto hit = self->surface.Hit(x, y);
             const bool up = GET_WHEEL_DELTA_WPARAM(w) > 0;
             if (!self->open || self->entering) return 0;
-            if (self->view.InTiles(x, y) && GetCapture() != window) {
+            if (self->view.HasPopup()) {
+                const auto& b = self->view.body;
+                if (self->view.menu.Open() || GetCapture() == window || hit.command == Cmd::DismissPopup ||
+                    x < b.x || x >= b.x + b.width || y < b.y || y >= b.y + b.height) return 0;
+            }
+            if (self->view.page == Page::Clock) {
+                if (GetCapture() == window) return 0;
+                const auto* head = self->view.Find({Cmd::CalendarExpand});
+                if (head && y >= head->bounds.y - 4.f) {
+                    const int delta = GET_WHEEL_DELTA_WPARAM(w) * (msg == WM_MOUSEHWHEEL ? -1 : 1);
+                    if (self->view.clock.Wheel(delta)) self->RefreshCalendar();
+                    return 0;
+                }
+                const auto& list = self->view.body;
+                if (y < list.y || y >= list.y + list.height) return 0;
+            }
+            if (GetCapture() == window && self->releaseButton == WM_LBUTTONUP && !self->view.MovingTile() &&
+                self->view.TileSlot(self->view.pressed) != PanelView::NoTile)
+                self->DragQuickTile(hit, {GET_X_LPARAM(l), GET_Y_LPARAM(l)}, true);
+            if (self->view.MovingTile() || (self->view.InTiles(x, y) && GetCapture() != window)) {
                 auto& remainder = self->view.tileWheel;
                 const int delta = GET_WHEEL_DELTA_WPARAM(w) * (msg == WM_MOUSEHWHEEL ? 1 : -1);
                 if ((delta < 0) != (remainder < 0)) remainder = 0;
@@ -1132,16 +1540,24 @@ struct QuickPanel::Impl {
                 if (const auto* spot = self->view.Find(hit)) self->Slider(hit, spot->value + (up ? 2 : -2));
             } else if (!self->sliding && self->surface.Scroll(self->view, up ? -56.f : 56.f)) {
                 self->keyFocus = self->view.hovered = {};
+                self->CancelTip();
                 self->surface.Input(Feedback::Hover);
                 self->LoadIcons();
             }
             return 0;
         }
         case WM_CHAR:
+            if (self->suppressPopupChar && (w == VK_BACK || w == VK_SPACE)) {
+                self->suppressPopupChar = false;
+                return 0;
+            }
             if (self->view.page == Page::Start) self->SearchChar(static_cast<wchar_t>(w));
             else self->PasswordChar(static_cast<wchar_t>(w));
             return 0;
-        case WM_KEYDOWN: self->Key(w); return 0;
+        case WM_SYSKEYDOWN:
+            if (self->view.page != Page::Start || w != VK_F10 || GetKeyState(VK_SHIFT) >= 0) break;
+            [[fallthrough]];
+        case WM_KEYDOWN: self->Key(w, (l & (1LL << 30)) != 0); return 0;
         case WM_NCHITTEST:
             // Transparent space for the shadow and spring must not intercept Dock clicks.
             if (!self->open || !self->visible || !PtInRect(&self->destination, {GET_X_LPARAM(l), GET_Y_LPARAM(l)}))
@@ -1229,6 +1645,14 @@ void QuickPanel::Update(const DockSnapshot& snapshot) {
     const auto& old = impl_->view.status;
     const auto& next = snapshot.status;
     const bool paletteChanged = old.usageAccent != next.usageAccent;
+    if (impl_->view.page == Page::Clock) {
+        if (impl_->RefreshClock(snapshot) || paletteChanged || old.time != next.time || old.date != next.date ||
+            impl_->view.quiet != snapshot.quiet || impl_->view.focus != snapshot.focus) {
+            impl_->SetStatus(snapshot);
+            impl_->Invalidate();
+        }
+        return;
+    }
     if (impl_->view.page == Page::Start && !paletteChanged) return;
     if (impl_->view.page == Page::Usage && impl_->view.usage.lines != snapshot.usage.lines)
         impl_->view.message.clear();

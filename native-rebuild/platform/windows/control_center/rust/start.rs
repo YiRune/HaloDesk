@@ -43,12 +43,7 @@ impl Layout {
 pub fn draw(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(PAD, PAD);
-    let mut top = a.cut_top(44.);
-    if st.start.category {
-        let back = top.cut_left(44.).center(38., 38.);
-        ui.icon_button(back, g::BACK, "返回全部应用", Command::CloseCategory.at(0));
-        top.cut_left(6.);
-    }
+    let top = a.cut_top(44.);
     ui.p.fill(top, 18., c.well);
     ui.spot(top, "搜索应用", 18., Command::StartSearch.at(0));
     let mut field = top.inset(14., 0.);
@@ -93,7 +88,7 @@ fn app(ui: &mut Ui, index: usize, tile: Rect, label: bool) {
     ui.picture(&IconRef::App(index), image);
     if label {
         ui.center(&item.name, rect(tile.x, tile.bottom() - 26., tile.w, 21.), 12., 400, ui.c.text);
-        if item.pinned && (ui.st.start.category || !ui.st.start.query.is_empty()) {
+        if item.pinned && (ui.st.start.category.is_some_and(|head| index > head) || !ui.st.start.query.is_empty()) {
             ui.p.icon('\u{E718}', rect(tile.right() - 16., tile.y + 4., 14., 14.), 10., ui.c.dim);
         }
     }
@@ -112,21 +107,67 @@ fn category(ui: &mut Ui, items: Range<usize>, card: Rect) {
     ui.p.fill(card, 12., c.card);
     ui.p.stroke(card.inset(0.5, 0.5), 12., 1., c.line);
     let area = card.inset(10.,10.);
-    let many = items.len() > 4;
-    for (i, slot) in items.clone().take(if many { 3 } else { 4 }).enumerate() {
+    for (i, slot) in items.clone().take(3).enumerate() {
         app(ui, slot, quadrant(area, i).inset(2., 2.), false);
     }
-    if many {
-        let more = quadrant(area, 3);
-        let mini = more.center(42., 42.);
-        for (k, index) in items.skip(3).take(4).enumerate() {
-            ui.picture(&IconRef::App(index), quadrant(mini, k).center(18.,18.));
+    // The fourth slot always opens the group, even if there is only one app left.
+    let more = quadrant(area, 3);
+    let mini = more.center(42., 42.);
+    if items.len() <= 3 {
+        ui.p.icon('\u{E71D}', mini, 21., c.dim);
+    } else {
+        for i in 0..4 {
+            let cell = quadrant(mini, i);
+            let index = items.start + 3 + i;
+            if index < items.end {
+                ui.picture(&IconRef::App(index), cell.center(18., 18.));
+            } else {
+                ui.p.fill(cell.center(12., 12.), 3., c.track);
+            }
         }
-        ui.spot(more.inset(2., 2.), name, 12., open).tip = Some(name.clone());
     }
+    ui.spot(more.inset(2., 2.), name, 12., open).tip = Some(name.clone());
     let caption = rect(card.x, card.bottom() + 2., card.w, CAPTION - 8.);
     ui.center(name, caption, 12.5, 500, c.text);
-    ui.spot(caption, name, 8., open);
+    ui.spot(caption, name, 8., Command::CategoryTitle.at(title));
+}
+
+const FOLDER_COLS: usize = 4;
+const FOLDER_TOP: f32 = 54.;
+const FOLDER_PAD: f32 = 16.;
+
+fn folder_items(st: &Start) -> Option<Range<usize>> {
+    let head = st.category?;
+    if !st.query.is_empty() || head == 0 || !st.tiles.get(head)?.header { return None; }
+    let first = head + 1;
+    let count = st.tiles[first..].iter().take_while(|t| !t.header).count();
+    (count > 0).then_some(first..first + count)
+}
+
+pub fn folder_rect(st: &Start, panel: Rect) -> Option<Rect> {
+    let rows = folder_items(st)?.len().div_ceil(FOLDER_COLS).min(4);
+    Some(panel.center(396., FOLDER_TOP + TILE * rows as f32 + FOLDER_PAD))
+}
+
+pub fn folder(ui: &mut Ui) {
+    let Some(items) = folder_items(&ui.st.start) else { return };
+    let mut a = ui.p.area().inset(FOLDER_PAD, 0.);
+    let mut head = a.cut_top(FOLDER_TOP);
+    ui.icon_button(head.cut_right(32.).center(32., 32.), '\u{E711}', "关闭分类", Command::CloseCategory.at(0));
+    ui.right(&format!("{} 个应用", items.len()), head.cut_right(84.).inset(7., 0.), 12., 400, ui.c.dim);
+    ui.text(&ui.st.start.tiles[items.start - 1].name, head.inset(6., 0.), 16., 600, ui.c.text);
+    a.cut_bottom(FOLDER_PAD);
+    ui.out.body = Some((a, items.len().div_ceil(FOLDER_COLS) as f32 * TILE));
+}
+
+pub fn folder_body(ui: &mut Ui) {
+    let Some(mut items) = folder_items(&ui.st.start) else { return };
+    let mut a = ui.p.area();
+    while !items.is_empty() {
+        for (index, tile) in items.by_ref().take(FOLDER_COLS).zip(a.cut_top(TILE).columns(FOLDER_COLS, 0.)) {
+            app(ui, index, tile.inset(2., 2.), true);
+        }
+    }
 }
 
 pub fn body(ui: &mut Ui, mut a: Rect) {
@@ -149,5 +190,37 @@ pub fn body(ui: &mut Ui, mut a: Rect) {
             let x = a.x + col as f32 * (layout.side + GAP);
             category(ui, items.clone(), rect(x, y, layout.side, layout.side));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_uses_original_slots_and_caps_the_viewport_without_changing_the_grid() {
+        let tile = |header| AppTile { name: String::new(), image: None, header, pinned: false };
+        let mut st = Start::default();
+        st.tiles.extend([tile(true), tile(false), tile(true)]);
+        st.tiles.extend((0..43).map(|_| tile(false)));
+        st.tiles.extend([tile(true), tile(false)]);
+        let before = Layout::new(&st, 572.);
+        let panel = rect(150., 42., 640., 620.);
+        st.category = Some(2);
+        let r = folder_rect(&st, panel).unwrap();
+        assert_eq!(r.center_point(), panel.center_point());
+        assert_eq!(r.h, FOLDER_TOP + FOLDER_PAD + 4. * TILE);
+        assert_eq!(folder_items(&st), Some(3..46));
+        assert_eq!(Layout::new(&st, 572.).categories, before.categories);
+        st.category = Some(46);
+        assert_eq!(folder_items(&st), Some(47..48));
+        assert_eq!(folder_rect(&st, panel).unwrap().h, FOLDER_TOP + FOLDER_PAD + TILE);
+        for invalid in [0, 1, 47, 48, usize::MAX] {
+            st.category = Some(invalid);
+            assert!(folder_items(&st).is_none());
+        }
+        st.category = Some(2);
+        st.query = "工具".into();
+        assert!(folder_items(&st).is_none());
     }
 }

@@ -22,12 +22,8 @@
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Networking.Connectivity.h>
-#include <winrt/Windows.UI.Notifications.h>
-#include <winrt/Windows.UI.Notifications.Management.h>
 #include <algorithm>
 #include <atomic>
-#include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <cwctype>
@@ -35,7 +31,6 @@
 #include <map>
 #include <mutex>
 #include <set>
-#include <thread>
 
 namespace lume::platform::windows::dock_sources {
 namespace {
@@ -1460,157 +1455,5 @@ bool SystemUsesLightTheme() {
         return value != 0;
     }
     return false;
-}
-
-struct SystemNotificationWatcher::Impl {
-    std::mutex mutex;
-    std::condition_variable cv;
-    std::thread worker;
-    HWND target = nullptr;
-    UINT message = 0;
-    std::atomic<unsigned> count{0};
-    bool stopped = false;
-    bool paused = false;
-    bool wakeRequested = false;
-
-    void Run() {
-        using namespace winrt::Windows::UI::Notifications;
-        using namespace winrt::Windows::UI::Notifications::Management;
-        bool apartment = false;
-        try {
-            winrt::init_apartment(winrt::apartment_type::multi_threaded);
-            apartment = true;
-        } catch (...) {}
-        UserNotificationListener listener{nullptr};
-        for (;;) {
-            bool isPaused = false;
-            {
-                std::unique_lock<std::mutex> lock(mutex);
-                if (stopped) break;
-                if (paused) {
-                    cv.wait(lock, [&] { return stopped || !paused; });
-                    if (stopped) break;
-                }
-                wakeRequested = false;
-                isPaused = paused;
-            }
-            if (isPaused) continue;
-            unsigned nextCount = 0;
-            unsigned nextWaitMs = 2500;
-            if (apartment) {
-                try {
-                    if (!listener) listener = UserNotificationListener::Current();
-                    const auto access = listener.GetAccessStatus();
-                    if (access == UserNotificationListenerAccessStatus::Allowed) {
-                        const auto op = listener.GetNotificationsAsync(NotificationKinds::Toast);
-                        const auto deadline = GetTickCount64() + 4000;
-                        while (op.Status() == winrt::Windows::Foundation::AsyncStatus::Started) {
-                            std::unique_lock<std::mutex> lock(mutex);
-                            if (stopped || GetTickCount64() >= deadline) {
-                                lock.unlock();
-                                op.Cancel();
-                                break;
-                            }
-                            cv.wait_for(lock, std::chrono::milliseconds(25));
-                        }
-                        if (op.Status() == winrt::Windows::Foundation::AsyncStatus::Completed) {
-                            const auto list = op.GetResults();
-                            unsigned filtered = 0;
-                            for (const auto& notif : list) {
-                                bool managedChat = false;
-                                try {
-                                    const auto info = notif.AppInfo();
-                                    const std::wstring aumid = LowerWide(info.AppUserModelId().c_str());
-                                    const std::wstring disp = LowerWide(info.DisplayInfo().DisplayName().c_str());
-                                    if (aumid == L"qq" || aumid.find(L"\\qq.exe") != std::wstring::npos ||
-                                        aumid.find(L"\\weixin.exe") != std::wstring::npos ||
-                                        aumid.find(L"\\wechat.exe") != std::wstring::npos ||
-                                        disp == L"qq" || disp == L"微信" || disp == L"wechat" || disp == L"weixin") {
-                                        managedChat = true;
-                                    }
-                                } catch (...) {}
-                                if (!managedChat) ++filtered;
-                            }
-                            nextCount = filtered;
-                        } else {
-                            nextCount = count.load();
-                        }
-                    } else {
-                        nextCount = 0;
-                        nextWaitMs = 30000;
-                    }
-                } catch (...) {
-                    listener = nullptr;
-                    nextCount = 0;
-                    nextWaitMs = 15000;
-                }
-            } else {
-                nextWaitMs = 30000;
-            }
-            const unsigned prev = count.exchange(nextCount);
-            if (prev != nextCount) {
-                HWND notifyTarget = nullptr;
-                UINT notifyMsg = 0;
-                {
-                    std::lock_guard<std::mutex> lock(mutex);
-                    if (!stopped) { notifyTarget = target; notifyMsg = message; }
-                }
-                if (notifyTarget && notifyMsg) PostMessageW(notifyTarget, notifyMsg, 0, 0);
-            }
-            std::unique_lock<std::mutex> lock(mutex);
-            if (stopped) break;
-            cv.wait_for(lock, std::chrono::milliseconds(nextWaitMs), [&] {
-                return stopped || wakeRequested || paused;
-            });
-        }
-        listener = nullptr;
-        if (apartment) winrt::uninit_apartment();
-    }
-};
-
-SystemNotificationWatcher::SystemNotificationWatcher() = default;
-SystemNotificationWatcher::~SystemNotificationWatcher() { Stop(); }
-void SystemNotificationWatcher::Start(HWND target, UINT message) {
-    Stop();
-    impl_ = std::make_unique<Impl>();
-    impl_->target = target;
-    impl_->message = message;
-    try {
-        impl_->worker = std::thread([impl = impl_.get()] { impl->Run(); });
-    } catch (...) {
-        impl_.reset();
-    }
-}
-void SystemNotificationWatcher::Stop() {
-    if (!impl_) return;
-    {
-        std::lock_guard<std::mutex> lock(impl_->mutex);
-        impl_->stopped = true;
-        impl_->target = nullptr;
-    }
-    impl_->cv.notify_all();
-    if (impl_->worker.joinable()) impl_->worker.join();
-    impl_.reset();
-}
-void SystemNotificationWatcher::Wake() {
-    if (!impl_) return;
-    {
-        std::lock_guard<std::mutex> lock(impl_->mutex);
-        impl_->wakeRequested = true;
-    }
-    impl_->cv.notify_all();
-}
-void SystemNotificationWatcher::SetPaused(bool paused) {
-    if (!impl_) return;
-    {
-        std::lock_guard<std::mutex> lock(impl_->mutex);
-        if (impl_->paused == paused) return;
-        impl_->paused = paused;
-        if (!paused) impl_->wakeRequested = true;
-    }
-    impl_->cv.notify_all();
-}
-unsigned SystemNotificationWatcher::Count() const {
-    return impl_ ? impl_->count.load() : 0u;
 }
 }  // namespace lume::platform::windows::dock_sources

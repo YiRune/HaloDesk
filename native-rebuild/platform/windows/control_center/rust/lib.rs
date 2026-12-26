@@ -3,13 +3,18 @@
 #[allow(dead_code)]
 mod layout;
 mod bar;
+mod home;
+mod flyouts;
+mod menu;
 mod quick;
 mod start;
 mod usage;
 mod snapshot;
 mod state;
 mod surface;
+mod tip;
 mod tray;
+mod tray_grid;
 mod tray_host;
 mod tray_image;
 mod tray_menu;
@@ -48,12 +53,16 @@ impl Drop for Queue {
 
 // The target and its visuals must go away before the owned dispatcher queue.
 struct Scene {
+    flyouts: flyouts::Flyouts,
     surface: Surface,
+    tip: tip::TipOverlay,
     state: State,
     style: GlassStyle,
     live: bool,
     motion: Motion,
     scale: f32,
+    overlay: (f32, f32),
+    bottom: bool,
     hover: Option<Place>,
     pressed: Option<Place>,
     focus: Option<Place>,
@@ -100,6 +109,7 @@ impl Host {
         let scale = g.scale;
         let motion = Motion { reduced: g.reduced != 0, ..Default::default() };
         let overlay = (g.width, g.height);
+        let bottom = g.ay != 0.0;
         let capsule: Rect = g.capsule.into();
         let what = if closing { What::Status } else { What::Quick(m.page()) };
         let r = if closing { capsule } else { g.panel.into() };
@@ -112,7 +122,9 @@ impl Host {
             self.root.Children()?.InsertAtTop(&surface.glass.root)?;
             surface.glass.show()?;
             self.scene = Some(Scene {
-                surface, style, state: st, live, motion, scale, hover: None, pressed: None, focus: None,
+                flyouts: flyouts::Flyouts::default(),
+                surface, tip: tip::TipOverlay::default(), style, state: st, live, motion, scale,
+                overlay, bottom, hover: None, pressed: None, focus: None,
             });
         } else {
             let update = self.scene.as_ref().is_some_and(|s| s.live != live || s.scale != scale ||
@@ -122,25 +134,28 @@ impl Host {
             scene.state = st;
             scene.motion = motion;
             scene.scale = scale;
+            scene.overlay = overlay;
+            scene.bottom = bottom;
             if let Some(style) = style {
                 scene.style = style;
                 scene.live = live;
                 let cx = context(&scene.state, &self.gfx, scale, motion);
+                if scene.surface.what == what { scene.surface.rect = r; }
                 scene.surface.redo(&cx, &scene.style)?;
+                scene.tip.redo(&cx, &self.root, &scene.style)?;
                 repainted = true;
             }
         }
         let scene = self.scene.as_mut().unwrap();
         let cx = context(&scene.state, &self.gfx, scale, motion);
+        let top = scene.flyouts.top_mut(&mut scene.surface);
+        let before = top.what.clone();
+        if scene.hover.take().is_some() { top.page.hover(&cx, None)?; }
+        if scene.focus.take().is_some() { top.page.focus(&cx, &top.what, None)?; }
         let s = &mut scene.surface;
         s.glass.resize_overlay(g.width, g.height)?;
         s.glass.set_anchor(g.ax, g.ay)?;
-        if s.what != what || scene.hover.is_some() || scene.focus.is_some() {
-            s.page.hover(&cx, None)?;
-            s.page.focus(&cx, &s.what, None)?;
-            scene.hover = None;
-            scene.focus = None;
-        }
+        let switched = s.what != what;
         // Status collapses into a persistent replacement capsule. Start has
         // only an anchor: hand back to the real Dock artwork while shrinking.
         // Animate the complete composition root including the shadow and rim.
@@ -155,33 +170,80 @@ impl Host {
         }
         let spring = if closing { motion.retreat() } else { motion.panel() };
         s.update(&cx, &what, r, u32::from(!repainted), spring)?;
+        if closing || switched {
+            scene.tip.hide(&self.root, motion)?;
+        } else if let Some(tp) = scene.tip.place() {
+            if s.page.spot(tp).and_then(|sp| sp.tip.as_deref()) != scene.tip.text() {
+                scene.tip.hide(&self.root, motion)?;
+            }
+        }
         s.tick(Instant::now());
+        scene.tip.tick(Instant::now(), &self.root);
+        scene.flyouts.sync(s, &cx, &self.root, &scene.style, overlay, repainted)?;
+        if scene.flyouts.top(s).what != before { scene.pressed = None; }
         Ok(())
     }
     fn input(&mut self, op: u32, code: u32, x: f32, y: f32) -> Result<()> {
         let s = self.scene.as_mut().ok_or_else(|| Error::from_hresult(E_FAIL))?;
         let cx = context(&s.state, &self.gfx, s.scale, s.motion);
-        let page = &mut s.surface.page;
+        let (dx, dy) = s.flyouts.offset(&s.surface, s.scale);
+        let top = s.flyouts.top_mut(&mut s.surface);
+        let page = &mut top.page;
         let at = decode(code);
         match op {
             0 => {
-                if s.focus.take().is_some() { page.focus(&cx, &s.surface.what, None)?; }
-                if s.hover != at { page.hover(&cx, at)?; s.hover = at; }
+                if s.focus.take().is_some() { page.focus(&cx, &top.what, None)?; }
+                if x > 0.0 {
+                    if let Some(p) = at.filter(|p| s.hover == Some(*p)) {
+                        if let (Some(spot), Some(from)) = (page.spot(p), page.place(p)) {
+                            if let Some(text) = spot.tip.as_ref().filter(|t| !t.is_empty()) {
+                                let tip_cx = Cx {
+                                    ctx: Ctx { apps: 0, monitor: 0, w: s.overlay.0 / s.scale, h: s.overlay.1 / s.scale },
+                                    ..cx
+                                };
+                                let from = from.offset(top.rect.x, top.rect.y);
+                                s.tip.show(&tip_cx, &self.root, &s.style, s.overlay, s.bottom, p, from, text.clone())?;
+                            }
+                        }
+                    }
+                } else {
+                    if s.hover != at { page.hover(&cx, at)?; s.hover = at; }
+                    if at != s.tip.place() { s.tip.hide(&self.root, s.motion)?; }
+                }
             }
-            1 => if let Some(p) = at {
-                page.hover(&cx, at)?;
-                page.press(&cx, p, Some((x,y)))?;
-                s.hover = at;
-                s.pressed = at;
-            },
+            1 => {
+                s.tip.hide(&self.root, s.motion)?;
+                if let Some(p) = at {
+                    page.hover(&cx, at)?;
+                    page.press(&cx, p, Some((x - dx, y - dy)))?;
+                    s.hover = at;
+                    s.pressed = at;
+                }
+            }
             2 => if let Some(p) = s.pressed.take() { page.press(&cx, p, None)?; },
-            3 => {
+            3 | 6 => {
+                s.tip.hide(&self.root, s.motion)?;
+                let at = if op == 6 && top.what == What::Category {
+                    let app = state::Command::LaunchApp.at(code as usize);
+                    page.order().into_iter().find(|p| page.spot(*p).is_some_and(|s| s.act == app))
+                } else { at };
                 page.hover(&cx, None)?;
-                page.focus(&cx, &s.surface.what, at)?;
+                page.focus(&cx, &top.what, at)?;
                 s.hover = None;
                 s.focus = at;
             }
-            4 => { page.scroll(&cx, &s.surface.what, y)?; }
+            4 => {
+                s.tip.hide(&self.root, s.motion)?;
+                page.scroll(&cx, &top.what, y)?;
+            }
+            5 => {
+                if at.is_some() {
+                    s.tip.hide(&self.root, s.motion)?;
+                    page.hover(&cx, None)?;
+                    s.hover = None;
+                }
+                page.tray_drag(&cx, at, x, y)?;
+            }
             _ => {}
         }
         Ok(())
@@ -213,9 +275,10 @@ pub struct Hits {
 const _: () = assert!(size_of::<Hit>() == 32 && size_of::<Hits>() == 48);
 
 fn collect(scene: &Scene, out: &mut Hits) {
-    let page = &scene.surface.page;
+    let page = &scene.flyouts.top(&scene.surface).page;
+    let (dx, dy) = scene.flyouts.offset(&scene.surface, scene.scale);
     let (body, scroll, limit) = page.scroll_info();
-    out.body = body.into();
+    out.body = body.offset(dx, dy).into();
     out.scroll = scroll;
     out.limit = limit;
     out.count = 0;
@@ -229,7 +292,7 @@ fn collect(scene: &Scene, out: &mut Hits) {
             if r.h <= 0. { continue; }
         }
         if out.count == out.capacity || out.data.is_null() { break; }
-        let hit = Hit { target: s.act, bounds: r.into(), value: (s.value * 100.).round() as i32, place: encode(p) };
+        let hit = Hit { target: s.act, bounds: r.offset(dx, dy).into(), value: (s.value * 100.).round() as i32, place: encode(p) };
         // SAFETY: the C++ caller supplies a writable buffer of capacity Hit values.
         unsafe { out.data.add(out.count).write(hit) };
         out.count += 1;
@@ -325,19 +388,28 @@ pub extern "C" fn hd_panel_hit(host: &Host, x: &mut f32, y: &mut f32, hit: &mut 
     let none = state::Command::Empty.at(0);
     *hit = catch_unwind(AssertUnwindSafe(|| {
         let scene = host.scene.as_ref()?;
-        let surface = &scene.surface;
-        let now = surface.glass.shape(Instant::now()).rect;
+        let time = Instant::now();
+        // Pop animations scale the whole visual. Never activate a row while
+        // its ink is moving or a fading menu still covers the next surface.
+        if scene.flyouts.moving(time) { return None; }
+        let surface = scene.flyouts.top(&scene.surface);
+        let now = surface.glass.shape(time).rect;
         let target = surface.glass.target().rect;
         if now.w <= 0. || now.h <= 0. { return None; }
         // Invert Glass::pin. The glass uncovers the page around its resting
         // point, it does not stretch the page into the intermediate bounds.
         let (ax, ay) = surface.glass.anchor();
-        let sx = *x * scene.scale + target.x;
-        let sy = *y * scene.scale + target.y;
-        *x = (sx - now.x + (target.w - now.w) * ax) / scene.scale;
-        *y = (sy - now.y + (target.h - now.h) * ay) / scene.scale;
-        if !now.contains(sx, sy) { return None; }
-        let place = surface.page.hit(*x, *y)?;
+        let base = scene.surface.glass.target().rect;
+        let sx = *x * scene.scale + base.x;
+        let sy = *y * scene.scale + base.y;
+        let local_x = (sx - now.x + (target.w - now.w) * ax) / scene.scale;
+        let local_y = (sy - now.y + (target.h - now.h) * ay) / scene.scale;
+        *x = local_x + (target.x - base.x) / scene.scale;
+        *y = local_y + (target.y - base.y) / scene.scale;
+        if !now.contains(sx, sy) {
+            return matches!(surface.what, What::Category | What::Menu(_)).then_some(state::Command::DismissPopup.at(0));
+        }
+        let place = surface.page.hit(local_x, local_y)?;
         Some(surface.page.spot(place)?.act)
     })).ok().flatten().unwrap_or(none);
 }
@@ -348,7 +420,10 @@ pub extern "C" fn hd_panel_tick(host: &mut Host, bounds: &mut Bounds) -> i32 {
     let status = guard(|| {
         if let Some(s) = &mut host.scene {
             let now = Instant::now();
-            active = s.surface.tick(now).is_some() || !s.surface.glass.settled(now);
+            let panel = s.surface.tick(now);
+            let tip = s.tip.tick(now, &host.root);
+            active = panel.is_some() || tip.is_some() || !s.surface.glass.settled(now);
+            active |= s.flyouts.tick(&host.root, now)?;
             *bounds = s.surface.glass.shape(now).rect.into();
         }
         Ok(())

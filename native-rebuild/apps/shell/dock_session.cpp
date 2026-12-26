@@ -5,7 +5,6 @@
 #include "platform/windows/control_center/quick_panel.h"
 #include "platform/windows/control_center/panel_feed.h"
 #include "platform/windows/control_center/panel_shortcut.h"
-#include "platform/windows/control_center/panel_session_menu.h"
 #include "platform/windows/diagnostics/runtime_log.h"
 #include "platform/windows/dock/dock_sources.h"
 #include "platform/windows/dock/dock_summon_edge.h"
@@ -776,6 +775,8 @@ struct DockSession::Impl {
     control_center::PanelFeed panelFeed;
     std::vector<DockStatusLayout> statusLayouts;
     bool focusActive = false, focusSetQuiet = false;
+    ULONGLONG focusEnds = 0;
+    UINT pausedMs = 0, timerTotal = 0;
     bool panelTelemetry = false;
     unsigned iconPixels = 0;
     OrganizerIconCache& icons = SharedOrganizerIconCache();
@@ -1031,12 +1032,24 @@ struct DockSession::Impl {
         }
         UpdateTrayStatus();
     }
-    void SetFocus(bool active) {
+    bool RunCountdown(UINT duration) {
+        if (!helper || !duration || !SetTimer(helper, FocusTimer, duration, nullptr)) return false;
+        focusEnds = GetTickCount64() + duration;
+        pausedMs = 0;
+        return true;
+    }
+    void StopCountdown() {
+        if (helper) KillTimer(helper, FocusTimer);
+        focusEnds = pausedMs = timerTotal = 0;
+    }
+    void SetFocus(bool active, int minutes = 25) {
         if (focusActive == active) return;
         if (active) {
-            if (!helper || !SetTimer(helper, FocusTimer, 25 * 60 * 1000, nullptr)) return;
+            const auto duration = static_cast<UINT>(std::clamp(minutes, 5, 240) * 60000);
+            if (!RunCountdown(duration)) return;
+            timerTotal = duration / 1000;
             focusSetQuiet = !doNotDisturb;
-        } else if (helper) KillTimer(helper, FocusTimer);
+        } else StopCountdown();
         focusActive = active;
         if (focusSetQuiet) {
             doNotDisturb = active;
@@ -2358,6 +2371,7 @@ struct DockSession::Impl {
         panelFeed.Stop();
         quickPanel.Stop();
         SetFocus(false);
+        StopCountdown();
         pendingMenu.reset();
         ReleaseMenuHover();
         if (summonHotkeyRegistered && helper) UnregisterHotKey(helper, SummonHotkeyId);
@@ -2519,7 +2533,18 @@ struct DockSession::Impl {
             return 0;
         }
         if (self && message == WM_TIMER && w == FocusTimer) {
-            self->SetFocus(false);
+            if (!self->focusEnds) return 0;
+            const auto now = GetTickCount64();
+            if (self->focusEnds > now) {
+                SetTimer(hwnd, FocusTimer, static_cast<UINT>(self->focusEnds - now), nullptr);
+                return 0;
+            }
+            if (self->focusActive) self->SetFocus(false);
+            else {
+                self->StopCountdown();
+                if (!self->options.verification) MessageBeep(MB_ICONINFORMATION);
+                if (self->ready && !self->stopped) self->UpdateTrayStatus();
+            }
             return 0;
         }
         if (self && message == WM_TIMER && w == NotificationFollowupTimer) {
@@ -2876,7 +2901,10 @@ struct DockSession::Impl {
         }
     }
     control_center::DockSnapshot PanelSnapshot() const {
-        return {trayStatus, liveNetwork.label, doNotDisturb, focusActive, panelFeed.Usage()};
+        const auto now = GetTickCount64();
+        const int left = pausedMs ? -static_cast<int>((pausedMs + 999) / 1000) :
+            focusEnds > now ? static_cast<int>((focusEnds - now + 999) / 1000) : 0;
+        return {trayStatus, liveNetwork.label, doNotDisturb, focusActive, panelFeed.Usage(), left, timerTotal};
     }
     void PanelAction(control_center::Command command, int value) {
         if (stopped || !ready || gameIdle || activeSlot >= projected.size()) return;
@@ -2902,12 +2930,35 @@ struct DockSession::Impl {
             QueueAudioCommand(true, 0);
             UpdateTrayStatus();
         } else if (command == Cmd::Quiet) ToggleDoNotDisturb();
-        else if (command == Cmd::Focus) SetFocus(!focusActive);
-        else if (command == Cmd::Settings) { if (openSettings) openSettings(); }
-        else if (command == Cmd::SessionMenu) {
-            POINT point{};
-            if (GetCursorPos(&point)) control_center::ShowSessionMenu(ActiveDock().Handle(), point);
+        else if (command == Cmd::Focus) SetFocus(!focusActive, value > 0 ? value : 25);
+        else if (command == Cmd::TimerStart && !timerTotal) {
+            const auto seconds = static_cast<UINT>(std::clamp(value, 1, 240)) * 60;
+            if (RunCountdown(seconds * 1000)) timerTotal = seconds;
+            UpdateTrayStatus();
+        } else if (command == Cmd::TimerPause && timerTotal) {
+            const auto now = GetTickCount64();
+            if (pausedMs) RunCountdown(pausedMs);
+            else if (focusEnds > now) {
+                pausedMs = static_cast<UINT>(focusEnds - now);
+                focusEnds = 0;
+                KillTimer(helper, FocusTimer);
+            }
+            UpdateTrayStatus();
+        } else if (command == Cmd::TimerEnd) {
+            if (focusActive) SetFocus(false);
+            else { StopCountdown(); UpdateTrayStatus(); }
         }
+        else if (command == Cmd::NotificationCenter) {
+            EndSummon();
+            if (options.suppressTaskbarForStartMenu) options.suppressTaskbarForStartMenu();
+            dock_sources::SendWinChord('N');
+            systemNotifications.Wake();
+            if (helper) {
+                notificationFollowups = 4;
+                SetTimer(helper, NotificationFollowupTimer, 600, nullptr);
+            }
+        }
+        else if (command == Cmd::Settings) { if (openSettings) openSettings(); }
     }
     void OpenPanel(bool background, std::size_t index, control_center::Page entry = control_center::Page::Main) {
         if (stopped || gameIdle || !ready || options.verification || activeSlot >= projected.size()) return;
@@ -2918,6 +2969,11 @@ struct DockSession::Impl {
         control_center::PanelAnchor origin;
         const bool start = entry == control_center::Page::Start;
         origin.entry = entry;
+        if (entry == control_center::Page::Clock) {
+            origin.notifications = &systemNotifications;
+            origin.todos = options.todos;
+            origin.media = options.media;
+        }
         if (start && index == DockWindow::None) {
             const auto it = std::find_if(items.begin(), items.end(), [](const auto& item) {
                 return item.kind == dock::Kind::StartMenu;
@@ -2952,6 +3008,15 @@ struct DockSession::Impl {
         } else origin.expanded = [this, slot](bool expanded) {
             if (slot < docks.size()) docks[slot]->SetStatusExpanded(expanded);
         };
+        origin.quickTileOrder = prefs.quickTileOrder;
+        origin.saveQuickTiles = [this](const std::vector<std::string>& order) {
+            if (applying || stopped || !ready) return false;
+            auto next = prefs;
+            next.quickTileOrder = order;
+            if (!Save(next)) return false;
+            prefs.quickTileOrder = std::move(next.quickTileOrder);
+            return true;
+        };
         origin.order = prefs.trayOrder;
         origin.saveOrder = [this](const control_center::TrayOrder& order) {
             if (applying || stopped || !ready) return false;
@@ -2977,7 +3042,8 @@ struct DockSession::Impl {
         if (item.attention) ClearAttentionForItem(item);
         if (item.kind != dock::Kind::Network && item.kind != dock::Kind::Volume &&
             item.kind != dock::Kind::Battery && item.kind != dock::Kind::NotificationArea &&
-            item.kind != dock::Kind::SystemTray && item.kind != dock::Kind::StartMenu) quickPanel.Hide();
+            item.kind != dock::Kind::SystemTray && item.kind != dock::Kind::Clock &&
+            item.kind != dock::Kind::StartMenu) quickPanel.Hide();
         if (item.kind != dock::Kind::Collection) collectionPopup.Hide();
         switch (item.kind) {
         case dock::Kind::Collection: ShowCollection(item.path.substr(11)); return;
@@ -3015,17 +3081,7 @@ struct DockSession::Impl {
             }
             return;
         case dock::Kind::Clock:
-            if (!options.verification) {
-                launchpad.Hide();
-                EndSummon();
-                if (options.suppressTaskbarForStartMenu) options.suppressTaskbarForStartMenu();
-                dock_sources::SendWinChord('N');
-                systemNotifications.Wake();
-                if (helper) {
-                    notificationFollowups = 4;
-                    SetTimer(helper, NotificationFollowupTimer, 600, nullptr);
-                }
-            }
+            OpenPanel(false, index, control_center::Page::Clock);
             return;
         case dock::Kind::Lume:
             launchpad.Hide();
@@ -4116,6 +4172,7 @@ struct DockSession::Impl {
         if (stopped) return;
         panelShortcut.Stop();
         SetFocus(false);
+        StopCountdown();
         stopped = true;
         if (keepAwake) {
             keepAwake = false;

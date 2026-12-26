@@ -29,10 +29,14 @@ Copyright (c) 2026 Smooth contributors. HaloDesk 于 2026-12-26 接入以下 Rus
 | `bar.rs` | Smooth `54532c4`，`GPL-3.0-only`（2026-12-26） | 状态胶囊两端内容布局、图标与百分比辅助，调用 `smooth_compose::painter::Shared` 与 `smooth_shapes`。 |
 | `quick.rs` | Smooth `54532c4`，`GPL-3.0-only`（2026-12-26） | 快捷面板主视图、混音器、托盘网格与子页几何布局（使用 `smooth_shapes`），适配 HaloDesk 动作与状态字段。 |
 | `start.rs` | Smooth `54532c4`，`crates/shell/src/views/start.rs`，`GPL-3.0-only`（2026-12-27） | 开始菜单的搜索、应用网格和页脚。新增固定区、可滚动的分类卡片和分组详情。 |
+| `home.rs` | Smooth `54532c4`，`crates/shell/src/views/{home,bar}.rs`，`GPL-3.0-only`（2026-12-27） | 移植时钟、媒体卡、计时和通知视图。接入共享待办和农历，日历默认展开，进度只读，移除剪贴板和播放器切换。 |
+| `menu.rs`、`flyouts.rs` | Smooth `54532c4`，`crates/shell/src/{views/menu,layout,overlay}.rs`，`GPL-3.0-only`（2026-12-27） | 同窗子菜单、开始页分类浮窗与输入层级。 |
+| `tray_grid.rs` | HaloDesk 对 Smooth 合成和动效库的适配 | 以托盘注册标识复用图层，处理拖动让位和松手归位。 |
 | `usage.rs` | Smooth `54532c4`，`crates/shell/src/views/{bar,widgets}.rs`，`GPL-3.0-only`（2026-12-27） | 悬浮岛按服务绘制同心额度环，详情列出每个额度窗口的剩余量和重置时间。 |
 | `surface.rs` | Smooth `54532c4`，`GPL-3.0-only`（2026-12-26） | 单一玻璃容器、合成器动画、分页与列表交叉淡入（使用 `smooth_compose::{glass,parts,play}`、`smooth_motion`、`smooth_shapes`）。 |
 | `ui.rs` | Smooth `54532c4`，`GPL-3.0-only`（2026-12-26） | 控件绘制、点击热区声明与 Segoe Fluent Icons 字形常量（使用 `smooth_compose`、`smooth_shapes`）。 |
-| `views.rs` | Smooth `54532c4`，`GPL-3.0-only`（2026-12-26） | `Surface` 路由（原地更新/内容切换/整页切换）。 |
+| `views.rs` | Smooth `54532c4`，`crates/shell/src/views/mod.rs`，`GPL-3.0-only`（2026-12-26 / 2026-12-27） | `Surface` 路由（原地更新/内容切换/整页切换），以及 `What::Tip` 尺寸、色块、圆角与绘制。 |
+| `tip.rs` | Smooth `54532c4`，`crates/shell/src/{layout,overlay,input}.rs` 与 `views/bar.rs`，`GPL-3.0-only`（2026-12-27） | 原版托盘悬浮提示（`What::Tip`）的 450ms 时延、9 DIP 间距、`layout::above` 定位、进出场动效与离开队列清理。 |
 | `lib.rs` | HaloDesk 桥接源码（未标注上游文件头） | 单一 UI 线程合成目标与 C ABI 导出，异常转 `HRESULT`。 |
 | `snapshot.rs` | HaloDesk 桥接源码（未标注上游文件头） | 单次同步调用有效的 UTF-16 与预乘 BGRA 快照解码。 |
 | `state.rs` | HaloDesk 桥接源码（未标注上游文件头） | 静态库内部自有视图数据与 `Command` 枚举。 |
@@ -49,6 +53,8 @@ Copyright (c) 2026 Smooth contributors. HaloDesk 于 2026-12-26 接入以下 Rus
 | --- | --- | --- |
 | `core/ui/smooth_motion.h` | `crates/motion/src/lib.rs` | `MIT`（`vendor/smooth/LICENSE-MIT`）；三种阻尼解与连续速度，接入现有 `FrameClock`。 |
 | `platform/windows/control_center/quick_panel.cpp` | `crates/shell/src/{surface,overlay}.rs`、`views/quick.rs` | `GPL-3.0-only`。Win32 宿主复用同一状态胶囊展开控制中心和后台应用。 |
+| `platform/windows/control_center/clock_page.cpp` | `crates/shell/src/views/home.rs`、`crates/core/src/date.rs` | `GPL-3.0-only`。使用 HaloDesk 的日历模型处理日期导航和待办。 |
+| `platform/windows/dock/dock_notifications.cpp` | `crates/platform/src/notify.rs` | `GPL-3.0-only`。复用 Dock 通知监听线程，只在时间页请求通知正文。 |
 | `platform/windows/control_center/quick_panel_view.{h,cpp}` | 无直接移植声明（桥接 `halodesk_smooth` ABI） | 线程亲和的 Windows 快照与动作桥接层，布局/绘制/动画由 Rust 静态库持有。 |
 | `platform/windows/control_center/panel_outputs.{h,cpp}` | `crates/platform/src/audio.rs`、`crates/shell/src/views/quick.rs` | `GPL-3.0-only`；音频输出枚举/切换与未公开音频策略客户端移植。 |
 | `platform/windows/control_center/panel_power.{h,cpp}` | `crates/platform/src/power.rs`（L35-L105: `Mode`/`plans`/`set_mode`/`set_plan`），参考 `crates/shell/src/views/quick.rs` | `GPL-3.0-only`；电源方案通过 `powrprof.lib`，overlay 模式动态解析 `powrprof.dll` 导出，不含电池/亮度逻辑。 |

@@ -15,14 +15,31 @@ std::wstring ResetTime(std::int64_t seconds) {
         !std::wcsftime(text, 48, L"%m/%d %H:%M 重置", &time)) return L"重置时间未知";
     return text;
 }
-std::wstring Caption(const UsageWindow& window) {
-    if (!window.label.empty()) return window.provider + L" · " + window.label;
-    if (window.seconds >= 86400 && window.seconds % 86400 == 0)
-        return window.provider + L" · " + std::to_wstring(window.seconds / 86400) + L" 天";
-    if (window.seconds >= 3600)
-        return window.provider + L" · " + std::to_wstring(window.seconds / 3600) + L" 小时";
-    return window.provider;
+std::wstring Period(std::int64_t seconds) {
+    if (seconds <= 0) return {};
+    if (seconds % 86400 == 0) return std::to_wstring(seconds / 86400) + L" 天";
+    if (seconds % 3600 == 0) return std::to_wstring(seconds / 3600) + L" 小时";
+    if (seconds % 60 == 0) return std::to_wstring(seconds / 60) + L" 分钟";
+    return std::to_wstring(seconds) + L" 秒";
 }
+}
+std::wstring UsageCaption(const UsageWindow& window) {
+    // Preserve the provider key for ring aggregation and the raw label for diagnostics.
+    const auto period = Period(window.seconds);
+    if (window.provider != L"Antigravity") {
+        const auto& detail = window.label.empty() ? period : window.label;
+        return detail.empty() ? window.provider : window.provider + L" · " + detail;
+    }
+    const auto split = window.label.rfind(L" - ");
+    auto group = window.label.substr(0, split);
+    constexpr std::wstring_view suffix = L" models";
+    if (group.size() >= suffix.size() && _wcsicmp(group.c_str() + (group.size() - suffix.size()), suffix.data()) == 0)
+        group.resize(group.size() - suffix.size());
+    if (const auto join = group.find(L" and "); join != std::wstring::npos) group.replace(join, 5, L"/");
+    auto caption = group.empty() ? std::wstring(L"反重力") : L"反重力 · " + group;
+    if (!period.empty()) caption += L" · " + period;
+    else if (split != std::wstring::npos) caption += L" · " + window.label.substr(split + 3);
+    return caption;
 }
 void PanelFeed::Publish() {
     const auto now = std::time(nullptr);
@@ -38,7 +55,7 @@ void PanelFeed::Publish() {
         const auto i = static_cast<std::size_t>(it - providers.begin());
         if (it == providers.end()) providers.push_back(w.provider);
         if (i < summary_.rings.size()) summary_.rings[i] = std::max(summary_.rings[i], used);
-        list->push_back({Caption(w), ResetTime(w.resetsAt), used});
+        list->push_back({UsageCaption(w), ResetTime(w.resetsAt), used});
     }
     summary_.lines = std::move(list);
     summary_.used = peak;

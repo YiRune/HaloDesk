@@ -91,11 +91,14 @@ impl Snapshot {
             1 => Quick::Wifi, 2 => Quick::Bluetooth, 3 => Quick::Sound,
             4 => Quick::Power, 5 => Quick::Background,
             6 => Quick::Vpn, 7 => Quick::Access, 8 => Quick::Project,
-            9 => Quick::Usage, 10 => Quick::Start, _ => Quick::Main,
+            9 => Quick::Usage, 10 => Quick::Start, 11 => Quick::Clock, _ => Quick::Main,
         }
     }
     pub fn read(&self, previous: Option<&State>) -> State {
         let mut st = State {
+            clock: crate::home::Clock::default(),
+            quick_tiles: Vec::new(),
+            menu: None,
             tile_page: self.tile_page.min(1), reading_brightness: self.reading_brightness != 0,
             password_length: (self.password_length >= 0).then_some(self.password_length.min(64) as usize),
             usage: Usage::default(), start: Start::default(), page: self.page(),
@@ -136,8 +139,13 @@ impl Snapshot {
             let name = row.name.read();
             match row.kind {
                 0 => {
-                    let image = row.image(previous.and_then(|s| s.tray.get(st.tray.len())).and_then(|i| i.image.as_ref()));
-                    st.tray.push(Tray { tip: name, image });
+                    let id = (row.active as u64) | ((row.secondary as u64) << 32);
+                    let prev = previous.and_then(|s| {
+                        if id != 0 { s.tray.iter().find(|i| i.id == id) }
+                        else { s.tray.get(st.tray.len()) }
+                    });
+                    let image = row.image(prev.and_then(|i| i.image.as_ref()));
+                    st.tray.push(Tray { id, tip: name, image });
                 }
                 1 => st.net.networks.push(Network {
                     ssid: name, signal: row.value.clamp(0,100) as u32, secure: secondary, connected: active,
@@ -165,15 +173,115 @@ impl Snapshot {
                 },
                 9 => st.usage.lines.push(Limit { title: name, reset: String::new(), used: row.value.clamp(0, 100) as f32 / 100. }),
                 10 => if let Some(limit) = st.usage.lines.last_mut() { limit.reset = name; },
-                11 => { st.start.query = name; st.start.synced = active; st.start.category = secondary; },
+                11 => { st.start.query = name; st.start.synced = active; },
                 12 | 13 => {
+                    if row.kind == 12 && secondary { st.start.category = Some(st.start.tiles.len()); }
                     let old = previous.and_then(|s| s.start.tiles.get(st.start.tiles.len()));
                     st.start.tiles.push(AppTile { name, header: row.kind == 12, pinned: active,
                         image: row.image(old.and_then(|i| i.image.as_ref())) });
                 },
+                70 => st.quick_tiles.push((row.value as u32, row.secondary, row.active)),
+                20 => st.menu = Some((Menu::Power, row.active as f32, row.secondary as f32)),
+                21 if st.start.tiles.get(row.value as usize).is_some_and(|t| !t.header) =>
+                    st.menu = Some((Menu::App(row.value as usize), row.active as f32, row.secondary as f32)),
+                40 => {
+                    st.clock.title = name;
+                    st.clock.level = row.value;
+                    st.clock.expanded = row.active & 1 != 0;
+                    st.clock.agenda = row.active & 2 != 0;
+                    st.clock.writable = row.active & 4 != 0;
+                    st.clock.week_start = row.secondary as usize % 7;
+                },
+                41 => { st.clock.greeting = name; st.clock.minutes = row.value; },
+                42 => st.clock.date = name,
+                43 => st.clock.summary = name,
+                44 => st.clock.cells.push(crate::home::Cell {
+                    label: name, day: row.value, current: row.active & 1 != 0, today: row.active & 2 != 0,
+                    selected: row.active & 4 != 0, scheduled: row.active & 8 != 0,
+                }),
+                45 => st.clock.tasks.push(crate::home::Task { title: name, done: active, time: String::new() }),
+                46 => if let Some(t) = st.clock.tasks.last_mut() { t.time = name; },
+                47 => st.clock.access = row.value,
+                48 => st.clock.notes.push(crate::home::Note { id: row.secondary as usize, app: name, ..Default::default() }),
+                49 => if let Some(n) = st.clock.notes.last_mut() { n.title = name; },
+                50 => if let Some(n) = st.clock.notes.last_mut() { n.body = name; },
+                51 => if let Some(n) = st.clock.notes.last_mut() { n.time = name; },
+                52 => {
+                    let old = previous.and_then(|st| st.clock.track.as_ref());
+                    let cover = row.image(old.and_then(|t| t.cover.as_ref()));
+                    let tint = match (&cover, old) {
+                        (Some(image), Some(track)) if track.cover.as_ref().is_some_and(|c| std::rc::Rc::ptr_eq(c, image)) => track.tint,
+                        (Some(image), _) => crate::home::music_color(image),
+                        _ => None
+                    };
+                    st.clock.track = Some(crate::home::Track { title: name, artist: String::new(), cover, tint,
+                        playing: row.active & 1 != 0, prev: row.active & 2 != 0, next: row.active & 4 != 0,
+                        position: row.value, duration: row.secondary as i32 });
+                },
+                53 => if let Some(t) = st.clock.track.as_mut() { t.artist = name; },
+                54 => { st.clock.remaining = row.value; st.clock.total = row.active; },
                 _ => {}
             }
         }
         st
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl Text {
+        fn copy(&self) -> Self { Self { data: self.data, length: self.length } }
+    }
+
+    #[test]
+    fn tray_row_unpacks_full_registration_id_and_reuses_bitmap_across_reorder() {
+        let layout = StatusLayout::default();
+        let tip_a = "Alpha".encode_utf16().collect::<Vec<_>>();
+        let tip_b = "Beta".encode_utf16().collect::<Vec<_>>();
+        let px_a = [10u8, 20, 30, 255];
+        let px_b = [40u8, 50, 60, 255];
+        let id_a = 0x1234_5678_9abc_def0u64;
+        let id_b = 0x0000_0002_0000_0007u64;
+        let make_row = |tip: &[u16], px: &[u8], id: u64| Row {
+            name: Text { data: tip.as_ptr(), length: tip.len() },
+            pixels: px.as_ptr(),
+            width: 1,
+            height: 1,
+            kind: 0,
+            value: 0,
+            active: id as u32,
+            secondary: (id >> 32) as u32,
+        };
+        let empty = Text { data: std::ptr::null(), length: 0 };
+        let make_snap = |rows: &[Row]| Snapshot {
+            network: empty.copy(), date: empty.copy(), time: empty.copy(),
+            ime: empty.copy(), input: empty.copy(), message: empty.copy(),
+            battery_time: empty.copy(), layout: &layout,
+            rows: rows.as_ptr(), count: rows.len(),
+            page: 5, accent: 0x7aa2f7, dark: 1, transparent: 0,
+            quiet: 0, focus: 0, mixer: 0, volume: -1, muted: 0,
+            connected: 0, wireless: 0, bars: 0, blocked: 0,
+            wifi: -1, bluetooth: -1, brightness: -1, mode: -1,
+            battery: -1, ac: 0, charging: 0, saver: 0, tile_page: 0,
+            reading_brightness: 0, password_length: -1,
+        };
+        let r1 = [make_row(&tip_a, &px_a, id_a), make_row(&tip_b, &px_b, id_b)];
+        let s1 = make_snap(&r1).read(None);
+        assert_eq!(s1.tray.len(), 2);
+        assert_eq!((s1.tray[0].id, s1.tray[1].id), (id_a, id_b));
+
+        let r2 = [make_row(&tip_b, &px_b, id_b), make_row(&tip_a, &px_a, id_a)];
+        let s2 = make_snap(&r2).read(Some(&s1));
+        assert_eq!((s2.tray[0].id, s2.tray[1].id), (id_b, id_a));
+        assert!(std::rc::Rc::ptr_eq(
+            s1.tray[0].image.as_ref().unwrap(),
+            s2.tray[1].image.as_ref().unwrap()
+        ));
+        assert!(std::rc::Rc::ptr_eq(
+            s1.tray[1].image.as_ref().unwrap(),
+            s2.tray[0].image.as_ref().unwrap()
+        ));
     }
 }

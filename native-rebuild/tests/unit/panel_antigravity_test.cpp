@@ -122,6 +122,21 @@ void TestRejectsMalformedAndMissingFields() {
     Check(windows[0].seen == 42, "seen timestamp preserved");
 }
 
+void TestCompactCaptions() {
+    const auto rows = ParseAntigravityUsage(R"({"command":{"data":{"groups":[
+        {"name":"Gemini Models","buckets":[{"name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.6},
+            {"name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.4}]},
+        {"name":"Claude and GPT models","buckets":[{"name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.95}]},
+        {"name":"Other Models","buckets":[{"name":"Burst","remaining_fraction":0.7}]}
+    ]}}})", 1);
+    Check(rows.size() == 4, "caption fixture");
+    Check(UsageCaption(rows[0]) == L"反重力 · Gemini · 7 天", "weekly label");
+    Check(UsageCaption(rows[1]) == L"反重力 · Gemini · 5 小时", "short label");
+    Check(UsageCaption(rows[2]) == L"反重力 · Claude/GPT · 7 天", "combined group");
+    Check(UsageCaption(rows[3]) == L"反重力 · Other · Burst", "preserve unknown period");
+    Check(rows[0].provider == rows[2].provider && rows[0].seconds == 604800, "ring identity and period");
+}
+
 void TestRejectsOversizedPayload() {
     std::string huge(260u * 1024u, ' ');
     Check(ParseAntigravityUsage(huge, 1).empty(), "oversized payload must be rejected");
@@ -132,6 +147,7 @@ void TestRejectsOversizedPayload() {
 int main() {
     try {
         TestParsesGroupsAndBuckets();
+        TestCompactCaptions();
         TestRejectsMalformedAndMissingFields();
         TestRejectsOversizedPayload();
     } catch (const std::exception& e) {

@@ -6,11 +6,10 @@
 
 namespace lume::platform::windows::control_center {
 
-// Shows the localized session power menu (Lock, Sleep, Sign out, Restart, Shut down)
-// using HaloDesk's LumeWidgetMenu glass popup anchored above the Dock power button.
-// Executes only the action explicitly clicked by the user; Sign out, Restart, and
+enum class Command;
+// Called only after an explicit choice in the Smooth submenu. Sign out, Restart, and
 // Shut down require an extra confirmation defaulting to No. Never forces closure,
 // alters token privileges, or bypasses UAC.
-void ShowSessionMenu(HWND owner, POINT anchor);
+void ExecuteSessionCommand(HWND owner, Command selected);
 
 }  // namespace lume::platform::windows::control_center

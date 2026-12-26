@@ -1,4 +1,5 @@
 #pragma once
+#include "platform/windows/dock/dock_notifications.h"
 #include "core/dock/dock_model.h"
 #include <windows.h>
 #include <memory>
@@ -87,19 +88,6 @@ void ResetLiveAudioCache();
 LiveBatteryStatus ReadLiveBattery();
 LiveNetworkStatus ReadLiveNetwork();
 bool SystemUsesLightTheme();
-class SystemNotificationWatcher final {
-public:
-    SystemNotificationWatcher();
-    ~SystemNotificationWatcher();
-    void Start(HWND target, UINT message);
-    void Stop();
-    void Wake();
-    void SetPaused(bool paused);
-    unsigned Count() const;
-private:
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
-};
 // The program a shortcut starts, or the path itself for anything else.
 std::string ShortcutTarget(const std::string& path);
 // Programs with a taskbar-style window (visible, unowned, not a tool window,
