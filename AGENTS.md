@@ -33,7 +33,7 @@ This file is the shared handbook for all coding agents (OpenAI Codex / ChatGPT, 
    - Every **feature** release MUST update `WHATS_NEW_VERSION` and list **only** that release's new features / experience upgrades (**omit bug fixes**). It displays once on the first Settings open after updating.
    - Pure **bug-fix** patch releases (like `v2.1.2`) keep `WHATS_NEW_VERSION` unchanged.
 5. **Product Scope — Do NOT Re-add Rejected Features**:
-   - Keep **100% native Win11** `Win+A` Control Center (`SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE`) and `^` tray overflow (`SilentOverflowCloak`).
+   - While Dock is enabled, its status capsule and `Win+A` open the localized Smooth control center. Keep a direct Dock entry to Background Apps and the IME controls in the capsule. Leave Explorer and other modules independent.
    - Launchpad indexes **Desktop + user-added items/folders ONLY** (NO Start Menu indexing).
    - **Do NOT add**: native screenshot/annotation/pin tool, Dynamic Island clipboard history, Dynamic Island file stash, Dock single-window wheel minimize/restore, wireless mouse battery appended to Dock battery tooltip, or `interfaceScale` zoom slider.
    - **Do NOT proactively modify** (pending user decision):
@@ -43,6 +43,8 @@ This file is the shared handbook for all coding agents (OpenAI Codex / ChatGPT, 
 ---
 
 ## 3. Build, Test & Verification Rules
+
+- **Root causes for fixes and ports**: Trace the shared path from the data source through state, rendering, and interaction. For a port, compare with the upstream implementation and the platform behavior. Fix the cause at the shared boundary and verify representative cases across configurations. Treat a reported example as a regression case. Avoid special cases for one device, adapter name, screen size, or a single failing assertion.
 
 - **Toolchain**: Windows 11 x64, VS 2022 MSVC (`/W4 /WX` — warnings are errors), Ninja, Windows SDK `10.0.26100.0`, PowerShell 7 (`pwsh`), Node.js (for UI tests).
 - **Chinese Windows + Ninja Header Cache Pitfall (CRITICAL)**:
@@ -77,7 +79,7 @@ This file is the shared handbook for all coding agents (OpenAI Codex / ChatGPT, 
    - `ScanDesktop()` (`platform/windows/dock/dock_desktop_layer.cpp`) hides Dock when **any** visible non-minimized normal window overlaps it (fullscreen protection stays foreground-only).
    - Keep `locationHook_` bound process-wide `(pid, 0)`, never unhook on own overlays/desktop, keep the `16ms` `DragPollTimer` across `MOVESIZESTART..MOVESIZEEND`, and preserve `Place(bool allowHide)` so hide animations are never skipped.
    - Keep summoned Dock visible while hovering native tray overflow (`IsTrayOverflowOpen()` / `TrayOverflowRect()`) or transient 3rd-party tray menus (`IsTransientTopmostMenu()`), and do not re-push an already-topmost Dock above newer tray menus.
-   - Status Island tray overflow and Win+A Quick Settings must switch with fast mutual exclusion (`system_controls.cpp`).
+   - The status capsule and Background Apps share one Smooth panel. Preserve fast switching, the original IME target, and fullscreen protection. Verification mode must leave system hotkeys and global input hooks alone.
 5. **Desktop Widgets & Organizer**:
    - All persistent desktop widget windows (`native_widget_window.cpp`, `native_calendar_window.cpp`, `native_clock_window.cpp`, `island_window.cpp`, `dock_window.cpp`) intercept `Alt+F4` (`WM_SYSCOMMAND` `SC_CLOSE`) so shutting down Windows via `Alt+F4` does not close widgets. External `WM_CLOSE` must never disable widgets in settings.
    - Organizer `F2` inline rename (`organizer_session.cpp`, `organizer_view.{h,cpp}`) must hide the original label via `editingItem` while editing and preserve `.lnk`/`.url` extensions.

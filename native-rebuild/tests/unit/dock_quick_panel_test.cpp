@@ -37,19 +37,24 @@ void TestMotion() {
     Check(std::abs(pin.X(100.f) - 160.f) < .001f, "pin shifted horizontally");
 }
 
-void Draw(PanelView& view, unsigned dpi) {
-    WidgetCanvas canvas;
-    Check(canvas.Begin(view.Width, view.Height(), dpi), "canvas begin");
-    canvas.Rounded({0, 0, view.Width, view.Height()}, 28.f, view.theme.dark ? 0x12121b : 0xf6f5fb, 1.f);
-    view.Draw(canvas, 1.f);
-    WidgetBitmap result;
-    Check(canvas.Finish(result) && result.width == static_cast<unsigned>(view.Width) * dpi / 96u &&
-          !result.pixels.empty() && result.pixels.front() == 0, "unexpected panel bitmap");
+PanelGeometry Geometry(const PanelView& view, unsigned dpi, bool reduced = true) {
+    return {{168, 672, 216, 40}, {0, 712 - view.Height(), view.Width, view.Height()},
+            400, 720, dpi / 96.f, 1.f, 1.f, reduced ? 1u : 0u};
+}
+
+void Draw(SmoothSurface& surface, PanelView& view, unsigned dpi) {
+    const auto geometry = Geometry(view, dpi);
+    Check(surface.Present(view, geometry), "composition render");
+    WidgetRect bounds{};
+    Check(surface.Tick(bounds) >= 0 && std::abs(bounds.width - view.Width * geometry.scale) < .1f &&
+          std::abs(bounds.height - view.Height() * geometry.scale) < .1f, "unexpected panel bounds");
     for (const auto& spot : view.spots) {
         const auto& r = spot.bounds;
         Check(r.x >= 0 && r.x + r.width <= view.Width && r.y >= 0 && r.y + r.height <= view.Height(),
               "target outside panel");
         Check(view.Hit(r.x + r.width / 2, r.y + r.height / 2) == spot.target, "wrong target");
+        float x = r.x + r.width * .5f, y = r.y + r.height * .5f;
+        Check(surface.Hit(x, y) == spot.target, "composition hit differs from exported bounds");
         if (spot.target.IsSlider())
             Check(spot.Percentage(r.x - 10) == 0 && spot.Percentage(r.x + r.width / 2) == 50 &&
                   spot.Percentage(r.x + r.width + 10) == 100, "slider range");
@@ -68,18 +73,64 @@ void TestTrayIdentity() {
     Check(!item.SameIdentity(updated) && !TrayItem{}.SameIdentity({}), "invalid Explorer identity");
 }
 
+void TestCapsule(SmoothSurface& surface) {
+    PanelView idle;
+    idle.status.audioAvailable = true;
+    idle.status.audioVolume = 65;
+    idle.status.time = L"20:00";
+    idle.status.input = L"中";
+    idle.status.networkConnected = true;
+    idle.status.networkEthernet = true;
+    idle.networkName = L"Virtual Ethernet";
+    for (const unsigned dpi : {96u, 144u, 192u}) {
+        auto& layout = idle.layout;
+        layout.dpi = dpi;
+        layout.width = 180;
+        layout.height = 40;
+        layout.slots[1] = {14, 4, 17, 32};
+        layout.slots[2] = {39, 4, 17, 32};
+        layout.slots[5] = {64, 4, 48, 32};
+        layout.slots[6] = {120, 4, 48, 32};
+        const auto first = surface.StatusImage(idle);
+        Check(first && first->width == 180 * dpi / 96 && first->height == 40 * dpi / 96 &&
+              first->pixels.front() == 0 && std::any_of(first->pixels.begin(), first->pixels.end(),
+              [](auto pixel) { return pixel != 0; }), "empty or incorrectly scaled status artwork");
+        idle.networkName = L"Ethernet";
+        const auto second = surface.StatusImage(idle);
+        Check(second && first->pixels == second->pixels, "profile name affected Ethernet glyph");
+        idle.status.networkWifi = true;
+        idle.status.networkEthernet = false;
+        idle.status.networkSignal = 75;
+        const auto wifi = surface.StatusImage(idle);
+        Check(wifi && wifi->pixels != first->pixels, "wireless glyph");
+        idle.status.networkWifi = false;
+        idle.status.networkEthernet = true;
+        idle.networkName = L"Virtual Ethernet";
+    }
+}
+
 void TestPanel() {
     // Do not send actions to Explorer or change any hardware in these tests.
     TestTrayIdentity();
     QuickPanel panel;
     Check(!panel.Toggle({}, {}, {}) && !panel.Visible(), "missing anchor");
+    // This HWND is never shown or activated. The actual Rust view lays out all hit targets.
+    const auto window = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TOOLWINDOW |
+        WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP, 0, 0, 800, 1440, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    Check(window && SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA), "composition host");
+    SmoothSurface surface;
+    Check(surface.Attach(window), "attach Smooth compositor");
+    TestCapsule(surface);
     PanelView view;
-    Draw(view, 96);
+    Draw(surface, view, 96);
     Check(!view.Find({Command::Volume}) && !view.Find({Command::Wifi}) &&
-          view.Find({Command::Keyboard}) && view.Find({Command::Overflow}) &&
-          view.Find({Command::WindowsPanel}), "native fallbacks");
+          view.Find({Command::WifiSettings}) && view.Find({Command::AudioSettings}), "unavailable devices");
+    for (auto cmd : {Command::Quiet, Command::Focus, Command::Appearance, Command::Screenshot,
+                     Command::Picker, Command::Night, Command::Cast, Command::Accessibility,
+                     Command::SessionMenu, Command::Settings})
+        Check(view.Find({cmd}), "missing localized Smooth command");
     view.loading = false;
-    view.status.networkConnected = true;
+    view.status.networkConnected = view.status.networkWifi = true;
     view.status.audioAvailable = true;
     view.status.audioVolume = 55;
     view.status.batteryAvailable = true;
@@ -90,9 +141,17 @@ void TestPanel() {
     view.devices.bluetooth = false;
     view.devices.brightness = 65;
     view.devices.tray.resize(17);
-    for (auto& item : view.devices.tray) item.label = L"Test";
+    auto icon = std::make_shared<WidgetBitmap>();
+    icon->width = icon->height = 16;
+    icon->pixels.assign(256, 0xff123456u);
+    for (auto& item : view.devices.tray) {
+        item.label = L"Test";
+        item.image = icon;
+    }
+    view.devices.tray[0].pinKey = "tray:v1:0123456789abcdef0123456789abcdef";
     view.devices.tray[0].label.clear();
     view.devices.tray[1].label = L"  后台应用";
+    view.devices.tray[16].image.reset(); // A live UIA target can lack a reliable snapshot.
     view.devices.tray[2].label = L"\U0001F4AC";
     view.devices.tray[3].label = std::wstring(1, static_cast<wchar_t>(0xd800));
     view.devices.mixer.resize(4);
@@ -113,7 +172,7 @@ void TestPanel() {
         view.theme.dark = true;
         view.mixer = false;
         view.scroll = 0;
-        Draw(view, dpi);
+        Draw(surface, view, dpi);
         const float mainHeight = view.Height();
         Check(view.Find({Command::Volume}) && view.Find({Command::Brightness}) &&
               view.Find({Command::Wifi}) && view.Find({Command::Bluetooth}) &&
@@ -123,44 +182,62 @@ void TestPanel() {
         view.theme.dark = false;
         view.mixer = true;
         view.scroll = 0;
-        Draw(view, dpi);
+        Draw(surface, view, dpi);
         Check(view.Height() == mainHeight, "mixer keeps main height");
         Check(view.Find({Command::Channel, 0}) && view.Find({Command::Channel, 1}) &&
               !view.Find({Command::Channel, 2}) && !view.Find({Command::Channel, 3}) &&
               !view.Find({Command::Quiet}), "mixer shows two rows");
-        Check(view.Scroll(112.f), "mixer scrolls");
-        Draw(view, dpi);
+        Check(surface.Scroll(view, 112.f), "mixer scrolls");
+        Draw(surface, view, dpi);
         Check(view.Height() == mainHeight && view.Find({Command::Channel, 3}), "fourth mixer app visible");
 
         view.mixer = false;
         view.page = Page::Tray;
         view.scroll = 0;
-        Draw(view, dpi);
-        Check(view.Find({Command::Back}) && view.Find({Command::Overflow}), "tray page");
+        Draw(surface, view, dpi);
+        Check(view.Find({Command::Back}) && view.Find({Command::TrayPin}), "tray page");
+        view.page = Page::Background;
+        Draw(surface, view, dpi);
+        Check(view.Find({Command::Tray, 16}) && view.Find({Command::TrayPage}), "Dock background grid");
 
         view.page = Page::Sound;
         view.scroll = 0;
-        Draw(view, dpi);
+        Draw(surface, view, dpi);
         Check(view.Find({Command::Back}) && view.Find({Command::Output}) &&
               view.Find({Command::ChannelMute}), "sound page");
 
         view.page = Page::Power;
         view.scroll = 0;
-        Draw(view, dpi);
+        Draw(surface, view, dpi);
         Check(view.Find({Command::Back}) && view.Find({Command::Mode}) &&
               view.Find({Command::Plan}), "power page");
 
         view.page = Page::Wifi;
         view.scroll = 0;
-        Draw(view, dpi);
+        Draw(surface, view, dpi);
         Check(view.Find({Command::Back}) && view.Find({Command::Network}) &&
               view.Find({Command::WifiSettings}), "wifi page");
 
         view.page = Page::Bluetooth;
         view.scroll = 0;
-        Draw(view, dpi);
+        Draw(surface, view, dpi);
         Check(view.Find({Command::Back}) && view.Find({Command::BluetoothSettings}), "bluetooth page");
+        Check(surface.Present(view, Geometry(view, dpi), true), "close to capsule");
+        WidgetRect bounds{};
+        Check(surface.Tick(bounds) >= 0 && bounds.width == 216.f * dpi / 96.f && bounds.height == 40.f * dpi / 96.f, "capsule bounds");
+        surface.Reset();
     }
+    view.page = Page::Main;
+    const auto animation = Geometry(view, 96, false);
+    Check(surface.Present(view, animation), "start expansion");
+    Sleep(55);
+    WidgetRect partial{};
+    Check(surface.Tick(partial) >= 0 && partial.height > 40.f && partial.height < view.Height(), "fluid expansion");
+    Check(surface.Present(view, animation, true), "reverse expansion");
+    WidgetRect reverse{};
+    Check(surface.Tick(reverse) >= 0 && reverse.height > 40.f, "reversal jumped straight to capsule");
+    surface.Detach();
+    DestroyWindow(window);
 }
 } // namespace
 

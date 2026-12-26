@@ -1,18 +1,65 @@
 # Smooth
 
-上游为 [fursonek/smooth](https://github.com/fursonek/smooth/tree/54532c464760170e32c128003fa35e560bff170e)，版本 v0.5.0，提交 `54532c464760170e32c128003fa35e560bff170e`。
+上游为 [fursonek/smooth](https://github.com/fursonek/smooth/tree/54532c464760170e32c128003fa35e560bff170e)，版本 `v0.5.0`（Rust edition `2021`，`rust-version = "1.90"`），提交 `54532c464760170e32c128003fa35e560bff170e`（本地对照快照 `build-artifacts/smooth-54532c464760170e32c128003fa35e560bff170e`）。
 
-Copyright (c) 2026 Smooth contributors. HaloDesk 于 2026-12-26 适配下列 Rust 源码，并将窗口、绘制与交互接入 C++ 和 WebView2。
+Copyright (c) 2026 Smooth contributors. HaloDesk 于 2026-12-26 接入以下 Rust crate、适配 `shell`/`platform` 文件及 C++ 实现，窗口宿主、系统调用与设置页仍由 HaloDesk 现有 Win32/Direct2D/WebView2 承担。
 
-| 上游文件 | HaloDesk 中的使用与改动 |
-| --- | --- |
-| [crates/motion/src/lib.rs](https://github.com/fursonek/smooth/blob/54532c464760170e32c128003fa35e560bff170e/crates/motion/src/lib.rs) | `core/ui/smooth_motion.h` 的三种阻尼解、反向时的速度连续性、按压与分波参数。使用现有 FrameClock。 |
-| `crates/compose/src/{glass,play}.rs`、`crates/shapes/src/color.rs` | 取局部光晕的衰减曲线与颜色混合方式，使用 WidgetCanvas、系统主题及 HaloDesk 的材质组件绘制。 |
-| [crates/shell/src/views/quick.rs](https://github.com/fursonek/smooth/blob/54532c464760170e32c128003fa35e560bff170e/crates/shell/src/views/quick.rs)、`crates/shapes/src/geom.rs` | [Rust 布局模块](../../platform/windows/control_center/rust/quick.rs)保留主面板、混音器、托盘网格和五个子页的几何计算。改用定长控件列表和可见行裁剪，按 HaloDesk 现有功能调整快捷入口，加入输入法。 |
-| `crates/shell/src/{ui,overlay,surface}.rs`、`views/quick.rs` | `quick_panel.cpp`、`quick_panel_view.cpp` 接入原生窗口、Direct2D、点击反馈与从状态胶囊展开的动画。保留 Windows 自带的 Win+A、托盘溢出窗口以及系统设置入口。 |
-| `crates/platform/src/{audio,net,power}.rs` | `panel_outputs.cpp`、`panel_wireless.cpp`、`panel_power.cpp` 适配音频输出、无线设备和电源模式。通过 HaloDesk 后台队列执行，复核设备标识，首次连接和配对转到 Windows。 |
-| `crates/shell/src/views/{bar,menu,start,mod}.rs`、`surface.rs` | Dock 状态区、预览、启动台和灵动岛的交互、内容过渡和弹出层设计。保留 HaloDesk 的输入法、收藏、智能隐藏与多显示器行为。设置页通过 CSS、Web Animations 和 View Transitions 实现同类反馈。 |
+## 1. 本地 vendored crates（`native-rebuild/vendor/smooth/crates/`）
 
-上游 shell 和 platform 按 [GPL-3.0-only](LICENSE-GPL-3.0) 提供。motion、compose 和 shapes 的双许可代码在此选用 [MIT](LICENSE-MIT)。以上许可文本随源码保留。
+以下三个 crate 与上游提交 `54532c464760170e32c128003fa35e560bff170e` 同目录文件逐文件核对无差异（`git diff --no-index` 退出码 `0`）：
 
-HaloDesk 使用现有 Win32 宿主和 Direct2D 绘制。通过 Windows UI Automation 访问 Explorer 已公开的托盘项，调用前重新验证身份。音频、无线设备和显示器控制走 Windows 接口。未引入上游的系统外壳替换逻辑、二进制文件或品牌资源。
+| Crate | 版本 | 包含源码 | `Cargo.toml` 声明许可 | 随附许可文件 |
+| --- | --- | --- | --- | --- |
+| `smooth-compose` | `0.5.0` | `src/{effect,gfx,glass,lib,painter,parts,play,thumbs}.rs` | `MIT OR Apache-2.0` | `crates/compose/LICENSE-MIT`、`LICENSE-APACHE` |
+| `smooth-motion` | `0.5.0` | `src/lib.rs` | `MIT OR Apache-2.0` | `crates/motion/LICENSE-MIT`、`LICENSE-APACHE` |
+| `smooth-shapes` | `0.5.0` | `src/{color,geom,lib}.rs` | `MIT OR Apache-2.0` | `crates/shapes/LICENSE-MIT`、`LICENSE-APACHE` |
+
+未引入 `crates/core`、`crates/platform`、`crates/shell` 整个 crate，也未引入上游二进制文件、`crates/shell/res/smooth.ico` 或 `crates/shell/res/smooth.manifest`。
+
+## 2. Cargo 静态库 `halodesk_smooth`（`platform/windows/control_center/rust/`）
+
+由 `cmake/QuickPanelRust.cmake`（被 `cmake/Dock.cmake` 引入）以 `x86_64-pc-windows-msvc`、`RUSTFLAGS=-Ctarget-feature=+crt-static`、`--release --locked` 构建为静态库 `halodesk_smooth.lib`（固定工具链 Rust `1.90.0`），链接系统库 `ws2_32`、`userenv`、`bcrypt`、`ntdll`、`advapi32`、`synchronization`、`kernel32`。
+
+- **直接本地 crate 依赖**（`Cargo.toml`）：`smooth-compose`、`smooth-motion`、`smooth-shapes`（`../../../../vendor/smooth/crates/*`）。
+- **外部注册表依赖**（`Cargo.lock`）：`windows 0.62.2`、`windows-core 0.62.2`、`windows-collections 0.3.2`、`windows-future 0.3.2`、`windows-numerics 0.3.1`、`windows-implement 0.60.2`、`windows-interface 0.59.3`、`windows-link 0.2.1`、`windows-result 0.4.1`、`windows-strings 0.5.1`、`windows-threading 0.2.1`、`serde 1.0.230`、`serde_core 1.0.230`、`serde_derive 1.0.230`、`proc-macro2 1.0.107`、`quote 1.0.47`、`syn 2.0.119`、`syn 3.0.10`、`unicode-ident 1.0.27`。
+- **crate 内 Rust 源码**：
+
+| 文件 | 来源与许可标注 | 用途与主要改动 |
+| --- | --- | --- |
+| `bar.rs` | Smooth `54532c4`，`GPL-3.0-only`（2026-12-26） | 状态胶囊两端内容布局、图标与百分比辅助，调用 `smooth_compose::painter::Shared` 与 `smooth_shapes`。 |
+| `quick.rs` | Smooth `54532c4`，`GPL-3.0-only`（2026-12-26） | 快捷面板主视图、混音器、托盘网格与子页几何布局（使用 `smooth_shapes`），适配 HaloDesk 动作与状态字段。 |
+| `surface.rs` | Smooth `54532c4`，`GPL-3.0-only`（2026-12-26） | 单一玻璃容器、合成器动画、分页与列表交叉淡入（使用 `smooth_compose::{glass,parts,play}`、`smooth_motion`、`smooth_shapes`）。 |
+| `ui.rs` | Smooth `54532c4`，`GPL-3.0-only`（2026-12-26） | 控件绘制、点击热区声明与 Segoe Fluent Icons 字形常量（使用 `smooth_compose`、`smooth_shapes`）。 |
+| `views.rs` | Smooth `54532c4`，`GPL-3.0-only`（2026-12-26） | `Surface` 路由（原地更新/内容切换/整页切换）。 |
+| `lib.rs` | HaloDesk 桥接源码（未标注上游文件头） | 单一 UI 线程合成目标与 C ABI 导出，异常转 `HRESULT`。 |
+| `snapshot.rs` | HaloDesk 桥接源码（未标注上游文件头） | 单次同步调用有效的 UTF-16 与预乘 BGRA 快照解码。 |
+| `state.rs` | HaloDesk 桥接源码（未标注上游文件头） | 静态库内部自有视图数据与 `Command` 枚举（含 `TrayPin`）。 |
+
+## 3. C++ 实现与改动出处
+
+以下来源、许可与日期均按各文件顶部实际注释记录（`lume-control-center` 源码均列于 `cmake/Dock.cmake`）：
+
+| HaloDesk 文件 | 文件头标注的上游来源 | 标注许可与说明 |
+| --- | --- | --- |
+| `core/ui/smooth_motion.h` | `crates/motion/src/lib.rs` | `MIT`（`vendor/smooth/LICENSE-MIT`）；三种阻尼解与连续速度，接入现有 `FrameClock`。 |
+| `platform/windows/control_center/quick_panel.cpp` | `crates/shell/src/{surface,overlay}.rs`、`views/quick.rs` | `GPL-3.0-only`。Win32 宿主复用同一状态胶囊展开控制中心和后台应用。 |
+| `platform/windows/control_center/quick_panel_view.{h,cpp}` | 无直接移植声明（桥接 `halodesk_smooth` ABI） | 线程亲和的 Windows 快照与动作桥接层，布局/绘制/动画由 Rust 静态库持有。 |
+| `platform/windows/control_center/panel_outputs.{h,cpp}` | `crates/platform/src/audio.rs`、`crates/shell/src/views/quick.rs` | `GPL-3.0-only`；音频输出枚举/切换与未公开音频策略客户端移植。 |
+| `platform/windows/control_center/panel_power.{h,cpp}` | `crates/platform/src/power.rs`（L35-L105: `Mode`/`plans`/`set_mode`/`set_plan`），参考 `crates/shell/src/views/quick.rs` | `GPL-3.0-only`；电源方案通过 `powrprof.lib`，overlay 模式动态解析 `powrprof.dll` 导出，不含电池/亮度逻辑。 |
+| `platform/windows/control_center/panel_wireless.{h,cpp}` | `crates/platform/src/net.rs`、`crates/shell/src/views/quick.rs` | `GPL-3.0-only`；异步 `WlanScan` 与按适配器/配置文件/安全类型标识的无线网络切换。 |
+| `platform/windows/control_center/panel_picker.{h,cpp}` | `crates/shell/src/{pick,acts,input}.rs` | `GPL-3.0-only`；用户显式点击后启动屏幕取色器。 |
+| `platform/windows/control_center/panel_session_menu.{h,cpp}` | `crates/shell/src/views/menu.rs`（`Menu::Power`）、`acts.rs`、`crates/platform/src/util.rs` | `GPL-3.0-only`；电源会话菜单。 |
+| `platform/windows/control_center/panel_shortcut.{h,cpp}` | `crates/platform/src/keys.rs` | `GPL-3.0-only`；Win+A 快捷键状态机。 |
+| `platform/windows/control_center/panel_devices.{h,cpp}`、`tray_catalog.{h,cpp}`、`system_controls.{h,cpp}` | 无 Smooth 移植声明 | HaloDesk 自身 Windows 接口封装（`tray_catalog` 经 UI Automation 访问公开托盘项）。 |
+| `platform/windows/dock/dock_spring.h` | `crates/shell/src/{overlay,surface}.rs`、`crates/compose/src/{play,glass}.rs`（并复用 `smooth_motion.h`） | `GPL-3.0-only`；保留 Dock/启动台共用的逐帧弹簧接口。 |
+| `platform/windows/dock/dock_window.cpp`（L46 起） | `crates/shell/src/views/{bar,widgets}.rs`、`crates/shell/src/{overlay,surface,ui,render}.rs`、`crates/shapes/src/color.rs`、`crates/compose/src/{painter,play,glass}.rs` | `GPL-3.0-only`；在 Dock DIP 坐标下适配状态区、变换与绘制。 |
+| `platform/windows/dock/launchpad_window.cpp` | `crates/shell/src/{layout,overlay,surface,input,ui}.rs`、`views/{start,bar,mod}.rs` | `GPL-3.0-only`；适配到 Win32/D2D 保留玻璃时间轴、原生 EDIT、分页网格与四边 Dock。 |
+| `platform/windows/dynamic_island/island_motion.h` | `crates/shell/src/{surface,views/mod}.rs`、`crates/compose/src/{glass,play}.rs` | `GPL-3.0-only`；灵动岛内容与材质过渡参数。 |
+| `platform/windows/dynamic_island/island_window.cpp`（L213、L1056） | `crates/shell/src/surface.rs`、`crates/compose/src/glass.rs`、`crates/shell/src/views/{bar,home}.rs` | `GPL-3.0-only`；采样曲线与媒体 HUD 适配。 |
+| `platform/windows/dock/dock_sources.cpp` | `crates/platform/src/net.rs` | `GPL-3.0-only`，按当前 Windows Internet 连接配置读取网络类型与信号。 |
+
+## 4. 随附许可文本
+
+- 上游根 `Cargo.toml`（`54532c464760170e32c128003fa35e560bff170e`）声明 `license = "GPL-3.0-only"`（`smooth-shell` 与 `smooth-platform` 均使用 `license.workspace = true`），许可文本位于 [LICENSE-GPL-3.0](LICENSE-GPL-3.0)。
+- `smooth-compose`、`smooth-motion`、`smooth-shapes` 各声明 `license = "MIT OR Apache-2.0"`，对应文本保留在各自 crate 目录的 `LICENSE-MIT`、`LICENSE-APACHE` 及顶层 [LICENSE-MIT](LICENSE-MIT)。
+- 本文仅客观记录文件来源、依赖与许可标注，不包含法律意见或合规结论。

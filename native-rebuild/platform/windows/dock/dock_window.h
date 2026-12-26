@@ -64,6 +64,15 @@ struct DockSystemTrayStatus {
     std::wstring batteryLabel;
     std::wstring bluetooth;
 };
+// Resting content rectangles in DIPs from the capsule's top-left corner,
+// after edge orientation and before animation. Absent items have empty slots.
+struct DockStatusLayout {
+    // NotificationArea, Network, Volume, Battery, SystemTray, ImeIndicator, Clock.
+    WidgetRect slots[7]{};
+    unsigned dpi = 96;
+    float width = 0, height = 0;
+    unsigned edge = 0;  // 0 bottom, 1 top, 2 left, 3 right (including a single slot)
+};
 struct DockWindowPorts {
     std::function<std::shared_ptr<const WidgetBitmap>(const dock::Item&)> icon;
     std::function<void(std::size_t index)> activate;
@@ -97,6 +106,13 @@ struct DockWindowPorts {
     std::function<bool(const dock::Item&)> acceptsDiscard = {};
     // Right-clicking a window preview card opens window actions (always-on-top, move screen, close).
     std::function<void(std::uint64_t handle, POINT screen)> previewContext = {};
+    // itemIndex is in the displayed Dock snapshot. destination is the final
+    // index in Preferences::trayPins after removing the source, including
+    // pins that are currently unavailable and absent from the snapshot.
+    std::function<void(std::size_t itemIndex, std::size_t destination)> moveTrayPin = {};
+    // Transparent premultiplied BGRA foreground only. The Dock supplies
+    // glass, hover and press feedback, attention dots and the volume HUD.
+    std::function<std::shared_ptr<const WidgetBitmap>(const DockSystemTrayStatus&, const DockStatusLayout&)> statusImage = {};
 };
 // The Dock: a glass bar at desktop level, positioned in the primary work
 // area (bottom-centre by default), with a transparent icon layer above it so icons can magnify past the
@@ -109,10 +125,11 @@ public:
     // (BarHeight = IconSize + 2 * IconBottom) and Padding on each side.
     static constexpr float BarHeight = 100, Headroom = 72, IconSize = 58, Gap = 10, Padding = 24,
                            CornerRadius = 34, BottomMargin = 10, IconBottom = 21, MaxScale = 1.5f,
-                           ExtraWidth = 200, SystemTrayWidth = 34, NotificationWidth = 28,
-                           NetworkWidth = 29, VolumeWidth = 25, BatteryWidth = 66,
-                           ImeWidth = 50, ClockWidth = 110, StatusGap = 0, StatusZoneLeadGap = 12,
-                           StatusHeight = 40, StatusPadding = 6, StatusInset = 4;
+                           ExtraWidth = 200, SystemTrayWidth = 34, NotificationWidth = 32,
+                           NetworkWidth = 30, VolumeWidth = 25, BatteryWidth = 60,
+                           ImeWidth = 48, ClockWidth = 104, StatusGap = 0, StatusZoneLeadGap = 8,
+                           StatusHeight = 40, StatusPadding = 6, StatusInset = 4,
+                           TrayPinWidth = 32, TrayPinSize = 16, TrayPadding = 5;
     // Magnification reaches two icons on each side and none beyond.
     static constexpr float Reach = 2.8f;
     static constexpr std::size_t None = static_cast<std::size_t>(-1);
@@ -136,6 +153,9 @@ public:
     // Coalesce asynchronous icon completions into one queued redraw.
     void RequestPaint();
     void SetTrayStatus(const DockSystemTrayStatus& status);
+    // The expanding panel owns this area until it collapses. Keep the slot
+    // and its screen anchor available throughout the handoff.
+    void SetStatusExpanded(bool expanded);
     HWND Handle() const;       // icon layer (input)
     HWND BarHandle() const;    // glass bar
     bool Visible() const;

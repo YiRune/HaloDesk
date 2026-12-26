@@ -11,13 +11,13 @@ HaloDesk 仅支持在 **Windows 10 / 11 x64** 环境下构建，最终产物为�
 | Windows SDK | 10.0.26100.0 | 需包含 C++/WinRT 头文件（`cppwinrt/winrt/Windows.Graphics.Capture.h`），用于编译液态玻璃材质库 `LumeGlass.dll` |
 | CMake | 3.25 或更高 | 配置与驱动构建 |
 | Ninja | 1.11 或更高 | 配合 CMake Preset 编译（VS Build Tools 自带） |
-| Rust | rustc 1.90+，`x86_64-pc-windows-msvc` | 将控制中心布局编译为单个 `.obj`，无需 Cargo，部署时无需安装 Rust |
+| Rust | rustc 与 Cargo 1.90+，`x86_64-pc-windows-msvc` | 以静态库形式链接 Smooth 状态胶囊和控制中心，部署时无需安装 Rust |
 | PowerShell | PowerShell 7（`pwsh`） | 执行打包脚本 `build-installer.ps1` 与材质构建 |
 | Inno Setup | 6.x | 仅打包安装程序时需要（可选） |
 | Node.js | 20.x / 24.x | 仅运行 `native-rebuild/ui/tests/` 界面单测时需要（可选） |
 
 ### 首次配置依赖说明
-控制中心由 [QuickPanelRust.cmake](native-rebuild/cmake/QuickPanelRust.cmake) 配置。可用 `-DLUME_RUSTC=C:/path/to/rustc.exe` 指定包含目标标准库的工具链。否则先检查工作区缓存，再检查系统 rustc。两处都没有可用工具链时，从 `static.rust-lang.org` 下载固定版本 1.90.0 的编译器和目标标准库，核对 SHA-256 后解压到当前工作区的 `build-artifacts/dependencies/rust-1.90.0/`。离线构建时请提前准备工具链。
+控制中心由 [QuickPanelRust.cmake](native-rebuild/cmake/QuickPanelRust.cmake) 配置。可用 `-DLUME_RUSTC=C:/path/to/rustc.exe` 和 `-DLUME_CARGO=C:/path/to/cargo.exe` 指定工具链。否则先检查工作区缓存，再检查系统工具链。找不到时从 `static.rust-lang.org` 下载固定版本 1.90.0 的编译器、Cargo 和目标标准库，核对 SHA-256 后解压到当前工作区的 `build-artifacts/dependencies/rust-1.90.0/`。首次构建需要下载 [Cargo.lock](native-rebuild/platform/windows/control_center/rust/Cargo.lock) 中锁定的依赖。离线构建需提前准备工具链及工作区 Cargo 缓存。
 
 首次运行 CMake 配置时，会自动从 `nuget.org` 下载固定版本的 **Microsoft.Web.WebView2 SDK 1.0.2903.40**（校验 SHA-256），缓存在 `build-artifacts/dependencies/`。若网络受限，可手动下载：
 

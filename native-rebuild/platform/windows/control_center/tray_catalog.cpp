@@ -7,6 +7,7 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <cstdint>
 #include <cwctype>
 #include <string_view>
 #include <utility>
@@ -20,7 +21,7 @@ struct Key {
 };
 using Image = std::shared_ptr<const WidgetBitmap>;
 struct Caption {
-    std::wstring line, app;
+    std::wstring line, app, unreadBase;
 };
 struct LiveIcon {
     TrayItem item;
@@ -31,11 +32,60 @@ struct Snapshot {
     Caption tip;
     FILETIME changed{};
 };
+struct ResolvedMatch {
+    std::vector<const Snapshot*> candidates;
+    bool sameExactTip = false;
+};
+enum class SnapshotState { Missing, Invalid, Valid };
+struct DecodedSnapshot {
+    SnapshotState state = SnapshotState::Missing;
+    Image image;
+};
 
 bool Same(std::wstring_view left, std::wstring_view right) {
     return !left.empty() && left.size() == right.size() &&
            CompareStringOrdinal(left.data(), static_cast<int>(left.size()),
                                 right.data(), static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
+}
+bool SameImage(const Image& left, const Image& right) {
+    return left && right && left->width == right->width && left->height == right->height &&
+           left->pixels == right->pixels;
+}
+std::wstring LowerText(std::wstring_view text) {
+    std::wstring out(text);
+    if (!out.empty()) CharLowerBuffW(out.data(), static_cast<DWORD>(out.size()));
+    return out;
+}
+// Non-cryptographic opaque 128-bit digest (two domain-separated FNV-1a passes)
+// encoded as "tray:v1:<32 lowercase hex>". Matches dock::ValidTrayPinKey without
+// persisting titles, paths, or adding a new link dependency.
+std::string DerivePinKey(std::wstring_view source) {
+    if (source.empty()) return {};
+    auto hash = [source](std::uint64_t seed, std::uint8_t domain) {
+        constexpr std::uint64_t prime = 1099511628211ull;
+        std::uint64_t value = seed;
+        value ^= domain;
+        value *= prime;
+        for (wchar_t ch : source) {
+            const auto unit = static_cast<std::uint16_t>(ch);
+            value ^= static_cast<std::uint8_t>(unit & 0xffu);
+            value *= prime;
+            value ^= static_cast<std::uint8_t>((unit >> 8) & 0xffu);
+            value *= prime;
+        }
+        return value;
+    };
+    const std::uint64_t hi = hash(14695981039346656037ull, 0x01u);
+    const std::uint64_t lo = hash(1099511628211ull ^ 0x9e3779b97f4a7c15ull, 0x02u);
+    constexpr char digits[] = "0123456789abcdef";
+    std::string out = "tray:v1:";
+    out.reserve(8 + 32);
+    for (const auto part : {hi, lo}) {
+        for (int shift = 60; shift >= 0; shift -= 4) {
+            out.push_back(digits[(part >> shift) & 0xfu]);
+        }
+    }
+    return out;
 }
 std::wstring_view Trim(std::wstring_view text) {
     while (!text.empty() && std::iswspace(text.front())) text.remove_prefix(1);
@@ -52,41 +102,30 @@ Caption ParseCaption(std::wstring_view text) {
         end = std::min(end, text.find(separator));
     }
     // Accept an explicit unread counter, never an arbitrary word prefix.
+    std::wstring unreadBase;
     const auto open = text.find_last_of(L"(（[");
     if (open != std::wstring_view::npos && text.size() >= open + 3 &&
         ((text[open] == L'(' && text.back() == L')') || (text[open] == L'（' && text.back() == L'）') ||
          (text[open] == L'[' && text.back() == L']'))) {
         auto count = text.substr(open + 1, text.size() - open - 2);
         if (count.back() == L'+') count.remove_suffix(1);
-        if (!count.empty() && count.find_first_not_of(L"0123456789") == std::wstring_view::npos)
+        if (!count.empty() && count.find_first_not_of(L"0123456789") == std::wstring_view::npos) {
+            unreadBase.assign(Trim(text.substr(0, open)));
             end = std::min(end, open);
+        }
     }
-    return {std::wstring(text), std::wstring(Trim(text.substr(0, end)))};
+    return {std::wstring(text), std::wstring(Trim(text.substr(0, end))), std::move(unreadBase)};
 }
 bool Matches(const Caption& live, const Snapshot& entry) {
     // A status suffix alone is not evidence. Both the original tooltip
     // and the executable stem must independently agree on the app name.
+    // An explicit trailing unread counter may still match the exact tooltip.
     return Same(live.line, entry.tip.line) || Same(live.line, entry.stem) ||
+           Same(live.unreadBase, entry.tip.line) ||
            (Same(live.app, entry.stem) && Same(live.app, entry.tip.app));
 }
 bool Matches(const LiveIcon& live, const Snapshot& entry) {
     return Matches(live.name, entry) || Matches(live.help, entry);
-}
-const Snapshot* UniqueMatch(const LiveIcon& icon, const std::vector<LiveIcon>& live,
-                            const std::vector<Snapshot>& index) {
-    const Snapshot* match = nullptr;
-    for (const auto& entry : index) {
-        if (!Matches(icon, entry)) continue;
-        if (match) return nullptr;
-        match = &entry;
-    }
-    if (!match) return nullptr;
-    for (const auto& other : live) {
-        if (&other == &icon) continue;
-        if (Same(icon.item.label, other.item.label) || Same(icon.name.line, other.name.line) ||
-            Matches(other, *match)) return nullptr;
-    }
-    return match;
 }
 std::wstring ReadString(HKEY root, const wchar_t* key, const wchar_t* property) {
     wchar_t text[1024]{};
@@ -131,21 +170,25 @@ Image Pixels(IWICImagingFactory* factory, IWICBitmapSource* source) {
     if (std::none_of(image->pixels.begin(), image->pixels.end(), [](auto pixel) { return (pixel >> 24) != 0; })) return {};
     return image;
 }
-Image DecodeIcon(HKEY key, IWICImagingFactory* factory) {
+DecodedSnapshot DecodeIcon(HKEY key, IWICImagingFactory* factory) {
     DWORD bytes = 0;
-    if (RegGetValueW(key, nullptr, L"IconSnapshot", RRF_RT_REG_BINARY, nullptr, nullptr, &bytes) != ERROR_SUCCESS ||
-        bytes < 8 || bytes > 512 * 1024) return {};
+    const auto sizeStatus =
+        RegGetValueW(key, nullptr, L"IconSnapshot", RRF_RT_REG_BINARY, nullptr, nullptr, &bytes);
+    if (sizeStatus == ERROR_FILE_NOT_FOUND) return {SnapshotState::Missing, {}};
+    if (sizeStatus != ERROR_SUCCESS || bytes < 8 || bytes > 512 * 1024) return {SnapshotState::Invalid, {}};
     std::vector<BYTE> png(bytes);
     if (RegGetValueW(key, nullptr, L"IconSnapshot", RRF_RT_REG_BINARY, nullptr, png.data(), &bytes) != ERROR_SUCCESS ||
-        bytes < 8) return {};
+        bytes < 8) return {SnapshotState::Invalid, {}};
     ComPtr<IWICStream> stream;
     ComPtr<IWICBitmapDecoder> decoder;
     ComPtr<IWICBitmapFrameDecode> frame;
     if (FAILED(factory->CreateStream(&stream)) || FAILED(stream->InitializeFromMemory(png.data(), bytes)) ||
         FAILED(factory->CreateDecoder(GUID_ContainerFormatPng, &GUID_VendorMicrosoft, &decoder)) ||
         FAILED(decoder->Initialize(stream.Get(), WICDecodeMetadataCacheOnDemand)) ||
-        FAILED(decoder->GetFrame(0, &frame))) return {};
-    return Pixels(factory, frame.Get());
+        FAILED(decoder->GetFrame(0, &frame))) return {SnapshotState::Invalid, {}};
+    auto image = Pixels(factory, frame.Get());
+    if (!image) return {SnapshotState::Invalid, {}};
+    return {SnapshotState::Valid, std::move(image)};
 }
 
 // Resolve Explorer's {known-folder}\... notation for an in-memory lookup
@@ -162,6 +205,46 @@ std::wstring LocalPath(std::wstring path) {
     if (path.size() < 8 || !std::iswalpha(path[0]) || path[1] != L':' || path[2] != L'\\' ||
         !Same(std::wstring_view(path).substr(path.size() - 4), L".exe")) return {};
     return path;
+}
+ResolvedMatch UniqueMatch(const LiveIcon& icon, const std::vector<LiveIcon>& live,
+                          const std::vector<Snapshot>& index) {
+    ResolvedMatch resolved;
+    for (const auto& entry : index) {
+        if (!Matches(icon, entry)) continue;
+        resolved.candidates.push_back(&entry);
+    }
+    if (resolved.candidates.empty() || resolved.candidates.size() > 32) return {};
+    for (const auto& other : live) {
+        if (&other == &icon) continue;
+        if (Same(icon.item.label, other.item.label) || Same(icon.name.line, other.name.line)) return {};
+        for (const auto* candidate : resolved.candidates) {
+            if (Matches(other, *candidate)) return {};
+        }
+    }
+    if (resolved.candidates.size() == 1) {
+        resolved.sameExactTip = !resolved.candidates.front()->tip.line.empty();
+        return resolved;
+    }
+    // Multiple stale registry keys are only safe to collapse when they share
+    // the same resolved executable path and agree on their tooltip identity.
+    // FillArtwork additionally verifies every snapshot decodes to the same icon.
+    const auto* first = resolved.candidates.front();
+    const auto firstPath = LocalPath(first->path);
+    if (firstPath.empty()) return {};
+    bool sameExactTip = !first->tip.line.empty();
+    bool sameDynamicApp = !first->tip.app.empty() && Same(first->tip.app, first->stem);
+    for (std::size_t i = 1; i < resolved.candidates.size(); ++i) {
+        const auto* entry = resolved.candidates[i];
+        if (!Same(LocalPath(entry->path), firstPath)) return {};
+        if (!Same(entry->tip.line, first->tip.line)) sameExactTip = false;
+        if (!Same(entry->tip.app, first->tip.app) || !Same(entry->tip.app, entry->stem)) sameDynamicApp = false;
+    }
+    if (!sameExactTip && !sameDynamicApp) return {};
+    std::sort(resolved.candidates.begin(), resolved.candidates.end(), [](const Snapshot* left, const Snapshot* right) {
+        return CompareFileTime(&left->changed, &right->changed) > 0;
+    });
+    resolved.sameExactTip = sameExactTip;
+    return resolved;
 }
 Image ExistingIcon(IWICImagingFactory* factory, const std::wstring& path) {
     // ApplicationTray uses the module resource directly, even when the
@@ -211,32 +294,108 @@ BOOL CALLBACK FindClassIcons(HWND window, LPARAM data) {
     }
     return TRUE;
 }
+std::wstring StableSource(const LiveIcon& icon, const ResolvedMatch& resolved,
+                          const std::vector<LiveIcon>& live, const std::vector<Snapshot>& index) {
+    if (!resolved.candidates.empty()) {
+        const auto* first = resolved.candidates.front();
+        const auto local = LocalPath(first->path);
+        if (!local.empty()) {
+            if (resolved.sameExactTip) return L"p|" + LowerText(local) + L"|" + LowerText(first->tip.line);
+            if (!first->tip.app.empty() && Same(first->tip.app, first->stem))
+                return L"a|" + LowerText(local) + L"|" + LowerText(first->tip.app);
+            return L"p|" + LowerText(local) + L"|";
+        }
+        if (resolved.candidates.size() == 1 && !first->key.empty())
+            return L"k|" + LowerText(first->key);
+        return {};
+    }
+    // Only fall back to a static live tooltip when no registry entry matched
+    // at all; never bypass an ambiguity rejection from UniqueMatch.
+    if (std::any_of(index.begin(), index.end(), [&](const Snapshot& entry) { return Matches(icon, entry); }))
+        return {};
+    std::wstring base;
+    if (!icon.name.app.empty() && Same(icon.name.line, icon.name.app)) base = icon.name.line;
+    else if (!icon.name.unreadBase.empty() && Same(icon.name.unreadBase, icon.name.app)) base = icon.name.unreadBase;
+    else return {};
+    for (const auto& other : live) {
+        if (&other == &icon) continue;
+        if (Same(icon.item.label, other.item.label) || Same(icon.name.line, other.name.line) ||
+            Same(base, other.name.line) || Same(base, other.name.app) ||
+            Same(base, other.name.unreadBase) || Same(base, other.help.line) || Same(base, other.help.app))
+            return {};
+    }
+    return L"t|" + LowerText(base);
+}
 void FillArtwork(HKEY root, IWICImagingFactory* factory, std::vector<LiveIcon>& live) {
     const auto index = ReadIndex(root);
     std::vector<MissingIcon> missing;
     for (auto& icon : live) {
-        const auto* match = UniqueMatch(icon, live, index);
-        if (!match) continue;
-        Key key;
-        if (RegOpenKeyExW(root, match->key.c_str(), 0, KEY_QUERY_VALUE, &key.value) != ERROR_SUCCESS) continue;
-        auto image = DecodeIcon(key.value, factory);
-        FILETIME changed{};
-        if (RegQueryInfoKeyW(key.value, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                            nullptr, nullptr, nullptr, &changed) != ERROR_SUCCESS ||
-            CompareFileTime(&changed, &match->changed) != 0) continue;
-        if (image) {
-            icon.item.image = std::move(image);
+        const auto resolved = UniqueMatch(icon, live, index);
+        if (resolved.candidates.empty()) {
+            icon.item.pinKey = DerivePinKey(StableSource(icon, resolved, live, index));
+            continue;
+        }
+        Image consensus;
+        bool validSet = true;
+        for (const auto* match : resolved.candidates) {
+            Key key;
+            if (RegOpenKeyExW(root, match->key.c_str(), 0, KEY_QUERY_VALUE, &key.value) != ERROR_SUCCESS) {
+                validSet = false;
+                break;
+            }
+            auto decoded = DecodeIcon(key.value, factory);
+            FILETIME changed{};
+            if (RegQueryInfoKeyW(key.value, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                nullptr, nullptr, nullptr, &changed) != ERROR_SUCCESS ||
+                CompareFileTime(&changed, &match->changed) != 0) {
+                validSet = false;
+                break;
+            }
+            if (decoded.state == SnapshotState::Valid) {
+                if (!consensus) {
+                    consensus = std::move(decoded.image);
+                } else if (!SameImage(consensus, decoded.image)) {
+                    validSet = false;
+                    break;
+                }
+            } else if (resolved.candidates.size() > 1 &&
+                       (decoded.state == SnapshotState::Invalid || !resolved.sameExactTip)) {
+                validSet = false;
+                break;
+            }
+        }
+        if (!validSet) continue;
+        icon.item.pinKey = DerivePinKey(StableSource(icon, resolved, live, index));
+        if (consensus) {
+            icon.item.image = std::move(consensus);
             continue;
         }
         // An executable may publish multiple unrelated icons. Its general
         // application icon is only a fallback for an unambiguous owner.
-        if (match->path.empty() || std::any_of(index.begin(), index.end(), [&](const Snapshot& entry) {
-            return &entry != match && Same(entry.stem, match->stem);
+        const auto* first = resolved.candidates.front();
+        if (resolved.candidates.size() > 1 && !resolved.sameExactTip) continue;
+        if (first->path.empty() || std::any_of(index.begin(), index.end(), [&](const Snapshot& entry) {
+            return std::find(resolved.candidates.begin(), resolved.candidates.end(), &entry) ==
+                       resolved.candidates.end() &&
+                   Same(entry.stem, first->stem);
         })) continue;
-        auto path = LocalPath(match->path);
+        auto path = LocalPath(first->path);
         if (path.empty()) continue;
         icon.item.image = ExistingIcon(factory, path);
         if (!icon.item.image) missing.push_back({&icon.item, std::move(path)});
+    }
+    // Conservatively clear any pinKey that collides across distinct live items.
+    std::vector<bool> conflict(live.size(), false);
+    for (std::size_t i = 0; i < live.size(); ++i) {
+        if (live[i].item.pinKey.empty()) continue;
+        for (std::size_t j = i + 1; j < live.size(); ++j) {
+            if (live[i].item.pinKey == live[j].item.pinKey) {
+                conflict[i] = conflict[j] = true;
+            }
+        }
+    }
+    for (std::size_t i = 0; i < live.size(); ++i) {
+        if (conflict[i]) live[i].item.pinKey.clear();
     }
     if (missing.empty() || !EnumWindows(FindClassIcons, reinterpret_cast<LPARAM>(&missing))) return;
     for (const auto& entry : missing) {

@@ -1,7 +1,3 @@
-// Copyright (c) 2026 Smooth contributors. MIT. See vendor/smooth/LICENSE-MIT.
-// Adapted 2026-12-26 from crates/shapes/src/geom.rs, 54532c4.
-// Keep the C layout and compute one column at a time without a Vec.
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
     pub x: f32,
@@ -15,6 +11,9 @@ pub const fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
 }
 
 impl Rect {
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
     pub fn bottom(&self) -> f32 {
         self.y + self.h
     }
@@ -24,8 +23,20 @@ impl Rect {
     pub fn cy(&self) -> f32 {
         self.y + self.h / 2.0
     }
+    pub fn center_point(&self) -> (f32, f32) {
+        (self.cx(), self.cy())
+    }
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
+    }
     pub fn inset(&self, dx: f32, dy: f32) -> Rect {
         rect(self.x + dx, self.y + dy, (self.w - 2.0 * dx).max(0.0), (self.h - 2.0 * dy).max(0.0))
+    }
+    pub fn offset(&self, dx: f32, dy: f32) -> Rect {
+        rect(self.x + dx, self.y + dy, self.w, self.h)
+    }
+    pub fn scale(&self, k: f32) -> Rect {
+        rect(self.x * k, self.y * k, self.w * k, self.h * k)
     }
     /// Take a strip off one side; `self` keeps the rest.
     pub fn cut_top(&mut self, h: f32) -> Rect {
@@ -52,9 +63,10 @@ impl Rect {
         self.w -= w;
         rect(self.x + self.w, self.y, w, self.h)
     }
-    pub fn column(self, i: u32, n: u32, gap: f32) -> Rect {
+    /// `n` equal columns with `gap` between them.
+    pub fn columns(&self, n: usize, gap: f32) -> Vec<Rect> {
         let w = (self.w - gap * (n as f32 - 1.0)) / n as f32;
-        rect(self.x + i as f32 * (w + gap), self.y, w, self.h)
+        (0..n).map(|i| rect(self.x + i as f32 * (w + gap), self.y, w, self.h)).collect()
     }
     pub fn center(&self, w: f32, h: f32) -> Rect {
         rect(self.cx() - w / 2.0, self.cy() - h / 2.0, w, h)

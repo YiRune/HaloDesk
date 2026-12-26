@@ -1,0 +1,56 @@
+//! Owned view data. No Win32 handles, platform protocols, or borrowed strings survive a snapshot.
+use smooth_compose::Bitmap;
+use smooth_shapes::color::Palette;
+use std::rc::Rc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Command {
+    Empty, Wifi, NetworkPage, Bluetooth, BluetoothPage, Mute, SoundPage, Power,
+    Brightness, Volume, Mixer, Channel, Quiet, Focus, Screenshot, Night, Cast,
+    Accessibility, Picker, SessionMenu, Tray, TrayPin, Lock, Settings,
+    Back, TrayPage, WifiSettings, BluetoothSettings, AudioSettings, PowerSettings,
+    Privacy, Network, Output, Mode, Plan, ChannelMute, Appearance
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Act { pub command: Command, pub index: u32 }
+
+impl Command {
+    pub fn at(self, index: usize) -> Act { Act { command: self, index: index as u32 } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quick { Main, Wifi, Bluetooth, Sound, Power, Tray, Background }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum What { Status, Quick(Quick) }
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mode { Efficiency, Balanced, Performance }
+pub struct Screen { pub monitor: isize, pub level: f32 }
+#[derive(Clone, Copy)]
+pub struct Battery { pub percent: u8, pub plugged: bool, pub charging: bool, pub saver: bool }
+pub struct Plan { pub name: String, pub active: bool, pub id: usize }
+pub struct Network { pub ssid: String, pub signal: u32, pub secure: bool, pub connected: bool }
+pub struct Device { pub name: String, pub connected: bool, pub battery: Option<u8> }
+pub struct Net {
+    pub name: String, pub online: bool, pub wireless: bool, pub bars: u32,
+    pub wifi: Option<bool>, pub bluetooth: Option<bool>, pub blocked: bool,
+    pub networks: Vec<Network>, pub devices: Vec<Device>,
+}
+pub struct Output { pub id: usize, pub name: String, pub headphones: bool }
+pub struct Session { pub name: String, pub volume: f32, pub muted: bool }
+pub struct Sound {
+    pub available: bool, pub volume: f32, pub muted: bool,
+    pub device: usize, pub devices: Vec<Output>, pub sessions: Vec<Session>,
+}
+pub struct Tray { pub tip: String, pub pinned: bool, pub can_pin: bool, pub image: Option<Rc<Bitmap>> }
+pub enum IconRef { Tray(usize) }
+
+pub struct State {
+    pub pal: Palette, pub net: Net, pub sound: Sound, pub battery: Option<Battery>,
+    pub screens: Vec<Screen>, pub mode: Option<Mode>, pub plans: Vec<Plan>, pub tray: Vec<Tray>,
+    pub quiet: bool, pub focus: bool, pub mixer: bool, pub message: String,
+    pub date: String, pub time: String, pub ime: String, pub input: String, pub battery_time: String,
+    pub layout: crate::snapshot::StatusLayout,
+}

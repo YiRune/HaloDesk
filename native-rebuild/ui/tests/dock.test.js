@@ -130,7 +130,7 @@ test('Dock system tray uses independent confirmed settings and a boolean wire co
   assert.equal(state.dock.showNotificationArea,false);
   assert.equal(state.dock.systemTray,true);
   try {
-    for(const [language,label] of [['zh-CN','系统托盘'],['en','System tray']]){
+    for(const [language,label] of [['zh-CN','后台应用'],['en','Background apps']]){
       setLanguage(language);
       const markup=dockPage(state,'settings');
       const switchFor=action=>markup.match(new RegExp(`<button[^>]*data-action="${action}"[^>]*>`))?.[0]||'';

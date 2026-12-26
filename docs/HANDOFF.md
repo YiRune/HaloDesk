@@ -19,8 +19,8 @@ git merge-base --is-ancestor ad1c064 HEAD
 
 ## Smooth 移植进度
 
-- [来源与许可](../native-rebuild/vendor/smooth/SOURCES.md)记录了上游提交和本地修改。`platform/windows/control_center/rust/quick.rs` 负责主页、托盘、无线网络、蓝牙、声音与电源的布局。Rust 只传递定长数值结构。修改布局协议时同步检查 `quick_panel_view.cpp` 中的枚举、尺寸断言和多 DPI 测试。
-- `quick_panel.cpp` 管理窗口与异步读写，`tray_catalog.cpp` 按 Explorer 公开的身份调用托盘项。没有可靠图标时使用首字符，无法调用时可返回原生托盘。网络、音量和电池从状态胶囊展开合并面板。保留原生 Win+A、`^` 和输入法目标窗口追踪。首次配对与新网络凭据交给 Windows。
+- [来源与许可](../native-rebuild/vendor/smooth/SOURCES.md)记录了上游提交和本地修改。Dock 内的悬浮岛使用 `platform/windows/control_center/rust/bar.rs` 绘制状态内容，`quick.rs` 负责控制中心与后台应用。Cargo 静态链接上游合成、动效和几何库。跨语言接口仅在同步调用期间借用文本和图像，修改时同步检查 `quick_panel_view.cpp`、`rust/snapshot.rs` 和多 DPI 测试。
+- `quick_panel.cpp` 管理窗口与异步读写。Dock 入口与 Win+A 使用同一面板，后台应用入口直达图标网格。验证模式不接管热键。系统活动连接来自 Windows 的 Internet 配置，输入法仍跟踪原前台窗口。首次配对与新网络凭据交给 Windows。`tray_catalog.cpp` 在调用前复核 Explorer 图标身份，持久化配置仅保留固定项的排序键。
 - Dock 的应用、收藏和 HaloDesk 图标共享排序。旧配置继续可读。灵动岛与 Dock 的过渡使用 `core/ui/smooth_motion.h`，窗口静止后停止请求动画帧。
 - 验证时区分模拟数据的离屏绘制和真实设备写入。混合 DPI 跨屏切换、全屏游戏和第三方托盘菜单仍需实机验收。不要为了验收修改用户的无线连接、电源计划或默认音频设备。
 

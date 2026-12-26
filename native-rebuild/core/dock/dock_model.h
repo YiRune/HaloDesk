@@ -12,7 +12,7 @@ namespace lume::dock {
 // Preferences::controlCenter is on. Paired with systemTrayAvailable in ui/dock.js.
 inline constexpr bool SystemTrayAvailable = true;
 inline constexpr std::size_t MaxPinned = 32, MaxAdded = 200, MaxOrder = 1000,
-                                 MaxPreferencesBytes = 512 * 1024, MaxCollections = 32;
+                                 MaxPreferencesBytes = 512 * 1024, MaxCollections = 32, MaxTrayPins = 24;
 inline constexpr int Columns = 7, Rows = 3, PageSize = Columns * Rows;
 
 // Paths are normalized UTF-8 local paths (organizer::NormalizeLocalPath).
@@ -103,6 +103,7 @@ struct Preferences {
     // For each id, the number of apps + Lume before it, counting Lume even
     // while hidden. Empty means all zero (the original v1 leading groups).
     std::vector<std::size_t> dockCollectionSlots;
+    std::vector<std::string> trayPins;  // opaque pinned tray-item keys in display order (no titles/paths)
 };
 using TextKey = organizer::TextKey;
 bool Valid(const Preferences&, const TextKey& pathKey);
@@ -165,7 +166,7 @@ std::vector<Entry> Filter(const std::vector<Entry>&, std::string_view query, con
 int PageCount(std::size_t items);
 std::vector<Entry> PageItems(const std::vector<Entry>&, int page);
 
-enum class Kind { Launchpad, Lume, Pinned, Running, Separator, Collection, Window, SystemTray, StartMenu, NotificationArea, Network, Volume, Battery, ImeIndicator, Clock };
+enum class Kind { Launchpad, Lume, Pinned, Running, Separator, Collection, Window, SystemTray, StartMenu, NotificationArea, Network, Volume, Battery, ImeIndicator, Clock, TrayPin };
 constexpr bool IsDockPin(Kind kind) {
     return kind == Kind::Pinned || kind == Kind::Collection || kind == Kind::Lume;
 }
@@ -274,4 +275,6 @@ Change UnpinCollection(Preferences&, std::string_view id);
 Change MoveToDockCollection(Preferences&, std::string_view id, const std::vector<std::string>& paths, const TextKey& pathKey);
 Change MoveFromDockCollection(Preferences&, std::string_view id, std::string_view path,
                               std::size_t slot, const TextKey& pathKey, std::string_view lumePath = {});
+Change SetTrayPin(Preferences&, const std::string& key, bool pin);
+Change MoveTrayPin(Preferences&, const std::string& key, std::size_t destination);
 }  // namespace lume::dock

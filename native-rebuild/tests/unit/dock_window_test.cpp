@@ -4,6 +4,7 @@
 #include "platform/windows/dock/dock_window.h"
 #include "platform/windows/dock/dock_spring.h"
 #include "support/persistent_window.h"
+#include "support/dock_layout.h"
 #include "platform/windows/dock/launchpad_window.h"
 #include "platform/windows/widget_ui/desktop_level.h"
 #include "platform/windows/dock/dock_sources.h"
@@ -109,7 +110,7 @@ LPARAM DockAt(const DockWindow& dock, float x, float y) {
     RECT layer{};
     GetWindowRect(dock.Handle(), &layer);
     const RECT& bar = restBar;
-    const float scale = Scale(dock.Handle());
+    const float scale = lume::test::DockLayoutDpi(dock.Handle()) / 96.f;
     return MAKELPARAM(static_cast<int>(std::lround(bar.left - layer.left + x * scale)),
                       static_cast<int>(std::lround(bar.top - layer.top + y * scale)));
 }
@@ -474,7 +475,8 @@ int main(int argc, char** argv) {
     GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &monitor);
     const RECT bounds = dock.ScreenBounds();
     restBar = bounds;
-    const int margin = MulDiv(static_cast<int>(DockWindow::BottomMargin), static_cast<int>(GetDpiForWindow(dock.Handle())), 96);
+    const auto layoutDpi = lume::test::DockLayoutDpi(dock.Handle());
+    const int margin = MulDiv(static_cast<int>(DockWindow::BottomMargin), layoutDpi, 96);
     Check(std::abs(bounds.bottom - (monitor.rcWork.bottom - margin)) <= 1, "bar sits just above the work area bottom");
     Check(std::abs((bounds.left + bounds.right) / 2 - (monitor.rcWork.left + monitor.rcWork.right) / 2) <= 1, "bar is centred");
     Check(!(GetWindowLongPtrW(dock.Handle(), GWL_EXSTYLE) & WS_EX_TOPMOST), "dock is not topmost");
@@ -603,7 +605,8 @@ int main(int argc, char** argv) {
     Check(centreX(custom) < centreX(bounds) && std::abs(custom.left - monitor.rcWork.left) <= 2 &&
           std::abs(custom.bottom - (bounds.bottom - MulDiv(80, effectiveDpi, 96))) <= 2,
           "the Dock moves up and aligns to the left");
-    Check(std::abs((nextCustomIcon.left - customIcon.left) - MulDiv(82, effectiveDpi, 96)) <= 2,
+    const auto customPitch = static_cast<int>(DockWindow::IconSize) + appearance.iconSpacing;
+    Check(std::abs((nextCustomIcon.left - customIcon.left) - MulDiv(customPitch, layoutDpi, 96)) <= 2,
           "actual resting icon pitch follows the selected spacing");
     SendMessageW(dock.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, IconAt(dock, 2));
     SendMessageW(dock.Handle(), WM_LBUTTONUP, 0, IconAt(dock, 2));

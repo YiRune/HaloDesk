@@ -14,7 +14,7 @@ target_compile_definitions(lume-dock-session PRIVATE UNICODE _UNICODE WIN32_LEAN
 target_link_libraries(lume-dock-session PUBLIC lume-dock-runtime lume-platform-windows PRIVATE gdiplus shell32 ole32 uuid iphlpapi imm32 windowscodecs)
 lume_enable_native_warnings(lume-dock-session)
 
-# Dock panel, with the native tray and Quick Settings retained as independent fallbacks.
+# Smooth's Rust surface and the Windows services behind the Dock's status island.
 add_library(lume-control-center STATIC
   platform/windows/control_center/quick_panel.cpp
   platform/windows/control_center/quick_panel_view.cpp
@@ -22,13 +22,15 @@ add_library(lume-control-center STATIC
   platform/windows/control_center/panel_outputs.cpp
   platform/windows/control_center/panel_power.cpp
   platform/windows/control_center/panel_wireless.cpp
-  platform/windows/control_center/panel_palette.cpp
+  platform/windows/control_center/panel_picker.cpp
+  platform/windows/control_center/panel_shortcut.cpp
+  platform/windows/control_center/panel_session_menu.cpp
   platform/windows/control_center/tray_catalog.cpp
   platform/windows/control_center/system_controls.cpp)
 target_include_directories(lume-control-center PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(lume-control-center PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 target_link_libraries(lume-control-center PRIVATE lume-core lume-platform-windows lume-dock-runtime
-  user32 ole32 oleaut32 dwmapi uuid windowscodecs runtimeobject advapi32 propsys wlanapi powrprof)
+  user32 ole32 oleaut32 dwmapi uuid windowscodecs runtimeobject advapi32 propsys wlanapi powrprof windowsapp CoreMessaging gdi32 comctl32 shell32)
 lume_enable_native_warnings(lume-control-center)
 include(cmake/QuickPanelRust.cmake)
 lume_add_quick_panel_rust(lume-control-center)

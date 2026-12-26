@@ -14,6 +14,7 @@ struct TrayItem {
     std::vector<int> id;
     std::wstring label;
     std::shared_ptr<const WidgetBitmap> image;
+    std::string pinKey;
 
     bool SameIdentity(const TrayItem& other) const noexcept {
         return host && explorer && !id.empty() &&

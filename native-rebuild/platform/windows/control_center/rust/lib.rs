@@ -1,0 +1,303 @@
+//! One UI-thread composition target. Smooth animates the same Glass through both
+//! views. The Win32 host supplies a snapshot and takes back bounded hit targets.
+mod bar;
+mod quick;
+mod snapshot;
+mod state;
+mod surface;
+mod ui;
+mod views;
+
+use snapshot::{Bounds, Geometry, Snapshot};
+use state::{Act, State, What};
+use surface::{Cx, Place, Surface};
+use ui::Ctx;
+use smooth_compose::{Backdrop, Gfx, GlassStyle};
+use smooth_motion::Motion;
+use smooth_shapes::Rect;
+use std::{panic::{catch_unwind, AssertUnwindSafe}, rc::Rc, time::Instant};
+use windows::core::{Error, Interface, Result};
+use windows::System::{DispatcherQueue, DispatcherQueueController};
+use windows::UI::Composition::{ContainerVisual, Desktop::DesktopWindowTarget};
+use windows::Win32::{Foundation::{HWND, E_FAIL}, System::WinRT::{*, Composition::ICompositorDesktopInterop}};
+
+struct Queue(Option<DispatcherQueueController>);
+impl Queue {
+    fn current() -> Result<Self> {
+        if DispatcherQueue::GetForCurrentThread().is_ok() { return Ok(Self(None)); }
+        let options = DispatcherQueueOptions {
+            dwSize: size_of::<DispatcherQueueOptions>() as u32,
+            threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA,
+        };
+        Ok(Self(Some(unsafe { CreateDispatcherQueueController(options)? })))
+    }
+}
+impl Drop for Queue {
+    fn drop(&mut self) {
+        if let Some(queue) = self.0.take() { let _ = queue.ShutdownQueueAsync(); }
+    }
+}
+
+// The target and its visuals must go away before the owned dispatcher queue.
+struct Scene {
+    surface: Surface,
+    state: State,
+    style: GlassStyle,
+    live: bool,
+    motion: Motion,
+    scale: f32,
+    hover: Option<Place>,
+    pressed: Option<Place>,
+    focus: Option<Place>,
+}
+pub struct Host {
+    scene: Option<Scene>,
+    root: ContainerVisual,
+    _target: DesktopWindowTarget,
+    gfx: Rc<Gfx>,
+    _queue: Queue,
+}
+
+fn context<'a>(st: &'a State, gfx: &'a Rc<Gfx>, scale: f32, motion: Motion) -> Cx<'a> {
+    Cx { st, gfx, motion, scale, ctx: context_size() }
+}
+fn context_size() -> Ctx {
+    // The host scales the complete panel to fit the monitor and provides a single monitor's devices.
+    Ctx { apps: 0, monitor: 0, w: 384., h: 16384. }
+}
+
+impl Host {
+    fn new(hwnd: HWND) -> Result<Self> {
+        let queue = Queue::current()?;
+        let gfx = Gfx::new()?;
+        let compositor = &gfx.compositor;
+        let target = unsafe { compositor.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, false)? };
+        let root = compositor.CreateContainerVisual()?;
+        target.SetRoot(&root)?;
+        Ok(Self { scene: None, root, _target: target, gfx, _queue: queue })
+    }
+    fn reset(&mut self) -> Result<()> {
+        self.root.Children()?.RemoveAll()?;
+        self.scene = None;
+        self.gfx.trim();
+        Ok(())
+    }
+    fn style(&self, live: bool, scale: f32, dark: bool) -> Result<GlassStyle> {
+        let backdrop = if live { Backdrop::Live } else { Backdrop::Solid };
+        GlassStyle::new(&self.gfx, backdrop, scale, if dark { 1.0 } else { 0.55 })
+    }
+    fn present(&mut self, m: &Snapshot, g: &Geometry, closing: bool) -> Result<()> {
+        let st = m.read(self.scene.as_ref().map(|s| &s.state));
+        let live = m.transparent != 0;
+        let scale = g.scale;
+        let motion = Motion { reduced: g.reduced != 0, ..Default::default() };
+        let overlay = (g.width, g.height);
+        let capsule: Rect = g.capsule.into();
+        let what = if closing { What::Status } else { What::Quick(m.page()) };
+        let r = if closing { capsule } else { g.panel.into() };
+        if self.scene.is_none() {
+            let style = self.style(live, scale, st.pal.dark)?;
+            let cx = context(&st, &self.gfx, scale, motion);
+            let surface = Surface::new(&cx, &style, overlay, &What::Status, capsule, (g.ax, g.ay))?;
+            self.root.Children()?.InsertAtTop(&surface.glass.root)?;
+            surface.glass.show()?;
+            self.scene = Some(Scene {
+                surface, style, state: st, live, motion, scale, hover: None, pressed: None, focus: None,
+            });
+        } else {
+            let update = self.scene.as_ref().is_some_and(|s| s.live != live || s.scale != scale ||
+                s.state.pal.dark != st.pal.dark || s.state.pal.accent != st.pal.accent);
+            let style = if update { Some(self.style(live, scale, st.pal.dark)?) } else { None };
+            let scene = self.scene.as_mut().unwrap();
+            scene.state = st;
+            scene.motion = motion;
+            scene.scale = scale;
+            if let Some(style) = style {
+                scene.style = style;
+                scene.live = live;
+                let cx = context(&scene.state, &self.gfx, scale, motion);
+                scene.surface.redo(&cx, &scene.style)?;
+            }
+        }
+        let scene = self.scene.as_mut().unwrap();
+        let cx = context(&scene.state, &self.gfx, scale, motion);
+        let s = &mut scene.surface;
+        s.glass.resize_overlay(g.width, g.height)?;
+        if s.what != what || scene.hover.is_some() || scene.focus.is_some() {
+            s.page.hover(&cx, None)?;
+            s.page.focus(&cx, &s.what, None)?;
+            scene.hover = None;
+            scene.focus = None;
+        }
+        let spring = if closing { motion.retreat() } else { motion.panel() };
+        s.update(&cx, &what, r, 1, spring)?;
+        s.tick(Instant::now());
+        Ok(())
+    }
+    fn input(&mut self, op: u32, code: u32, x: f32, y: f32) -> Result<()> {
+        let s = self.scene.as_mut().ok_or_else(|| Error::from_hresult(E_FAIL))?;
+        let cx = context(&s.state, &self.gfx, s.scale, s.motion);
+        let page = &mut s.surface.page;
+        let at = decode(code);
+        match op {
+            0 => {
+                if s.focus.take().is_some() { page.focus(&cx, &s.surface.what, None)?; }
+                if s.hover != at { page.hover(&cx, at)?; s.hover = at; }
+            }
+            1 => if let Some(p) = at {
+                page.hover(&cx, at)?;
+                page.press(&cx, p, Some((x,y)))?;
+                s.hover = at;
+                s.pressed = at;
+            },
+            2 => if let Some(p) = s.pressed.take() { page.press(&cx, p, None)?; },
+            3 => {
+                page.hover(&cx, None)?;
+                page.focus(&cx, &s.surface.what, at)?;
+                s.hover = None;
+                s.focus = at;
+            }
+            4 => { page.scroll(&cx, &s.surface.what, y)?; }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn encode(p: Place) -> u32 {
+    match p { Place::Chrome(i) => i as u32 + 1, Place::Body(i) => i as u32 + 0x8000_0000 }
+}
+fn decode(code: u32) -> Option<Place> {
+    match code {
+        0 => None,
+        n if n >= 0x8000_0000 => Some(Place::Body((n - 0x8000_0000) as usize)),
+        n => Some(Place::Chrome(n as usize - 1)),
+    }
+}
+
+#[repr(C)]
+pub struct Hit {
+    target: Act,
+    bounds: Bounds,
+    value: i32,
+    place: u32,
+}
+#[repr(C)]
+pub struct Hits {
+    data: *mut Hit, capacity: usize, count: usize, body: Bounds, scroll: f32, limit: f32,
+}
+const _: () = assert!(size_of::<Hit>() == 32 && size_of::<Hits>() == 48);
+
+fn collect(scene: &Scene, out: &mut Hits) {
+    let page = &scene.surface.page;
+    let (body, scroll, limit) = page.scroll_info();
+    out.body = body.into();
+    out.scroll = scroll;
+    out.limit = limit;
+    out.count = 0;
+    for p in page.order() {
+        let (Some(s), Some(mut r)) = (page.spot(p), page.place(p)) else { continue };
+        if matches!(p, Place::Body(_)) {
+            if !page.in_view(r) { continue; }
+            let bottom = r.bottom().min(body.bottom());
+            r.y = r.y.max(body.y);
+            r.h = bottom - r.y;
+            if r.h <= 0. { continue; }
+        }
+        if out.count == out.capacity || out.data.is_null() { break; }
+        let hit = Hit { target: s.act, bounds: r.into(), value: (s.value * 100.).round() as i32, place: encode(p) };
+        // SAFETY: the C++ caller supplies a writable buffer of capacity Hit values.
+        unsafe { out.data.add(out.count).write(hit) };
+        out.count += 1;
+    }
+}
+
+fn guard(f: impl FnOnce() -> Result<()>) -> i32 {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => e.code().0,
+        Err(_) => E_FAIL.0,
+    }
+}
+
+// The C++ owner serializes these calls on its STA. All references have call lifetime.
+// Exceptions are translated to HRESULTs; nothing unwinds into the Win32 window proc.
+#[no_mangle]
+pub extern "C" fn hd_panel_create(hwnd: isize, out: &mut *mut Host) -> i32 {
+    guard(|| {
+        *out = Box::into_raw(Box::new(Host::new(HWND(hwnd as _))?));
+        Ok(())
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn hd_panel_destroy(ptr: *mut Host) {
+    if !ptr.is_null() { let _ = guard(|| { drop(unsafe { Box::from_raw(ptr) }); Ok(()) }); }
+}
+#[no_mangle]
+pub extern "C" fn hd_panel_reset(host: &mut Host) -> i32 { guard(|| host.reset()) }
+
+#[no_mangle]
+pub extern "C" fn hd_panel_height(n: &quick::Counts) -> f32 {
+    catch_unwind(AssertUnwindSafe(|| quick::size(n, context_size(), Snapshot::quick(n.page)).1)).unwrap_or(0.)
+}
+#[no_mangle]
+pub extern "C" fn hd_status_image(host: &Host, m: &Snapshot, width: u32, height: u32, out: *mut u32) -> i32 {
+    guard(|| {
+        let st = m.read(None);
+        if out.is_null() || width == 0 || height == 0 || width > 8192 || height > 8192 ||
+            width * height > 4_194_304 || st.layout.dpi == 0 { return Err(Error::from_hresult(E_FAIL)); }
+        let bytes = host.gfx.offscreen(width, height, st.layout.dpi as f32 / 96., |p| {
+            bar::status(&mut ui::Ui::new(p, &st, context_size()));
+        })?;
+        // SAFETY: the caller allocated width * height premultiplied BGRA pixels.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.cast::<u8>(), bytes.len()) };
+        Ok(())
+    })
+}
+#[no_mangle]
+pub extern "C" fn hd_panel_present(host: &mut Host, m: &Snapshot, g: &Geometry, closing: u32, out: &mut Hits) -> i32 {
+    guard(|| {
+        host.present(m, g, closing != 0)?;
+        collect(host.scene.as_ref().unwrap(), out);
+        Ok(())
+    })
+}
+#[no_mangle]
+pub extern "C" fn hd_panel_input(host: &mut Host, op: u32, code: u32, x: f32, y: f32, out: Option<&mut Hits>) -> i32 {
+    guard(|| {
+        host.input(op, code, x, y)?;
+        if let Some(hits) = out { collect(host.scene.as_ref().unwrap(), hits); }
+        Ok(())
+    })
+}
+// Convert pointer coordinates in the final panel to the currently animated glass.
+// The transformed X is also used for dragging a slider outside its original bounds.
+#[no_mangle]
+pub extern "C" fn hd_panel_hit(host: &Host, x: &mut f32, y: &mut f32, hit: &mut Act) {
+    let none = state::Command::Empty.at(0);
+    *hit = catch_unwind(AssertUnwindSafe(|| {
+        let scene = host.scene.as_ref()?;
+        let surface = &scene.surface;
+        let now = surface.glass.shape(Instant::now()).rect;
+        let target = surface.glass.target().rect;
+        if now.w <= 0. || now.h <= 0. { return None; }
+        *x = (*x * scene.scale + target.x - now.x) * target.w / (now.w * scene.scale);
+        *y = (*y * scene.scale + target.y - now.y) * target.h / (now.h * scene.scale);
+        let place = surface.page.hit(*x, *y)?;
+        Some(surface.page.spot(place)?.act)
+    })).ok().flatten().unwrap_or(none);
+}
+
+#[no_mangle]
+pub extern "C" fn hd_panel_tick(host: &mut Host, bounds: &mut Bounds) -> i32 {
+    let mut active = false;
+    let status = guard(|| {
+        if let Some(s) = &mut host.scene {
+            let now = Instant::now();
+            active = s.surface.tick(now).is_some() || !s.surface.glass.settled(now);
+            *bounds = s.surface.glass.shape(now).rect.into();
+        }
+        Ok(())
+    });
+    if status < 0 { status } else { active as i32 }
+}

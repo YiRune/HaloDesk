@@ -10,6 +10,7 @@
 #include "platform/windows/organizer/organizer_text.h"
 #include "platform/windows/ui_stall_trace.h"
 #include "platform/windows/widget_ui/desktop_level.h"
+#include "support/dock_layout.h"
 #include "vendor/nlohmann/json.hpp"
 #include <windowsx.h>
 #include <objbase.h>
@@ -153,8 +154,9 @@ void Pump(DWORD ms) {
 // Projection changes animate the width of each slot. Wait for the real
 // bar to reach its rest width before sending coordinates into a narrow tile.
 void WaitForBarWidth(DockSession& session, const std::vector<lume::dock::Item>& items) {
-    const auto expected = DockWindow::Width(items) * GetDpiForWindow(session.Handle()) / 96.f *
-                          session.Snapshot().iconScale / 100.f;
+    const auto prefs = session.Snapshot();
+    const auto dpi = lume::test::DockLayoutDpi(session.Handle(), prefs.iconScale);
+    const auto expected = DockWindow::Width(items, static_cast<float>(prefs.iconSpacing)) * dpi / 96.f;
     const auto deadline = GetTickCount64() + 2000;
     RECT bounds{};
     do {

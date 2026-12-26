@@ -1,11 +1,7 @@
-#include <winsock2.h>
-#include <ws2ipdef.h>
-#include <iptypes.h>
 #include "platform/windows/dock/dock_sources.h"
 #include "platform/windows/organizer/organizer_drop_target.h"
 #include "platform/windows/organizer/organizer_text.h"
 #include "platform/windows/shell_location.h"
-#include "platform/windows/silent_privacy.h"
 #include "platform/windows/windows_settings.h"
 #include <shellapi.h>
 #include <shlobj.h>
@@ -20,12 +16,12 @@
 #include <msctf.h>
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
-#include <iphlpapi.h>
-#include <wlanapi.h>
+#include <roapi.h>
 #include <winrt/base.h>
 #include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Networking.Connectivity.h>
 #include <winrt/Windows.UI.Notifications.h>
 #include <winrt/Windows.UI.Notifications.Management.h>
 #include <algorithm>
@@ -1415,75 +1411,43 @@ LiveBatteryStatus ReadLiveBattery() {
     return out;
 }
 
+// Smooth 54532c4, crates/platform/src/net.rs::status, ported 2026-12-26.
+// Smooth contributors, GPL-3.0-only.
 LiveNetworkStatus ReadLiveNetwork() {
+    namespace net = winrt::Windows::Networking::Connectivity;
+    // Dock telemetry already owns an MTA. Balance only our own successful
+    // initialization, including S_FALSE, after the profile has been released.
+    const HRESULT initialized = RoInitialize(RO_INIT_MULTITHREADED);
+    if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE) return {};
+    struct Apartment {
+        HRESULT result;
+        ~Apartment() { if (SUCCEEDED(result)) RoUninitialize(); }
+    } apartment{initialized};
+
+    net::ConnectionProfile profile{nullptr};
+    try { profile = net::NetworkInformation::GetInternetConnectionProfile(); }
+    catch (...) { return {}; }
+    if (!profile) return {};
+
+    // All fields describe this single Windows-selected connection. A missing
+    // optional property must not discard the other properties of the profile.
     LiveNetworkStatus out;
-    // Check active Ethernet / Wi-Fi adapters first (fast, no permission prompt).
-    ULONG bytes = 16 * 1024;
-    std::vector<unsigned char> buffer(bytes);
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        const auto result = GetAdaptersAddresses(AF_UNSPEC,
-            GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-            nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()), &bytes);
-        if (result == ERROR_BUFFER_OVERFLOW && bytes <= 512 * 1024) {
-            buffer.resize(bytes);
-            continue;
-        }
-        if (result == ERROR_SUCCESS) {
-            for (auto* a = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()); a; a = a->Next) {
-                if (a->OperStatus != IfOperStatusUp || !a->FirstUnicastAddress) continue;
-                if (a->IfType == IF_TYPE_ETHERNET_CSMACD) {
-                    const std::wstring desc = a->Description ? a->Description : L"";
-                    if (desc.find(L"Virtual") != std::wstring::npos ||
-                        desc.find(L"TAP") != std::wstring::npos ||
-                        desc.find(L"VPN") != std::wstring::npos ||
-                        desc.find(L"Bluetooth") != std::wstring::npos) continue;
-                    out.ethernet = true;
-                } else if (a->IfType == IF_TYPE_IEEE80211) {
-                    out.wifi = true;
-                }
-            }
-        }
-        break;
+    try {
+        out.connected = profile.GetNetworkConnectivityLevel() == net::NetworkConnectivityLevel::InternetAccess;
+    } catch (...) {}
+    try {
+        const auto name = profile.ProfileName();
+        out.label.assign(name.c_str(), name.size());
+    } catch (...) {}
+    if (!out.label.empty()) {
+        try { out.wifi = profile.IsWlanConnectionProfile(); } catch (...) {}
+        out.ethernet = !out.wifi;
     }
-    if (out.wifi && HasExistingCapabilityAccess(L"wiFiControl")) {
-        HANDLE handle = nullptr;
-        DWORD version = 0;
-        if (WlanOpenHandle(2, nullptr, &version, &handle) == ERROR_SUCCESS && handle) {
-            PWLAN_INTERFACE_INFO_LIST list = nullptr;
-            if (WlanEnumInterfaces(handle, nullptr, &list) == ERROR_SUCCESS && list) {
-                for (DWORD i = 0; i < list->dwNumberOfItems; ++i) {
-                    if (list->InterfaceInfo[i].isState != wlan_interface_state_connected) continue;
-                    DWORD size = 0;
-                    PWLAN_CONNECTION_ATTRIBUTES attr = nullptr;
-                    if (WlanQueryInterface(handle, &list->InterfaceInfo[i].InterfaceGuid,
-                                           wlan_intf_opcode_current_connection, nullptr,
-                                           &size, reinterpret_cast<void**>(&attr), nullptr) == ERROR_SUCCESS && attr) {
-                        const auto& ssid = attr->wlanAssociationAttributes.dot11Ssid;
-                        const std::string raw(reinterpret_cast<const char*>(ssid.ucSSID), std::min<ULONG>(ssid.uSSIDLength, 32));
-                        const int len = MultiByteToWideChar(CP_UTF8, 0, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
-                        std::wstring name(static_cast<std::size_t>(std::max(len, 0)), L'\0');
-                        if (len > 0) MultiByteToWideChar(CP_UTF8, 0, raw.data(), static_cast<int>(raw.size()), name.data(), len);
-                        out.label = std::move(name);
-                        out.signal = static_cast<int>(attr->wlanAssociationAttributes.wlanSignalQuality);
-                        WlanFreeMemory(attr);
-                        break;
-                    }
-                }
-                WlanFreeMemory(list);
-            }
-            WlanCloseHandle(handle, nullptr);
-        }
-    }
-    if (out.ethernet) {
-        out.connected = true;
-        if (out.label.empty()) out.label = L"以太网";
-    } else if (out.wifi) {
-        out.connected = true;
-        if (out.signal <= 0) out.signal = 80;
-        if (out.label.empty()) out.label = L"Wi-Fi 已连接";
-    } else {
-        out.label = L"未连接网络";
-    }
+    out.signal = 4 * 25;
+    try {
+        if (const auto bars = profile.GetSignalBars())
+            out.signal = std::min<int>(bars.Value(), 4) * 25;
+    } catch (...) {}
     return out;
 }
 

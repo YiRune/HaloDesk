@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = ["crates/compose", "crates/motion", "crates/shapes"]
+
+[workspace.package]
+version = "0.5.0"
+edition = "2021"
+rust-version = "1.90"
+authors = ["Smooth contributors"]
+
+[workspace.dependencies]
+smooth-shapes = { path = "crates/shapes" }
+smooth-motion = { path = "crates/motion" }
+serde = { version = "1", features = ["derive"] }
+windows-numerics = "0.3"
+windows-core = "=0.62.2"
+
+[workspace.dependencies.windows]
+version = "=0.62.2"
+features = [
+  "Foundation", "Graphics_DirectX", "Graphics_Effects", "UI_Composition",
+  "Win32_Foundation", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectComposition", "Win32_Graphics_DirectWrite",
+  "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi_Common", "Win32_System_LibraryLoader",
+  "Win32_System_WinRT_Composition", "Win32_System_WinRT_Graphics_Direct2D",
+]
