@@ -99,6 +99,19 @@ struct NativeWidgetWindow::State {
         }
         return true;
     }
+    widget::Preferences RestoredLayout(const SavedWidgetLayout& saved)const{
+        auto next=prefs;
+        next.placed=true;
+        next.x=saved.x;next.y=saved.y;
+        // The organizer reserves its minimum height for the folded title
+        // strip. A strip shares only its position with the expanded view.
+        const bool positionOnly=ports.shelf&&(prefs.height==limits.minHeight||saved.height==limits.minHeight);
+        if(!positionOnly){
+            if(saved.width>0)next.width=saved.width;
+            if(saved.height>0)next.height=saved.height;
+        }
+        return widget::Clamped(next,limits);
+    }
     // Taskbar resized, moved, DPI changed or monitor plugged/unplugged:
     // restore authoritative per-topology geometry without sibling-overlap nudging.
     void WorkAreaChanged(bool fromSettleTimer=false){
@@ -110,13 +123,7 @@ struct NativeWidgetWindow::State {
             if(!nextTopology.empty()){
                 activeTopology=nextTopology;
                 if(const auto saved=LoadDisplayLayout(activeTopology,ports.layoutKey)){
-                    auto next=prefs;
-                    next.placed=true;
-                    next.x=saved->x;
-                    next.y=saved->y;
-                    if(saved->width>0)next.width=saved->width;
-                    if(saved->height>0)next.height=saved->height;
-                    next=widget::Clamped(next,limits);
+                    const auto next=RestoredLayout(*saved);
                     geometryChanged=(next.x!=prefs.x||next.y!=prefs.y||next.width!=prefs.width||next.height!=prefs.height||!prefs.placed);
                     prefs=next;
                     restoredSavedLayout=true;
@@ -178,12 +185,7 @@ struct NativeWidgetWindow::State {
             activeTopology=CurrentDisplayTopologyKey();
             if(!activeTopology.empty()){
                 if(const auto saved=LoadDisplayLayout(activeTopology,ports.layoutKey)){
-                    auto next=prefs;
-                    next.placed=true;
-                    next.x=saved->x;next.y=saved->y;
-                    if(saved->width>0)next.width=saved->width;
-                    if(saved->height>0)next.height=saved->height;
-                    next=widget::Clamped(next,limits);
+                    const auto next=RestoredLayout(*saved);
                     restoredAtStart=(next.x!=prefs.x||next.y!=prefs.y||next.width!=prefs.width||next.height!=prefs.height);
                     prefs=next;
                 } else if(prefs.placed){
@@ -210,7 +212,7 @@ struct NativeWidgetWindow::State {
         return true;
     }
     void Stop(){
-        stopping=true;PublishVisibility();moveAnchored=false;interacting=false;ClearSnapGuides();material.Detach();
+        stopping=true;PublishVisibility();moveStart=MoveStart::Cursor;moveAnchored=false;interacting=false;ClearSnapGuides();material.Detach();
         const HWND oldWindow=window;
         if(window){auto old=window;window=nullptr;KillTimer(old,TopologySettleTimer);if(GetCapture()==old)ReleaseCapture();DestroyWindow(old);}
         if(display){window_layer::UnregisterDisplayCompanion(oldWindow,display);RemovePropW(display,lume::window_ids::DesktopCompanionOwnerProp);DestroyWindow(display);display=nullptr;}
@@ -522,7 +524,7 @@ struct NativeWidgetWindow::State {
                 s->moveAnchored=false;
                 if(s->pressed){s->pressed=false;s->Paint();}return 0;
             case WM_CANCELMODE:
-                s->moveAnchored=false;s->ClearSnapGuides();s->Paint();
+                s->moveStart=MoveStart::Cursor;s->moveAnchored=false;s->ClearSnapGuides();s->Paint();
                 break;
             case WM_CONTEXTMENU:{POINT pt{GET_X_LPARAM(l),GET_Y_LPARAM(l)};if(pt.x==-1&&pt.y==-1)GetCursorPos(&pt);s->Menu(pt);return 0;}
             case WM_SIZE:
@@ -537,7 +539,8 @@ struct NativeWidgetWindow::State {
             case WM_ENTERSIZEMOVE:
                 KillTimer(hwnd,TopologySettleTimer);
                 s->interacting=true;s->resizing=false;widget_snap::BeginInteraction(hwnd);
-                s->moveAnchored=GetWindowRect(hwnd,&s->moveOrigin)&&GetCursorPos(&s->moveCursor);
+                s->moveAnchored=GetWindowRect(hwnd,&s->moveOrigin)&&
+                    (s->moveStart!=MoveStart::Cursor||GetCursorPos(&s->moveCursor));
                 if(s->prefs.transparent&&!s->prefs.locked)s->Paint();
                 return 0;
             case WM_MOVING:
@@ -545,6 +548,14 @@ struct NativeWidgetWindow::State {
                     auto& bounds=*reinterpret_cast<RECT*>(l);
                     POINT cursor{};
                     if(s->moveAnchored&&GetCursorPos(&cursor)){
+                        // Keyboard moves have no button-down point. Windows
+                        // relocates the cursor as it starts the move, so anchor
+                        // on the first proposal before any snap is applied.
+                        if(s->moveStart==MoveStart::Keyboard){
+                            s->moveOrigin=bounds;
+                            s->moveCursor=cursor;
+                        }
+                        s->moveStart=MoveStart::Cursor;
                         // WM_MOVING can feed the snapped window position back
                         // into the next proposal. Keep raw cursor displacement
                         // relative to the fixed origin, as clock/calendar do,
@@ -570,7 +581,7 @@ struct NativeWidgetWindow::State {
                 }
                 break;
             case WM_EXITSIZEMOVE:{
-                s->moveAnchored=false;s->interacting=false;
+                s->moveStart=MoveStart::Cursor;s->moveAnchored=false;s->interacting=false;
                 const auto edges=s->snap.Edges();
                 s->snap.Clear(!s->resizing);if(s->snap.Edges())SetTimer(hwnd,SnapTimer,260,nullptr);
                 if(edges!=s->snap.Edges()||s->prefs.transparent)s->Paint();
@@ -585,6 +596,7 @@ struct NativeWidgetWindow::State {
                 if(s->moveAnchored){
                     // A monitor transition can change the accepted origin as
                     // well as the size. Continue dragging from that new frame.
+                    s->moveStart=MoveStart::Cursor;
                     s->moveAnchored=GetWindowRect(hwnd,&s->moveOrigin)&&GetCursorPos(&s->moveCursor);
                     s->snap.Clear();
                 }
@@ -603,6 +615,20 @@ struct NativeWidgetWindow::State {
                 return 0;
             case NativeWidgetWindow::UpdateMessage:if(!s->stopping&&s->ports.update)s->ports.update();return 0;
             case WM_SYSCOMMAND:
+                if((w&0xFFF0)==SC_MOVE){
+                    // DefWindowProc may wait for drag detection before entering
+                    // the modal loop. Keep the original press in screen pixels.
+                    if((w&0xf)==HTCAPTION){
+                        s->moveCursor={GET_X_LPARAM(l),GET_Y_LPARAM(l)};
+                        s->moveStart=MoveStart::Caption;
+                    }else s->moveStart=MoveStart::Keyboard;
+                    const auto result=DefWindowProcW(hwnd,message,w,l);
+                    // A quick release can abort before WM_ENTERSIZEMOVE.
+                    // The nested loop can also destroy the widget.
+                    if(GetWindowLongPtrW(hwnd,GWLP_USERDATA)==reinterpret_cast<LONG_PTR>(s))
+                        s->moveStart=MoveStart::Cursor;
+                    return result;
+                }
                 if((w&0xFFF0)==SC_CLOSE){
                     if(const HWND shell=GetShellWindow())SetForegroundWindow(shell);
                     return 0;
@@ -619,6 +645,8 @@ struct NativeWidgetWindow::State {
     HINSTANCE instance;std::wstring title;widget::Limits limits;WidgetWindowPorts ports;widget::Preferences prefs;
     HWND window=nullptr;unsigned dpi=96;std::unique_ptr<WidgetCanvas> canvas;WidgetMaterialRuntime material;
     WidgetSnapController snap;unsigned remoteEdges=0;HWND remoteSource=nullptr;
+    enum class MoveStart { Cursor, Caption, Keyboard };
+    MoveStart moveStart=MoveStart::Cursor;
     RECT moveOrigin{};POINT moveCursor{};bool moveAnchored=false,interacting=false;
     LayeredSurface surface;
     // hitShape widgets only: the display window, its surface and the hit mask.

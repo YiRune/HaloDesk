@@ -1,4 +1,5 @@
 #include "apps/shell/desktop_application.h"
+#include "support/persistent_window.h"
 #include "core/widget/widget_preferences_store.h"
 #include "platform/windows/local_settings_file_store.h"
 #include <filesystem>
@@ -12,7 +13,7 @@ HWND PerformanceWindow(){
     HWND result=nullptr;
     EnumThreadWindows(GetCurrentThreadId(),[](HWND hwnd,LPARAM data)->BOOL{
         wchar_t title[80]{};GetWindowTextW(hwnd,title,80);
-        if(std::wstring(title)==L"Lume 性能")*reinterpret_cast<HWND*>(data)=hwnd;
+        if(std::wstring(title)==L"HaloDesk 性能")*reinterpret_cast<HWND*>(data)=hwnd;
         return TRUE;
     },reinterpret_cast<LPARAM>(&result));
     return result;
@@ -44,7 +45,10 @@ struct Probe {
         }else if(stage==1&&!app->ManagerHandle()&&GetTickCount64()-closedAt>1500){
             Check(IsWindow(widget),"performance alone retains background message loop");
             if(ready==1){sawState=false;sawEnabled=false;sawMaterial=false;stage=0;app->Open(shell::ManagerPage::Performance);}
-            else {stage=2;SendMessageW(widget,WM_CLOSE,0,0);Check(!IsWindow(widget),"native close releases window");}
+            else {stage=2;
+                Check(lume::test::SurvivesExternalClose(widget), "Alt+F4 and external WM_CLOSE keep the widget open");
+                app->Dispatch(ui::PageCommand::PerformanceDisable);
+                Check(!IsWindow(widget),"explicit disable releases window");}
         }
     }
 };
@@ -65,8 +69,10 @@ int main(){
     options.readyScript=LR"JS((()=>{
       let enabling=false,material=false,opened=false;
       const act=()=>{
+        const closeWhatsNew=document.querySelector('.hd-whats-new-backdrop[role="dialog"] [data-whats-new-close]');
+        if(closeWhatsNew){closeWhatsNew.click();return;}
         if(!opened){
-          const toggle=document.querySelector('.Card [data-action="performance-toggle"]');
+          const toggle=document.querySelector('.hd-card [data-action="performance-toggle"]');
           if(!toggle){document.querySelector('[data-action="back"]')?.click();return;}
           if(toggle.disabled)return;
           if(toggle.getAttribute('aria-checked')!=='true'){
@@ -80,6 +86,7 @@ int main(){
         document.querySelector('[data-select-owner="performance-material"][data-select-value="liquid-glass"]').click();
       };
       const observer=new MutationObserver(act);
+      observer.observe(document.body,{childList:true});
       observer.observe(document.querySelector('#content'),{subtree:true,childList:true,attributes:true});
       act();
       window.addEventListener('beforeunload',()=>observer.disconnect(),{once:true});
@@ -94,6 +101,6 @@ int main(){
     platform::windows::LocalSettingsFileStore files;
     widget::PreferencesStore store(files,{320,152,320,152,720,720});
     const auto saved=store.Load(performancePath);
-    Check(saved.state==widget::LoadState::Loaded&&!saved.value.enabled&&!saved.value.frosted,"native close persisted disabled and page selected material");
+    Check(saved.state==widget::LoadState::Loaded&&!saved.value.enabled&&!saved.value.frosted,"explicit disable persisted disabled and page selected material");
     return passed?0:1;
 }

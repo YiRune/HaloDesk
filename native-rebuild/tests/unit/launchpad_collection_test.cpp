@@ -10,6 +10,7 @@
 #include <map>
 #include <set>
 #include <chrono>
+#include <thread>
 
 using namespace lume::platform::windows;
 using lume::dock::Entry;
@@ -20,12 +21,10 @@ void Pump(DWORD ms=0){
     do{MSG m{};while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){TranslateMessage(&m);DispatchMessageW(&m);}if(ms)Sleep(2);}
     while(GetTickCount64()<end);
 }
-// Fixture-only: user activity must not dismiss synthetic pointer sequences.
 WNDPROC original=nullptr;
 bool sampleFrames=false;
 std::vector<double> frameCosts;
 LRESULT CALLBACK Procedure(HWND window,UINT message,WPARAM w,LPARAM l){
-    if(message==WM_ACTIVATEAPP&&!w)return 0;
     const auto begin=std::chrono::steady_clock::now();
     const auto result=CallWindowProcW(original,window,message,w,l);
     if(sampleFrames&&message==WM_APP+0x7a5)
@@ -76,8 +75,7 @@ void SaveFrame(LaunchpadWindow& pad,const wchar_t* name){
     Check(static_cast<bool>(file),"retained foreground preview is written completely");
 }
 }
-int main(){
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+void Scenario(){
     CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     std::vector<Entry> flat{{"collection:c1","收纳",true,true,"c1"}},members;
     for(int i=0;i<27;++i)flat.push_back({"C:\\Fixture\\app"+std::to_string(i)+".exe","App "+std::to_string(i),false});
@@ -199,10 +197,13 @@ int main(){
     const auto initialBounds=pad.CollectionBounds();Pump(55);const auto middle=pad.CollectionBounds();
     Check(!animations||middle.width>initialBounds.width,"collection expansion advances in real frame messages");
     const auto collectionSearchDeadline=GetTickCount64()+2000;
-    while(GetTickCount64()<collectionSearchDeadline&&
-          (pad.Animating()||!IsWindowVisible(edit)||GetFocus()!=edit))Pump(10);
-    Check(!pad.Animating()&&IsWindowVisible(edit)&&GetFocus()==edit,
-          "real collection frame delivery reveals and focuses native search without Settle");
+    while(GetTickCount64()<collectionSearchDeadline&&pad.Animating())Pump(10);
+    Check(!pad.Animating()&&!IsWindowVisible(edit),
+          "real collection frame delivery settles without Settle while keeping lazy search hidden until interaction");
+    const auto collectionSearch=Layout(pad,true).search;
+    Click(pad,{collectionSearch.x+collectionSearch.width/2,collectionSearch.y+collectionSearch.height/2,2,2});Pump(20);
+    Check(IsWindowVisible(edit)&&GetFocus()==edit,
+          "clicking the collection search box reveals and focuses the retained native search");
     Check(pad.PageEntries().size()==9&&pad.Pages()==2,"collection keeps three by three paging");
     Pump(100);SaveFrame(pad,L"expanded.bmp");
     const auto expandedFrame=pad.ContentSnapshot();
@@ -220,7 +221,6 @@ int main(){
     GetWindowRect(edit,&editRect);GetWindowRect(pad.Handle(),&padRect);
     Check(editRect.top>=padRect.top&&editRect.bottom<padRect.top+(padRect.bottom-padRect.top)/3,
           "collection search input is at the top of the launchpad");
-    const auto collectionSearch=Layout(pad,true).search;
     Click(pad,{collectionSearch.x+1,collectionSearch.y+collectionSearch.height/2-1,2,2});Pump(20);
     Check(inCollection&&pad.Visible()&&IsWindowVisible(edit)&&GetFocus()==edit,
           "clicking the collection search background edge focuses input without returning to the main grid");
@@ -314,13 +314,12 @@ int main(){
     Pump(80);SaveFrame(pad,L"opening-motion.bmp");
     Drag(pad,LaunchpadWindow::Cell(layout,1),LaunchpadWindow::Cell(layout,2),false);
     Pump(850);
-    if(!IsWindowVisible(retainedEdit)||GetCapture()!=pad.Handle())
-        std::cerr<<"search handoff: launchpadVisible="<<pad.Visible()<<" editVisible="<<IsWindowVisible(retainedEdit)
-                 <<" capture="<<GetCapture()<<" launchpad="<<pad.Handle()<<" focus="<<GetFocus()
-                 <<" animating="<<pad.Animating()<<" presence="<<pad.Presence()<<'\n';
-    Check(IsWindowVisible(retainedEdit)&&GetCapture()==pad.Handle(),
-          "search takes over when the panel settles even while an ongoing drag keeps the frame clock active");
+    Check(pad.Presence()>.99&&pad.SearchHandle()==retainedEdit&&!IsWindowVisible(retainedEdit)&&GetCapture()==pad.Handle(),
+        "opening settles without lazy search taking capture from an ongoing drag");
     SendMessageW(pad.Handle(),WM_LBUTTONUP,0,At(pad,layout.grid.x+layout.grid.width/2,layout.grid.y+layout.grid.height/2));
+    Click(pad,layout.search);Pump(20);
+    Check(IsWindowVisible(retainedEdit)&&GetFocus()==retainedEdit&&!GetCapture(),
+        "after the drop the retained search accepts focus on click");
     SetWindowTextW(retainedEdit,L"App");Pump(30);
     SaveFrame(pad,L"before-close.bmp");
     const auto closeFrom=pad.Presence();pad.Hide();
@@ -338,7 +337,9 @@ int main(){
     Check(pad.Show({},true),"fresh open after animation completes");
     const auto input=IsWindowVisible(retainedEdit)?retainedEdit:pad.Handle();
     SendMessageW(input,WM_CHAR,L'A',0);SendMessageW(input,WM_CHAR,L'p',0);SendMessageW(input,WM_CHAR,L'p',0);
-    Pump(700);GetWindowTextW(retainedEdit,reversedText,16);
+    const auto inputDeadline=GetTickCount64()+2000;
+    while(!IsWindowVisible(retainedEdit)&&GetTickCount64()<inputDeadline)Pump(10);
+    GetWindowTextW(retainedEdit,reversedText,16);
     Check(std::wstring(reversedText)==L"App"&&pad.PageEntries().size()>1&&IsWindowVisible(retainedEdit),
           "typing during the opening animation transfers to the live search");
     sampleFrames=false;
@@ -349,4 +350,19 @@ int main(){
                  <<" samples="<<frameCosts.size()<<" collection open ms="<<collectionCost<<'\n';
     }
     pad.Stop();CoUninitialize();std::cout<<"launchpad collection interactions passed\n";
+}
+
+// The drag paths use real capture, frame messages and edit focus. Keep
+// unrelated input on the user's desktop out of the synthetic gestures.
+int main(){
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    const auto name=L"LumeLaunchpadCollection-"+std::to_wstring(GetCurrentProcessId());
+    const auto desktop=CreateDesktopW(name.c_str(),nullptr,nullptr,0,GENERIC_ALL,nullptr);
+    Check(desktop!=nullptr,"create isolated collection desktop");
+    std::thread scenario([&] {
+        Check(SetThreadDesktop(desktop)!=FALSE,"attach to the isolated collection desktop");
+        Scenario();
+    });
+    scenario.join();
+    Check(CloseDesktop(desktop)!=FALSE,"release isolated collection desktop");
 }

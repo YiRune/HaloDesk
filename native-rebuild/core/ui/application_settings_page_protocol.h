@@ -6,12 +6,11 @@
 
 namespace lume::ui {
 enum class ApplicationSettingsAction {
-    Snapshot, Language, UiTheme, BalancedMode, PerformanceSettings, Autostart,
+    Snapshot, Language, UiTheme, PerformanceSettings, Autostart,
     EnableHighPriorityStartup, DisableHighPriorityStartup, UpdateReminders,
     CheckUpdate, DownloadUpdate, InstallUpdate,
     ChooseWallpaperDirectory, SetWallpaperDirectory, ChooseDataDirectory, InterfaceScale, PreviewInterfaceScale, ChooseGame, RemoveGame,
-    SetLaunchpadHotkey, SetClipboardHotkey, SetScreenshotHotkey,
-    ExportConfigBackup, ImportConfigBackup, TriggerScreenshot
+    SetLaunchpadHotkey, ExportConfigBackup, ImportConfigBackup
 };
 struct ApplicationSettingsPageCommand {
     ApplicationSettingsAction action = ApplicationSettingsAction::Snapshot;

@@ -101,17 +101,19 @@ int main() {
     options.readyScript=LR"JS((()=>{
       let mode=null,step=0;
       const act=()=>{
-        if(step===0){
-          const enabled=document.querySelector('.Card [data-action="taskbar-toggle"]');
+        const closeWhatsNew=document.querySelector('.hd-whats-new-backdrop[role="dialog"] [data-whats-new-close]');
+        if(closeWhatsNew){closeWhatsNew.click();return;}
+        // A queued native navigation can replace the overview before the toggle ACK.
+        if(step<2){
+          const enabled=document.querySelector('.hd-card [data-action="taskbar-toggle"]');
           if(!enabled){document.querySelector('[data-action="back"]')?.click();return;}
           if(enabled.disabled||enabled.getAttribute('aria-disabled')==='true')return;
-          mode=enabled.getAttribute('aria-checked')==='true'?'disable':'enable';
-          step=1;enabled.click();return;
-        }
-        if(step===1){
-          const enabled=document.querySelector('.Card [data-action="taskbar-toggle"]');
-          if(!enabled||enabled.disabled||enabled.getAttribute('aria-disabled')==='true'||
-             enabled.getAttribute('aria-checked')!==(mode==='enable'?'true':'false'))return;
+          const checked=enabled.getAttribute('aria-checked');
+          if(step===0){
+            mode=checked==='true'?'disable':'enable';
+            step=1;enabled.click();return;
+          }
+          if(checked!==(mode==='enable'?'true':'false'))return;
           step=2;document.querySelector('[data-open="taskbar"]').click();return;
         }
         if(mode==='disable')return;
@@ -129,6 +131,7 @@ int main() {
       };
       const observer=new MutationObserver(act);
       observer.observe(document.querySelector('#content'),{subtree:true,childList:true,attributes:true});
+      observer.observe(document.body,{childList:true});
       act();window.addEventListener('beforeunload',()=>observer.disconnect(),{once:true});
     })();)JS";
     shell::DesktopApplication app(GetModuleHandleW(nullptr),std::move(options));

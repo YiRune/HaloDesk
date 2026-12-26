@@ -46,7 +46,7 @@ struct Probe {
         const auto revision = state.at("revision").get<unsigned>();
         if (revision == 0 && state.at("result") == "snapshot") {
             initial = true;
-            Check(preferences.size() == 19 && preferences.at("updateEnabled") == true &&
+            Check(preferences.size() == 25 && preferences.at("updateEnabled") == true &&
                 !preferences.contains("careEnabled") && !preferences.contains("messagesEnabled") &&
                 !preferences.contains("weatherEnabled") && preferences.at("waterEnabled") == false &&
                 preferences.at("offWorkEnabled") == false && preferences.at("offWorkTime") == "18:00" &&
@@ -101,7 +101,6 @@ int main() try {
     platform::windows::LocalSettingsFileStore files;
     shell::DesktopApplicationOptions options;
     options.verification = true;
-    options.radialVisible = options.notesVisible = options.minimizeVisible = false;
     options.clockPreferencesPath = (root / L"clock.json").u8string();
     options.calendarPreferencesPath = (root / L"calendar.json").u8string();
     options.performancePreferencesPath = (root / L"performance.json").u8string();
@@ -111,25 +110,14 @@ int main() try {
     options.todayTodoPreferencesPath = (root / L"today-todo.json").u8string();
     options.dynamicIslandPreferencesPath = (root / L"island.json").u8string();
     options.organizerPreferencesPath = (root / L"organizer.json").u8string();
-    options.radial.preferencesPath = (root / L"radial.json").u8string();
     options.dock.preferencesPath = (root / L"dock.json").u8string();
     options.desktopIconsPreferencesPath = (root / L"desktop-icons.json").u8string();
     options.taskbarPaths.stateFile = (root / L"taskbar.json").u8string();
     options.taskbarPaths.payloadRoot = root / L"taskbar-payload";
     options.taskbarPaths.cacheRoot = root / L"taskbar-cache";
-    options.minimizePreferencesPath = (root / L"minimize.json").u8string();
     options.diagnosticsPath = (root / L"diagnostics.json").u8string();
     options.applicationSettings.preferencesPath = (root / L"application.json").u8string();
-    options.updateNotification.statePath = (root / L"update-notification.json").u8string();
-    options.accountOptions.storageDirectory = (root / L"account").u8string();
-    options.wallpaperOptions.root = (root / L"wallpapers").u8string();
-    options.musicPreferencesPath = (root / L"music.json").u8string();
-    options.musicBackground.root = (root / L"music-background").u8string();
-    options.musicAccounts.root = root / L"music-accounts";
-    options.musicFonts.root = root / L"music-fonts";
     options.musicDesktop.path = (root / L"music-desktop.json").u8string();
-    options.notesPath = (root / L"notes.json").u8string();
-    options.notesWidgetPath = (root / L"notes-widget.json").u8string();
     const auto islandPath = options.dynamicIslandPreferencesPath;
     const widget::Limits limits{260, 48, 220, 44, 560, 220};
     const auto island = widget::Defaults(limits);
@@ -150,6 +138,8 @@ int main() try {
         scheduled=true;setTimeout(()=>{scheduled=false;act();},0);
       };
       const act=()=>{
+        const closeWhatsNew=document.querySelector('.hd-whats-new-backdrop[role="dialog"] [data-whats-new-close]');
+        if(closeWhatsNew){closeWhatsNew.click();return;}
         const page=document.querySelector('[data-island-notifications]');
         if(!page){
           const tab=document.querySelector('[data-tab="notifications"]');
@@ -266,6 +256,7 @@ int main() try {
       });
       const observer=new MutationObserver(queue);
       observer.observe(document.querySelector('#content'),{subtree:true,childList:true,attributes:true});
+      observer.observe(document.body,{childList:true});
       window.addEventListener('beforeunload',()=>observer.disconnect(),{once:true});
       queue();
     })();)JS";

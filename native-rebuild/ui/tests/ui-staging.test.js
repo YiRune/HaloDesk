@@ -24,11 +24,10 @@ test('UI staging excludes browser evidence and removes artifacts from incrementa
     assert.equal(result.status,0,result.error?.message||result.stderr||result.stdout);
   };
   const included=['index.html','app.js','assets/icons/example.png','assets/sources/example.md',
-    'vendor/notes-editor/LICENSE.txt','music-visualizers/reference/runtime.js'];
+    'assets/weather/locations.json','vendor/opencc-js.js'];
   const excluded=['build-artifacts/screenshots/new.png','test-results/example.png','playwright-report/report.html',
     'coverage/report.js','.cache/example.png','tests/fixture.js','tools/probe.js','node_modules/example/index.js',
-    'music-visualizers/reference/verification/frame.png','music-effects/rain/evidence/frame.png',
-    'music-visualizers/reference/source/editor.js'];
+    'music-visualizers/reference/verification/frame.png','music-effects/rain/evidence/frame.png'];
   for(const relative of [...included,...excluded])await put(source,relative);
   run();
   const manifest=await readFile(path.join(destination,'payload-manifest.txt'),'utf8');

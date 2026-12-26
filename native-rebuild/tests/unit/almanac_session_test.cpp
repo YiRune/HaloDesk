@@ -1,6 +1,7 @@
 #include "apps/shell/almanac_session.h"
+#include "support/persistent_window.h"
 #include "apps/shell/performance_session.h"
-#include "platform/windows/material/material_api.h"
+#include "material_release_wait.h"
 #include <map>
 #include <iostream>
 #include <cstdlib>
@@ -70,7 +71,8 @@ int main(){
         Expect(files.values["almanac.json"]==before,"failed save preserves prior settings");
         files.fail=false;session.HandlePage(PageCommand::AlmanacFrostedGlass);
         Expect(session.Snapshot().frosted,"frosted material applied");
-        SendMessageW(session.Handle(),WM_CLOSE,0,0);
+        Expect(lume::test::SurvivesExternalClose(session.Handle()), "Alt+F4 and external WM_CLOSE keep the widget open");
+        session.HandlePage(lume::ui::PageCommand::AlmanacDisable);
         Expect(!session.Handle()&&!session.Running()&&!session.Snapshot().enabled,"close persists disable and releases timer/window");
         Expect(session.DataRevision()==0,"closed almanac releases date view content");
         Expect(performance.Running()&&stats().users==1&&stats().devices==1,"closing almanac preserves independent sampler and material lease");
@@ -78,7 +80,15 @@ int main(){
         session.Shutdown();Expect(!session.Handle()&&!session.Running(),"shutdown releases enabled resources");
         Expect(!session.HandlePage(PageCommand::AlmanacEnable),"stopped session cannot resurrect");
         performance.Shutdown();
-        Expect(stats().users==0&&stats().devices==0&&stats().captures==0,"last business session releases shared resources");
+        auto released=stats();
+        Expect(material_test::Released(statistics,released,[](DWORD delay){
+            MSG message{};
+            while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            Sleep(delay);
+        }),"last business session releases shared resources");
     }
     {
         lume::shell::AlmanacSession restored(GetModuleHandleW(nullptr),"almanac.json",{},[]{},&files);

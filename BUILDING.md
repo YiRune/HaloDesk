@@ -39,7 +39,6 @@ cmake --build build-artifacts/native-rebuild/release --target LumeShell LumeIcon
 - `HaloDeskIconHost.exe`：图标提取与 Shell 右键菜单独立子进程（目标名 `LumeIconHost`）
 - `HaloDeskSetupShutdown.exe`：安装/覆盖安装时的安全退出辅助程序（目标名 `LumeSetupShutdown`）
 - `LumeGlass.dll`：原生液态玻璃 / 磨砂玻璃材质渲染库
-- `LumeMinimizeHost32.exe` / `LumeMinimizeHost64.exe` / `LumeMinimizeHook*.dll`：最小化动效宿主与挂钩库
 - `WebView2Loader.dll`、`ui/`、`taskbar-runtime/`、`Assets/`：界面资源与任务栏核心运行时
 
 直接运行 `build-artifacts/native-rebuild/release/HaloDesk.exe` 即可启动测试。
@@ -90,7 +89,7 @@ pwsh -NoProfile -File native-rebuild/tools/build-installer.ps1 -Version 1.0.0 -B
 |---|---|
 | `native-rebuild/apps/` | 可执行程序入口：`shell`（主程序）、`setup-shutdown`（安装退出助手） |
 | `native-rebuild/core/` | 平台无关核心模型与协议（时钟、日历、天气、Dock、灵动岛、外设电量、收纳等） |
-| `native-rebuild/platform/windows/` | Windows 原生实现（Direct2D 组件、材质、任务栏、最小化动效、外设采集、WebView2） |
+| `native-rebuild/platform/windows/` | Windows 原生实现（Direct2D 组件、材质、任务栏、外设采集、WebView2） |
 | `native-rebuild/ui/` | WebView2 设置面板（原生 ES 模块，无需构建打包） |
 | `native-rebuild/vendor/` | 随附第三方源码与运行时（`wireless-battery`、`taskbar-runtime`、`nlohmann`、`miniz`） |
 | `native-rebuild/packaging/` | Inno Setup 安装脚本、原创图标与可选通知身份清单 |

@@ -71,12 +71,6 @@ Source: "{#SourceDir}\HaloDeskIconHost.exe"; DestDir: "{app}"; Flags: ignorevers
 Source: "{#SourceDir}\LumeGlass.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\LumeGlass.NOTICE"; DestDir: "{app}"; Flags: ignoreversion
 #endif
-Source: "{#SourceDir}\LumeMinimizeHost32.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\LumeMinimizeHost64.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\LumeMinimizeHook32.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\LumeMinimizeHook64.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\LumeMinimize.NOTICE.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\LumeMinimize.SOURCES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\taskbar-runtime\*"; DestDir: "{app}\taskbar-runtime"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#SourceDir}\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\WebView2-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
@@ -93,6 +87,16 @@ Source: "{#SourceDir}\ui-integrity.stamp"; DestDir: "{app}"; Flags: ignoreversio
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加快捷方式："
+
+[InstallDelete]
+; Previous versions shipped a pair of animation hosts and hooks. The shutdown
+; helper handles locked legacy DLLs before this step. Keep user data intact.
+Type: files; Name: "{app}\LumeMinimizeHost32.exe"
+Type: files; Name: "{app}\LumeMinimizeHost64.exe"
+Type: files; Name: "{app}\LumeMinimizeHook32.dll"
+Type: files; Name: "{app}\LumeMinimizeHook64.dll"
+Type: files; Name: "{app}\LumeMinimize.NOTICE.md"
+Type: files; Name: "{app}\LumeMinimize.SOURCES.md"
 
 [UninstallDelete]
 Type: files; Name: "{app}\LumeMinimizeHook*.dll.*.old"

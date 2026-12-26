@@ -9,6 +9,13 @@ struct CalendarRect {
     float Bottom() const noexcept { return y+height; }
     bool Contains(float px,float py) const noexcept { return px>=x&&py>=y&&px<Right()&&py<Bottom(); }
 };
+struct CalendarPickerLayout {
+    CalendarRect previous, yearHit, next;
+    std::array<CalendarRect,12> months;
+    float footer;
+    CalendarRect today;
+};
+CalendarPickerLayout MakeCalendarPickerLayout(float width, float height) noexcept;
 enum class CalendarHitKind { Blank,Previous,Title,Next,Create,List,Day,Today,View };
 struct CalendarHit { CalendarHitKind kind=CalendarHitKind::Blank; int day=-1; };
 struct CalendarLayout {

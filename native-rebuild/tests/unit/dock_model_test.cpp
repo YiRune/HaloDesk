@@ -30,6 +30,34 @@ int main() {
         prefs.screen = 0;
         Check(!Valid(prefs, key) && !Encode(prefs, encoded), "all screens cannot carry a single panel identity");
     }
+    {
+        const std::string legacy = R"({"version":1,"enabled":true,"frosted":false,
+            "pinned":["C:\\Apps\\Pinned.exe"],"added":["C:\\Apps\\Added.exe"],
+            "runningPreview":true,"iconScale":85,"launchpadScale":115,
+            "animation":true,"animateRestore":false,"animateLaunch":true,"animateClose":false,
+            "animationDuration":720})";
+        Preferences prefs, reopened;
+        Check(Decode(legacy, prefs, key) && prefs.enabled && prefs.runningPreview &&
+              prefs.iconScale == 85 && prefs.launchpadScale == 115 &&
+              prefs.pinned == std::vector<std::string>{"C:\\Apps\\Pinned.exe"} &&
+              prefs.added == std::vector<std::string>{"C:\\Apps\\Added.exe"},
+              "legacy Dock settings retain pinned apps, Launchpad additions and appearance");
+        prefs.iconSpacing = 14;
+        std::string rewritten;
+        Check(Encode(prefs, rewritten) && Decode(rewritten, reopened, key) &&
+              reopened.iconSpacing == 14 && reopened.enabled && reopened.runningPreview &&
+              reopened.iconScale == 85 && reopened.launchpadScale == 115 &&
+              reopened.pinned == prefs.pinned && reopened.added == prefs.added,
+              "saving an unrelated preference preserves the migrated Dock settings");
+        for (const auto* name : {"animation", "animateRestore", "animateLaunch", "animateClose", "animationDuration"})
+            Check(rewritten.find(std::string("\"") + name + "\"") == std::string::npos,
+                  "a normal save omits retired Dock keys");
+        const std::string partial = R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[],"animation":false)";
+        Check(Decode(partial + "}", prefs, key) &&
+              !Decode(partial + R"(,"unknown":true})", prefs, key) &&
+              !Decode(partial + R"(,"iconScale":141})", prefs, key),
+              "legacy fields are optional and keep other validation strict");
+    }
     Check(Preferences{}.reflectionTransparency == 50, "Dock reflection defaults to half opacity");
     Preferences defaultReflection, savedReflection;
     Check(Decode(R"({"version":1,"enabled":false,"frosted":false,"pinned":[],"added":[]})",
@@ -527,13 +555,10 @@ int main() {
               "Start follows launchpad before the collection preview");
         Check(MoveToDockCollection(grouped, "dock1", {b}, key) == Change::Changed && grouped.pinned.empty() &&
               FindCollection(grouped, "dock1")->paths == std::vector<std::string>{a, b}, "Dock icon moves into collection");
-        grouped.animation = true;
-        const std::string launcher = R"(C:\Apps\Example\Launcher.exe)", uiProgram = R"(C:\Apps\Example\bin\UI.exe)";
-        const auto groupedApps = DockItemsFor(grouped, {}, {{uiProgram, "UI", false, 41, {41, 42}}}, key,
-                                              {}, false, {{"dock1", {launcher}}});
-        Check(groupedApps[2].collectionPrograms == std::vector<std::string>{launcher} &&
-              groupedApps[2].animationWindows == std::vector<std::uint64_t>{41,42},
-              "collection maps a resolved shortcut before launch and all its running UI windows");
+        const auto groupedApps = DockItemsFor(grouped, {}, {{a, "A", false, 41}}, key);
+        Check(groupedApps.size() > 2 && groupedApps[2].kind == Kind::Collection &&
+              groupedApps[2].previewPaths == std::vector<std::string>{a, b},
+              "collection preview retains both members while one is running");
         Check(MoveFromDockCollection(grouped, "dock1", a, 0, key) == Change::Changed &&
               grouped.pinned == std::vector<std::string>{a} && FindCollection(grouped, "dock1")->paths == std::vector<std::string>{b},
               "member moves back to Dock without losing its original path");

@@ -91,7 +91,6 @@ target_compile_definitions(lume-taskbar-session PRIVATE UNICODE _UNICODE WIN32_L
 target_link_libraries(lume-taskbar-session PUBLIC lume-taskbar-windows)
 lume_enable_native_warnings(lume-taskbar-session)
 
-add_subdirectory(platform/windows/minimize_animation)
 
 include(cmake/ApplicationSettings.cmake)
 
@@ -135,5 +134,5 @@ lume_enable_native_warnings(lume-diagnostic-job-session)
 
 target_include_directories(lume-desktop-application PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(lume-desktop-application PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(lume-desktop-application PUBLIC lume-calendar-session lume-today-todo-session lume-performance-session lume-device-battery-session lume-pomodoro-session lume-countdown-session lume-moments-session lume-spectrum-session lume-almanac-session lume-weather-session lume-organizer-session lume-desktop-icons-session lume-taskbar-session lume-minimize-animation-runtime lume-native-clock lume-page-window lume-native-reminder lume-application-settings-session lume-external-lyrics lume-dock-session lume-dynamic-island lume-music-desktop-session PRIVATE lume-material-permission-session lume-diagnostic-job-session lume-desktop-service-lifecycle shell32 ole32 bcrypt)
+target_link_libraries(lume-desktop-application PUBLIC lume-calendar-session lume-today-todo-session lume-performance-session lume-device-battery-session lume-pomodoro-session lume-countdown-session lume-moments-session lume-spectrum-session lume-almanac-session lume-weather-session lume-organizer-session lume-desktop-icons-session lume-taskbar-session lume-native-clock lume-page-window lume-native-reminder lume-application-settings-session lume-external-lyrics lume-dock-session lume-dynamic-island lume-music-desktop-session PRIVATE lume-material-permission-session lume-diagnostic-job-session lume-desktop-service-lifecycle shell32 ole32 bcrypt)
 lume_enable_native_warnings(lume-desktop-application)

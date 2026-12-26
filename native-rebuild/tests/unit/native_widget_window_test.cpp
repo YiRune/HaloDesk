@@ -1,4 +1,5 @@
 #include "platform/windows/widget_ui/native_widget_window.h"
+#include "support/persistent_window.h"
 #include <objbase.h>
 #include <atomic>
 #include <cstdlib>
@@ -9,6 +10,8 @@
 #include <thread>
 #include "widget_presentation_capture.h"
 #include "platform/windows/widget_ui/widget_snap_protocol.h"
+#include "core/widget/snap_geometry.h"
+#include <windowsx.h>
 #include "platform/windows/widget_ui/desktop_level.h"
 #include "widget_snap_message_probe.h"
 #include "material_release_wait.h"
@@ -30,8 +33,26 @@ void PumpSnapMessages(){
 struct CursorRestore {
     POINT saved{};
     CursorRestore(){Expect(GetCursorPos(&saved)!=FALSE,"save cursor for isolated drag regression");}
-    ~CursorRestore(){SetCursorPos(saved.x,saved.y);}
+    bool restore=true;
+    ~CursorRestore(){if(restore)SetCursorPos(saved.x,saved.y);}
 };
+// A synchronous WM_MOVING can overtake pending cursor input. The first
+// read after SetCursorPos may still revert to the previous position, so
+// require two matching observations across a scheduler yield.
+bool PlaceDragCursor(LONG x,LONG y){
+    if(!SetCursorPos(x,y))return false;
+    const auto deadline=GetTickCount64()+100;
+    POINT actual{};
+    bool reached=false;
+    do{
+        const bool matches=GetCursorPos(&actual)&&actual.x==x&&actual.y==y;
+        if(reached&&matches)return true;
+        reached=matches;
+        Sleep(1);
+    }while(GetTickCount64()<deadline);
+    std::cerr<<"cursor requested="<<x<<','<<y<<" observed="<<actual.x<<','<<actual.y<<'\n';
+    return false;
+}
 // Own only the button press injected into this test's verified topmost window.
 // A timer-queue callback can release it even while the UI thread is modal.
 struct OwnedDragInput {
@@ -45,7 +66,7 @@ struct OwnedDragInput {
         if(process!=GetCurrentProcessId()||
            !SetWindowPos(window,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE))return false;
         SetForegroundWindow(window);
-        if(!SetCursorPos(point.x,point.y)||WindowFromPoint(point)!=window)return false;
+        if(!PlaceDragCursor(point.x,point.y)||WindowFromPoint(point)!=window)return false;
         if(!CreateTimerQueueTimer(&watchdog,nullptr,Timeout,this,5000,0,WT_EXECUTEONLYONCE))return false;
         std::lock_guard<std::mutex> lock(buttonMutex);
         POINT actual{};
@@ -86,7 +107,10 @@ struct OwnedDragInput {
     bool held=false,restored=false;
 };
 unsigned systemMoveMessages=0,systemMoveEntries=0,systemMoveExits=0,systemCaptureChanges=0;
-POINT systemMoveStart{};
+POINT systemMoveStart{},systemMoveLast{};
+LONG systemMoveLead=0;
+unsigned systemMoveChecked=0;
+bool systemMoveInterrupted=false,systemMoveSnapped=false;
 RECT systemMoveOrigin{};
 bool systemMoveOriginValid=false;
 bool systemMoveHorizontal=true,systemMoveGeometryValid=true;
@@ -100,10 +124,33 @@ struct SystemMoveTrace {
 };
 std::vector<SystemMoveTrace> systemMoveTrace;
 WNDPROC systemMoveProcedure=nullptr;
+POINT DragPoint(unsigned tick){
+    const auto distance=systemMoveLead+static_cast<LONG>(tick);
+    return {systemMoveStart.x-(systemMoveHorizontal?distance:0),systemMoveStart.y-(systemMoveHorizontal?0:distance)};
+}
+bool AtDragPoint(unsigned tick){
+    POINT point{};
+    const auto expected=DragPoint(tick);
+    return GetCursorPos(&point)&&point.x==expected.x&&point.y==expected.y;
+}
 LRESULT CALLBACK ObserveSystemMove(HWND window,UINT message,WPARAM w,LPARAM l){
+    if(message==WM_NCLBUTTONDOWN&&w==HTCAPTION){
+        // Exercise the gap between button-down and Windows detecting a drag.
+        // A same-thread WM_TIMER cannot reliably advance the cursor in DragDetect.
+        systemMoveStart={GET_X_LPARAM(l),GET_Y_LPARAM(l)};
+        if(!AtDragPoint(0)||WindowFromPoint(systemMoveStart)!=window){
+            systemMoveInterrupted=true;
+            return 0;
+        }
+        systemMoveLead=46;
+        const auto trigger=DragPoint(0);
+        if(!PlaceDragCursor(trigger.x,trigger.y)){systemMoveInterrupted=true;return 0;}
+    }
     if(message==WM_ENTERSIZEMOVE){
         ++systemMoveEntries;
-        systemMoveOriginValid=GetCursorPos(&systemMoveStart)&&GetWindowRect(window,&systemMoveOrigin);
+        systemMoveOriginValid=GetWindowRect(window,&systemMoveOrigin)&&
+            (systemMoveLead!=0||GetCursorPos(&systemMoveStart));
+        systemMoveLast=systemMoveStart;
     }
     if(message==WM_MOVING)++systemMoveMessages;
     if(message==WM_EXITSIZEMOVE)++systemMoveExits;
@@ -123,18 +170,28 @@ LRESULT CALLBACK ObserveSystemMove(HWND window,UINT message,WPARAM w,LPARAM l){
         if(message==WM_MOVING)systemMoveLastTraceTick=systemMoveTick;
     }
     POINT moveCursor{};
-    if(message==WM_MOVING)GetCursorPos(&moveCursor);
+    if(message==WM_MOVING&&!GetCursorPos(&moveCursor))systemMoveInterrupted=true;
     const auto result=CallWindowProcW(systemMoveProcedure,window,message,w,l);
     if(message==WM_MOVING&&systemMoveOriginValid){
         const auto& bounds=*reinterpret_cast<RECT*>(l);
         const auto delta=systemMoveHorizontal?moveCursor.x-systemMoveStart.x:moveCursor.y-systemMoveStart.y;
-        const auto expected=delta < -12 ? delta : 0;
+        systemMoveLast=moveCursor;
+        const auto dpi=GetDpiForWindow(window);
+        // The keyboard prelude can exceed the acquisition distance without
+        // ever snapping. Apply the wider release margin only after a snap.
+        const auto margin=static_cast<LONG>(systemMoveSnapped?
+            lume::widget::SnapRelease(dpi):lume::widget::SnapThreshold(dpi));
+        systemMoveSnapped=delta>=-margin;
+        const auto expected=systemMoveSnapped?0:delta;
         const auto edges=reinterpret_cast<UINT_PTR>(GetPropW(window,widget_snap::ActiveEdges));
         const auto axis=systemMoveHorizontal?3u:12u;
-        systemMoveGeometryValid=systemMoveGeometryValid&&delta<=0&&delta>=-20&&
+        const auto cross=systemMoveHorizontal?moveCursor.y-systemMoveStart.y:moveCursor.x-systemMoveStart.x;
+        if(cross||(systemMoveTick&&delta!=-static_cast<LONG>(systemMoveTick)-systemMoveLead))systemMoveInterrupted=true;
+        if(systemMoveTick==systemMoveChecked+1&&!systemMoveInterrupted)++systemMoveChecked;
+        systemMoveGeometryValid=systemMoveGeometryValid&&delta<=0&&
             bounds.left==systemMoveOrigin.left+(systemMoveHorizontal?expected:0)&&
             bounds.top==systemMoveOrigin.top+(systemMoveHorizontal?0:expected)&&
-            ((edges&axis)!=0)==(delta>=-12);
+            ((edges&axis)!=0)==systemMoveSnapped;
     }
     if(trace&&(message==WM_MOVING||message==WM_DPICHANGED))
         systemMoveTrace[index].after=*reinterpret_cast<RECT*>(l);
@@ -144,7 +201,7 @@ int SystemMoveReleaseRegression(bool horizontal){
     CursorRestore cursor;
     constexpr UINT_PTR timer=0x7519;
     const lume::widget::Limits limits{340,216,320,204,720,720};
-    unsigned ticks=0,boundsEvents=0,movesAtLastTick=0,preludeSteps=0;POINT start{};
+    unsigned ticks=0,boundsEvents=0,steps=20;
     // Exercise Windows' actual modal move loop with input messages addressed
     // only to our HWND. Raw injected clicks are an optional desktop diagnostic,
     // since another application's/user's input can intercept their drag start.
@@ -157,34 +214,23 @@ int SystemMoveReleaseRegression(bool horizontal){
     ports.event=[&](HWND hwnd,UINT message,WPARAM w,LPARAM)->std::optional<LRESULT>{
         if(message!=WM_TIMER||w!=timer)return {};
         if(!input||systemMoveExits)return 0;
-        if(!systemMoveEntries){
-            // Some system paths wait for drag detection before entering.
-            if(preludeSteps<8){
-                const auto step=static_cast<int>(++preludeSteps);
-                if(!SetCursorPos(start.x-(horizontal?step:0),start.y-(horizontal?0:step))){
-                    cursorFailed=true;KillTimer(hwnd,timer);input->Cancel();
-                }
-            }
-            return 0;
-        }
+        if(ticks&&!AtDragPoint(ticks))systemMoveInterrupted=true;
+        // Stop driving the pointer if the user or another process takes over.
+        if(systemMoveInterrupted){KillTimer(hwnd,timer);input->Cancel();return 0;}
         if(systemMoveEntries!=1||!systemMoveOriginValid)return 0;
-        if(!ticks)start=systemMoveStart;
         if(systemCommand&&!systemMoveMessages&&!ticks){
+            // USER32 positions the pointer for keyboard moves during loop entry.
+            if(!GetCursorPos(&systemMoveStart)){cursorFailed=true;input->Cancel();return 0;}
             PostMessageW(hwnd,WM_KEYDOWN,horizontal?VK_LEFT:VK_UP,0);
             return 0;
         }
-        // Allow the system to consume each move before issuing the next one.
-        if(ticks&&systemMoveMessages==movesAtLastTick)return 0;
-        if(ticks<20){
-            movesAtLastTick=systemMoveMessages;
-            systemMoveTick=ticks+1;
-            ++ticks;
-            if(!SetCursorPos(start.x-(horizontal?static_cast<int>(ticks):0),
-                start.y-(horizontal?0:static_cast<int>(ticks)))){
+        if(systemMoveChecked!=ticks)return 0;
+        if(ticks<steps){
+            systemMoveTick=++ticks;
+            auto point=DragPoint(ticks);
+            if(!PlaceDragCursor(point.x,point.y)){
                 cursorFailed=true;KillTimer(hwnd,timer);input->Cancel();
             }else if(systemCommand){
-                POINT point{start.x-(horizontal?static_cast<LONG>(ticks):0),
-                    start.y-(horizontal?0:static_cast<LONG>(ticks))};
                 ScreenToClient(hwnd,&point);
                 PostMessageW(hwnd,WM_MOUSEMOVE,0,MAKELPARAM(point.x,point.y));
             }
@@ -203,15 +249,20 @@ int SystemMoveReleaseRegression(bool horizontal){
     Expect(GetMonitorInfoW(MonitorFromWindow(target.Handle(),MONITOR_DEFAULTTOPRIMARY),&monitor)!=FALSE,
         "system drag work area");
     const auto width=neighbor.right-neighbor.left;
-    SetWindowPos(target.Handle(),nullptr,monitor.rcWork.left+128+width+8,neighbor.top,0,0,
+    const auto dpi=GetDpiForWindow(target.Handle());
+    const auto spacing=static_cast<LONG>(lume::widget::SnapSpacing(dpi));
+    steps=(std::max)(steps,static_cast<unsigned>(lume::widget::SnapRelease(dpi))+1);
+    SetWindowPos(target.Handle(),nullptr,monitor.rcWork.left+128+width+spacing,neighbor.top,0,0,
         SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
     GetWindowRect(target.Handle(),&neighbor);
-    preferences.x=neighbor.left-MulDiv(preferences.width,static_cast<int>(GetDpiForWindow(target.Handle())),96)-8;
+    preferences.x=neighbor.left-MulDiv(preferences.width,static_cast<int>(dpi),96)-spacing;
     Expect(source.Configure(preferences)&&source.Start(),"system drag source starts");
-    RECT origin{};GetWindowRect(source.Handle(),&origin);start={origin.left+60,origin.top+70};
+    RECT origin{};GetWindowRect(source.Handle(),&origin);const POINT start{origin.left+60,origin.top+70};
     systemMoveEntries=0;systemMoveMessages=0;systemMoveExits=0;systemCaptureChanges=0;systemMoveOriginValid=false;
     systemMoveHorizontal=horizontal;systemMoveGeometryValid=true;
     systemMoveTracing=std::getenv("LUME_WIDGET_DRAG_TRACE")!=nullptr;
+    systemMoveLead=0;systemMoveChecked=0;systemMoveLast={};systemMoveStart={};
+    systemMoveInterrupted=false;systemMoveSnapped=false;
     systemMoveTick=0;systemMoveLastTraceTick=~0u;systemMoveTrace.clear();
     systemMoveProcedure=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(source.Handle(),GWLP_WNDPROC,
         reinterpret_cast<LONG_PTR>(ObserveSystemMove)));
@@ -220,8 +271,7 @@ int SystemMoveReleaseRegression(bool horizontal){
     bool pressed=false;
     if(timerReady&&systemCommand){
         SetWindowPos(source.Handle(),HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
-        SetCursorPos(start.x,start.y);
-        pressed=CreateTimerQueueTimer(&dragInput.watchdog,nullptr,OwnedDragInput::Timeout,&dragInput,
+        pressed=PlaceDragCursor(start.x,start.y)&&CreateTimerQueueTimer(&dragInput.watchdog,nullptr,OwnedDragInput::Timeout,&dragInput,
             5000,0,WT_EXECUTEONLYONCE)!=FALSE;
         if(pressed)SendMessageW(source.Handle(),WM_SYSCOMMAND,SC_MOVE,0);
     }else pressed=timerReady&&dragInput.Press(start);
@@ -241,16 +291,20 @@ int SystemMoveReleaseRegression(bool horizontal){
     dragInput.Restore();input=nullptr;
     RECT result{};GetWindowRect(source.Handle(),&result);
     SetWindowLongPtrW(source.Handle(),GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(systemMoveProcedure));
-    const bool released=pressed&&!cursorFailed&&!dragInput.timedOut&&!dragInput.failed&&
-        ticks==20&&systemMoveEntries==1&&systemMoveExits==1&&boundsEvents==1&&systemMoveOriginValid&&
-        systemMoveMessages>=13&&systemMoveGeometryValid&&
-        result.left==systemMoveOrigin.left-(horizontal?20:0)&&result.top==systemMoveOrigin.top-(horizontal?0:20)&&
+    cursor.restore=!systemMoveInterrupted;
+    const auto distance=static_cast<LONG>(steps)+systemMoveLead;
+    const bool released=pressed&&!cursorFailed&&!dragInput.timedOut&&!dragInput.failed&&!systemMoveInterrupted&&
+        (systemCommand||systemMoveLead>0)&&ticks==steps&&systemMoveEntries==1&&systemMoveExits==1&&boundsEvents==1&&systemMoveOriginValid&&
+        systemMoveMessages>=steps&&systemMoveChecked==steps&&systemMoveGeometryValid&&
+        result.left==systemMoveOrigin.left-(horizontal?distance:0)&&result.top==systemMoveOrigin.top-(horizontal?0:distance)&&
         result.right-result.left==origin.right-origin.left&&result.bottom-result.top==origin.bottom-origin.top;
     std::cout<<"system drag axis="<<(horizontal?"x":"y")<<" pressed="<<pressed<<" timedOut="<<dragInput.timedOut<<" ticks="<<ticks
-        <<" prelude="<<preludeSteps<<" entries="<<systemMoveEntries<<" moves="<<systemMoveMessages
+        <<" lead="<<systemMoveLead<<" entries="<<systemMoveEntries<<" moves="<<systemMoveMessages
         <<" exits="<<systemMoveExits<<" captureChanges="<<systemCaptureChanges
         <<" boundsEvents="<<boundsEvents<<" geometryValid="<<systemMoveGeometryValid
-        <<" pointerDelta=-20 windowDelta="<<(horizontal?result.left-systemMoveOrigin.left:result.top-systemMoveOrigin.top)<<'\n';
+        <<" interrupted="<<systemMoveInterrupted<<" checked="<<systemMoveChecked
+        <<" pointerDelta="<<(horizontal?systemMoveLast.x-systemMoveStart.x:systemMoveLast.y-systemMoveStart.y)
+        <<" windowDelta="<<(horizontal?result.left-systemMoveOrigin.left:result.top-systemMoveOrigin.top)<<'\n';
     for(const auto& sample:systemMoveTrace){
         const char* name=sample.message==WM_ENTERSIZEMOVE?"enter":sample.message==WM_EXITSIZEMOVE?"exit":
             sample.message==WM_CAPTURECHANGED?"capture":sample.message==WM_DPICHANGED?"dpi":"moving";
@@ -261,7 +315,8 @@ int SystemMoveReleaseRegression(bool horizontal){
             <<" capture="<<sample.capture<<" nextCapture="<<sample.nextCapture<<'\n';
     }
     source.Stop();target.Stop();PumpSnapMessages();
-    if(!released)std::cerr<<"FAIL: actual Windows move loop releases after accumulated small cursor movement\n";
+    if(systemMoveInterrupted)std::cerr<<"INPUT INTERRUPTED: cursor left the commanded drag path; rerun with the mouse idle\n";
+    else if(!released)std::cerr<<"FAIL: actual Windows move loop releases after accumulated small cursor movement\n";
     return released?0:1;
 }
 int DpiDragAnchorRegression(){
@@ -272,10 +327,10 @@ int DpiDragAnchorRegression(){
     Expect(source.Configure(preferences)&&source.Start(),"DPI drag source starts");
     RECT origin{};GetWindowRect(source.Handle(),&origin);
     POINT start{origin.left+60,origin.top+70};
-    Expect(SetCursorPos(start.x,start.y)!=FALSE,"DPI drag cursor origin");
+    Expect(PlaceDragCursor(start.x,start.y),"DPI drag cursor origin");
     SendMessageW(source.Handle(),WM_ENTERSIZEMOVE,0,0);
     Expect(GetCursorPos(&start)!=FALSE,"read the accepted DPI drag cursor origin");
-    Expect(SetCursorPos(start.x+20,start.y)!=FALSE,"move before the DPI transition");
+    Expect(PlaceDragCursor(start.x+20,start.y),"move before the DPI transition");
     RECT moving=origin;OffsetRect(&moving,20,0);
     SendMessageW(source.Handle(),WM_MOVING,0,reinterpret_cast<LPARAM>(&moving));
     SetWindowPos(source.Handle(),nullptr,moving.left,moving.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
@@ -285,7 +340,7 @@ int DpiDragAnchorRegression(){
         moving.top+32+MulDiv(preferences.height,nextDpi,96)};
     SendMessageW(source.Handle(),WM_DPICHANGED,MAKELONG(nextDpi,nextDpi),reinterpret_cast<LPARAM>(&suggested));
     RECT applied{};GetWindowRect(source.Handle(),&applied);
-    Expect(SetCursorPos(start.x+21,start.y)!=FALSE,"move one pixel after the DPI transition");
+    Expect(PlaceDragCursor(start.x+21,start.y),"move one pixel after the DPI transition");
     moving=suggested;OffsetRect(&moving,1,0);
     SendMessageW(source.Handle(),WM_MOVING,0,reinterpret_cast<LPARAM>(&moving));
     const bool rebased=EqualRect(&applied,&suggested)&&moving.left==suggested.left+1&&
@@ -328,7 +383,7 @@ int SnapReleaseRegression(){
         Expect(source.Configure(reset),"restore starting geometry between axes");
         RECT origin{};GetWindowRect(source.Handle(),&origin);
         POINT start{origin.left+60,origin.top+70};
-        Expect(SetCursorPos(start.x,start.y)!=FALSE,"place test cursor at drag origin");
+        Expect(PlaceDragCursor(start.x,start.y),"place test cursor at drag origin");
         SendMessageW(source.Handle(),WM_ENTERSIZEMOVE,0,0);
         Expect(GetCursorPos(&start)!=FALSE,"read the accepted slow drag cursor origin");
         RECT moving=origin;
@@ -336,7 +391,7 @@ int SnapReleaseRegression(){
         Expect(GetPropW(source.Handle(),widget_snap::ActiveEdges)&&GetPropW(target.Handle(),widget_snap::ActiveEdges),
             "slow drag regression begins with both guides");
         for(int distance=1;distance<=20;++distance){
-            Expect(SetCursorPos(start.x-(horizontal?distance:0),start.y-(horizontal?0:distance))!=FALSE,
+            Expect(PlaceDragCursor(start.x-(horizontal?distance:0),start.y-(horizontal?0:distance)),
                 "advance cursor by one physical pixel");
             OffsetRect(&moving,horizontal?-1:0,horizontal?0:-1);
             SendMessageW(source.Handle(),WM_MOVING,0,reinterpret_cast<LPARAM>(&moving));
@@ -344,6 +399,13 @@ int SnapReleaseRegression(){
             PumpSnapMessages();
             const auto value=horizontal?moving.left:moving.top;
             const auto initial=horizontal?origin.left:origin.top;
+            if(value!=initial-(distance>12?distance:0)){
+                POINT actual{};GetCursorPos(&actual);
+                std::cerr<<"release axis="<<(horizontal?'x':'y')<<" step="<<distance<<" cursor="<<actual.x<<','<<actual.y
+                    <<" start="<<start.x<<','<<start.y<<" origin="<<origin.left<<','<<origin.top
+                    <<" actual="<<moving.left<<','<<moving.top<<" dpi="<<GetDpiForWindow(source.Handle())
+                    <<" guides="<<GetPropW(source.Handle(),widget_snap::ActiveEdges)<<'\n';
+            }
             verify(value==initial-(distance>12?distance:0),
                 "slow accumulated drag releases after twelve pixels instead of remaining stuck");
             if(distance==13){
@@ -356,7 +418,7 @@ int SnapReleaseRegression(){
         verify(moving.right-moving.left==origin.right-origin.left&&moving.bottom-moving.top==origin.bottom-origin.top,
             "drag release preserves the original size");
         // Return within the original acquisition distance in the same drag.
-        Expect(SetCursorPos(start.x-(horizontal?6:0),start.y-(horizontal?0:6))!=FALSE,"return toward snap target");
+        Expect(PlaceDragCursor(start.x-(horizontal?6:0),start.y-(horizontal?0:6)),"return toward snap target");
         moving=origin;OffsetRect(&moving,horizontal?-6:0,horizontal?0:-6);
         SendMessageW(source.Handle(),WM_MOVING,0,reinterpret_cast<LPARAM>(&moving));PumpSnapMessages();
         verify(moving.left==origin.left&&moving.top==origin.top,"drag can reacquire the original snap target");
@@ -770,11 +832,16 @@ int main(int argc,char** argv){
                 const POINT client{size.right/2,size.bottom/2};POINT point=client;ClientToScreen(hwnd,&point);
                 const LPARAM here=MAKELPARAM(point.x,point.y),local=MAKELPARAM(client.x,client.y);
                 Expect(WindowFromPoint(point)==hwnd,"Windows routes empty panel space to the widget");
-                SendMessageW(hwnd,WM_MOUSEMOVE,0,local);
                 SendMessageW(hwnd,WM_PRINTCLIENT,reinterpret_cast<WPARAM>(dc),PRF_CLIENT);GdiFlush();
                 const auto* pixels=static_cast<const unsigned*>(bits);
                 Expect((pixels[client.y*size.right+client.x]>>24)==1&&(pixels[0]>>24)==0&&
-                    (pixels[(size.bottom-1)*size.right+client.x]>>24)==0,"empty body stays visually clear on hover; corners and bottom strip remain open");
+                    (pixels[(size.bottom-1)*size.right+client.x]>>24)==0,"idle transparent body keeps only hit-test alpha; corners and bottom strip remain open");
+                SendMessageW(hwnd,WM_MOUSEMOVE,0,local);
+                SendMessageW(hwnd,WM_PRINTCLIENT,reinterpret_cast<WPARAM>(dc),PRF_CLIENT);GdiFlush();
+                const unsigned hoverAlpha=pixels[client.y*size.right+client.x]>>24;
+                // Unlocked transparent widgets draw a faint bare-guide pane (0.045f ~= 11..12/255) on hover.
+                Expect(hoverAlpha>=10&&hoverAlpha<=14&&(pixels[0]>>24)==0&&
+                    (pixels[(size.bottom-1)*size.right+client.x]>>24)==0,"hovered transparent body shows only the faint bare guide; corners and bottom strip remain open");
                 SendMessageW(WindowFromPoint(point),WM_CONTEXTMENU,reinterpret_cast<WPARAM>(hwnd),here);
                 Expect(menuOpened,"context menu opens on empty space with the current material");
                 originalProcedure=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(hwnd,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(ObserveDrag)));
@@ -824,7 +891,7 @@ int main(int argc,char** argv){
     }
     if(argc==2&&std::string(argv[1])=="--snap-system-release"){
         const int horizontal=SystemMoveReleaseRegression(true);
-        const int vertical=SystemMoveReleaseRegression(false);
+        const int vertical=systemMoveInterrupted?1:SystemMoveReleaseRegression(false);
         CoUninitialize();return horizontal||vertical;
     }
     if(argc==2&&std::string(argv[1])=="--snap-dpi-anchor"){
@@ -912,7 +979,8 @@ int main(int argc,char** argv){
         SendMessageW(first.Handle(),WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(firstCloseX,firstCloseY));
         SendMessageW(first.Handle(),WM_LBUTTONUP,0,MAKELPARAM(firstCloseX,firstCloseY));
         Expect(actions==0,"locked widget hides and ignores its top-right close button");
-        SendMessageW(first.Handle(),WM_CLOSE,0,0);Expect(actions==1,"close dispatches persistence action");
+        Expect(lume::test::SurvivesExternalClose(first.Handle()), "Alt+F4 and external WM_CLOSE keep the widget open");
+        Expect(actions==0,"external close never dispatches a persistence action");
         first.Stop();Expect(!first.Handle()&&stats().users==1,"closing one does not close the other");
         Expect(second.Paint(),"remaining widget still draws");
         second.Stop();

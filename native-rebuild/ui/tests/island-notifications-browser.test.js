@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {createBrowserHarness} from './component-settings-browser.mjs';
+import {createBrowserHarness,dismissReleaseGuide} from './component-settings-browser.mjs';
 import {defaultIslandNotificationPreferences} from '../island-notifications-protocol.js';
 
 function installNotificationFixture({defaults,language}){
@@ -13,7 +13,8 @@ function installNotificationFixture({defaults,language}){
   const snapshot=(fields={})=>{
     const projected=structuredClone(preferences),effective=structuredClone(preferences);
     if(legacyPreferences){
-      delete projected.offWorkStyle;
+      for(const key of ['offWorkStyle','updateEnabled','messageCooldownSeconds','batteryLowEnabled',
+        'batteryLowThreshold','batteryTieredAlerts','batteryFullEnabled','batteryConnectEnabled'])delete projected[key];
       Object.assign(projected,{careEnabled:true,weatherEnabled:true,messagesEnabled:true},legacyMasters);
       if(legacyPreferences==='old18'){delete projected.offWorkEnabled;delete projected.offWorkTime;effective.offWorkEnabled=false;}
       if(!projected.careEnabled)for(const key of ['waterEnabled','standEnabled','sleepEnabled','offWorkEnabled'])effective[key]=false;
@@ -62,7 +63,7 @@ test('notification page: direct switches, off-work style acknowledgements, migra
       page.on('pageerror',e=>errors.push(e.message));
       await page.route('**/*',route=>new URL(route.request().url()).origin===harness.origin?route.continue():(remote.push(route.request().url()),route.abort()));
       await page.addInitScript(installNotificationFixture,{defaults:defaultIslandNotificationPreferences(),language});
-      await page.goto(harness.origin);await page.locator('[data-tab="notifications"]').click();
+      await page.goto(harness.origin);await dismissReleaseGuide(page);await page.locator('[data-tab="notifications"]').click();
       const root=page.locator('[data-island-notifications]'),control=key=>root.locator('[data-island-notification-key="'+key+'"]');
       const editor=root.locator('[data-island-notification-editor="off-work"]'),panel=root.locator('[data-island-notification-panel="off-work"]');
       // Use the same visible proxy contract as settings-choice-browser.test.js.
@@ -80,10 +81,12 @@ test('notification page: direct switches, off-work style acknowledgements, migra
       };
       await root.waitFor();await page.evaluate(()=>document.fonts.ready);
       await root.locator('.in-icon img').evaluateAll(images=>Promise.all(images.map(image=>image.decode())));
-      assert.equal(await root.locator('[data-island-notification-group]').count(),3);
-      assert.equal(await root.locator('.in-module__head [role="switch"]').count(),0,'all three title master switches are removed');
+      assert.equal(await root.locator('[data-island-notification-group]').count(),4);
+      assert.equal(await root.locator('.in-module__head [role="switch"]').count(),0,'all title master switches are removed');
       assert.equal(await root.locator('.in-module.is-disabled').count(),0);
-      assert.equal(await page.evaluate(()=>Object.keys(notificationFixture.lastSnapshot().preferences).length),18);
+      assert.deepEqual(await page.evaluate(()=>notificationFixture.lastSnapshot().preferences),defaultIslandNotificationPreferences());
+      for(const key of ['batteryLowEnabled','batteryFullEnabled','batteryConnectEnabled'])
+        assert.equal(await control(key).getAttribute('aria-checked'),'true',key);
       for(const key of ['waterEnabled','standEnabled','sleepEnabled','offWorkEnabled','weatherSevere','weatherRain','weatherTemperatureDrop','messagesQQ','messagesWeChat','messagePreview']){
         assert.equal(await control(key).getAttribute('aria-checked'),'false',key);assert.equal(await control(key).isEnabled(),true,key);
       }

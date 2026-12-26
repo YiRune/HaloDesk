@@ -4,8 +4,7 @@ namespace lume::shell {
 
 std::optional<std::string> DiagnosticModule(ui::PageCommand command) {
     if(command==ui::PageCommand::CalendarTextColor||command==ui::PageCommand::CalendarHighlightColor||command==ui::PageCommand::CalendarPanelColor||
-       command==ui::PageCommand::WeatherLocationSettings||command==ui::PageCommand::RadialCaptureBegin||
-       command==ui::PageCommand::RadialCaptureEnd)return {};
+       command==ui::PageCommand::WeatherLocationSettings)return {};
     const auto value=static_cast<int>(command);
     if(value>=static_cast<int>(ui::PageCommand::ClockEnable)&&value<=static_cast<int>(ui::PageCommand::ClockReset))return "clock";
     if(value>=static_cast<int>(ui::PageCommand::CalendarEnable)&&value<=static_cast<int>(ui::PageCommand::CalendarReset))return "calendar";
@@ -18,12 +17,9 @@ std::optional<std::string> DiagnosticModule(ui::PageCommand command) {
     if(value>=static_cast<int>(ui::PageCommand::OrganizerEnable)&&value<=static_cast<int>(ui::PageCommand::OrganizerIconScaleLast))return "organizer";
     if(value>=static_cast<int>(ui::PageCommand::IconsEnable)&&value<=static_cast<int>(ui::PageCommand::IconsDelayLast))return "icons";
     if(value>=static_cast<int>(ui::PageCommand::TaskbarEnable)&&value<=static_cast<int>(ui::PageCommand::TaskbarReset))return "taskbar";
-    if(value>=static_cast<int>(ui::PageCommand::MinimizeEnable)&&value<=static_cast<int>(ui::PageCommand::MinimizeUnhideDurationLast))return "minimize";
-    if(value>=static_cast<int>(ui::PageCommand::RadialEnable)&&value<=static_cast<int>(ui::PageCommand::RadialShortcutLast))return "radial";
     if((value>=static_cast<int>(ui::PageCommand::DockEnable)&&value<=static_cast<int>(ui::PageCommand::DockLaunchpadIconScaleLast))||
        command==ui::PageCommand::DockShowRunningOn||command==ui::PageCommand::DockShowRunningOff||
-       command==ui::PageCommand::DockRunningIcons||command==ui::PageCommand::DockRunningPreviews||
-       (command>=ui::PageCommand::DockAnimationOn&&command<=ui::PageCommand::DockAnimationDurationLast))return "dock";
+       command==ui::PageCommand::DockRunningIcons||command==ui::PageCommand::DockRunningPreviews)return "dock";
     return {};
 }
 std::string DiagnosticModuleForMessage(const nlohmann::json& message) {

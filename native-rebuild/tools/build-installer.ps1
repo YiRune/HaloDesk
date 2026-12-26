@@ -39,12 +39,6 @@ $requiredFiles = @(
     'HaloDeskSetupShutdown.exe',
     'LumeGlass.dll',
     'LumeGlass.NOTICE',
-    'LumeMinimizeHost32.exe',
-    'LumeMinimizeHost64.exe',
-    'LumeMinimizeHook32.dll',
-    'LumeMinimizeHook64.dll',
-    'LumeMinimize.NOTICE.md',
-    'LumeMinimize.SOURCES.md',
     'WebView2Loader.dll',
     'WebView2-LICENSE.txt',
     'WebView2-NOTICE.txt'

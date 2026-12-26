@@ -238,7 +238,6 @@ int main()
     }
     compactMenus=selectBeforeClose("widget actions",[&]{return LumeWidgetMenu::ShowActions(owner,{200,200},false,false,false,false,false,false,false,false,0,false);},12)&&compactMenus;
     compactMenus=selectBeforeClose("spectrum",[&]{return LumeWidgetMenu::ShowSpectrum(owner,{200,200},0,100,false,0,0);},12)&&compactMenus;
-    compactMenus=selectBeforeClose("radial",[&]{return LumeWidgetMenu::ShowRadial(owner,{200,200},false);},11)&&compactMenus;
     compactMenus=selectBeforeClose("notes",[&]{return LumeWidgetMenu::ShowNotes(owner,{200,200},false,false);},12)&&compactMenus;
     compactMenus=selectBeforeClose("today todo",[&]{return LumeWidgetMenu::ShowTodayTodo(owner,{200,200},false,true,true,false,false,false);},12)&&compactMenus;
 

@@ -55,7 +55,6 @@ function shortcutLabel(code) {
 const systemTrayAvailable=true;
 
 const materials=()=>[['liquid-glass',t('液态玻璃','Liquid glass')],['frosted-glass',t('磨砂玻璃','Frosted glass')],['acrylic',t('亚克力材质','Acrylic')],['none',t('无材质','No material')]];
-export const dockAnimationDurationDefault=400;
 export const dockReflectionDefaults={reflectionRatio:50,reflectionTransparency:50};
 export const dockSummonShortcutDefault=2093;
 export const dockSummonModeDefault='shortcut';
@@ -68,26 +67,18 @@ export const dockIconSpacings=Array.from({length:21},(_,index)=>4+index);
 const busy=state=>['loading','saving'].includes(state.dockStatus);
 const count=value=>Number.isSafeInteger(value)&&value>=0&&value<=1000;
 const rangeControl=(id,label,value,min,max,unit,disabled)=>{
-  const key={'dock-animation-duration':'animationDuration','dock-icon-scale':'iconScale','dock-bottom-offset':'bottomOffset','dock-icon-spacing':'iconSpacing',
+  const key={'dock-icon-scale':'iconScale','dock-bottom-offset':'bottomOffset','dock-icon-spacing':'iconSpacing',
     'dock-reflection-ratio':'reflectionRatio','dock-reflection-transparency':'reflectionTransparency',
     'dock-position-offset':'positionOffset','dock-launchpad-scale':'launchpadScale','dock-launchpad-icon-scale':'launchpadIconScale'}[id];
   return settingsRange(id,label,Number(value),min,max,unit,disabled,'dock',key);
 };
-const animationOptions=()=>[['animation',t('启用神灯动画','Enable Genie animation'),false],
-  ['animateRestore',t('还原与最大化动画','Restore and maximize'),true],
-  ['animateLaunch',t('应用打开动画','App opening'),true],['animateClose',t('窗口关闭动画','Window closing'),true]];
-function animationGroup(dock,disabled){
-  const row=([key,label,fallback])=>`<div class="setting-row"><label>${label}</label>${toggle(dock[key]??fallback,label,'dock-'+key,disabled||key!=='animation'&&!dock.animation)}</div>`;
-  const [master,...options]=animationOptions();
-  return settingsGroup(row(master)+`<div data-dock-animation-options${dock.animation?'':' hidden'}><div class="setting-row">${rangeControl('dock-animation-duration',t('动画时长','Duration'),dock.animationDuration??dockAnimationDurationDefault,50,2000,' ms',disabled||!dock.animation)}</div>${options.map(row).join('')}</div>`,t('动画','Animation'));
-}
 const inRange=(value,min,max)=>Number.isInteger(value)&&value>=min&&value<=max;
 
 export function validDockState(message) {
   const keys=['version','type','enabled','running','material','reflection','systemTray',
     'iconScale','position','bottomOffset','iconSpacing','pinned','added',
     'materialStatus','loadStatus','error','result','saved'];
-  const optional=['screen','screenCount','screenNames','reflectionRatio','reflectionTransparency','showRunning','runningPreview','animation','animateRestore','animateLaunch','animateClose','animationDuration','showStartMenu','startMenuAction','launchpadEnabled','edge','showNotificationArea','showStatusNetwork','showStatusVolume','showStatusBattery','showImeIndicator','showClock','topmost','summonEnabled','summonMode','summonShortcutCode','summonHotkeyRegistered','visibleItems','layersVisible','missingIcons','iconCachePaths','launchpadScale','launchpadIconScale','launchpadMaximized','launchpadTheme','launchpadRemoved','positionMode','positionOffset'];
+  const optional=['screen','screenCount','screenNames','reflectionRatio','reflectionTransparency','showRunning','runningPreview','showStartMenu','startMenuAction','launchpadEnabled','edge','showNotificationArea','showStatusNetwork','showStatusVolume','showStatusBattery','showImeIndicator','showClock','topmost','summonEnabled','summonMode','summonShortcutCode','summonHotkeyRegistered','visibleItems','layersVisible','missingIcons','iconCachePaths','launchpadScale','launchpadIconScale','launchpadMaximized','launchpadTheme','launchpadRemoved','positionMode','positionOffset'];
   return !!message&&typeof message==='object'&&!Array.isArray(message)&&
     keys.every(key=>Object.hasOwn(message,key))&&Object.keys(message).every(key=>keys.includes(key)||optional.includes(key))&&
     message.version===1&&message.type==='dock-state'&&
@@ -111,8 +102,6 @@ export function validDockState(message) {
     (message.positionMode===undefined||['center','left','right'].includes(message.positionMode))&&
     (message.positionOffset===undefined||inRange(message.positionOffset,0,50))&&
     (!Object.hasOwn(message,'showRunning')||typeof message.showRunning==='boolean')&&
-    ['animation','animateRestore','animateLaunch','animateClose'].every(key=>!Object.hasOwn(message,key)||typeof message[key]==='boolean')&&
-    (!Object.hasOwn(message,'animationDuration')||inRange(message.animationDuration,50,2000))&&
     (!Object.hasOwn(message,'runningPreview')||typeof message.runningPreview==='boolean')&&
     (!Object.hasOwn(message,'launchpadEnabled')||typeof message.launchpadEnabled==='boolean')&&
     (!Object.hasOwn(message,'showStartMenu')||typeof message.showStartMenu==='boolean')&&
@@ -311,7 +300,6 @@ export function dockPage(state,tab='dock') {
     settingsGroup(`<div class="setting-row"><label>${reflectionLabel}</label>${toggle(state.dock.reflection,reflectionLabel,'dock-reflection',disabled)}</div>`+
     `<div class="setting-row">${rangeControl('dock-reflection-ratio',t('倒影比例','Reflection ratio'),state.dock.reflectionRatio??dockReflectionDefaults.reflectionRatio,0,100,'%',reflectionDisabled)}</div>`+
     `<div class="setting-row">${rangeControl('dock-reflection-transparency',t('透明度比例','Transparency'),state.dock.reflectionTransparency??dockReflectionDefaults.reflectionTransparency,0,100,'%',reflectionDisabled)}</div>`,reflectionLabel)+
-    animationGroup(state.dock,disabled)+
     settingsGroup(`<div class="setting-row"><label>${launchpadLabel}</label>${toggle(launchpadEnabled,launchpadLabel,'dock-launchpad-enabled',disabled)}</div>`+
     `<div class="setting-row dock-display-row"><span id="dock-launchpad-theme-label">${t('应用主题','Apps theme')}</span><div class="island-appearance__segments" id="dock-launchpad-theme" role="group" aria-labelledby="dock-launchpad-theme-label">${[['dark',t('深色','Dark')],['transparent',t('透明','Transparent')]].map(([value,label])=>
       `<button type="button" data-dock-launchpad-theme="${value}" aria-pressed="${(state.dock.launchpadTheme??'dark')===value}" ${launchpadDisabled?'disabled':''}>${label}</button>`).join('')}</div></div>`+
@@ -379,16 +367,6 @@ export function syncDockControls(root,state) {
   const syncRange=(id,value,min,max,unit,inactive=disabled)=>{
     syncSettingsRange(root,id,Number(value),min,max,unit,inactive);
   };
-  const animationControls=root.querySelector('[data-dock-animation-options]');
-  if(animationControls)animationControls.hidden=!state.dock.animation;
-  for(const [key,,fallback] of animationOptions()){
-    const checked=state.dock[key]??fallback;
-    root.querySelectorAll('[data-action="dock-'+key+'"]').forEach(button=>{
-      button.classList.toggle('checked',checked);button.setAttribute('aria-checked',String(checked));
-      syncSettingsControlBusy(button,disabled||key!=='animation'&&!state.dock.animation);
-    });
-  }
-  syncRange('dock-animation-duration',state.dock.animationDuration??dockAnimationDurationDefault,50,2000,' ms',disabled||!state.dock.animation);
   syncRange('dock-icon-scale',state.dock.iconScale,50,120,'%');
   syncRange('dock-position-offset',state.dock.positionOffset??0,0,50,'%');
   syncRange('dock-bottom-offset',state.dock.bottomOffset??0,0,160,' px');

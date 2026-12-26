@@ -231,11 +231,7 @@ test("pending changes do not claim save until host acknowledgement", () => {
   });
   assert.equal(s.status, "saved");
 });
-test("carousel wraps and search matches case-insensitively", () => {
-  let s = reduce(initialState(), { type: "carousel", delta: -1, count: 10 });
-  assert.equal(s.slide, 9);
-  s = reduce(s, { type: "carousel", delta: 1, count: 10 });
-  assert.equal(s.slide, 0);
+test("search matches case-insensitively", () => {
   assert.deepEqual(
     searchCatalog(
       [{ title: "Mond", description: "时间" }, { title: "天气" }],

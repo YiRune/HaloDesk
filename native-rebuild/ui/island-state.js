@@ -8,7 +8,6 @@ export const initialIslandState = () => ({
   dynamicIslandStatus:"loading",dynamicIslandError:"",dynamicIslandLoadStatus:"fresh",
   islandNotifications:{preferences:defaultIslandNotificationPreferences(),revision:0,loaded:'fresh',result:'snapshot',saved:false,error:'',availability:'not-connected',receiving:false},
   islandNotificationsStatus:'loading',
-  dynamicIslandPreview:null,
   islandCompactReadings:null,
   islandCompactCapturedAt:0,
   islandStyleWidget:'clock',
@@ -37,8 +36,6 @@ export function reduceIslandState(state,event) {
       const pending=state.islandNotificationsStatus==='saving'&&m.result==='snapshot'&&!failed;
       return {...state,islandNotifications:{...m,preferences:normalizeIslandNotificationPreferences(m.preferences)},islandNotificationsStatus:pending?'saving':failed?'error':'ready'};
     }
-    if(m.type==='dynamicIsland-preview')return {...state,dynamicIslandPreview:m,
-      islandCompactReadings:state.islandCompactReadings??(m.readings?.length?m.readings:null)};
     if(m.type==='dynamicIsland-state') {
       const {enabled,running,locked,expanded,focusing,finished,remaining,hideFullscreen,topmost,hover,autoHide,size,material}=m;
       const failed=!!m.error||m.loadStatus==='failed';

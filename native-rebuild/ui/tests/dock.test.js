@@ -90,7 +90,7 @@ test('dock state reducer tracks saving, results and errors',()=>{
   let state=reduce(initialState(),{type:'request',scope:'dock',key:'enabled',value:true});
   assert.equal(state.dockStatus,'saving');
   state=reduce(state,{type:'host',message:snapshot({enabled:true,running:true,pinned:2,result:'applied',saved:true,loadStatus:'loaded'})});
-  assert.equal(state.dockStatus,'saved');assert.deepEqual(state.dock,{screen:1,screenCount:1,enabled:true,running:true,material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,showRunning:true,runningPreview:false,animation:false,animateRestore:true,animateLaunch:true,animateClose:true,animationDuration:400,showStartMenu:true,startMenuAction:'windows',launchpadEnabled:true,edge:'bottom',systemTray:false,showNotificationArea:true,showStatusNetwork:true,showStatusVolume:true,showStatusBattery:true,showImeIndicator:true,showClock:true,topmost:false,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,iconScale:100,position:50,positionMode:'center',positionOffset:0,bottomOffset:0,iconSpacing:10,launchpadScale:100,launchpadIconScale:100,launchpadTheme:'dark',pinned:2,added:0});
+  assert.equal(state.dockStatus,'saved');assert.deepEqual(state.dock,{screen:1,screenCount:1,enabled:true,running:true,material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,showRunning:true,runningPreview:false,showStartMenu:true,startMenuAction:'windows',launchpadEnabled:true,edge:'bottom',systemTray:false,showNotificationArea:true,showStatusNetwork:true,showStatusVolume:true,showStatusBattery:true,showImeIndicator:true,showClock:true,topmost:false,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,iconScale:100,position:50,positionMode:'center',positionOffset:0,bottomOffset:0,iconSpacing:10,launchpadScale:100,launchpadIconScale:100,launchpadTheme:'dark',pinned:2,added:0});
   state=reduce(state,{type:'host',message:snapshot({error:'limit'})});
   assert.equal(state.dockStatus,'error');assert.match(dockStatus(state),/上限/);
   assert.equal(reduce(initialState(),{type:'unavailable',scope:'all'}).dockStatus,'unavailable');
@@ -229,7 +229,7 @@ test('Dock settings place control center after running apps and omit launchpad c
   const settings=dockPage(state,'settings');
   assert.match(settings,/data-settings-scope="dock"/);
   assert.match(settings,/id="dock-material"/);
-  assert.equal([...settings.matchAll(/class="settings-group__body"/g)].length,8);
+  assert.equal([...settings.matchAll(/class="settings-group__body"/g)].length,7);
   assert.match(settings,/data-action="dock-reflection"/);
   for(const value of ['liquid-glass','frosted-glass','none'])
     assert.ok(settings.includes(`data-dock-material="${value}" aria-pressed="${value==='frosted-glass'}"`));
@@ -257,6 +257,25 @@ test('Dock settings place control center after running apps and omit launchpad c
   assert.ok(toggle(settings)&&!/aria-checked="true"/.test(toggle(settings)));
   assert.match(toggle(dockPage({...state,dock:{...state.dock,systemTray:true}},'settings')),/aria-checked="true"/);
   assert.match(dockPage(state,'details'),/应用显示桌面上的图标/);
+});
+
+test('removed Dock genie animation fields, commands and UI controls stay rejected',()=>{
+  const bridge=createBridge({postMessage:()=>{throw new Error('should not send');}});
+  for(const key of ['animation','animateRestore','animateLaunch','animateClose']) {
+    assert.equal(validDockState(snapshot({[key]:true})),false,key);
+    assert.equal(bridge.send('dock',key,true),false,key);
+    assert.equal(bridge.send('dock',key,false),false,key);
+  }
+  assert.equal(validDockState(snapshot({animationDuration:400})),false);
+  assert.equal(bridge.send('dock','animationDuration',400),false);
+  const state={...initialState(),dockStatus:'idle'};
+  try {
+    for(const language of ['zh-CN','en']) {
+      setLanguage(language);
+      const html=dockPage(state,'settings');
+      assert.doesNotMatch(html,/dock-animation|dock-animateRestore|dock-animateLaunch|dock-animateClose|神灯|Genie/);
+    }
+  } finally {setLanguage('zh-CN');}
 });
 
 test('Dock settings flatten into a single page with inline info toggle',()=>{

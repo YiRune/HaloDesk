@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {createBrowserHarness} from './component-settings-browser.mjs';
+import {dismissReleaseGuide,createBrowserHarness} from './component-settings-browser.mjs';
 import {defaultIslandNotificationPreferences} from '../island-notifications-protocol.js';
 
 // Real index.html, production controllers, CSS and Edge; only the native bridge
@@ -17,7 +17,6 @@ function installChoiceFixture({defaults,language}) {
   let island={version:1,type:'dynamicIsland-state',enabled:false,running:false,locked:true,
     expanded:false,focusing:false,finished:false,remaining:0,hideFullscreen:true,topmost:false,
     hover:false,autoHide:true,size:'standard',material:'none',loadStatus:'loaded',error:'',result:'snapshot',saved:false};
-  const account={version:1,type:'account-state',revision:1,status:'signed-out',busy:false,error:'',profile:null};
   const receive=message=>listeners.forEach(listener=>listener({data:message}));
   const notificationSnapshot=(fields={})=>{
     const care=preferences.waterEnabled||preferences.standEnabled||preferences.sleepEnabled||preferences.offWorkEnabled;
@@ -58,7 +57,7 @@ function installChoiceFixture({defaults,language}) {
     postMessage(command) {
       commands.push(command);
       if(command==='v1|ready')queueMicrotask(()=>{
-        receive(settings);receive(account);receive(island);notificationSnapshot();
+        receive(settings);receive(island);notificationSnapshot();
         receive({version:1,type:'navigate',page:'dynamicIsland'});
       });
       else if(command?.scope==='island-notifications') {
@@ -67,8 +66,7 @@ function installChoiceFixture({defaults,language}) {
       } else if(command?.scope==='app-settings') {
         if(command.action==='snapshot')queueMicrotask(()=>receive(settings));
         else {if(pendingSettings)throw Error('Concurrent application settings writes');pendingSettings=command;}
-      } else if(command?.scope==='account'&&command.action==='snapshot')queueMicrotask(()=>receive(account));
-      else if(typeof command==='string'&&command.startsWith('v1|dynamicIsland|topmost|')) {
+      } else if(typeof command==='string'&&command.startsWith('v1|dynamicIsland|topmost|')) {
         island={...island,topmost:command.endsWith('|true'),result:'applied',saved:true};
         queueMicrotask(()=>receive(island));
       }
@@ -101,8 +99,7 @@ async function inspectPopup(page,popup,report,name) {
     const trigger=node.hasAttribute('data-settings-choice-popup')?document.querySelector('[aria-controls="'+node.id+'"]'):null;
     const t=trigger?.getBoundingClientRect();
     const accent=document.createElement('span');
-    accent.style.background=node.matches('.setting-select-options')
-      ?'color-mix(in srgb,var(--beauty-accent) 17%,transparent)':'var(--beauty-accent)';
+    accent.style.background='var(--hd-accent-soft)';
     node.append(accent);const desktopSelection=getComputedStyle(accent).backgroundColor;accent.remove();
     return {rect:{left:r.left,top:r.top,right:r.right,bottom:r.bottom,width:r.width,height:r.height},
       trigger:t?{left:t.left,top:t.top,right:t.right,bottom:t.bottom}:null,
@@ -121,13 +118,13 @@ async function inspectPopup(page,popup,report,name) {
     Math.abs(appearance.trigger.top-appearance.rect.bottom))<=14,name+' stays anchored next to its trigger under interface scaling');
   assert.ok(appearance.selected.length>0,name+' exposes the selected value');
   assert.equal(appearance.backgroundImage,'none',name+' has no menu background gradient');
-  assert.ok(['rgb(34, 34, 34)','rgb(36, 36, 36)'].includes(appearance.background),
+  assert.ok(['rgb(34, 34, 34)','rgb(36, 36, 36)','rgb(24, 29, 40)','rgb(30, 36, 49)'].includes(appearance.background),
     name+' keeps a neutral dark menu background: '+appearance.background);
   for(const selected of appearance.selected) {
     const purple=!appearance.desktopBeauty&&(appearance.kind==='legacy'||selected.column==='minute');
     assert.equal(selected.image,'none',name+' selected row has no mixed gradient');
-    assert.equal(selected.background,appearance.desktopBeauty?appearance.desktopSelection:purple?'rgb(121, 84, 201)':'rgb(22, 119, 255)',
-      name+' selected row uses its desktop-style or application accent');
+    assert.equal(selected.background,appearance.desktopSelection,
+      name+' selected row uses the active HaloDesk accent token');
   }
   if(appearance.kind==='time')assert.deepEqual(appearance.selected.map(selected=>selected.column),['hour','minute'],
     name+' shows the selected hour and minute');
@@ -150,7 +147,10 @@ test('shared settings choices: real Edge popups, native acknowledgements and key
           await page.route('**/*',route=>new URL(route.request().url()).origin===harness.origin?route.continue():(report.remote.push(route.request().url()),route.abort()));
           await page.addInitScript(installChoiceFixture,{defaults:defaultIslandNotificationPreferences(),language});
           try {
-            await page.goto(harness.origin);await page.locator('[data-tab="notifications"]').click();
+            await page.goto(harness.origin);
+            await page.evaluate(()=>document.fonts.ready.then(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))));
+            await dismissReleaseGuide(page);
+            await page.locator('[data-tab="notifications"]').click();
             const root=page.locator('[data-island-notifications]'),control=key=>root.locator('[data-island-notification-key="'+key+'"]');
             await root.waitFor();await page.evaluate(()=>document.fonts.ready);
             await control('offWorkEnabled').click();await page.evaluate(()=>choiceFixture.notificationReply());
@@ -241,7 +241,11 @@ test('shared settings choices: real Edge popups, native acknowledgements and key
             await waitClosed(page);
             assert.notEqual(await body.evaluate(node=>node.scrollTop),beforeScroll,'real parent scrolling closes the floating menu');
             await page.setViewportSize({width,height});
-            await page.reload();await page.locator('[data-tab="notifications"]').click();
+            await page.reload();
+            await page.evaluate(()=>document.fonts.ready.then(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))));
+            const closeWhatsNewReload=page.locator('.hd-whats-new-backdrop[role="dialog"] [data-whats-new-close]').first();
+            if(await closeWhatsNewReload.count()){await closeWhatsNewReload.click();await page.locator('.hd-whats-new-backdrop').waitFor({state:'detached'});}
+            await page.locator('[data-tab="notifications"]').click();
             assert.equal(await control('offWorkStyle').inputValue(),'squidward');assert.equal(await control('offWorkTime').inputValue(),'18:45');
             await root.locator('[data-island-notification-editor="off-work"]').click();
             assert.match(await triggerOf(control('offWorkStyle')).textContent(),/章鱼哥|Squidward/);
@@ -253,7 +257,7 @@ test('shared settings choices: real Edge popups, native acknowledgements and key
             popup=await openChoice(page,languageSource);await inspectPopup(page,popup,report,'language-open');
             await page.keyboard.press('Escape');await waitClosed(page);
             await page.evaluate(()=>choiceFixture.settingsSnapshot({interfaceScale:50}));
-            assert.equal(await page.locator('#application-interface-scale').inputValue(),'50','real application settings snapshot updates its confirmed scale control');
+            assert.equal(await page.locator('#application-interface-scale').count(),0,'legacy scale does not expose a control');
             popup=await openChoice(page,languageSource);await inspectPopup(page,popup,report,'language-scale-snapshot-50');
             await page.keyboard.press('Escape');await waitClosed(page);
             await page.evaluate(()=>choiceFixture.settingsSnapshot({interfaceScale:75}));

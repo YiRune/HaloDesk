@@ -785,8 +785,8 @@ struct LaunchpadWindow::Impl {
         if (!ghostPlaced) {
             if (!ghostSurface.Present(ghost, ghostBitmap, &origin)) return;
             ghostPlaced = true;
-            // Registration clears legacy TOPMOST. Lift the drag image above
-            // its active launchpad within the ordinary application band.
+            // The ghost inherits the launchpad's policy band. Keep it above
+            // the panel without independently forcing a topmost band.
             SetWindowPos(ghost,HWND_TOP,0,0,0,0,
                 SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_SHOWWINDOW);
             return;
@@ -1213,6 +1213,9 @@ struct LaunchpadWindow::Impl {
             motion.clear();
         } else {
             AimSink(spreadX.value, false);  // reopened mid-close: continue from here
+            // FreezeSearch hid the EDIT. Reuse the pending input path so the
+            // retained query returns when the reversed animation settles.
+            if (!compact && typed.empty() && !query.empty()) typed = OrganizerWide(query);
         }
         if (presence.value <= 0) {
             sinkSpreadFrom = DropletX; sinkSpreadTo = 1; sinkFrom = OpenDrop; sinkTo = 0;
@@ -2201,10 +2204,12 @@ struct LaunchpadWindow::Impl {
             const bool set = SetWindowTextW(search, typed.c_str()) != FALSE;
             preparingSearch = false;
             if (!set) return false;
-            query = OrganizerUtf8(typed);
-            page = 0;
-            Filter();
-            if (!PresentSearch()) return false;
+            const auto nextQuery = OrganizerUtf8(typed);
+            if (query != nextQuery) {
+                query = nextQuery;
+                page = 0;
+                Filter();
+            }
         }
         // Use the same native raster for the final animation frame and the
         // live EDIT. It takes over when the panel settles, even during hover.

@@ -7,15 +7,15 @@ import {createBrowserHarness,createFixturePage} from './component-settings-brows
 import {initialState} from '../state.js';
 import {validHostMessage} from '../bridge.js';
 
-const scopes=['clock','calendar','performance','spectrum','todayTodo','almanac','weather','organizer','icons','taskbar','minimize','radial','dock','dynamicIsland'];
-const styledScopes=new Set(['clock','calendar','spectrum','minimize','organizer','dock','dynamicIsland']);
+const scopes=['clock','calendar','performance','spectrum','todayTodo','almanac','weather','organizer','icons','taskbar','dock','dynamicIsland'];
+const styledScopes=new Set(['clock','calendar','spectrum','organizer','dock','dynamicIsland']);
 const overlaps=(a,b)=>Math.min(a.right,b.right)>Math.max(a.left,b.left)+1&&Math.min(a.bottom,b.bottom)>Math.max(a.top,b.top)+1;
 
 async function inspect(button,appearance=false) {
   return button.evaluate((button,appearance)=>{
     const rect=element=>{const r=element.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height};};
-    const panel=button.closest('.settings-body'),head=appearance?button.closest('.island-appearance__head'):panel;
-    const title=appearance?head.querySelector('h2'):panel.querySelector('.settings-component-title');
+    const panel=button.closest('.settings-body'),head=appearance?button.closest('.island-appearance__head'):(button.closest('.settings-reset-card')||panel);
+    const title=appearance?head.querySelector('h2'):(button.closest('[data-settings-scope]')?.querySelector('.settings-side-nav__title')||panel.querySelector('.settings-component-title'));
     const style=getComputedStyle(button),label=button.querySelector('span')||button,labelStyle=getComputedStyle(label);
     const titleText=title?document.createRange():null;if(titleText)titleText.selectNodeContents(title);
     return {text:button.textContent.trim(),action:button.dataset.action,disabled:button.disabled,
@@ -46,7 +46,7 @@ test('all shared resets and island appearance use visible compact outlined text 
         for(const scope of scopes) {
           await page.evaluate(scope=>componentFixture.navigate(scope),scope);
           const panel=page.locator(`[data-settings-scope="${scope}"]`);
-          await panel.locator('[data-tab="settings"]').evaluate(button=>button.click());
+          if(['dynamicIsland','todayTodo'].includes(scope))await panel.locator('[data-tab="settings"]').evaluate(button=>button.click());
           await panel.locator('.settings-body').evaluate(body=>{body.scrollTop=0;});
           const action=scope==='clock'?'reset':scope+'-reset',button=panel.locator(`[data-action="${action}"]`);
           const sample=await inspect(button);report.push({width,theme,scope,...sample});
@@ -60,7 +60,9 @@ test('all shared resets and island appearance use visible compact outlined text 
           assert.ok(sample.rect.width>=65&&sample.rect.width<=120&&sample.rect.height>=24&&sample.rect.height<=34,scope+': compact control');
           assert.ok(sample.labelRect.width>20&&sample.labelRect.height>10&&sample.labelClip==='none',scope+': text is not visually hidden');
           assert.ok(sample.borderWidth>=1&&sample.radius>=sample.rect.height/2-1,scope+': outlined capsule');
-          assert.ok(Math.abs(sample.head.right-sample.rect.right)<=45&&sample.rect.top-sample.head.top>=0&&sample.rect.top-sample.head.top<=40,scope+': upper-right placement');
+          assert.ok(Math.abs(sample.head.right-sample.rect.right)<=80,scope+': right-aligned placement');
+          if(scope==='dynamicIsland')assert.ok(sample.rect.top-sample.head.top>=0&&sample.rect.top-sample.head.top<=40,scope+': upper-right placement');
+          else assert.ok(sample.rect.top>=sample.head.top,scope+': inside settings body');
           assert.ok(!sample.title||!overlaps(sample.rect,sample.title),scope+': title stays unobstructed');
           if(theme==='light-blue'&&scope==='dock')await page.screenshot({path:path.join(output,`${width}-light-dock.png`)});
         }
@@ -78,7 +80,7 @@ test('all shared resets and island appearance use visible compact outlined text 
         assert.deepEqual(fixture.report.errors,[]);
       } finally {await fixture.context.close();}
     }
-    assert.equal(report.length,60);
+    assert.equal(report.length,(scopes.length+1)*4);
   } finally {
     await writeFile(path.join(output,'reset-buttons.json'),JSON.stringify(report,null,2));
     await harness.close();

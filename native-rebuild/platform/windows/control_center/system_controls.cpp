@@ -194,6 +194,7 @@ bool InvokeChevron(HWND tray) {
     return invoked;
 }
 std::atomic<std::uint64_t> overflowAnchorGeneration{0};
+constexpr UINT AnchorLocationChanged = WM_APP + 0x7e1;
 std::atomic<DWORD> overflowGuardThreadId{0};
 std::atomic<DWORD> quickSettingsGuardThreadId{0};
 
@@ -226,7 +227,7 @@ void CALLBACK AnchorWinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idO
         return;
     }
     if (event == EVENT_OBJECT_LOCATIONCHANGE) {
-        PostThreadMessageW(GetCurrentThreadId(), WM_APP + 1, 0, 0);
+        PostThreadMessageW(GetCurrentThreadId(), AnchorLocationChanged, 0, 0);
     }
 }
 
@@ -288,7 +289,7 @@ void StartOverflowAnchorGuard(HWND overflow, POINT anchor, TrayPlacement placeme
             while (!ctx.stopped && !controlsShuttingDown.load(std::memory_order_acquire) &&
                    overflowAnchorGeneration.load(std::memory_order_acquire) == generation &&
                    GetMessageW(&msg, nullptr, 0, 0) > 0) {
-                if (msg.message == WM_APP + 1) {
+                if (msg.message == AnchorLocationChanged) {
                     if (!IsWindow(overflow) || !VisibleTrayWindow(overflow)) break;
                     AnchorOverflowOnce(overflow, anchor, placement, false);
                 } else if (msg.message == WM_TIMER && msg.wParam == timer) {
@@ -461,7 +462,7 @@ void StartQuickSettingsAnchorGuard(HWND hwnd, RECT anchor, TrayPlacement placeme
             while (!ctx.stopped && !controlsShuttingDown.load(std::memory_order_acquire) &&
                    quickSettingsAnchorGeneration.load(std::memory_order_acquire) == generation &&
                    GetMessageW(&msg, nullptr, 0, 0) > 0) {
-                if (msg.message == WM_APP + 1) {
+                if (msg.message == AnchorLocationChanged) {
                     if (!IsWindow(hwnd) || !VisibleTrayWindow(hwnd)) {
                         lastQuickSettingsClosedAt.store(GetTickCount64(), std::memory_order_release);
                         break;

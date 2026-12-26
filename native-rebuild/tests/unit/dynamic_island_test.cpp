@@ -3,7 +3,6 @@
 #include "platform/windows/widget_ui/window_layer_policy.h"
 #include "platform/windows/dynamic_island/island_preview.h"
 #include "platform/windows/dynamic_island/notification_icon.h"
-#include "platform/windows/dynamic_island/remote_message_receiver.h"
 #include "platform/windows/dynamic_island/off_work_voice_captions.h"
 #include "platform/windows/dynamic_island/notification_display_policy.h"
 #include "platform/windows/dynamic_island/island_performance_card.h"
@@ -386,11 +385,8 @@ void CheckExpandedWidgets(){
     options.todos.toggle=[&](const IslandTodo& task){toggledTodo=task.id;};
     options.todos.edit=[&](const std::string& id,calendar::Date){editedTodo=id;};
     const unsigned layout=dynamic_island::EncodeExpandedLayout({W::Focus,W::Todos,W::CalendarWeather,W::System});
-    // Focus is hidden during the redesign: saved layouts project
-    // to their released members, and hidden commands are refused.
-    const unsigned projected=dynamic_island::EncodeExpandedLayout({W::Todos,W::CalendarWeather,W::System});
     const unsigned changedLayout=dynamic_island::EncodeExpandedLayout({W::CalendarWeather,W::Music});
-    const unsigned hiddenLayout=dynamic_island::EncodeExpandedLayout({W::Music,W::Focus,W::System});
+    const unsigned focusLayout=dynamic_island::EncodeExpandedLayout({W::Music,W::Focus,W::System});
     const auto choose=[&](unsigned code){return ui::ParsePageCommand(L"v1|dynamicIsland|expandedLayout|"+std::to_wstring(code));};
     for(const bool left:{true,false}){
         Files retiredFiles;auto retiredOptions=options;
@@ -404,7 +400,7 @@ void CheckExpandedWidgets(){
         Check(retired.Restore(),"restore legacy file-tray settings");
         const auto state=State(retired);
         Check(state["leftWidget"]==(left?0:5)&&state["rightWidget"]==(left?20:0)&&
-              state["expandedLayout"]==projected&&state["size"]=="large"&&state["shape"]=="standard",
+              state["expandedLayout"]==layout&&state["size"]=="large"&&state["shape"]=="standard",
               "removed file tray becomes None while other widget IDs and appearance survive");
         Check(retiredFiles.values[path]==legacy,"loading the retired selection does not rewrite the settings file");
         const auto command=static_cast<PageCommand>(static_cast<int>(left?PageCommand::IslandLeftWidgetFirst:PageCommand::IslandRightWidgetFirst)+18);
@@ -419,20 +415,22 @@ void CheckExpandedWidgets(){
     {
         const auto legacy=files.values["expanded-widgets-display.json"];
         shell::DynamicIslandSession session(GetModuleHandleW(nullptr),options,&files);
-        Check(session.Restore()&&State(session)["expandedLayout"]==projected&&State(session)["leftWidget"]==20&&State(session)["rightWidget"]==1,
+        Check(session.Restore()&&State(session)["expandedLayout"]==layout&&State(session)["leftWidget"]==20&&State(session)["rightWidget"]==1,
               "all previously saved compact and expanded widget choices are restored");
         Check(files.values["expanded-widgets-display.json"]==legacy,"loading restored widget choices does not rewrite preferences");
         files.fail=true;session.HandlePage(choose(changedLayout));
-        Check(State(session)["expandedLayout"]==projected&&State(session)["error"]=="save"&&files.values["expanded-widgets-display.json"]==legacy,
+        Check(State(session)["expandedLayout"]==layout&&State(session)["error"]=="save"&&files.values["expanded-widgets-display.json"]==legacy,
               "failed expanded-widget save preserves every confirmed selection");
         files.fail=false;session.HandlePage(PageCommand::IslandEnable);session.HandlePage(PageCommand::IslandAutoHideOff);
         const auto changed=nlohmann::json::parse(*session.HandlePage(choose(changedLayout)));
         Check(changed["saved"]&&State(session)["expandedLayout"]==changedLayout,
               "the native session accepts and saves an ordered calendar and music layout");
-        const auto refused=nlohmann::json::parse(*session.HandlePage(choose(hiddenLayout)));
-        Check(!refused["saved"]&&State(session)["expandedLayout"]==changedLayout&&
-              nlohmann::json::parse(files.values["expanded-widgets-display.json"])["expandedLayout"]==changedLayout,
-              "layouts with widgets under redesign are refused without changing the saved layout");
+        const auto focused=nlohmann::json::parse(*session.HandlePage(choose(focusLayout)));
+        Check(focused["saved"]&&State(session)["expandedLayout"]==focusLayout&&
+              nlohmann::json::parse(files.values["expanded-widgets-display.json"])["expandedLayout"]==focusLayout,
+              "focus is a released widget and survives a round trip");
+        Check(nlohmann::json::parse(*session.HandlePage(choose(changedLayout)))["saved"].get<bool>(),
+              "switch back to the layout without focus");
         const int rightCommand=static_cast<int>(PageCommand::IslandRightWidgetFirst)+5;
         const auto compact=nlohmann::json::parse(*session.HandlePage(static_cast<PageCommand>(rightCommand)));
         Check(compact["saved"]&&State(session)["leftWidget"]==20&&State(session)["rightWidget"]==5,
@@ -442,7 +440,7 @@ void CheckExpandedWidgets(){
         Check(rect.right>IslandPx(372,dpi)&&rect.bottom>IslandPx(156,dpi),
               "restored multi-widget layout expands the native workspace beyond the single music view");
         session.HandlePage(PageCommand::IslandFocus);
-        Check(!State(session)["focusing"].get<bool>(),"the hidden focus widget cannot start its timer");
+        Check(!State(session)["focusing"].get<bool>(),"a layout without focus cannot start its timer");
         session.HandlePage(PageCommand::IslandResetAppearance);
         const auto persisted=nlohmann::json::parse(files.values["expanded-widgets-display.json"]);
         Check(persisted["expandedLayout"]==changedLayout&&persisted["leftWidget"]=="temperatureRange"&&persisted["rightWidget"]=="clock",
@@ -489,9 +487,11 @@ void CheckExpandedWidgets(){
                   preview["image"].get<std::string>().rfind("data:image/jpeg;base64,",0)==0,
                   "the native preview carries the saved clock selection");
             const auto before=clockFiles.values[path];
+            clockFiles.fail=true;
             const auto refused=nlohmann::json::parse(*session.HandlePage(choose(dynamic_island::EncodeExpandedLayout({W::Clock,W::Focus}))));
             Check(!refused["saved"]&&State(session)["expandedLayout"]==clockLayout&&clockFiles.values[path]==before,
-                  "clock does not release hidden widgets or overwrite a confirmed layout");
+                  "failed focus and clock save never overwrites a confirmed layout");
+            clockFiles.fail=false;
             session.Shutdown();
         }
         {
@@ -520,7 +520,7 @@ void CheckExpandedWidgets(){
         const auto old=nlohmann::json{{"version",1},{"expandedLayout",53},{"leftWidget","temperatureRange"},{"rightWidget","lunar"}}.dump();
         performanceFiles.values[path]=old;
         const auto five=dynamic_island::EncodeExpandedLayout({W::System,W::Clock,W::CalendarWeather,W::Todos,W::Music});
-        const auto hiddenFive=dynamic_island::EncodeExpandedLayout({W::System,W::Clock,W::CalendarWeather,W::Todos,W::Focus});
+        const auto focusFive=dynamic_island::EncodeExpandedLayout({W::System,W::Clock,W::CalendarWeather,W::Todos,W::Focus});
         Check(five>=dynamic_island::ExpandedLayoutFiveOffset&&choose(five)!=PageCommand::Invalid,
               "five released widgets fit the existing four-digit page protocol");
         {
@@ -536,9 +536,11 @@ void CheckExpandedWidgets(){
                   nlohmann::json::parse(performanceFiles.values[path])["expandedLayout"]==five,
                   "performance and all five released widgets persist in their chosen order");
             const auto confirmed=performanceFiles.values[path];
-            const auto refused=nlohmann::json::parse(*session.HandlePage(choose(hiddenFive)));
+            performanceFiles.fail=true;
+            const auto refused=nlohmann::json::parse(*session.HandlePage(choose(focusFive)));
             Check(!refused["saved"]&&State(session)["expandedLayout"]==five&&performanceFiles.values[path]==confirmed,
-                  "a five-widget code containing hidden focus is refused without changing preferences");
+                  "a failed five-widget focus change preserves the confirmed layout");
+            performanceFiles.fail=false;
             const auto preview=nlohmann::json::parse(*session.HandlePage(PageCommand::IslandPreviewExpanded));
             Check(preview["expandedLayout"]==five&&preview["error"]==""&&
                   preview["image"].get<std::string>().rfind("data:image/jpeg;base64,",0)==0,
@@ -1210,7 +1212,7 @@ void CheckReminderHistory() {
     Check(window.Start(prefs, display), "history fixture starts island");
     window.Expand(true);
     window.Settle();
-    Click(window.Handle(), 110, 14);
+    Click(window.Handle(), 54, 14);  // History follows the home icon.
     window.Settle();
     Check(window.Expanded() && window.Page() == IslandPage::History, "history opens from the toolbar in an empty profile");
     const auto empty = window.Frame();
@@ -2074,16 +2076,9 @@ void Scenario(){
         SaveFrame(window.Frame(),L"idle.png");
         window.Expand(true);window.Settle();
         Click(window.Handle(),54,14);window.Settle();
-        Check(window.Page()==IslandPage::Clipboard&&window.Expanded(),"the top navigation opens clipboard history");
-        RECT toolsRect{};GetClientRect(window.Handle(),&toolsRect);
-        Check(toolsRect.right==IslandPx(360,static_cast<int>(GetDpiForWindow(window.Handle())))&&
-              toolsRect.bottom==IslandPx(184,static_cast<int>(GetDpiForWindow(window.Handle()))),
-              "the independent clipboard page stays compact below the navigation");
-        SaveFrame(window.Frame(),L"tools-empty.png");
-        Click(window.Handle(),260,160);window.Settle();
-        Check(window.Page()==IslandPage::Clipboard&&window.Expanded(),"empty clipboard-page space does not collapse the island");
+        Check(window.Page() == IslandPage::Music, "no clipboard tab in the island toolbar");
         Click(window.Handle(),82,14);window.Settle();
-        Check(window.Page()==IslandPage::Files&&window.Expanded(),"file staging has its own navigation entry");
+        Check(window.Page() == IslandPage::Music, "no file staging tab in the island toolbar");
         Click(window.Handle(),26,14);window.Settle();
         Check(window.Page()==IslandPage::Music,"the Lume mark returns to the components page");
         window.Expand(false);window.Settle();
@@ -2331,7 +2326,7 @@ void Scenario(){
         window.Expand(true);window.Settle();
         Check(window.Page()==IslandPage::Music,"components remain the default expanded page without reminders");
         SendMessageW(window.Handle(),WM_MOUSEWHEEL,MAKEWPARAM(0,static_cast<WORD>(-WHEEL_DELTA)),0);window.Settle();
-        Check(window.Page()==IslandPage::Clipboard,"the tools page remains available without reminders");
+        Check(window.Page()==IslandPage::Music,"wheel cannot open retired tools without reminders");
         display.leftWidget=dynamic_island::CompactWidget::Cpu;
         Check(window.SetDisplay(display),"compact CPU choice starts performance sampling");
         window.Expand(false);window.Settle();
@@ -2408,28 +2403,11 @@ void Scenario(){
     CoUninitialize();std::cout<<"PASS island model, native input, persistence, rollback, lifecycle and rendering\n";
 }
 }
-void CheckRemoteMessageFeed(){
-    using namespace platform::windows;
-    constexpr std::int64_t now=1800000000;
-    const auto valid=ParseRemoteIslandMessageFeed(
-        R"({"version":1,"message":{"id":"msg-001","title":"Lume 消息","body":"服务端下发的通知","expiresAt":1800000600}})",now);
-    Check(valid&&valid->id=="msg-001"&&valid->title=="Lume 消息"&&valid->body=="服务端下发的通知",
-        "remote Lume messages parse title, body and stable id");
-    Check(!ParseRemoteIslandMessageFeed(
-        R"({"version":1,"message":{"id":"expired","title":"过期","body":"忽略","expiresAt":1799999999}})",now),
-        "expired remote Lume messages are ignored");
-    Check(!ParseRemoteIslandMessageFeed(
-        R"({"version":1,"message":{"id":"bad/id","title":"Lume","body":"忽略","expiresAt":1800000600}})",now),
-        "remote Lume message ids reject path characters");
-    Check(!ParseRemoteIslandMessageFeed(R"({"version":2,"message":null})",now),
-        "unsupported remote Lume message feeds are ignored");
-}
 int main(int argc,char** argv){
     const bool browserOnly=argc==2&&std::strcmp(argv[1],"--browser-overlay-only")==0;
     const bool autoPopupOnly=argc==2&&std::strcmp(argv[1],"--auto-popup-only")==0;
     const bool historyOnly=argc==2&&std::strcmp(argv[1],"--reminder-history-only")==0;
     if(argc!=1&&!browserOnly&&!autoPopupOnly&&!historyOnly)return 2;
-    CheckRemoteMessageFeed();
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const auto name=L"LumeIslandTest-"+std::to_wstring(GetCurrentProcessId());
     HDESK desktop=CreateDesktopW(name.c_str(),nullptr,nullptr,0,GENERIC_ALL,nullptr);Check(desktop!=nullptr,"create isolated desktop");

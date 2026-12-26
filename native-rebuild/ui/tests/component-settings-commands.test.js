@@ -22,8 +22,8 @@ test('component selections keep exact command keys and numeric conversions',()=>
     'performance-material':['performance','material'],'spectrum-style':['spectrum','style'],
     'todayTodo-material':['todayTodo','material'],'almanac-material':['almanac','material'],
     'weather-material':['weather','material'],
-    'organizer-material':['organizer','material'],'minimize-engine':['minimize','engine'],
-    'taskbar-hide-behavior':['taskbar','hideBehavior'],'radial-material':['radial','material'],
+    'organizer-material':['organizer','material'],
+    'taskbar-hide-behavior':['taskbar','hideBehavior'],
     'dock-material':['dock','material'],'dynamicIsland-size':['dynamicIsland','size'],'dynamicIsland-material':['dynamicIsland','material'],
   };
   for(const [id,prefix] of Object.entries(strings)) {
@@ -45,10 +45,25 @@ test('component selections keep exact command keys and numeric conversions',()=>
   assert.deepEqual(f.commands.at(-1),['weather','city','shanghai']);
 });
 
+test('retired radial, minimize and Dock genie controls cannot issue commands or read missing state',()=>{
+  const f=fixture();
+  assert.equal(f.controller.select('radial-material','none'),false);
+  assert.equal(f.controller.action('radial-toggle'),false);
+  assert.equal(f.controller.action('radial-reset'),false);
+  assert.equal(f.controller.select('minimize-engine','classic'),false);
+  for(const action of ['minimize-toggle','minimize-reset','minimize-restore','minimize-launch','minimize-multiMonitor','minimize-unhideTaskbar',
+    'dock-animation','dock-animateRestore','dock-animateLaunch','dock-animateClose']) {
+    assert.equal(f.controller.action(action),false,action);
+  }
+  assert.equal(f.controller.change(target('minimize-durationMs',400)),false);
+  assert.equal(f.controller.change(target('minimize-unhideDurationMs',400)),false);
+  assert.deepEqual(f.commands,[]);
+});
+
 test('component buttons toggle the current confirmed property and preserve special command names',()=>{
   const f=fixture();
   for(const scope of ['clock','calendar','performance','spectrum','todayTodo','almanac','weather',
-    'organizer','icons','taskbar','minimize','radial','dock']) {
+    'organizer','icons','taskbar','dock']) {
     for(const enabled of [false,true]) {
       f.state[scope].enabled=enabled;
       assert.equal(f.controller.action(scope==='clock'?'toggle':`${scope}-toggle`),true);
@@ -68,7 +83,6 @@ test('component buttons toggle the current confirmed property and preserve speci
     ['dock','show-clock','showClock','showClock'],
     ['icons','autoHide','autoHide','enableAutoHide'],['icons','restoreOnInput','restoreOnInput','showIconsOnAnyInput'],
     ['taskbar','transparent','transparent','transparentTaskbar'],['taskbar','autoHide','autoHide','autoHideTaskbar'],
-    ...['restore','launch','multiMonitor','unhideTaskbar'].map(key=>['minimize',key,key,key]),
   ]) for(const value of [true,false]) {
     f.state[scope][property]=value;f.controller.action(`${scope}-${action}`);
     assert.deepEqual(f.commands.at(-1),[scope,key,!value]);
@@ -95,12 +109,10 @@ test('component buttons toggle the current confirmed property and preserve speci
   for(const action of [undefined,'music-toggle','notes-toggle','back','clear','wallpaper-apply'])assert.equal(f.controller.action(action),false);
 });
 
-test('number submissions honor bounds, restore invalid values and keep busy duration fields unchanged',()=>{
-  const f=fixture();f.state.minimizeStatus='idle';setLanguage('en');
+test('number submissions honor bounds and restore invalid values',()=>{
+  const f=fixture();setLanguage('en');
   try {
     for(const [id,scope,key,min,max,property] of [
-      ['minimize-durationMs','minimize','durationMs',50,2000,'durationMs'],
-      ['minimize-unhideDurationMs','minimize','unhideDurationMs',0,5000,'unhideDurationMs'],
       ['icons-delay','icons','delay',3,60,'autoHideDelay'],
     ]) {
       for(const value of [min,max]){assert.equal(f.controller.change(target(id,value)),true);assert.deepEqual(f.commands.at(-1),[scope,key,value]);}
@@ -109,10 +121,6 @@ test('number submissions honor bounds, restore invalid values and keep busy dura
         f.controller.change(input);assert.equal(f.commands.length,before);
         assert.equal(input.value,String(f.state[scope][property]));assert.match(f.notices.at(-1),/must be an integer between/);
       }
-    }
-    for(const status of ['saving','loading']) {
-      f.state.minimizeStatus=status;const input=target('minimize-durationMs',49),before=f.notices.length;
-      f.controller.change(input);assert.equal(input.value,'49');assert.equal(f.notices.length,before);
     }
   } finally {setLanguage('zh-CN');}
 });

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {createBrowserHarness,createFixturePage} from './component-settings-browser.mjs';
+import {dismissReleaseGuide,createBrowserHarness,createFixturePage} from './component-settings-browser.mjs';
 import {validHostMessage} from '../bridge.js';
 
 const output=process.env.LUME_ORGANIZER_BROWSER_OUTPUT||fileURLToPath(
@@ -101,15 +101,17 @@ test('真实 Edge：中英文折叠收纳的大数量回执解除等待，材质
       page.on('response',response=>{if(response.status()>=400)report.failedRequests.push(response.url());});
       try {
         await page.addInitScript(capacityFixture,{language});await page.goto(harness.origin);
+        await page.evaluate(()=>document.fonts.ready.then(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))));
+        await dismissReleaseGuide(page);
         let iconScale=70,material='liquid-glass';
         const checkSettings=async count=>{
           const panel=page.locator('[data-settings-scope="organizer"]');await panel.waitFor();
           assert.doesNotMatch(await panel.textContent(),/已收纳项目|Collected items|\d+ 个项目|\d+ items?/);
-          assert.equal(await panel.locator('.setting-row').count(),2);
+          assert.equal(await panel.locator('.setting-row').count(),7);
           assert.equal(await panel.locator('#organizer-material').count(),1);
           assert.equal(await panel.locator('#organizer-icon-scale').inputValue(),String(iconScale));
           assert.equal(await panel.locator('[data-action="organizer-reset"]').isEnabled(),true);
-          assert.equal(await panel.locator('.settings-component-title').textContent(),language==='en'?'Icon organizer':'图标收纳');
+          assert.equal(await panel.locator('.settings-side-nav__title').textContent(),language==='en'?'Icon organizer':'图标收纳');
           assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
           await page.evaluate(()=>document.fonts.ready);
           await page.screenshot({path:path.join(harness.output,`${language}-${width}-count-${count}.png`),fullPage:true,animations:'disabled'});

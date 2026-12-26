@@ -2,11 +2,10 @@
 // level, magnification, drag reordering, paging, search filtering, open/close
 // animation and ports. No program is started.
 #include "platform/windows/dock/dock_window.h"
+#include "support/persistent_window.h"
 #include "platform/windows/dock/launchpad_window.h"
 #include "platform/windows/widget_ui/desktop_level.h"
 #include "platform/windows/dock/dock_sources.h"
-#include "platform/windows/dock/dock_slots.h"
-#include "platform/windows/dock/dock_animation_targets.h"
 #include "platform/windows/organizer/organizer_drop_target.h"
 #include "platform/windows/organizer/organizer_text.h"
 #include "platform/windows/organizer/shell_drag.h"
@@ -113,11 +112,10 @@ int OrganizerDragScenario() {
         imported = paths; ++pins; return true;
     };
     ports.acceptsDrop = [](const Item&) { return false; };
-    ports.dropOnto = [&](const std::vector<std::string>&, const Item&) {
+    ports.openWithFiles = [&](const std::vector<std::string>&, const Item&) {
         ++opensWithFiles; return true;
     };
     ports.discard = [&](const Item&) { ++discarded; };
-    ports.publishSlots = false;
     DockWindow dock(GetModuleHandleW(nullptr), std::move(ports));
     DockAppearance look; look.transparent = true;
     Check(dock.Show({{Kind::Pinned, "C:\\LumeDragFixture\\existing.exe", "Existing"}}, look),
@@ -220,12 +218,14 @@ void SystemItemDrops() {
     const std::string binPath = "C:/Lume/bin.lnk";
     const std::vector<Item> binItems{{Kind::Launchpad, {}, "Launchpad", false}, {Kind::Lume, {}, "Lume", true, 0},
                                      {Kind::Pinned, "C:/Apps/a.exe", "A", false, 0}, {Kind::Pinned, binPath, "Bin", false, 1}};
-    std::vector<std::string> recycled,pinned;std::string discarded;std::size_t placed=99;
+    std::vector<std::string> opened,pinned;std::string discarded;std::size_t placed=99;
     DockWindowPorts binPorts;
     binPorts.place=[&](std::size_t i,std::size_t,std::size_t){placed=i;};
     binPorts.drop=[&](const std::vector<std::string>& paths,std::size_t){pinned=paths;return true;};
     binPorts.acceptsDrop=[&](const Item& item){return item.path==binPath;};
-    binPorts.dropOnto=[&](const std::vector<std::string>& paths,const Item&){recycled=paths;return true;};
+    bool accept = true;
+    binPorts.openWithFiles=[&](const std::vector<std::string>& paths,const Item&){opened=paths;return accept;};
+    binPorts.acceptsDiscard=binPorts.acceptsDrop;
     binPorts.discard=[&](const Item& item){discarded=item.path;};
     DockWindow bin(GetModuleHandleW(nullptr), binPorts);
     Check(bin.Show(binItems, false), "recycle bin dock shows");Pump(600);
@@ -242,15 +242,15 @@ void SystemItemDrops() {
     Check(bin.Paint() && highlighted(), "the icon layer draws the drop affordance");
     bin.DragLeave();
     Check(bin.Paint() && !highlighted(), "drag leave clears the drop affordance");
-    Check(bin.DropPathsAt({"C:/tmp/x.txt"}, binCentre) && recycled.size() == 1, "files dropped on the bin go to the bin");
-    Check(bin.Paint() && !highlighted(), "queuing alone does not draw success feedback");
-    bin.CompleteRecycle(binPath, false);
-    Check(bin.Paint() && !highlighted(), "a failed file operation does not draw success feedback");
-    Check(bin.DropPathsAt({"C:/tmp/x.txt"}, binCentre), "a later drop can still queue after failure");
-    bin.CompleteRecycle(binPath, true);
-    Check(bin.Paint() && highlighted(), "recycling successfully draws completion feedback");
-    Pump(550);
-    Check(!highlighted(), "the completion feedback clears after settling");
+    Check(bin.DropPathsAt({"C:/tmp/one.txt"}, binCentre) && opened.size() == 1, "hand off a file to a pinned app");
+    Check(bin.DropPathsAt({"C:/tmp/x.txt", "C:/tmp/y.txt"}, binCentre) && opened.size() == 2,
+          "a second drop does not wait for a recycle completion");
+    accept = false;
+    Check(!bin.DropPathsAt({"C:/tmp/failed.txt"}, binCentre), "application rejection is propagated");
+    Check(bin.Paint() && !highlighted(), "a failed operation clears the drop affordance");
+    accept = true;
+    Check(bin.DropPathsAt({"C:/tmp/x.txt"}, binCentre), "a later drop can still open after rejection");
+    Check(bin.Paint() && !highlighted(), "opening files never draws recycle feedback");
     // Exercise the registered OLE targets using Explorer's data object
     // with a native This PC item, rather than a synthetic file path.
     Microsoft::WRL::ComPtr<IDataObject> data;
@@ -281,7 +281,7 @@ void SystemItemDrops() {
     }),"direct drop pins This PC even over the Recycle Bin");
     Check(pinned.size()==1&&IsManagedShellLocationShortcut(pinned.front())&&
         dock_sources::ShortcutTarget(pinned.front())=="::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"&&
-        recycled==std::vector<std::string>{"C:/tmp/x.txt"},"Dock keeps the shell location out of the recycle callback");
+        opened==std::vector<std::string>{"C:/tmp/x.txt"},"Dock keeps the shell location out of the application callback");
     {
         LaunchpadPorts popupPorts;
         std::vector<std::string> received;
@@ -356,6 +356,7 @@ int main(int argc, char** argv) {
                                                     moved = {index, pinnedSlot, lumePosition};
                                                 }, {}});
     Check(dock.Show(items, false), "dock shows");
+    Check(lume::test::SurvivesExternalClose(dock.Handle()), "Alt+F4 and external WM_CLOSE keep the widget open");
     MONITORINFO monitor{};
     monitor.cbSize = sizeof(monitor);
     GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &monitor);
@@ -623,10 +624,13 @@ int main(int argc, char** argv) {
         Check(trayDock.Show(trayItems, false), "control center Dock shows");Pump(500);
         const RECT tray = trayDock.IconBounds(3);
         RECT layer{};GetWindowRect(trayDock.Handle(), &layer);
-        Check(tray.right - tray.left == tray.bottom - tray.top, "the control center is a square icon tile");
+        const int trayDpi = static_cast<int>(GetDpiForWindow(trayDock.Handle()));
+        Check(std::abs((tray.right - tray.left) - MulDiv(static_cast<int>(DockWindow::SystemTrayWidth), trayDpi, 96)) <= 2 &&
+              std::abs((tray.bottom - tray.top) - MulDiv(static_cast<int>(DockWindow::IconSize), trayDpi, 96)) <= 2,
+              "the control center uses the Status Zone slot dimensions");
         const LPARAM tile = MAKELPARAM((tray.left + tray.right) / 2 - layer.left, (tray.top + tray.bottom) / 2 - layer.top);
         SendMessageW(trayDock.Handle(), WM_MOUSEMOVE, 0, tile);Pump(300);
-        Check(trayDock.ScaleOf(3) > 1.f, "the control center magnifies like an app icon");
+        Check(std::abs(trayDock.ScaleOf(3) - 1.f) < .01f, "the control center stays unmagnified in the Status Zone");
         SendMessageW(trayDock.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, tile);
         SendMessageW(trayDock.Handle(), WM_LBUTTONUP, 0, tile);
         Check(trayActivated == 3, "clicking the control center tile activates it");
@@ -684,7 +688,6 @@ int main(int argc, char** argv) {
         HWND source = CreateWindowExW(0, wc.lpszClassName, L"Fixture", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80, 80, 640, 400,
                                       nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
         Pump(300);ShowWindow(source, SW_MINIMIZE);
-        // A running minimize animation (a real Lume on this desktop) defers the minimize.
         for (int i = 0; i < 60 && !IsIconic(source); ++i) Pump(50);
         Pump(300);
         std::vector<Item> withWindow{{Kind::Launchpad, {}, "Launchpad", false}, {Kind::Pinned, "C:/Apps/a.exe", "A", false, 0}};
@@ -692,21 +695,11 @@ int main(int argc, char** argv) {
         Check(withWindow.size() == 4 && withWindow[2].kind == Kind::Separator && withWindow[3].kind == Kind::Window,
               "minimized windows follow a separator");
         DockWindowPorts thumbPorts;
-        thumbPorts.slotsName = L"Local\\Lume.Dock.Slots.test." + std::to_wstring(GetCurrentProcessId());
         DockWindow thumbs(GetModuleHandleW(nullptr), thumbPorts);
         DockAppearance thumbLook;thumbLook.frosted = true;
         if (std::getenv("LUME_DOCK_HOLD_MS")) thumbLook.bottomOffset = 160;  // above another dock, for screenshots
         Check(thumbs.Show(withWindow, thumbLook), "dock with a window shows");Pump(700);
         Check(thumbs.HasThumbnail(3), "the minimized window is drawn as a live DWM thumbnail");
-        {   // The minimize animation finds the thumbnail's place, and the program icon's.
-            RECT slot{}, icon = thumbs.IconBounds(3);
-            Check(lume::platform::windows::dock_slots::Find(source, 0, slot, thumbPorts.slotsName.c_str()) && slot.left >= icon.left - 2 &&
-                      slot.right <= icon.right + 2 && slot.bottom <= icon.bottom + 2,
-                  "the Dock publishes where a minimized window sits");
-            RECT program{}, pinnedIcon = thumbs.IconBounds(1);
-            Check(lume::platform::windows::dock_slots::Find(nullptr, lume::platform::windows::dock_slots::ProgramKey(L"C:\\Apps\\A.EXE"), program, thumbPorts.slotsName.c_str()) &&
-                      std::abs(program.left - pinnedIcon.left) <= 2, "and where each program's icon sits");
-        }
         // Optional visual check: keep it on screen for a screenshot.
         if (const char* hold = std::getenv("LUME_DOCK_HOLD_MS")) Pump(static_cast<DWORD>(std::atoi(hold)));
         {   // Resting the pointer on it shows a larger live preview above the Dock.
@@ -727,11 +720,6 @@ int main(int argc, char** argv) {
         withWindow.pop_back();withWindow.pop_back();
         Check(thumbs.Show(withWindow, false), "restored window leaves");Pump(300);
         Check(!thumbs.HasThumbnail(3), "the thumbnail goes with its window");
-        {   RECT kept{};
-            Check(lume::platform::windows::dock_slots::Find(source, 0, kept, thumbPorts.slotsName.c_str()), "a restored window keeps its place briefly for the restore animation");
-            Pump(1700);thumbs.Paint();
-            Check(!lume::platform::windows::dock_slots::Find(source, 0, kept, thumbPorts.slotsName.c_str()), "and then forgets it");
-        }
         ShowWindow(source, SW_SHOWNOACTIVATE);
         withWindow.push_back({Kind::Separator});
         withWindow.push_back({Kind::Running, "C:/Apps/a.exe", "A", true});
@@ -741,57 +729,7 @@ int main(int argc, char** argv) {
         Check(thumbs.HasThumbnail(3) && !thumbs.HasThumbnail(1), "running preview uses DWM while its pin stays an icon");
         withWindow.back().window = 0;
         Check(thumbs.Show(withWindow, thumbLook) && !thumbs.HasThumbnail(3), "icon mode releases the running preview");
-        thumbLook.animation=true;
-        withWindow[1].animationWindows={reinterpret_cast<std::uint64_t>(source)};
-        withWindow.back().animationWindows=withWindow[1].animationWindows;
-        for (const auto edge : {lume::dock::Edge::Bottom,lume::dock::Edge::Top,lume::dock::Edge::Left,lume::dock::Edge::Right}) {
-            thumbLook.edge=edge;
-            Check(thumbs.Show(withWindow,thumbLook) && thumbs.SummonTemporarily(),"show fixture Dock on the selected edge");
-            Pump(180);
-            dock_animation::Destination landing{};
-            const RECT icon=thumbs.IconBounds(3);
-            Check(dock_animation::Find(source,GetCurrentProcessId(),landing) &&
-                  landing.edge==static_cast<LONG>(edge) && EqualRect(&landing.rect,&icon),
-                  "the visible running icon publishes its actual rectangle on each edge");
-            thumbs.RestoreDesktopLayer();
-        }
-        withWindow.resize(2);
-        Check(thumbs.Show(withWindow,thumbLook) && thumbs.SummonTemporarily(),"show only the pinned application");
-        Pump(180);
-        dock_animation::Destination pin{};
-        const RECT pinRect=thumbs.IconBounds(1);
-        Check(dock_animation::Find(source,GetCurrentProcessId(),pin) && EqualRect(&pin.rect,&pinRect),
-              "a pinned application provides the target with the running section off");
-        wchar_t executable[32768]{};
-        Check(GetModuleFileNameW(nullptr,executable,32768) != 0,"read fixture executable");
-        Item group{Kind::Collection, "collection:fixture", "Fixture group"};
-        group.collectionPrograms = {OrganizerUtf8(executable)};
-        Item running{Kind::Running, group.collectionPrograms.front(), "Fixture", true};
-        running.animationWindows = {reinterpret_cast<std::uint64_t>(source)};
-        Check(thumbs.Show({group,running},thumbLook) && thumbs.SummonTemporarily(),"show group and running copy");
-        Pump(600);
-        const auto runningRect=thumbs.IconBounds(1);
-        Check(dock_animation::Find(source,GetCurrentProcessId(),pin) && EqualRect(&pin.rect,&runningRect),
-              "visible running entry wins over its collection on a window transition");
-        for (std::size_t clicked : {1u, 0u}) {
-            thumbs.RecordAppClick(clicked, running.path);
-            Check(dock_animation::Find(source,GetCurrentProcessId(),pin,true,true) && EqualRect(&pin.rect,&runningRect),
-                  "both running and collection clicks record the visible running tile");
-        }
-        Check(thumbs.Show({group},thumbLook),"turn off the running area");
-        Pump(600);
-        const auto onlyGroup=thumbs.IconBounds(0);
-        Check(dock_animation::Find(source,GetCurrentProcessId(),pin) && EqualRect(&pin.rect,&onlyGroup),
-              "cold launch finds the group before window enumeration");
-        group.collectionPrograms.clear();
-        group.animationWindows = running.animationWindows;
-        Check(thumbs.Show({group},thumbLook) && dock_animation::Find(source,GetCurrentProcessId(),pin) &&
-              EqualRect(&pin.rect,&onlyGroup),"a hosted member also targets the group");
-        group.animationWindows.clear();
-        Check(thumbs.Show({group},thumbLook) && !dock_animation::Find(source,GetCurrentProcessId(),pin),
-              "removing the member withdraws its target");
         thumbs.Stop();
-        Check(!dock_animation::Find(source,GetCurrentProcessId(),pin),"stopping the Dock withdraws the target");
         DestroyWindow(source);
     }
 
@@ -831,11 +769,9 @@ int main(int argc, char** argv) {
     Check(launchpad.Show(RECT{}, true), "launchpad shows");
     BOOL animate = TRUE;
     SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
-    const HWND preparedSearch = launchpad.SearchHandle();
-    // While the glass opens the EDIT is already shown and focused but blank:
-    // the panel draws its raster until the hand-off at rest.
-    Check(preparedSearch && (!animate || (IsWindowVisible(preparedSearch) && GetFocus() == preparedSearch)),
-          "search EDIT is prepared and focused, still blank, while the glass opens");
+    // Keep the native EDIT and its IME initialization off the opening path.
+    Check(launchpad.SearchHandle() == nullptr,
+          "search EDIT is deferred until interaction while the glass opens");
     RECT opening{};
     GetWindowRect(launchpad.Handle(), &opening);
     Pump(900);
@@ -898,8 +834,19 @@ int main(int argc, char** argv) {
         launchpad.Turn(before - after);
         launchpad.Settle();
     }
-    Check(launchpad.Visible() && visibility == 1 && launchpad.SearchHandle() == preparedSearch &&
-          IsWindowVisible(preparedSearch), "prepared search is revealed without creating another EDIT");
+    RECT searchClient{};
+    GetClientRect(launchpad.Handle(), &searchClient);
+    const auto searchBox = LaunchpadWindow::LayoutFor(
+        static_cast<float>(searchClient.right) / Scale(launchpad.Handle()),
+        static_cast<float>(searchClient.bottom) / Scale(launchpad.Handle())).search;
+    const auto searchClick = At(launchpad.Handle(), searchBox.x + searchBox.width / 2, searchBox.y + searchBox.height / 2);
+    SendMessageW(launchpad.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, searchClick);
+    SendMessageW(launchpad.Handle(), WM_LBUTTONUP, 0, searchClick);
+    Pump(30);
+    const HWND createdSearch = launchpad.SearchHandle();
+    Check(launchpad.Visible() && visibility == 1 && createdSearch &&
+          IsWindowVisible(createdSearch) && GetFocus() == createdSearch,
+          "clicking the search box creates, reveals, and focuses the native EDIT");
     Check(launchpad.Pages() == 2 && launchpad.PageEntries().size() == 21, "32 items over two pages");
     launchpad.Turn(1);
     Check(launchpad.Page() == 1 && launchpad.PageEntries().size() == 11, "second page");
@@ -954,14 +901,16 @@ int main(int argc, char** argv) {
     Pump(600);
     Check(!IsWindowVisible(launchpad.Handle()), "the close animation ends hidden");
     Check(launchpad.Show(RECT{}, false), "reopens");
+    Check(launchpad.SearchHandle() == createdSearch && !IsWindowVisible(createdSearch),
+          "reopening retains the lazily created EDIT hidden until interaction");
     if (animate) SendMessageW(launchpad.Handle(), WM_CHAR, L's', 0);
     launchpad.Settle();
     if (animate) {
         wchar_t text[8]{};
-        GetWindowTextW(launchpad.SearchHandle(), text, 8);
-        Check(std::wstring(text) == L"s" && launchpad.PageEntries().size() == 1,
-              "typing during opening transfers to the prepared native search");
-        SetWindowTextW(launchpad.SearchHandle(), L"");
+        GetWindowTextW(createdSearch, text, 8);
+        Check(std::wstring(text) == L"s" && launchpad.PageEntries().size() == 1 && IsWindowVisible(createdSearch),
+              "typing during opening transfers to the retained native search");
+        SetWindowTextW(createdSearch, L"");
         Pump();
     }
     Check(launchpad.PageEntries().size() == 21, "reopening clears the search");

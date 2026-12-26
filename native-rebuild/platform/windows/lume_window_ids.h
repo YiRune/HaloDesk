@@ -3,8 +3,7 @@
 #include <cwchar>
 
 // Names Lume's windows use to recognise each other: window properties and
-// class names that more than one file (or process: the material DLL, the
-// minimize hook, the installer's shutdown helper) depends on. Changing a
+// class names shared by the shell, material DLL and installer shutdown helper. Changing a
 // value here changes it for every user at once; the values are a contract
 // with already-running older processes and tests, so do not rename them.
 // Classes used only inside one file stay private to that file.
@@ -44,7 +43,6 @@ inline constexpr wchar_t ContentOccludedProp[] = L"LumeContentOccluded";
 // Class names.
 // Every native desktop surface (Dock, clock, calendar, widgets) starts with this.
 inline constexpr wchar_t DesktopClassPrefix[] = L"LumeNativeDesktop";
-inline constexpr wchar_t AnimationOwnerProperty[] = L"Lume.MinimizeAnimation.Active.v1";
 inline constexpr wchar_t DockIconsClass[] = L"LumeNativeDesktopDock";
 inline constexpr wchar_t DockBarClass[] = L"LumeNativeDesktopDockBar";
 inline constexpr wchar_t LaunchpadClass[] = L"LumeDockLaunchpad";

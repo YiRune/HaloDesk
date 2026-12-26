@@ -5,7 +5,6 @@
 #include "core/ui/page_bridge.h"
 #include "platform/windows/widget_ui/widget_canvas.h"
 #include "platform/windows/display_monitors.h"
-#include "platform/windows/minimize_animation/minimize_animation_runtime.h"
 #include "platform/windows/organizer/dock_shell_menu.h"
 #include <windows.h>
 #include <functional>
@@ -26,7 +25,6 @@ struct DockSessionOptions {
     std::function<std::vector<platform::windows::DisplayMonitor>()> monitors;
     std::function<HWND()> managerWindow;
     std::function<void()> presentManager;
-    platform::windows::MinimizeAnimationScope animationScope;
     std::function<bool(HWND, POINT, const std::wstring&, platform::windows::DockShellMenuOptions, HWND, UINT_PTR)> shellContextMenu;
     std::function<UINT(UINT, INPUT*, int)> sendStartInput;
     std::function<void(POINT)> openNotificationAreaForTest;
@@ -59,9 +57,6 @@ public:
     // Opens or closes the launchpad; false when the Dock is not running.
     bool ToggleLaunchpad();
     void TriggerLaunchpad();
-    // Frozen cross-module contracts for desktop_application.cpp:
-    void SetWirelessBatterySummary(const std::wstring& tooltipSummary, std::optional<int> primaryPercent,
-                                   bool primaryCharging, std::wstring primaryLabel);
     void SetDoNotDisturbCallback(std::function<void(bool)> onToggle, bool initialState);
     void SetLaunchpadHotkey(const std::string& hotkey);
     const dock::Preferences& Snapshot() const;

@@ -2,13 +2,11 @@ add_library(lume-dynamic-island STATIC
   core/dynamic_island/island_model.cpp
   apps/shell/dynamic_island_session.cpp
   apps/shell/island_notification_preferences.cpp
-  apps/shell/island_tools_preferences.cpp
   apps/shell/island_reminder_scheduler.cpp
   platform/windows/dynamic_island/notification_receiver.cpp
   platform/windows/dynamic_island/notification_icon.cpp
   platform/windows/dynamic_island/notification_audio.cpp
   platform/windows/dynamic_island/island_window.cpp
-  platform/windows/dynamic_island/island_tools_data.cpp
   platform/windows/dynamic_island/compact_widgets.cpp
   platform/windows/dynamic_island/island_preview.cpp
   platform/windows/dynamic_island/system_media_session.cpp

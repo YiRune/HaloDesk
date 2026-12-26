@@ -1,6 +1,5 @@
 #include "apps/shell/diagnostic_report.h"
 #include "apps/shell/self_check.h"
-#include "apps/shell/wallpaper_resource_history.h"
 #include "platform/windows/diagnostics/runtime_log.h"
 #include "platform/windows/ui_stall_trace.h"
 #include "platform/windows/material/material_diagnostics.h"
@@ -282,9 +281,8 @@ void ReportEntryBoundsRegression(const fs::path& root,const shell::DiagnosticRep
     for(std::size_t at=0;(at=readme.find("(条目数量上限)",at))!=std::string::npos;at+=1)++listed;
     Check(listed==64&&readme.find("项未展开")!=std::string::npos,
           "the skipped-entry list is bounded and reports the omitted count");
-    const auto summary=nlohmann::json::parse(ZipPart(zip,"wallpaper-resource-summary.json"),nullptr,false);
-    Check(summary.is_object()&&summary.value("sampleCount",-1)==0,
-          "an older installation without records exports missing history rather than fabricated samples");
+    Check(!Has(zip,"wallpaper-resource-summary.json"),
+          "reports never fabricate history for the retired wallpaper service");
 
     input.note.clear();for(unsigned i=0;i<50000;++i)input.note+="汉";
     input.outputDirectory=root/L"readme-bounds";fs::create_directory(input.outputDirectory);
@@ -311,9 +309,9 @@ int main() {
     Write(data / L"dock-preferences.json", R"({"enabled":true})");
     Write(data / L"account-session.json", R"({"token":"SECRET-TOKEN"})");
     Write(data / L"weather-location.json", R"({"city":"PRIVATE-CITY"})");
-    Write(logs / L"crashes" / L"LumeShell-1.dmp", "MDMP-fake");
+    Write(logs / L"crashes" / L"HaloDesk-1.dmp", "MDMP-fake");
     Write(data / L"huge-preferences.json", std::string(600 * 1024, 'x'));
-    Write(logs / L"crashes" / L"LumeShell-0.dmp", std::string(17u << 20, 'd'));
+    Write(logs / L"crashes" / L"HaloDesk-0.dmp", std::string(17u << 20, 'd'));
     const auto frameLog = logs / L"launchpad-frames.log";
     Write(frameLog, std::string(1u << 20, 'r'));
     platform::windows::ui_stall::SetLogPath(frameLog.wstring());
@@ -327,10 +325,10 @@ int main() {
     WriteWallpaperHistory(logs);
 
     platform::windows::diag::Initialize(logs);
-    Check(!fs::exists(logs/L"crashes"/L"LumeShell-0.dmp"),"runtime initialization prunes an oversized old dump");
+    Check(!fs::exists(logs/L"crashes"/L"HaloDesk-0.dmp"),"runtime initialization prunes an oversized old dump");
     // Exercise the report's separate import cap with a legacy/external dump
     // arriving after initialization; startup pruning must not remove the fixture first.
-    Write(logs/L"crashes"/L"LumeShell-0.dmp",std::string(17u<<20,'d'));
+    Write(logs/L"crashes"/L"HaloDesk-0.dmp",std::string(17u<<20,'d'));
     Write(logs/L"material.log",std::string((1u<<20)+1,'m'));
     platform::windows::material_diagnostics::Write("WindowCapture",E_ACCESSDENIED,"sources=1 readySources=0");
     Check(Read(logs/L"material.log").find("hr=0x80070005")!=std::string::npos,
@@ -378,8 +376,7 @@ int main() {
     Check(zip.size() > 22 && zip.compare(0, 4, "PK\x03\x04") == 0 && zip.find("PK\x05\x06") != std::string::npos, "zip structure");
     for (const auto* name : {"system.json", "processes.json", "modules.json", "windows-events.txt", "logs/lume.log",
                              "logs/launchpad-frames.log", "logs/launchpad-frames.1.log", "logs/legacy-extra.log","logs/material.log","logs/material.1.log",
-                             "settings/dock-preferences.json", "crashes/LumeShell-1.dmp", "wallpaper-resources.jsonl",
-                             "wallpaper-resources.csv", "wallpaper-resource-summary.txt", "wallpaper-resource-summary.json"})
+                             "settings/dock-preferences.json", "crashes/HaloDesk-1.dmp"})
         Check(Has(zip, name), name);
     Check(Has(zip,"MATERIAL-ROTATED-EVIDENCE")&&Has(zip,"hr=0x80070005")&&Has(zip,"LumeGlass.dll"),
           "report contains material stages, error codes and installed DLL inventory");
@@ -389,25 +386,17 @@ int main() {
     Check(Has(zip,"performance-state: materialStatus=transparent-fallback")&&!Has(zip,"wallpaper-state: "),
           "summary exposes real material fallback without treating normal catalog cache as a fault");
     Check(!Has(zip, std::string(4096, 'x')) && Has(zip, "settings/huge-preferences.json (600 KB)"), "oversized settings file left out and named");
-    Check(!Has(zip, std::string(4096, 'd')) && Has(zip, "crashes/LumeShell-0.dmp (17408 KB)") && zip.size() < (32u << 20), "oversized dump left out, report under the cap");
+    Check(!Has(zip, std::string(4096, 'd')) && Has(zip, "crashes/HaloDesk-0.dmp (17408 KB)") && zip.size() < (32u << 20), "oversized dump left out, report under the cap");
     Check(!Has(zip, "SECRET-TOKEN") && !Has(zip, "PRIVATE-CITY"), "account and location excluded");
     Check(Has(zip, "TRACE-NEW-DATA") && Has(zip, "TRACE-LEGACY-FALLBACK") && !Has(zip, "TRACE-LEGACY-DUPLICATE"),
           "report includes current and rotated drag data plus legacy fallback without duplicate names");
     Check(Has(zip, "启动台图标拖动卡顿的采集方法") && Has(zip, "同一格附近") && Has(zip, "slow_frame_gaps") &&
           Has(zip, "coverage=unavailable"), "report explains how to reproduce, collect and interpret drag diagnostics");
-    const auto wallpaperSummary=nlohmann::json::parse(ZipPart(zip,"wallpaper-resource-summary.json"),nullptr,false);
-    Check(wallpaperSummary.is_object()&&wallpaperSummary.value("sampleCount",0)==2,
-          "report includes the bounded history summary from its isolated log directory");
-    const auto wallpaperCsv=ZipPart(zip,"wallpaper-resources.csv"),wallpaperRecords=ZipPart(zip,"wallpaper-resources.jsonl");
-    Check(wallpaperCsv.find("104857600")!=std::string::npos&&wallpaperCsv.find("209715200")!=std::string::npos&&
-          wallpaperRecords.find("cpuMachinePercent")!=std::string::npos,
-          "report exports both chronological resource samples and CSV values");
+    Check(!Has(zip,"wallpaper-resources.jsonl") && !Has(zip,"wallpaper-resources.csv") &&
+          !Has(zip,"wallpaper-resource-summary.txt") && !Has(zip,"wallpaper-resource-summary.json"),
+          "legacy wallpaper data is excluded from the diagnostic archive");
     Check(!Has(zip,"PRIVATE-WALLPAPER-URL")&&!Has(zip,"PRIVATE-WALLPAPER-TOKEN")&&!Has(zip,"PRIVATE-WALLPAPER-PATH"),
           "wallpaper history is redacted before any archive entry is written");
-    Check(zip.find("wallpaper-resources.jsonl")<zip.find("logs/lume.log"),
-          "resource history is added before runtime logs consume the report budget");
-    Check(Has(zip,"每分钟")&&Has(zip,"72 小时")&&Has(zip,"8 MiB")&&Has(zip,"旧版本未记录")&&Has(zip,"最多 5 份")&&Has(zip,"160 MiB"),
-          "report documents bounded history, absent old history and automatic report retention");
 
     Check(shell::ParseDiagnosticReportCommand(LR"({"version":1,"scope":"diagnostic-report","action":"create","note":"任务栏"})")->note == "\xE4\xBB\xBB\xE5\x8A\xA1\xE6\xA0\x8F", "create command");
     Check(shell::ParseDiagnosticReportCommand(LR"({"version":1,"scope":"diagnostic-report","action":"open-logs"})").has_value(), "open logs command");
@@ -417,9 +406,10 @@ int main() {
     Check(text.find("Lume 诊断信息") != std::string::npos && text.find("启动自检") != std::string::npos &&
           text.find("日志位置") != std::string::npos && text.find("TASKBAR-NOTE") != std::string::npos, "copied text has version, self-check, log path and note");
     const auto checks = shell::RunSelfChecks(root);
-    Check(checks.size() == 5, "five self-checks");
+    Check(checks.size() == 3 && checks[0].id == "runtime" && checks[1].id == "helpers" &&
+          checks[2].id == "taskbar", "all active self-checks run");
     for (const auto& check : checks)
-        Check(check.status != shell::CheckStatus::Ok || check.id == "gpu-decode", "an empty install folder is never reported OK");
+        Check(check.status != shell::CheckStatus::Ok, "an empty install folder is never reported OK");
     Check(!shell::ParseDiagnosticReportCommand(LR"({"version":1,"scope":"diagnostic-report","action":"delete"})"), "unknown action");
     Check(!shell::ParseDiagnosticReportCommand(LR"({"version":1,"scope":"diagnostics","action":"create"})"), "other scope");
 

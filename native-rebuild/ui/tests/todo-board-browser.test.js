@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {createBrowserHarness} from './component-settings-browser.mjs';
+import {dismissReleaseGuide,createBrowserHarness} from './component-settings-browser.mjs';
 
 // In-memory stand-in for the native shared to-do store and its page protocol.
 function fixture({language,page}){
@@ -68,6 +68,8 @@ test('shared to-do board in the island and to-do list pages',{
       const errors=[];tab.on('pageerror',error=>errors.push(error.message));
       try{
         await tab.addInitScript(fixture,{language,page});await tab.goto(harness.origin);
+        await tab.evaluate(()=>document.fonts.ready.then(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))));
+        await dismissReleaseGuide(tab);
         if(page==='dynamicIsland')await tab.locator('[data-tab="todo"]').click();
         const board=tab.locator('[data-todo-board]');await board.waitFor({state:'visible'});
         await tab.waitForFunction(()=>document.querySelectorAll('[data-tb-card]').length===6).catch(error=>{throw new Error(error.message+' page errors: '+errors.join(' | '));});

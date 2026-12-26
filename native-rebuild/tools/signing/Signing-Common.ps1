@@ -104,7 +104,6 @@ function Get-LumeOwnedSigningFiles {
     # Shell build products. Sign-TaskbarPayload.ps1 handles the forked taskbar
     # binaries before CMake pins the signed payload hashes.
     $files = @('LumeLauncher.exe', 'LumeShell.exe', 'LumeMusicHost.exe', 'LumeIconHost.exe', 'LumeGlass.dll',
-        'LumeMinimizeHost32.exe', 'LumeMinimizeHost64.exe', 'LumeMinimizeHook32.dll', 'LumeMinimizeHook64.dll',
         'LumeSetupShutdown.exe', 'lume-mpv-stream.dll')
     if ($WithoutMusicHost) { return @($files | Where-Object { $_ -ne 'LumeMusicHost.exe' }) }
     return $files

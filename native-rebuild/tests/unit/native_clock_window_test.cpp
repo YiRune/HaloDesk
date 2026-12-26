@@ -1,4 +1,5 @@
 #include "platform/windows/clock/native_clock_window.h"
+#include "support/persistent_window.h"
 #include "platform/windows/clock/clock_renderer.h"
 #include "platform/windows/clock/clock_window_bounds.h"
 #include "platform/windows/calendar/native_calendar_window.h"
@@ -520,8 +521,8 @@ int RunTests(int argc,char** argv) {
         });
         active=&window;
         Check(window.Configure(clock::Style::Welfare,clock::Appearance{})&&window.Start(),"isolated close-only clock starts");
-        SendMessageW(window.Handle(),WM_CLOSE,0,0);
-        Check(!window.Handle(),"close-only callback synchronously destroys the native clock");
+        Check(lume::test::SurvivesExternalClose(window.Handle()), "Alt+F4 and external WM_CLOSE keep the widget open");
+        window.Stop(); Check(!window.Handle(),"explicit stop destroys the native clock");
         Stage("close-only passed");return 0;
     }
     if(argc==2&&(std::strcmp(argv[1],"--snap-lock")==0||std::strcmp(argv[1],"--snap-handoff")==0||
@@ -724,8 +725,8 @@ int RunTests(int argc,char** argv) {
     Check(!IsWindowVisible(window.Handle()),"desktop recovery preserves explicitly suspended clock visibility");
     window_layer::desktopForeground={};
     window.Resume(); Check(window.IsRunning(), "resumes");
-    SendMessageW(window.Handle(),WM_CLOSE,0,0);
-    Check(!window.Handle() && !window.IsRunning(), "close callback can synchronously destroy window");
+    Check(lume::test::SurvivesExternalClose(window.Handle()), "Alt+F4 and external WM_CLOSE keep the widget open");
+    window.Stop(); Check(!window.Handle() && !window.IsRunning(), "explicit stop releases the clock");
     Check(window.Start(), "restart after close");
     window.Dispose(); window.Dispose();
     Check(!window.Handle(), "dispose idempotent");

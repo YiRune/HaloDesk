@@ -22,13 +22,13 @@ int main() {
     const auto root = fs::temp_directory_path() / (L"LumeDiagnosticBounds-" + std::to_wstring(GetCurrentProcessId()) +
         L"-" + std::to_wstring(GetTickCount64()));
     fs::create_directories(root / "crashes");
-    for (int i = 0; i < 4; ++i) Size(root / "crashes" / (L"LumeShell-test-" + std::to_wstring(i) + L".dmp"), 10);
-    Size(root / "crashes" / "LumeShell-test-large.dmp", 17ull << 20);
+    for (int i = 0; i < 4; ++i) Size(root / "crashes" / (L"HaloDesk-test-" + std::to_wstring(i) + L".dmp"), 10);
+    Size(root / "crashes" / "HaloDesk-test-large.dmp", 17ull << 20);
     Size(root / "crashes" / "unrelated.dmp", 10);
     lume::platform::windows::diag::Initialize(root);
     std::size_t dumps = 0;
     for (const auto& item : fs::directory_iterator(root / "crashes"))
-        if (item.path().filename().wstring().rfind(L"LumeShell-", 0) == 0) {
+        if (item.path().filename().wstring().rfind(L"HaloDesk-", 0) == 0) {
             ++dumps; Check(item.file_size() <= (16ull << 20), "retained crash dumps have an individual limit");
         }
     Check(dumps == 3 && fs::exists(root / "crashes" / "unrelated.dmp"), "dump retention preserves unrelated files and only three owned dumps");

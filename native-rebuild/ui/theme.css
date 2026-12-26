@@ -746,8 +746,7 @@
 }
 
 /* Component-specific controls share the same light tokens. */
-:root[data-ui-theme="light-blue"] .calendar-color-control,
-:root[data-ui-theme="light-blue"] .radial-shortcut {
+:root[data-ui-theme="light-blue"] .calendar-color-control {
   border-color: #e1e1e6;
   color: #1d1d1f;
   background: #f7f7f9;
@@ -758,20 +757,6 @@
 }
 :root[data-ui-theme="light-blue"] .clock-preview {
   color: #1d1d1f;
-}
-:root[data-ui-theme="light-blue"] .radial-slot {
-  border-color: #e1e1e6;
-  color: #6e6e73;
-  background: #ffffff;
-}
-:root[data-ui-theme="light-blue"] .radial-slot.active {
-  border-color: #0a84ff;
-  color: #1d1d1f;
-}
-:root[data-ui-theme="light-blue"] .radial-shortcut:focus-visible,
-:root[data-ui-theme="light-blue"] .radial-shortcut[aria-pressed="true"] {
-  border-color: #0a84ff;
-  outline-color: rgba(10,132,255,.2);
 }
 :root[data-ui-theme="light-blue"] .NotesRoot {
   --notes-paper: #ffffff;

@@ -774,6 +774,22 @@ struct GlassCanvas {
   }
 };
 
+struct LensBufferSizing {
+  int extent;
+
+  int Aligned(int lens, int canvas = 0) const noexcept {
+    return (((std::max)(lens + 2 * extent, canvas) + 63) / 64) * 64;
+  }
+
+  int Next(int lens, int current, int limit, int canvas, bool moving) const noexcept {
+    const int exact = Aligned(lens, canvas);
+    if (!moving) return exact;
+    // Leave headroom until motion settles to avoid reallocation at every 64 px boundary.
+    if (exact <= current) return current;
+    return (std::min)((std::max)(exact, Aligned(lens + lens / 4)), Aligned(limit));
+  }
+};
+
 bool InitializeAndRun(GlassInstance* glass) {
   SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   LogNative("InitializeAndRun");
@@ -850,12 +866,9 @@ bool InitializeAndRun(GlassInstance* glass) {
   HRESULT factory2Result = factory.As(&factory2);
   if (FAILED(dxgiResult) || FAILED(factory2Result)) { LogNative("QueryDCompInterfaces", FAILED(dxgiResult) ? dxgiResult : factory2Result); SignalInitialization(glass, false); return false; }
   RefreshLiveLens(glass);
-  int surfaceExtent = SurfaceExtent(glass);
-  const auto bufferSize = [&surfaceExtent](int lens, int canvas = 0) {
-    return (((std::max)(lens + 2 * surfaceExtent, canvas) + 63) / 64) * 64;
-  };
-  int bufferWidth = initialDockFixed ? bufferSize(0, surfaceCanvas.right - surfaceCanvas.left) : bufferSize(glass->lensWidth);
-  int bufferHeight = initialDockFixed ? bufferSize(0, surfaceCanvas.bottom - surfaceCanvas.top) : bufferSize(glass->lensHeight);
+  LensBufferSizing bufferSize{SurfaceExtent(glass)};
+  int bufferWidth = initialDockFixed ? bufferSize.Aligned(0, surfaceCanvas.right - surfaceCanvas.left) : bufferSize.Aligned(glass->lensWidth);
+  int bufferHeight = initialDockFixed ? bufferSize.Aligned(0, surfaceCanvas.bottom - surfaceCanvas.top) : bufferSize.Aligned(glass->lensHeight);
   ComPtr<IDCompositionDevice> compositionDevice;
   auto activeCanvas = std::make_unique<GlassCanvas>();
   std::unique_ptr<GlassCanvas> standbyCanvas;
@@ -1118,9 +1131,9 @@ bool InitializeAndRun(GlassInstance* glass) {
     RefreshLiveLens(glass);
     const int stageWidth = glass->stageWidth.load(std::memory_order_relaxed);
     const float innerRadius = glass->innerRadius.load(std::memory_order_relaxed);
-    surfaceExtent = SurfaceExtent(glass);
-    const RECT currentRegion = {glass->lensX - surfaceLeft - surfaceExtent, glass->lensY - surfaceTop - surfaceExtent,
-        glass->lensX + glass->lensWidth - surfaceLeft + surfaceExtent, glass->lensY + glass->lensHeight - surfaceTop + surfaceExtent};
+    bufferSize.extent = SurfaceExtent(glass);
+    const RECT currentRegion = {glass->lensX - surfaceLeft - bufferSize.extent, glass->lensY - surfaceTop - bufferSize.extent,
+        glass->lensX + glass->lensWidth - surfaceLeft + bufferSize.extent, glass->lensY + glass->lensHeight - surfaceTop + bufferSize.extent};
     const bool translated = !IsRectEmpty(&previousScreenRegion) &&
         (currentRegion.left != previousScreenRegion.left || currentRegion.top != previousScreenRegion.top);
     // The icon HWND spans the magnification range, so the frosted frame can
@@ -1140,8 +1153,8 @@ bool InitializeAndRun(GlassInstance* glass) {
       if (!standbyCanvas) {
         standbyCanvas = std::make_unique<GlassCanvas>();
         const auto hr = standbyCanvas->Initialize(glass, nextCanvas, factory2.Get(), device.Get(), compositionDevice.Get(),
-            bufferSize(dockFixed ? 0 : glass->lensWidth.load(), canvasWidth),
-            bufferSize(dockFixed ? 0 : glass->lensHeight.load(), canvasHeight));
+            bufferSize.Aligned(dockFixed ? 0 : glass->lensWidth.load(), canvasWidth),
+            bufferSize.Aligned(dockFixed ? 0 : glass->lensHeight.load(), canvasHeight));
         if (FAILED(hr)) { glass->lastError = hr; break; }
       } else if (!standbyCanvas->Place(nextCanvas)) {
         glass->lastError = E_FAIL; break;
@@ -1229,22 +1242,16 @@ bool InitializeAndRun(GlassInstance* glass) {
       std::unique_lock<lume::material::ContextMutex>& lock;
       ~ClearBindingsOnExit() { if (lock.owns_lock()) context->ClearState(); }
     } clearBindings{context.Get(), contextLock};
-    // Buffers follow the lens exactly only at rest. While it moves they only
-    // grow, with headroom, so a resizing lens (an opening launchpad, a
-    // spreading island) does not reallocate the swap chain every 64 px.
     const bool lensMoving = GetTickCount64() < motionUntil;
-    const auto nextSize = [&](int lens, int current, int limit, int canvas) {
-      const int exact = bufferSize(lens, canvas);
-      if (exact > current) return lensMoving ? (std::min)((std::max)(exact, bufferSize(lens + lens / 4)), bufferSize(limit)) : exact;
-      return lensMoving ? current : exact;
-    };
     // An explicit lens moves within its owner (with overshoot): size the
     // buffers for that whole stage at once rather than growing mid-motion.
     const int stageHeight = glass->stageHeight.load(std::memory_order_relaxed);
-    const int nextWidth = dockFixed ? bufferSize(0, canvasWidth) : stageWidth
-        ? (std::max)(bufferWidth, bufferSize(stageWidth + stageWidth / 5)) : nextSize(glass->lensWidth, bufferWidth, surfaceWidth, canvasWidth);
-    const int nextHeight = dockFixed ? bufferSize(0, canvasHeight) : stageWidth
-        ? (std::max)(bufferHeight, bufferSize(stageHeight + stageHeight / 5)) : nextSize(glass->lensHeight, bufferHeight, surfaceHeight, canvasHeight);
+    const int nextWidth = dockFixed ? bufferSize.Aligned(0, canvasWidth) : stageWidth
+        ? (std::max)(bufferWidth, bufferSize.Aligned(stageWidth + stageWidth / 5))
+        : bufferSize.Next(glass->lensWidth, bufferWidth, surfaceWidth, canvasWidth, lensMoving);
+    const int nextHeight = dockFixed ? bufferSize.Aligned(0, canvasHeight) : stageWidth
+        ? (std::max)(bufferHeight, bufferSize.Aligned(stageHeight + stageHeight / 5))
+        : bufferSize.Next(glass->lensHeight, bufferHeight, surfaceHeight, canvasHeight, lensMoving);
     auto* swapChain = frameCanvas->swapChain.Get();
     const bool resized = nextWidth != frameCanvas->width || nextHeight != frameCanvas->height;
     if (resized) context->OMSetRenderTargets(0, nullptr, nullptr);
@@ -1292,7 +1299,7 @@ bool InitializeAndRun(GlassInstance* glass) {
     // The reflection reaches 24px beyond the rim with a 7.41px blur footprint.
     // The shadow of liquid glass is subtracted from the captured desktop as far as it is drawn.
     const int captureMargin = (std::max)(static_cast<int>(std::ceil(32.0f * dpi * materialZoom)) + 1,
-        HasWideSurface(glass) ? surfaceExtent + 2 : 0);
+        HasWideSurface(glass) ? bufferSize.extent + 2 : 0);
     RECT region = {glass->lensX.load() - captureMargin, glass->lensY.load() - captureMargin,
         glass->lensX.load() + glass->lensWidth.load() + captureMargin,
         glass->lensY.load() + glass->lensHeight.load() + captureMargin};

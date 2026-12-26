@@ -17,7 +17,6 @@
 #include <vector>
 
 namespace lume::platform::windows {
-class IslandToolsData;
 struct IslandPresentation {
     dynamic_island::Media media;
     std::wstring time, date;
@@ -68,7 +67,7 @@ enum class IslandCalendarStyle { Default, ChineseAlmanac };
 enum class IslandCountdownStyle { Standard, Violet };
 enum class IslandBatteryStyle { Cards, Rings, Bars };
 // Active to-do reminders and the full notification history have separate views.
-enum class IslandPage { Music, Reminder, Clipboard, Files, History };
+enum class IslandPage { Music, Reminder, History };
 struct IslandHistoryEntry {
     std::wstring source, title, body, time;
     bool update = false;
@@ -113,7 +112,7 @@ struct IslandDisplay {
     IslandAnimationSpeed animationSpeed = IslandAnimationSpeed::Normal;
     IslandBounce bounce = IslandBounce::Normal;
     bool autoHide = true;        // Idle: tuck against the screen top, leaving a sliver to hover.
-    bool autoPopupEnabled = true;  // Surface playback changes and external clipboard copies.
+    bool autoPopupEnabled = true;  // Surface playback changes.
     IslandSize size = IslandSize::Standard;
     IslandMaterial material = IslandMaterial::None;
     IslandShape shape = IslandShape::Capsule;
@@ -174,13 +173,10 @@ public:
     using EditWidget = std::function<void(dynamic_island::ExpandedWidget,HWND)>;
     IslandWindow(HINSTANCE, Act, std::function<bool()> notificationAllowed = {}, EditWidget = {});
     ~IslandWindow();
-    void SetToolsData(std::shared_ptr<IslandToolsData>);
     // The session shares a single newest-first snapshot with all displays.
     void SetHistorySource(std::shared_ptr<const std::vector<IslandHistoryEntry>>,
                           std::function<bool(std::uint64_t)> openEntry = {},
                           std::function<void(std::uint64_t)> deleteEntry = {});
-    // Reconcile shared tool preferences/data after a management-page command.
-    void RefreshTools();
     bool Start(const widget::Preferences&, const IslandDisplay& = {});
     // Bind this window to one screen; the session owns the all-screen group.
     void SetMonitor(const IslandMonitor&);
@@ -190,7 +186,6 @@ public:
     void SetAutoPopupEnabled(bool);
     void SetDoNotDisturb(bool);
     bool DoNotDisturb() const;
-    void OpenClipboardQuick(HWND previousForeground);
     void ShowHud(const IslandHud&);
     void Update(IslandPresentation);
     // Shared weather readings for the compact widgets.

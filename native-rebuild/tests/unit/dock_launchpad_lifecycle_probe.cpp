@@ -291,7 +291,6 @@ int wmain(int argc, wchar_t** argv) {
         report["resource_samples"].push_back(Resources(statistics, "before_objects"));
         const auto icon = Icon();
         DockWindowPorts dockPorts; dockPorts.icon = [icon](const dock::Item&) { return icon; };
-        dockPorts.slotsName = L"Local\\LumeLifecycleSlots-" + std::to_wstring(GetCurrentProcessId());
         std::vector<dock::Item> items;
         for (unsigned i = 0; i < 10; ++i) { dock::Item item; item.name = "Probe"; item.path = "C:\\LumeLifecycleProbe\\" + std::to_string(i); item.orderIndex = i; items.push_back(std::move(item)); }
         const double dockConstruct = Now();

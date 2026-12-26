@@ -162,8 +162,6 @@ std::wstring SerializeSnapshot(const Snapshot& state) {
     if (!state.dataDirectoryError.empty()) json["dataDirectoryError"] = state.dataDirectoryError;
     if (state.highPriorityStartup) json["highPriorityStartup"] = true;
     if (state.preferences.launchpadHotkey != DefaultLaunchpadHotkey) json["launchpadHotkey"] = state.preferences.launchpadHotkey;
-    if (state.preferences.clipboardHotkey != DefaultClipboardHotkey) json["clipboardHotkey"] = state.preferences.clipboardHotkey;
-    if (state.preferences.screenshotHotkey != DefaultScreenshotHotkey) json["screenshotHotkey"] = state.preferences.screenshotHotkey;
     if (!state.backupStatus.empty()) json["backupStatus"] = state.backupStatus;
     if (!state.backupError.empty()) json["backupError"] = state.backupError;
     if (state.backupFileCount > 0) json["backupFileCount"] = state.backupFileCount;

@@ -47,7 +47,7 @@ test('global disconnect settles feature requests while retaining confirmed setti
   state=reduce(state,{type:'request',scope:'taskbar',key:'enabled',value:true});
   state=reduce(state,{type:'request',scope:'island-notifications',key:'set'});
   const disconnected=reduce(state,{type:'unavailable',scope:'all'});
-  for(const key of ['taskbarStatus','iconsStatus','minimizeStatus','dynamicIslandStatus','islandNotificationsStatus'])
+  for(const key of ['taskbarStatus','iconsStatus','dynamicIslandStatus','islandNotificationsStatus'])
     assert.equal(disconnected[key],'unavailable',key);
   assert.equal(disconnected.taskbarPending,null);
   assert.equal(disconnected.taskbarRequestRevision,null);

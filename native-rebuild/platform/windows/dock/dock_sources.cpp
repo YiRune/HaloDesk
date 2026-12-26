@@ -2,8 +2,6 @@
 #include <ws2ipdef.h>
 #include <iptypes.h>
 #include "platform/windows/dock/dock_sources.h"
-#include "platform/windows/dock/dock_animation_targets.h"
-#include "platform/windows/lume_window_ids.h"
 #include "platform/windows/organizer/organizer_drop_target.h"
 #include "platform/windows/organizer/organizer_text.h"
 #include "platform/windows/shell_location.h"
@@ -116,11 +114,7 @@ bool TaskbarWindow(HWND window) {
     if ((extended & WS_EX_TOOLWINDOW) && !(extended & WS_EX_APPWINDOW)) return false;
     if ((extended & WS_EX_NOACTIVATE) && !(extended & WS_EX_APPWINDOW)) return false;
     DWORD cloaked = 0;
-    if (SUCCEEDED(DwmGetWindowAttribute(window,DWMWA_CLOAKED,&cloaked,sizeof(cloaked))) && cloaked) {
-        // Keep the same Dock item while its real window is hidden behind
-        // the Genie surface. Shell cloaks (e.g. another desktop) still win.
-        if (cloaked != DWM_CLOAKED_APP || !GetPropW(window,window_ids::AnimationOwnerProperty)) return false;
-    }
+    if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return false;
     if (!GetWindowTextLengthW(window)) return false;
     wchar_t name[64]{};
     GetClassNameW(window, name, 64);
@@ -884,7 +878,6 @@ std::vector<dock::RunningApp> RunningApps() {
         const auto [entry, first] = seen.emplace(window.key, ordered.size());
         if (!first) {
             auto& app = ordered[entry->second].second;
-            app.windows.push_back(reinterpret_cast<std::uint64_t>(window.handle));
             if (parsedProgress.value >= 0.f && (app.progress < 0.f ||
                 parsedProgress.state == dock::ProgressState::Error ||
                 (app.progressState != dock::ProgressState::Normal && parsedProgress.state == dock::ProgressState::Normal))) {
@@ -903,7 +896,7 @@ std::vector<dock::RunningApp> RunningApps() {
         }
         const auto frontWindow = reinterpret_cast<std::uint64_t>(window.handle);
         if (!window.name.empty()) {
-            ordered.push_back({sequence->second, {window.target, window.name, false, frontWindow, {frontWindow},
+            ordered.push_back({sequence->second, {window.target, window.name, false, frontWindow,
                 parsedProgress.value, parsedProgress.state}});
             continue;
         }
@@ -918,7 +911,7 @@ std::vector<dock::RunningApp> RunningApps() {
             cached = descriptions.find(window.target);
         }
         const auto& name = cached->second.text;
-        dock::RunningApp app{window.target, name.empty() ? dock::EntryName(window.target) : OrganizerUtf8(name), false, frontWindow, {frontWindow},
+        dock::RunningApp app{window.target, name.empty() ? dock::EntryName(window.target) : OrganizerUtf8(name), false, frontWindow,
             parsedProgress.value, parsedProgress.state};
         ordered.push_back({sequence->second, std::move(app)});
     }
@@ -959,10 +952,8 @@ std::vector<dock::ProgramWindow> ProgramWindowsFor(const std::string& executable
 std::vector<dock::ProgramWindow> ProgramWindows() { return ProgramWindowsFor({}); }
 
 namespace {
-bool BringForward(HWND window, bool animateActivation = false);
-bool MinimizeFromDock(HWND window, bool animate) {
-    // A foreign-thread ShowWindow can minimize without a transition on the window's GUI thread.
-    if (animate && PostMessageW(window, WM_SYSCOMMAND, SC_MINIMIZE, 0)) return true;
+bool BringForward(HWND window);
+bool MinimizeFromDock(HWND window) {
     ShowWindow(window, SW_MINIMIZE);
     return true;
 }
@@ -972,11 +963,11 @@ bool FocusWindow(std::uint64_t handle) {
     return IsWindow(window) && BringForward(window);
 }
 
-bool ActivateWindow(std::uint64_t handle, bool animateActivation) {
+bool ActivateWindow(std::uint64_t handle) {
     const auto window = reinterpret_cast<HWND>(handle);
     if (!IsWindow(window)) return false;
-    if (!IsIconic(window) && GetForegroundWindow() == window) return MinimizeFromDock(window, animateActivation);
-    return BringForward(window, animateActivation);
+    if (!IsIconic(window) && GetForegroundWindow() == window) return MinimizeFromDock(window);
+    return BringForward(window);
 }
 
 namespace {
@@ -984,21 +975,11 @@ namespace {
 // launcher's real UI is often an owned window). Returns whether the window
 // is now on screen; false means it could not even be restored (for example
 // an elevated program), so the caller may start the program instead.
-bool BringForward(HWND window, bool animateActivation) {
+bool BringForward(HWND window) {
     HWND target = GetLastActivePopup(window);
     if (!target || !IsWindowVisible(target) || !IsWindowEnabled(target)) target = window;
-    if (animateActivation && (IsIconic(window) || IsIconic(target) || GetForegroundWindow() != target)) {
-        // Prepare both minimized and background windows before their native activation.
-        SendMessageTimeoutW(window, dock_animation::ActivatedMessage(), 0, 0, SMTO_ABORTIFHUNG, 200, nullptr);
-    }
-    const auto restore = [animateActivation](HWND hwnd) {
-        if (!IsIconic(hwnd)) return;
-        // Let the app's own UI thread perform its restore, as with a title-bar command.
-        if (animateActivation) {
-            SendMessageTimeoutW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0, SMTO_ABORTIFHUNG, 250, nullptr);
-            if (!IsIconic(hwnd)) return;
-        }
-        ShowWindow(hwnd, SW_RESTORE);
+    const auto restore = [](HWND hwnd) {
+        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
     };
     restore(window);
     if (target != window) restore(target);
@@ -1016,7 +997,7 @@ bool BringForward(HWND window, bool animateActivation) {
 }
 }  // namespace
 
-bool ActivateProgram(const std::string& executable, bool animateActivation) {
+bool ActivateProgram(const std::string& executable) {
     const auto key = PathKey(executable);
     const bool needsExplorer = key.find("explorer.exe") != std::string::npos ||
                                key.rfind("shell::", 0) == 0 || key.rfind("shell:", 0) == 0;
@@ -1028,11 +1009,11 @@ bool ActivateProgram(const std::string& executable, bool animateActivation) {
     const auto current = std::find(mine.begin(), mine.end(), foreground);
     HWND target = mine.front();
     if (current != mine.end()) {
-        if (mine.size() == 1) return MinimizeFromDock(foreground, animateActivation);
+        if (mine.size() == 1) return MinimizeFromDock(foreground);
         // EnumWindows is top-down: the next window is the one behind the current.
         target = std::next(current) == mine.end() ? mine.front() : *std::next(current);
     }
-    return BringForward(target, animateActivation);
+    return BringForward(target);
 }
 
 bool CloseProgram(const std::string& executable) {

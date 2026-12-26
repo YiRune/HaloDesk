@@ -1,4 +1,5 @@
 #include "apps/shell/performance_session.h"
+#include "support/persistent_window.h"
 #include <map>
 #include <iostream>
 #include <cstdlib>
@@ -36,7 +37,8 @@ int main(){
         Expect(restored.Restore() && restored.Running() && restored.Snapshot().frosted &&
             geometryKept(restored.Snapshot()) && files.values[path] == previous,
             "restore preserves a 1.1.5 performance strip's saved size, position and material");
-        SendMessageW(restored.Handle(),WM_CLOSE,0,0);
+        Expect(lume::test::SurvivesExternalClose(restored.Handle()), "Alt+F4 and external WM_CLOSE keep the widget open");
+        restored.HandlePage(lume::ui::PageCommand::PerformanceDisable);
         lume::widget::Preferences saved;
         Expect(!restored.Running() && lume::widget::Decode(files.values[path],saved,{}) &&
             !saved.enabled && saved.frosted && geometryKept(saved),
@@ -64,9 +66,10 @@ int main(){
         Expect(session.Snapshot().frosted,"material applies after save recovers");
         session.HandlePage(PageCommand::PerformanceReset);
         Expect(session.Running()&&!session.Snapshot().frosted,"reset retains explicit enabled state and restores liquid glass");
-        SendMessageW(session.Handle(),WM_CLOSE,0,0);
-        Expect(!session.Running()&&!session.Handle()&&!session.Sample(),"native close stops sampling and window");
-        Expect(!session.Snapshot().enabled,"native close persists disabled state");
+        Expect(lume::test::SurvivesExternalClose(session.Handle()), "Alt+F4 and external WM_CLOSE keep the widget open");
+        session.HandlePage(lume::ui::PageCommand::PerformanceDisable);
+        Expect(!session.Running()&&!session.Handle()&&!session.Sample(),"explicit disable stops sampling and window");
+        Expect(!session.Snapshot().enabled,"explicit disable persists disabled state");
         session.HandlePage(PageCommand::PerformanceEnable);
         session.Shutdown();Expect(!session.Sample()&&!session.Handle(),"shutdown releases resources");
         Expect(!session.HandlePage(PageCommand::PerformanceEnable),"stopped session cannot resurrect");

@@ -1,4 +1,5 @@
 #include "apps/shell/desktop_application.h"
+#include "support/persistent_window.h"
 #include "core/dynamic_island/expanded_widgets.h"
 #include "vendor/nlohmann/json.hpp"
 #include <filesystem>
@@ -32,7 +33,7 @@ struct Probe {
     unsigned expansionRound=0;
     bool clickModeConfirmed=false;
     bool animationConfirmed=false;
-    bool layoutConfirmed=false,legacyLayoutObserved=false,clockSaveConfirmed=false,performanceSaveConfirmed=false;
+    bool layoutConfirmed=false,focusLayoutObserved=false,legacyLayoutObserved=false,clockSaveConfirmed=false,performanceSaveConfirmed=false;
     bool clockStyleConfirmed=false,progressStyleSaved=false,digitalStyleSaved=false,dateStyleSaved=false,flipStyleSaved=false,pixelStyleSaved=false,clockStyleReopened=false;
     bool countdownStyleConfirmed=false,violetStyleSaved=false,countdownStyleReopened=false;
     bool almanacStyleSaved=false;
@@ -46,7 +47,8 @@ struct Probe {
         locked=state.value("locked",false);material=state.value("material",std::string{});
         shape=state.value("shape",std::string{});
         const auto expandedLayout=state.value("expandedLayout",0u);
-        if(ready==0&&expandedLayout==53)legacyLayoutObserved=true;
+        if(ready==0&&expandedLayout==311)focusLayoutObserved=true;
+        if(ready==0&&focusLayoutObserved&&expandedLayout==53&&state.value("saved",false))legacyLayoutObserved=true;
         if(state.value("saved",false)&&expandedLayout==ClockLayout)clockSaveConfirmed=true;
         if(state.value("saved",false)&&expandedLayout==PerformanceLayout)performanceSaveConfirmed=true;
         layoutConfirmed=expandedLayout==PerformanceLayout&&state.value("leftWidget",-1)==20&&state.value("rightWidget",-1)==1;
@@ -70,7 +72,8 @@ struct Probe {
         animationConfirmed=state.value("hoverDelayMs",0)==1000&&state.value("animationSpeed",std::string{})=="fast"&&state.value("bounce",std::string{})=="bouncy";
         visibilityConfirmed=state.value("hover",false)&&state.value("topmost",false);
         ++snapshots;
-        if(state.value("saved",false)&&state.contains("screens")){
+        // Explicit disable also publishes a saved snapshot with monitor metadata.
+        if(enabled&&state.value("saved",false)&&state.contains("screens")){
             const int selected=state.value("screen",1);
             Check(IslandCount()==(selected==0?state["screens"].size():1),"real display policy applies the requested native window count");
             if(selected==0)++allScreenChecks;
@@ -108,7 +111,10 @@ struct Probe {
         }else if(stage==1&&!app->ManagerHandle()&&GetTickCount64()-closed>1100){
             Check(IsWindow(island),"island alone retains background message loop");
             if(ready==1){stage=0;snapshotAtOpen=snapshots;app->Open(shell::ManagerPage::DynamicIsland);}
-            else{stage=2;SendMessageW(island,WM_CLOSE,0,0);Check(!IsWindow(island),"native close releases island");app->Exit();}
+            else{stage=2;
+                Check(lume::test::SurvivesExternalClose(island), "Alt+F4 and external WM_CLOSE keep the widget open");
+                app->Dispatch(ui::PageCommand::IslandDisable);
+                Check(!enabled&&!IsWindow(island)&&IslandCount()==0,"explicit disable releases all island windows");app->Exit();}
         }
     }
 };
@@ -136,6 +142,8 @@ int main(){
       let material=false,shape=false,layer=false,allScreens=false,singleScreen=false,clickMode=false,hoverMode=false;
       let clockStyleStage=-1,clockStylesDone=false,countdownStyleStage=-1,calendarStyleStage=0;
       const act=()=>{
+        const closeWhatsNew=document.querySelector('.hd-whats-new-backdrop[role="dialog"] [data-whats-new-close]');
+        if(closeWhatsNew){closeWhatsNew.click();return;}
         const section=document.querySelector('[data-settings-scope="dynamicIsland"]');
         if(!section)return;
         if(section.querySelector('[data-action="dynamicIsland-customIcons"],[data-action="dynamicIsland-overview"],[data-island-card],[data-island-preview-mode],[data-island-native-preview],[data-island-compact-widget]'))return;
@@ -195,7 +203,14 @@ int main(){
         const picker=section.querySelector('[data-island-expanded-picker]');
         if(picker){
           if(!section.querySelector('[data-tab="music"],[data-tab="todo"],[data-tab="quick-launch"],[data-tab="clock"],[data-tab="notifications"]')||
-             picker.querySelectorAll('[data-island-expanded-chip]').length!==6)return;
+             picker.querySelectorAll('[data-island-expanded-chip]').length!==8)return;
+          // The saved layout includes Focus. Remove it before adding Clock and System (five slots).
+          const focus=picker.querySelector('[data-island-expanded-toggle="2"]');
+          if(!focus)return;
+          if(focus.getAttribute('aria-checked')==='true'){
+            if(!focus.disabled&&focus.getAttribute('aria-disabled')!=='true')focus.click();
+            return;
+          }
           for(const id of [0,1,4,5,3]){
             const choice=picker.querySelector(`[data-island-expanded-toggle="${id}"]`);
             if(!choice||choice.disabled||choice.getAttribute('aria-disabled')==='true')return;
@@ -264,7 +279,7 @@ int main(){
         }
         if(layer&&displayLayer)section.querySelector('[data-tab="home"]').click();
       };
-      const observer=new MutationObserver(act);observer.observe(document.querySelector('#content'),{subtree:true,attributes:true,childList:true});act();
+      const observer=new MutationObserver(act);observer.observe(document.querySelector('#content'),{subtree:true,attributes:true,childList:true});observer.observe(document.body,{childList:true});act();
       window.addEventListener('beforeunload',()=>observer.disconnect(),{once:true});
     })();)JS";
     shell::DesktopApplication app(GetModuleHandleW(nullptr),std::move(options));
@@ -283,7 +298,7 @@ int main(){
           "both countdown styles save through the real WebView and violet survives reopening");
     Check(probe.almanacStyleSaved,"the longest calendar-style command saves through the real WebView");
     Check(probe.previews==0,"the settings page no longer requests whole-island native previews");
-    Check(probe.legacyLayoutObserved&&probe.clockSaveConfirmed,"real WebView restores the legacy layout, saves clock as a fourth widget and retains it after reopening");
+    Check(probe.legacyLayoutObserved&&probe.clockSaveConfirmed,"real WebView restores Focus, removes it, then adds clock as the fourth widget and retains it after reopening");
     Check(probe.performanceSaveConfirmed,"real WebView adds performance after clock and retains all five widgets after reopening");
     {
         std::ifstream persisted(root/L"island-display.json",std::ios::binary);

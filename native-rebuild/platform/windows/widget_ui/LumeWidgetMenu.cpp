@@ -1231,17 +1231,6 @@ UINT LumeWidgetMenu::ShowSpectrum(HWND owner, POINT position, int style, int sca
 		items.insert(items.begin(), { createLabel, CreateCommand, MenuKind::Root, MenuIcon::Create });
 	return ShowPopup(owner, position, MenuKind::Root, x, y, scalePercent, locked, &items, {}, 0, style);
 }
-UINT LumeWidgetMenu::ShowRadial(HWND owner, POINT position, bool frosted, bool none, bool acrylicAvailable, bool acrylic)
-{
-    std::vector<MenuItem> items {
-        { L"\u6750\u8d28\u8bbe\u7f6e", 0, MenuKind::Material, MenuIcon::Material },
-        { L"\u81ea\u5b9a\u4e49\u5feb\u6377\u952e", 13, MenuKind::Root, MenuIcon::Settings },
-        { L"", 0, MenuKind::Root, MenuIcon::None, true },
-        { L"\u6253\u5f00\u8bbe\u7f6e", 11, MenuKind::Root, MenuIcon::Settings },
-        { L"\u5173\u95ed\u8f6e\u76d8", 1, MenuKind::Root, MenuIcon::Close }
-    };
-    return ShowPopup(owner, position, MenuKind::Root, 0, 0, 100, false, &items, MaterialMenu::Widget(frosted,none).WithAcrylic(acrylicAvailable, acrylic));
-}
 UINT LumeWidgetMenu::ShowOrganizer(HWND owner,POINT position,bool collapsed,bool list,bool frosted,bool locked,bool none, bool acrylicAvailable, bool acrylic)
 {
     std::vector<MenuItem> items{
@@ -1433,11 +1422,6 @@ UINT LumeWidgetMenu::ShowLaunchpadAddKind(HWND owner, POINT position)
         { L"文件夹…", 31, MenuKind::Root, MenuIcon::Create }
     };
     return ShowPopup(owner, position, MenuKind::Root, 0, 0, 100, false, &items);
-}
-
-UINT LumeWidgetMenu::ShowScreenshotPin(HWND owner, POINT position)
-{
-    return ShowItems(owner, position, {{L"复制", 1}, {L"保存", 2}, {L"100% 缩放", 3}, {L"关闭", 4}});
 }
 
 UINT LumeWidgetMenu::ShowTodayTodo(HWND owner,POINT position,bool item,bool writable,bool,bool frosted,bool locked,bool solid,bool none, bool acrylicAvailable, bool acrylic){

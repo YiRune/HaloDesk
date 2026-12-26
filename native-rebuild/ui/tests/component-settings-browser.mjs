@@ -22,10 +22,8 @@ export const components=[
   {scope:'organizer',controls:['organizer-material']},
   {scope:'icons',controls:['icons-autoHide','icons-delay','icons-restoreOnInput']},
   {scope:'taskbar',controls:['taskbar-transparent','taskbar-autoHide']},
-  {scope:'minimize',controls:['minimize-durationMs','minimize-restore','minimize-launch',
-    'minimize-multiMonitor','minimize-unhideTaskbar','minimize-unhideDurationMs','minimize-engine']},
 ];
-const stylesheets=['reference.css','titlebar.css','app.css','clock.css','calendar.css','radial.css','settings-frame.css','dynamic-island.css','island-notifications.css','todo-board.css','lume-icons.css','application-settings.css','music.css','interaction-motion.css'];
+const stylesheets=['reference.css','titlebar.css','app.css','clock.css','calendar.css','settings-frame.css','dynamic-island.css','island-notifications.css','todo-board.css','lume-icons.css','application-settings.css','interaction-motion.css','settings-choice.css','device-battery.css','theme.css','halodesk-ui.css'];
 const ui=path.resolve(fileURLToPath(new URL('../',import.meta.url)));
 const action=scope=>scope==='clock'?'toggle':`${scope}-toggle`;
 const reset=scope=>scope==='clock'?'reset':`${scope}-reset`;
@@ -47,9 +45,6 @@ function componentMessage(scope,enabled,{error='',applied=false}={}) {
     registeredTaskbars:enabled?1:0,backgrounds:enabled?1:0,appliedTaskbars:enabled&&!error?1:0,
     hideApplied:false,effectiveAutoHide:false,fullyHidden:false};
   if(scope==='icons')return {...common,type:'icons-state',...preferences,desktops:preferences.running?1:0};
-  if(scope==='minimize')return {...common,type:'minimize-state',...preferences,
-    x64:preferences.running,x86:false,hosts:preferences.running?1:0,hooks:preferences.running?2:0,
-    entries:0,pendingCleanup:0};
   if(scope==='organizer')preferences.collections=preferences.collections.map(item=>
     ({...item,enabled,running:preferences.running}));
   const weather=scope==='weather'?{loading:false,weatherError:'',cacheWriteFailed:false,hasWeather:false,
@@ -68,10 +63,6 @@ function nativePayload() {
   const initial=[
     {version:1,type:'app-settings-state',revision:1,language:'zh-CN',performanceSettings:{fullscreenBehavior:'pause',focusBehavior:'ignore',batteryBehavior:'ignore',powerSaverBehavior:'ignore',remoteDesktopBehavior:'pause',restartAfterLockScreen:false,displayPausePolicy:'per-display',algorithm:'grid'},autostart:false,
       busy:false,error:'',update:{status:'idle',version:'',progress:0}},
-    {version:1,type:'account-state',revision:1,status:'signed-out',busy:false,error:'',profile:null},
-    {version:1,type:'wallpaper-state',revision:1,status:'idle',error:'',loadStatus:'fresh',
-      playerAvailable:true,catalogStatus:'ready',catalogError:'',likedIds:[],catalog:[],library:[],displays:[],
-      download:{id:'',status:'idle',received:0,total:0,error:''},pauseFullscreen:false},
   ];
   for(const message of [...initial,...Object.values(messages).flatMap(Object.values)])
     assert.equal(validHostMessage(message),true,`模拟宿主消息必须通过真实协议校验：${JSON.stringify(message)}`);
@@ -135,9 +126,23 @@ function installNativeFixture({messages,initial}) {
         else unexpected.push(command);
       } else if(command?.action==='snapshot'&&['app-settings','account'].includes(command.scope)) {
         queueMicrotask(()=>receive(initial.find(message=>message.type===`${command.scope}-state`)));
+      } else if(command?.action==='snapshot'&&command.scope==='glass-settings') {
+        // Ignore read-only glass settings snapshot request in card/notice fixtures.
       } else if(!['v1|window|dropzone-none','v1|window|drag'].includes(command))unexpected.push(command);
     },
   }};
+}
+
+// Fresh profiles show the release guide. Exercise the same dismissal as a user
+// before testing the controls underneath it, including pages with a paused clock.
+export async function dismissReleaseGuide(page,{optional=false}={}) {
+  const backdrop=page.locator('.hd-whats-new-backdrop[role="dialog"]');
+  const close=backdrop.locator('[data-whats-new-close]').first();
+  if(optional&&!(await backdrop.count()))return false;
+  await close.waitFor({state:'visible'});
+  await close.click();
+  await page.locator('.hd-whats-new-backdrop').waitFor({state:'detached'});
+  return true;
 }
 
 export async function createBrowserHarness(outputDirectory,uiDirectory=process.env.LUME_UI_PAYLOAD_ROOT||ui) {
@@ -150,7 +155,7 @@ export async function createBrowserHarness(outputDirectory,uiDirectory=process.e
       const target=path.resolve(uiDirectory,pathname==='/'?'index.html':'.'+pathname);
       if(!target.startsWith(uiDirectory+path.sep)) {response.writeHead(403).end();return;}
       const body=await readFile(target);
-      const type={'.html':'text/html;charset=utf-8','.js':'text/javascript;charset=utf-8','.css':'text/css',
+      const type={'.html':'text/html;charset=utf-8','.js':'text/javascript;charset=utf-8','.css':'text/css','.json':'application/json;charset=utf-8',
         '.webp':'image/webp','.png':'image/png','.svg':'image/svg+xml','.ttf':'font/ttf','.otf':'font/otf',
         '.woff':'font/woff','.woff2':'font/woff2'}[path.extname(target)]||'application/octet-stream';
       response.writeHead(200,{'Content-Type':type}).end(body);
@@ -216,6 +221,7 @@ export async function createFixturePage(harness,viewport) {
     await page.goto(harness.origin);
     await page.waitForFunction(()=>window.componentFixture?.ready);
     await page.evaluate(()=>document.fonts.ready);
+    await dismissReleaseGuide(page);
     await page.clock.pauseAt(new Date('2026-09-30T08:00:00Z'));
     return {page,context,report,output:harness.output,prefix:`${viewport.width}x${viewport.height}`};
   } catch(error) {
@@ -283,7 +289,7 @@ async function openCatalog(fixture,scope) {
     componentFixture.navigate(scope);
   },scope);
   await fixture.page.locator('[data-action="back"]').click();
-  const toggle=fixture.page.locator(`.Card [data-action="${action(scope)}"]`);
+  const toggle=fixture.page.locator(`.hd-card [data-action="${action(scope)}"]`);
   assert.equal(await toggle.count(),1,'外部卡片保留唯一的主开关');
   assert.equal(await toggle.getAttribute('aria-checked'),'false');
   assert.equal(await toggle.isEnabled(),true);
@@ -297,36 +303,41 @@ export async function checkSettingsPages(fixture,{scope,controls}) {
   await page.locator(`[data-open="${scope}"]`).click();
   for(const enabled of [false,true]) {
     if(enabled)await page.evaluate(scope=>componentFixture.prepare(scope,true),scope);
-    for(const tab of ['settings','details']) {
-      await page.locator(`[data-tab="${tab}"]`).click();
-      const panel=page.locator(`[data-settings-scope="${scope}"]`);
-      assert.equal(await panel.count(),1,'真实页面必须显示目标组件');
-      assert.equal(await panel.locator(masterSelectors).count(),0,'内页不能保留任何组件主开关');
-      assert.equal(await panel.getByRole('switch',{name:/^(启用组件|启用功能|Enable widget|Enable feature)$/}).count(),0);
-      assert.ok((await panel.locator('.settings-body').textContent()).trim(),'详情和参数区域仍有内容');
-      assert.equal(await panel.locator('.status').count(),1,'错误和忙碌状态容器保留');
-      if(tab==='settings') {
-        for(const key of [...controls,reset(scope)]) {
-          const control=panel.locator(controlSelector(key));
-          assert.equal(await control.count(),1,`${scope} 保留 ${key}`);
-          assert.equal(await control.isEnabled(),true,`${key} 正常状态可以操作`);
-        }
-      }
-      const name=`${scope}-${tab}-${enabled?'on':'off'}`;
-      if(!enabled)await screenshot(fixture,name);
-      await measureLayout(fixture,name);
-      if(!enabled&&tab==='settings') {
-        const scroll=await panel.evaluate(element=>{
-          element.scrollTop=element.scrollHeight;
-          return element.scrollTop;
-        });
-        if(scroll>0) {
-          await screenshot(fixture,`${name}-bottom`);
-          await measureLayout(fixture,`${name}-bottom`);
-        }
-        await panel.evaluate(element=>{element.scrollTop=0;});
-      }
+    const panel=page.locator(`[data-settings-scope="${scope}"]`);
+    assert.equal(await panel.count(),1,'真实页面必须显示目标组件');
+    assert.equal(await panel.locator(masterSelectors).count(),0,'内页不能保留任何组件主开关');
+    assert.equal(await panel.getByRole('switch',{name:/^(启用组件|启用功能|Enable widget|Enable feature)$/}).count(),0);
+    assert.ok((await panel.locator('.settings-body').textContent()).trim(),'详情和参数区域仍有内容');
+    assert.equal(await panel.locator('.status').count(),1,'错误和忙碌状态容器保留');
+    for(const key of [...controls,reset(scope)]) {
+      const control=panel.locator(controlSelector(key));
+      assert.equal(await control.count(),1,`${scope} 保留 ${key}`);
+      assert.equal(await control.isEnabled(),true,`${key} 正常状态可以操作`);
     }
+    const settingsName=`${scope}-settings-${enabled?'on':'off'}`;
+    if(!enabled)await screenshot(fixture,settingsName);
+    await measureLayout(fixture,settingsName);
+    if(!enabled) {
+      const scroll=await panel.evaluate(element=>{
+        element.scrollTop=element.scrollHeight;
+        return element.scrollTop;
+      });
+      if(scroll>0) {
+        await screenshot(fixture,`${settingsName}-bottom`);
+        await measureLayout(fixture,`${settingsName}-bottom`);
+      }
+      await panel.evaluate(element=>{element.scrollTop=0;});
+    }
+    const infoButton=panel.locator('[data-action="toggle-settings-info"]');
+    const infoPanel=panel.locator('[data-settings-info]');
+    await infoButton.click();
+    assert.equal(await infoPanel.evaluate(element=>element.hidden),false,'说明面板可展开');
+    assert.ok((await infoPanel.textContent()).trim(),'说明面板仍有内容');
+    const detailsName=`${scope}-details-${enabled?'on':'off'}`;
+    if(!enabled)await screenshot(fixture,detailsName);
+    await measureLayout(fixture,detailsName);
+    await infoButton.click();
+    assert.equal(await infoPanel.evaluate(element=>element.hidden),true,'说明面板可收起');
   }
 }
 
@@ -358,7 +369,7 @@ function assertHidden(value) {
 }
 
 async function clickAndReply(fixture,scope,enabled,fail=false) {
-  const {page}=fixture,toggle=page.locator(`.Card [data-action="${action(scope)}"]`);
+  const {page}=fixture,toggle=page.locator(`.hd-card [data-action="${action(scope)}"]`);
   await toggle.click();
   assert.equal(await page.evaluate(()=>componentFixture.commands.at(-1)),`v1|${scope}|enabled|${enabled}`,
     '必须通过真实卡片事件发送正确原生命令');

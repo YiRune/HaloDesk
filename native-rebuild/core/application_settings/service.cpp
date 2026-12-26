@@ -258,20 +258,6 @@ bool Service::SetLaunchpadHotkey(const std::string& hotkey) {
     next.launchpadHotkey = hotkey;
     return Save(next);
 }
-bool Service::SetClipboardHotkey(const std::string& hotkey) {
-    if (!Ready()) return false;
-    if (!IsValidHotkeyString(hotkey)) { Fail("hotkey-invalid"); return false; }
-    auto next = state_.preferences;
-    next.clipboardHotkey = hotkey;
-    return Save(next);
-}
-bool Service::SetScreenshotHotkey(const std::string& hotkey) {
-    if (!Ready()) return false;
-    if (!IsValidHotkeyString(hotkey)) { Fail("hotkey-invalid"); return false; }
-    auto next = state_.preferences;
-    next.screenshotHotkey = hotkey;
-    return Save(next);
-}
 bool Service::ApplyAutostart(bool enabled, bool restoring) {
     StartupEntry previous;
     if (!ReadStartup(previous)) return false;

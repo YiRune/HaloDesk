@@ -10,7 +10,7 @@ await mkdir(output,{recursive:true});
 const harness=await createBrowserHarness(output);
 const summaries=[];
 const routes=['clock','calendar','performance','spectrum','almanac','todayTodo','weather','organizer',
-  'icons','taskbar','minimize','radial','dock','music-desktop'];
+  'icons','taskbar','radial','dock','music-desktop'];
 try {
   for(const viewport of viewports) {
     const fixture=await createFixturePage(harness,viewport);
@@ -25,7 +25,7 @@ try {
             ['today-todo','todayTodoPage','syncTodayTodoControls','todayTodo'],['almanac','almanacPage','syncAlmanacControls','almanac'],
             ['weather','weatherPage','syncWeatherControls','weather'],['organizer','organizerPage','syncOrganizerControls','organizer'],
             ['desktop-icons','desktopIconsPage','syncDesktopIconsControls','icons'],['taskbar','taskbarPage','syncTaskbarControls','taskbar'],
-            ['minimize','minimizePage','syncMinimizeControls','minimize'],['radial','radialPage','syncRadialControls','radial'],
+            ['radial','radialPage','syncRadialControls','radial'],
             ['dock','dockPage','syncDockControls','dock'],['dynamic-island','islandPage','syncIslandControls','dynamicIsland']];
           const checked=[];
           for(const language of ['zh-CN','en']){
@@ -54,11 +54,10 @@ try {
           if(root.querySelector('.status').hidden)throw Error('music missing error');
           return checked.length+1;
         });
-        assert.equal(quiet,29,'all component settings suppress save/apply progress and retain errors');
+        assert.equal(quiet,27,'all component settings suppress save/apply progress and retain errors');
       }
       // Existing end-to-end parameter coverage for all visible catalog entries.
-      // The minimize animation is deliberately hidden from the product catalog.
-      for(const component of components.filter(value=>value.scope!=='minimize'))
+      for(const component of components)
         await checkSettingsPages(fixture,component);
       for(const scope of routes) {
         await page.evaluate(scope=>{

@@ -5,7 +5,7 @@ import {writeFile} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {createBrowserHarness} from './component-settings-browser.mjs';
+import {dismissReleaseGuide,createBrowserHarness} from './component-settings-browser.mjs';
 
 function nativeFixture({theme}) {
   const listeners=new Set();
@@ -22,9 +22,6 @@ function nativeFixture({theme}) {
     postMessage(command) {
       if(command==='v1|ready')queueMicrotask(()=>{
         emit(settings);emit(dock);
-        emit({version:1,type:'wallpaper-state',revision:1,status:'idle',error:'',loadStatus:'fresh',
-          playerAvailable:true,catalogStatus:'ready',catalogError:'',likedIds:[],catalog:[],library:[],displays:[],
-          download:{id:'',status:'idle',received:0,total:0,error:''},pauseFullscreen:false});
       });
       if(command?.scope==='app-settings'&&command.action==='snapshot')queueMicrotask(()=>emit(settings));
     }}};
@@ -44,11 +41,14 @@ test('production pages preserve transparent corners and native slider fill at ev
       const page=await harness.browser.newPage({viewport:{width:1536,height:864},reducedMotion:'no-preference'});
       const errors=[];page.on('pageerror',error=>errors.push(error.message));
       await page.addInitScript(nativeFixture,{theme});await page.goto(harness.origin);
-      assert.equal(await page.evaluate(()=>document.documentElement.dataset.uiTheme),'dark-violet');
+      await page.evaluate(()=>document.fonts.ready.then(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))));
+      await dismissReleaseGuide(page);
+      assert.equal(await page.evaluate(()=>document.documentElement.dataset.uiTheme),'halodesk-dark');
       await page.evaluate(()=>document.fonts.ready);
-      for(const route of ['home','wallpaperLocal','desktopBeauty','applicationSettings','dock','dynamicIsland']) {
-        if(route!=='home')await page.evaluate(route=>surfaceFixture.emit({version:1,type:'navigate',page:route,
+      for(const route of ['desktopBeauty','applicationSettings','dock','dynamicIsland']) {
+        if(route!=='desktopBeauty')await page.evaluate(route=>surfaceFixture.emit({version:1,type:'navigate',page:route,
           ...(route==='applicationSettings'?{section:'general'}:{})}),route);
+        await page.evaluate(()=>Promise.all(document.getAnimations({subtree:true}).map(a=>a.finished.catch(()=>{}))));
         await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
         // Pixel alpha proves the desktop can show through; CSS radius alone cannot.
         const buffer=await page.screenshot({omitBackground:true});
@@ -67,22 +67,16 @@ test('production pages preserve transparent corners and native slider fill at ev
             for(let c=0;c<3;c++)png.data[i+c]=Math.round(png.data[i+c]*a+[68,116,160][c]*(1-a));png.data[i+3]=255;}
           await writeFile(path.join(output,`${theme}-${route}.png`),PNG.sync.write(png));
         }
-        if(route==='applicationSettings') {
-          const range=page.locator('#application-interface-scale');
-          assert.equal(await range.inputValue(),'68');
-          assert.equal(await range.evaluate(el=>getComputedStyle(el,'::-webkit-slider-runnable-track').getPropertyValue('--range-progress').trim()),'72%');
-          const image=PNG.sync.read(buffer),r=await range.boundingBox(),y=Math.round(r.y+r.height/2);
-          const blue=x=>{const i=(y*image.width+Math.round(x))*4;return image.data[i+2]>image.data[i]+30;};
-          assert.ok(blue(r.x+r.width*.62),'68% on the 50..75 range must fill beyond the midpoint');
-          assert.equal(blue(r.x+r.width*.86),false,'unfilled track must remain beyond the thumb');
-        }
-        if(['applicationSettings','dock'].includes(route)) {
-          const selector=route==='dock'?'#dock-icon-scale':'#application-interface-scale';
+        if(route==='applicationSettings')
+          assert.equal(await page.locator('#application-interface-scale').count(),0);
+        if(route==='dock') {
+          const selector='#dock-icon-scale';
           const r=await page.locator(selector).boundingBox(),x=Math.round(r.x+r.width*.9),y=Math.round(r.y+r.height/2);
           const image=PNG.sync.read(buffer),offset=(y*image.width+x)*4;
-          const rgb=[...image.data.subarray(offset,offset+3)],expected=[72,72,78];
-          assert.ok(rgb.every((value,index)=>Math.abs(value-expected[index])<=3),
-            `${theme}/${route}: the unfilled track must be solid gray rather than the page surface; got ${rgb}`);
+          const activeTheme=await page.evaluate(()=>document.documentElement.dataset.uiTheme);
+          const rgb=[...image.data.subarray(offset,offset+3)],expected=['halodesk-light','light-blue'].includes(activeTheme)?[203,213,225]:[46,54,71];
+          assert.ok(rgb.every((value,index)=>Math.abs(value-expected[index])<=6),
+            `${theme}/${route}: the unfilled track must match --range-track (${expected}); got ${rgb}`);
           entry.unfilledTrack=rgb;
         }
         const values=await page.locator('.setting-range input[type="range"]:not([data-island-hover-delay])').evaluateAll(elements=>{

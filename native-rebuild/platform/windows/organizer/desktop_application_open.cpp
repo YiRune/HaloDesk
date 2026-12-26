@@ -311,7 +311,8 @@ bool OpenApplicationWithFiles(const std::wstring& appPath, const std::vector<std
         return ExecuteApplicationWithFiles(appPath, validFiles);
     }
     try {
-        std::thread([appPath, files = std::move(validFiles)] {
+        // Keep validFiles intact if thread creation fails and we fall back to synchronous launch.
+        std::thread([appPath, files = validFiles] {
             struct LaunchSlot { ~LaunchSlot() { --desktopLaunches; } } slot;
             try {
                 ExecuteApplicationWithFiles(appPath, files);

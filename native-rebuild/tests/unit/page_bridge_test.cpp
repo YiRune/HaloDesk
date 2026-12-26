@@ -56,41 +56,22 @@ void TestExactVersionedCommands() {
            ParsePageCommand(L"v1|dock|summonShortcut|4096") == PageCommand::Invalid,
            "reserved and out-of-range Dock summon shortcuts are rejected");
     for (const auto* message : {L"v1|taskbar|enabled|true",L"v1|taskbar|transparent|false",
-        L"v1|taskbar|autoHide|true",L"v1|taskbar|hideBehavior|auto-hide",L"v1|taskbar|hideBehavior|fully-hidden",L"v1|taskbar|reset",L"v1|minimize|enabled|true",
-        L"v1|minimize|restore|false",L"v1|minimize|launch|true",L"v1|minimize|multiMonitor|false",
-        L"v1|minimize|unhideTaskbar|true",L"v1|minimize|durationMs|50",L"v1|minimize|durationMs|2000",
-        L"v1|minimize|unhideDurationMs|0",L"v1|minimize|unhideDurationMs|5000",
-        L"v1|minimize|engine|modern",L"v1|minimize|engine|classic",L"v1|minimize|reset"}) {
+        L"v1|taskbar|autoHide|true",L"v1|taskbar|hideBehavior|auto-hide",L"v1|taskbar|hideBehavior|fully-hidden",L"v1|taskbar|reset"}) {
         Expect(ParsePageCommand(message)!=PageCommand::Invalid,"system feature production protocol");
         Expect(ParsePageCommand(std::wstring(message)+L"|extra")==PageCommand::Invalid,
                "system feature rejects additional payload");
     }
-    for (const auto* message : {L"v1|minimize|durationMs|49",L"v1|minimize|durationMs|2001",
-        L"v1|minimize|durationMs|050",L"v1|minimize|durationMs|50.0",L"v1|minimize|durationMs|-50",
-        L"v1|minimize|unhideDurationMs|00",L"v1|minimize|unhideDurationMs|5001",
-        L"v1|taskbar|hideBehavior|hidden",L"v1|taskbar|hideBehavior|true",L"v1|taskbar|hideBehavior|fully-hidden|extra",
-        L"v1|taskbar|enabled|True",L"v1|taskbar|transparent|1",L"v1|minimize|engine|Modern"})
+    for (const auto* message : {L"v1|taskbar|hideBehavior|hidden",L"v1|taskbar|hideBehavior|true",
+        L"v1|taskbar|hideBehavior|fully-hidden|extra",L"v1|taskbar|enabled|True",L"v1|taskbar|transparent|1"})
         Expect(ParsePageCommand(message)==PageCommand::Invalid,"system feature rejects invalid and noncanonical settings");
-    for(const int duration:{50,450,2000}) {
-        const auto command=ParsePageCommand(L"v1|minimize|durationMs|"+std::to_wstring(duration));
-        const auto next=lume::ui::MinimizePreferencesForPage(command,{});
-        Expect(next&&next->durationMs==duration,"bounded duration reaches only its own settings field");
-        Expect(!lume::ui::TaskbarPreferencesForPage(command,{}),"animation command cannot mutate taskbar");
-    }
-    for(const int duration:{0,450,5000}) {
-        const auto command=ParsePageCommand(L"v1|minimize|unhideDurationMs|"+std::to_wstring(duration));
-        const auto next=lume::ui::MinimizePreferencesForPage(command,{});
-        Expect(next&&next->unhideDurationMs==duration&&next->durationMs==450,"unhide and animation durations remain independent");
-    }
-    lume::minimize_animation::Preferences animation;
-    animation.enabled=true;
-    animation.engine=lume::minimize_animation::Engine::Classic;
-    animation.durationMs=780;
-    animation.restore=false;
-    const auto animationReset=lume::ui::MinimizePreferencesForPage(ParsePageCommand(L"v1|minimize|reset"),animation);
-    Expect(animationReset&&animationReset->enabled&&animationReset->engine==animation.engine&&
-           animationReset->durationMs==450&&animationReset->restore,
-           "animation reset keeps the selected engine and restores its parameters");
+    Expect(ParsePageCommand(L"v1|dock|enabled|true") == PageCommand::DockEnable &&
+           !lume::ui::TaskbarPreferencesForPage(PageCommand::DockEnable, {}),
+           "Dock settings cannot mutate the taskbar");
+    Expect(ParsePageCommand(L"v1|dock|runningPreview|true") == PageCommand::DockRunningPreviews &&
+           ParsePageCommand(L"v1|dynamicIsland|countdownDate|0") == PageCommand::IslandCountdownDateFirst &&
+           ParsePageCommand(L"v1|dynamicIsland|countdownDate|2932896") == PageCommand::IslandCountdownDateLast &&
+           ParsePageCommand(L"v1|dynamicIsland|countdownDate|2932897") == PageCommand::Invalid,
+           "Dock preview and countdown date commands retain distinct bounds");
     const auto taskbar=lume::ui::TaskbarPreferencesForPage(ParsePageCommand(L"v1|taskbar|transparent|false"),{});
     Expect(taskbar&&!taskbar->transparentTaskbar&&!taskbar->autoHideTaskbar&&!taskbar->enabled,
            "taskbar appearance setting does not implicitly enable the module or alter auto-hide");
@@ -143,9 +124,6 @@ void TestExactVersionedCommands() {
         {L"v1|dynamicIsland|shape|standard", PageCommand::IslandShapeStandard},
         {L"v1|dynamicIsland|shape|capsule", PageCommand::IslandShapeCapsule},
         {L"v1|dynamicIsland|resetAppearance", PageCommand::IslandResetAppearance},
-        {L"v1|dynamicIsland|preview|compact", PageCommand::IslandPreviewCompact},
-        {L"v1|dynamicIsland|preview|expanded", PageCommand::IslandPreviewExpanded},
-        {L"v1|dynamicIsland|preview|stop", PageCommand::IslandPreviewStop},
         {L"v1|dynamicIsland|screen|0", PageCommand::IslandScreenFirst},
         {L"v1|dynamicIsland|screen|1", static_cast<PageCommand>(static_cast<int>(PageCommand::IslandScreenFirst)+1)},
         {L"v1|dynamicIsland|screen|64", PageCommand::IslandScreenLast},
@@ -226,6 +204,9 @@ void TestExactVersionedCommands() {
 
 void TestMalformedAndUnversionedMessages() {
     const std::wstring_view invalid[] = {
+        L"v1|dynamicIsland|preview|compact", L"v1|dynamicIsland|preview|expanded",
+        L"v1|dynamicIsland|preview|stop",
+        L"v1|radial|shortcut|8", L"v1|radial|enabled|true", L"v1|radial|reset",
         L"", L"ready", L"close", L"window|maximize", L"v2|ready", L"V1|ready",
         L"v1|Ready", L" v1|ready", L"v1|ready ", L"v1|window|fullscreen",
         L"v1|window|close|now", L"v1|clock|enabled|True", L"v1|clock|enabled|1",

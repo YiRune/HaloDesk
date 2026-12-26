@@ -4,8 +4,7 @@
 96/120/144/192 DPI 共 36 场景复拍和图片检查，随后完成部分行裁切修复。
 新增网格和列表中间滚动后，最终四档共复拍 44 场景。历史截图、哈希和日志的记录路径为
 `build-artifacts/native-rebuild/verification/widget-foreground-20260927`。
-资源矩阵独占期间不要运行以下命令。这里不使用旧的
-`minimize-animation-verification` 目录。
+资源矩阵独占期间不要运行以下命令。
 
 沿用 `capture-weather-reference.mjs` 的方法：生产 `WidgetCanvas` 输出透明
 BGRA；Edge 加载只读原版 `index.html` 及其真实样式、脚本；双方使用同一固定

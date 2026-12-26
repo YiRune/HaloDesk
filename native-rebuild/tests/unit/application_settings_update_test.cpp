@@ -78,8 +78,8 @@ int main(int argc, char** argv) {
           decoded.preferences.screenshotHotkey == "Ctrl+Shift+A",
           "custom and cleared global hotkeys round-trip through v6 preferences");
     const auto cmdHk = lume::ui::ParseApplicationSettingsPageJson(
-        LR"({"version":1,"scope":"app-settings","action":"screenshotHotkey","value":"Ctrl+Shift+A"})");
-    Check(cmdHk && cmdHk->action == lume::ui::ApplicationSettingsAction::SetScreenshotHotkey &&
+        LR"({"version":1,"scope":"app-settings","action":"launchpadHotkey","value":"Ctrl+Shift+A"})");
+    Check(cmdHk && cmdHk->action == lume::ui::ApplicationSettingsAction::SetLaunchpadHotkey &&
           cmdHk->hotkey == "Ctrl+Shift+A", "parse hotkey command");
     Check(lume::ui::ParseApplicationSettingsPageJson(
         LR"({"version":1,"scope":"app-settings","action":"exportConfigBackup"})").has_value(),
@@ -87,9 +87,11 @@ int main(int argc, char** argv) {
     Check(lume::ui::ParseApplicationSettingsPageJson(
         LR"({"version":1,"scope":"app-settings","action":"importConfigBackup"})").has_value(),
         "parse backup import command");
-    Check(lume::ui::ParseApplicationSettingsPageJson(
-        LR"({"version":1,"scope":"app-settings","action":"triggerScreenshot"})").has_value(),
-        "parse screenshot trigger command");
+    for (const auto* retired : {
+             LR"({"version":1,"scope":"app-settings","action":"triggerScreenshot"})",
+             LR"({"version":1,"scope":"app-settings","action":"screenshotHotkey","value":"Alt+A"})",
+             LR"({"version":1,"scope":"app-settings","action":"clipboardHotkey","value":"Ctrl+Shift+V"})"})
+        Check(!lume::ui::ParseApplicationSettingsPageJson(retired), "reject retired desktop tool commands");
 
     // Portable config backup ZIP round-trip & DPAPI exclusion
     if (argc >= 2) {

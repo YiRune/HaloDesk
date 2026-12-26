@@ -14,7 +14,7 @@
 using namespace lume;
 using namespace lume::platform::windows;
 namespace {
-constexpr UINT FrameMessage = WM_APP + 0x6e4;
+constexpr UINT OutsideMessage = WM_APP + 0x6e3, FrameMessage = WM_APP + 0x6e4;
 unsigned checks = 0;
 void Check(bool value, const char* reason) {
     ++checks;
@@ -35,7 +35,10 @@ unsigned Pump(unsigned milliseconds, HWND subject, HWND reference = nullptr) {
     do {
         MSG message{};
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
-            if ((message.hwnd == subject || message.hwnd == reference) && message.message == WM_MOUSELEAVE) continue;
+            // The outside-click worker can post from the input desktop. This isolated
+            // pixel comparison owns both windows and sends only synthetic hover.
+            if ((message.hwnd == subject || (reference && message.hwnd == reference)) &&
+                (message.message == WM_MOUSELEAVE || message.message == OutsideMessage)) continue;
             if (message.hwnd == subject && message.message == FrameMessage) ++frames;
             TranslateMessage(&message);
             DispatchMessageW(&message);

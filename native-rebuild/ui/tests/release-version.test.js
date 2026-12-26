@@ -2,12 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
-const version = '1.1.7';
-const numericVersion = '1,1,7,0';
+const version = '2.1.2';
+const numericVersion = '2,1,2,0';
 const read = relative => fs.readFileSync(new URL(`../../${relative}`, import.meta.url), 'utf8');
 
-test('build and update policy identify the 1.1.7 release', () => {
-  assert.equal(read('CMakeLists.txt').match(/project\(LumeNativeRebuild VERSION ([\d.]+)/)?.[1], version);
+test('build and update policy identify the 2.1.2 release', () => {
+  assert.equal(read('CMakeLists.txt').match(/project\(halodesk VERSION ([\d.]+)/i)?.[1], version);
   assert.equal(read('core/application_settings/application_settings.h').match(/CurrentVersion\[\] = "([\d.]+)"/)?.[1], version);
 });
 
@@ -20,38 +20,29 @@ test('Windows numeric and display resource versions match the new release', () =
   }
 });
 
-test('installer and package outputs cannot overwrite the accepted old installer', () => {
-  const installer = read('packaging/LumeSetup.iss');
-  assert.equal(installer.match(/^AppVersion=([\d.]+)/m)?.[1], version);
-  assert.equal(installer.match(/^VersionInfoVersion=([\d.]+)/m)?.[1], version);
-  assert.equal(installer.match(/^VersionInfoProductVersion=([\d.]+)/m)?.[1], version);
-  assert.ok(installer.includes(`"LumeSetup-${version}"`));
-  const script = read('tests/scripts/package-original-pages.ps1');
-  assert.ok(script.includes(`$outputName = 'LumeSetup-${version}.exe'`));
-  assert.ok(script.includes(`previous-LumeSetup-${version}.exe`));
+test('installer and package outputs target the current HaloDesk release', () => {
+  const installer = read('packaging/HaloDeskSetup.iss');
+  assert.equal(installer.match(/^#define AppVersion "([\d.]+)"/m)?.[1], version);
+  assert.ok(installer.includes('OutputBaseFilename "HaloDesk-Setup-" + AppVersion'));
+  assert.ok(installer.includes('VersionInfoVersion={#AppVersion}.0'));
+  assert.ok(installer.includes('VersionInfoProductVersion={#AppVersion}.0'));
+  const script = read('tools/build-installer.ps1');
+  assert.equal(script.match(/\[string\]\$Version = '([\d.]+)'/)?.[1], version);
   assert.doesNotMatch(script, /LumeSetup-1\.0\.2\.1/);
 });
 
 test('settings, preview and HTTP client identities use the new release', () => {
   for (const relative of [
     'ui/application-settings.js',
+    'ui/diagnostics.js',
     'platform/windows/native_home_window.cpp',
     'platform/windows/application_settings/update_transport.cpp',
     'platform/windows/weather/weather_http.cpp',
-    'platform/windows/wallpaper/download.cpp',
     'core/weather/weather_provider.cpp',
     'core/weather/weather_location.cpp'
   ]) {
     const source = read(relative);
     assert.ok(source.includes(version), relative);
-    assert.doesNotMatch(source, /1\.0\.2\.1/, relative);
+    assert.doesNotMatch(source, /1\.0\.2\.1|1\.1\.7/, relative);
   }
-  const acceptanceTitle = read('packaging/AcceptanceNotes-seven-features.txt').split(/\r?\n/, 1)[0];
-  assert.ok(acceptanceTitle.startsWith(`Lume ${version} - `));
-});
-
-test('protected playback audit stays inside the new workspace', () => {
-  const audit = read('tests/unit/wallpaper_protected_playback_test.cpp');
-  assert.ok(audit.includes('lume1.0.3\\\\native-rebuild\\\\build-artifacts\\\\wallpaper-library-audit'));
-  assert.doesNotMatch(audit, /lume1\.0\.2\.1/);
 });

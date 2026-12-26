@@ -11,6 +11,11 @@ struct Preferences {
     bool autoHideTaskbar = false;
     HideBehavior hideBehavior = HideBehavior::AutoHide;
 };
+// The configured full hide defers transparency. Temporary Start-menu cloaking
+// must not tear down and restart the transparency runtime.
+inline bool TransparencyDeferredByFullHide(const Preferences& p) noexcept {
+    return p.enabled && p.autoHideTaskbar && p.hideBehavior == HideBehavior::FullyHidden;
+}
 inline bool operator==(const Preferences& a, const Preferences& b) {
     return a.enabled == b.enabled && a.transparentTaskbar == b.transparentTaskbar &&
            a.autoHideTaskbar == b.autoHideTaskbar && a.hideBehavior == b.hideBehavior;

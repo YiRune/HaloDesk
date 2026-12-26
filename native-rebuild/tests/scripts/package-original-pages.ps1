@@ -176,19 +176,6 @@ if ($codeSigningEnabled) {
 foreach ($path in @((Join-Path $releaseRoot 'ui\index.html'), (Join-Path $releaseRoot 'lume-webview-page-window-test.exe'))) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing built packaging input: $path" }
 }
-# This x86 test binary is only used by interactive acceptance. The shipped
-# x86 hosts/hooks already come from the normal Release build; do not rebuild
-# a separate verification-only tree on every isolated acceptance package.
-$animationTools = $null
-if (-not $WallpaperValidationOnly) {
-    do {
-        $animationTools = Join-Path $repoRoot ('build-artifacts\av-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-    } while (Test-Path -LiteralPath $animationTools)
-    $animationTools | Set-Content -LiteralPath (Join-Path $packageRoot 'minimize-verification-path.txt') -Encoding utf8
-    & (Join-Path $repoRoot 'native-rebuild/platform/windows/minimize_animation/build-minimize-hosts.ps1') `
-        -OutputDirectory $animationTools -Architecture 32 -IncludeVerification
-}
-Complete-PackagePhase 'interactive-animation-build'
 $licenseRoot = Join-Path $repoRoot 'native-rebuild\licenses'
 $licenses = @('dr-flac-LICENSE.txt', 'dr-flac-SOURCES.md', 'lunar-javascript-LICENSE.txt', 'lunar-javascript-SOURCES.md', 'nlohmann-json-LICENSE.txt', 'nlohmann-json-SOURCES.md',
   'opencc-data-LICENSE.txt', 'opencc-data-SOURCES.md', 'opencc-js-LICENSE.txt', 'opencc-js-THIRD_PARTY_LICENSES.md')
@@ -259,9 +246,7 @@ foreach ($entry in (Get-Content -LiteralPath (Join-Path $packageRoot 'acceptance
 }
 New-Item -ItemType Directory -Force -Path $stage, $outputRoot, $extractRoot, (Split-Path $output -Parent) | Out-Null
 $products = @('LumeLauncher.exe', 'LumeShell.exe', 'LumeIconHost.exe', 'LumeGlass.dll', 'LumeGlass.NOTICE',
-  'WebView2Loader.dll', 'WebView2-LICENSE.txt', 'WebView2-NOTICE.txt',
-  'LumeMinimizeHost32.exe', 'LumeMinimizeHost64.exe', 'LumeMinimizeHook32.dll', 'LumeMinimizeHook64.dll',
-  'LumeMinimize.NOTICE.md', 'LumeMinimize.SOURCES.md')
+  'WebView2Loader.dll', 'WebView2-LICENSE.txt', 'WebView2-NOTICE.txt')
 foreach ($name in $products) {
     Copy-Item -LiteralPath (Join-Path $releaseRoot $name) -Destination (Join-Path $stage $name)
 }
@@ -744,8 +729,6 @@ foreach ($run in $acceptanceRuns) {
         '"' + $materialArtifacts + '"'
     } elseif ($name -eq 'lume-taskbar-payload-test') {
         '"' + (Join-Path $extractRoot '{app}\taskbar-runtime') + '"'
-    } elseif ($name -eq 'minimize-runtime-test32') {
-        '--payload-directory "' + (Join-Path $extractRoot '{app}') + '"'
     } elseif ($name -eq 'lume-application-settings-file-test') {
         '"' + (Join-Path $packageRoot 'settings-fixtures') + '"'
     } elseif ($name -eq 'lume-installer-shutdown-test') {

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {fileURLToPath} from 'node:url';
-import {createBrowserHarness} from './component-settings-browser.mjs';
+import {createBrowserHarness,dismissReleaseGuide} from './component-settings-browser.mjs';
 
 // The previous live-preview acceptance now guards its removal from the real
 // product entry. Static style thumbnails must stay independent of appearance.
@@ -26,7 +26,7 @@ test('island appearance changes never recreate the removed live preview',{
           }
         }}};
     });
-    await page.goto(harness.origin);await page.locator('[data-island-styles]').waitFor();
+    await page.goto(harness.origin);await dismissReleaseGuide(page);await page.locator('[data-island-styles]').waitFor();
     const before=await page.locator('[data-island-style-card] img').evaluateAll(images=>images.map(image=>image.getAttribute('src')));
     for(const shape of ['standard','capsule']){
       await page.locator(`button[data-island-shape="${shape}"]`).click();

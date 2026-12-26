@@ -223,8 +223,6 @@ public:
     bool SetUpdateReminders(bool enabled);
     bool SetWallpaperDirectory(const std::string& directory);
     bool SetLaunchpadHotkey(const std::string& hotkey);
-    bool SetClipboardHotkey(const std::string& hotkey);
-    bool SetScreenshotHotkey(const std::string& hotkey);
     bool BeginCheck();
     void FinishCheck(const ManifestResult& result);
     void UnsupportedUpdate();

@@ -1,6 +1,6 @@
 #pragma once
 #include "platform/windows/calendar/calendar_renderer.h"
-#include "platform/windows/widget_ui/widget_canvas.h"
+#include "platform/windows/widget_ui/layered_surface.h"
 #include <windows.h>
 #include <functional>
 namespace lume::platform::windows {
@@ -35,6 +35,7 @@ private:
     CalendarPickerRenderState view_;
     std::unique_ptr<CalendarRenderer> renderer_;
     std::unique_ptr<WidgetCanvas> acrylicCanvas_;
+    LayeredSurface surface_;
     WidgetBitmap acrylicBackground_;
     uint32_t glassScope_=3;
     std::function<void(int,int)> select_;

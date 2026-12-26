@@ -315,7 +315,9 @@ inline ConfigBackupResult ImportConfigBackupZip(const fs::path& dataRoot, const 
             name.find(':') != std::string::npos || name.find("..") != std::string::npos)
             return {false, 0, "backup-invalid"};
         for (unsigned char c : name) if (c < 32) return {false, 0, "backup-invalid"};
+        // ZIP uses '/', whereas OwnedFile compares native Windows directory names.
         fs::path relative = fs::u8path(name);
+        relative.make_preferred();
         if (relative.is_absolute() || !IsPortableBackupFile(relative))
             return {false, 0, "backup-invalid"};
         files.push_back({std::move(relative), std::string(payload)});

@@ -297,13 +297,19 @@ void Run() {
     Register(instance, L"LumeWidgetStressDesktopHost");
     Register(instance, L"SHELLDLL_DefView");
     Register(instance, L"LumeOriginalPageWindow");
+    // Attach SHELLDLL_DefView before showing so FixtureProcedure's WM_SHOWWINDOW /
+    // WM_WINDOWPOSCHANGED cannot cache Explorer's real desktop host first.
     FixtureWindow host{CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        L"LumeWidgetStressDesktopHost", L"Isolated desktop host", WS_POPUP | WS_VISIBLE,
+        L"LumeWidgetStressDesktopHost", L"Isolated desktop host", WS_POPUP,
         80, 80, 1000, 680, nullptr, nullptr, instance, nullptr)};
     Check(host.handle != nullptr, "create isolated desktop host");
     Check(CreateWindowExW(0, L"SHELLDLL_DefView", L"", WS_CHILD | WS_VISIBLE,
         0, 0, 1000, 680, host.handle, nullptr, instance, nullptr) != nullptr,
         "create isolated desktop icon view");
+    ShowWindow(host.handle, SW_SHOWNOACTIVATE);
+    Check(SetWindowPos(host.handle, HWND_TOP, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) != FALSE, "raise stand-in desktop host");
+    desktop_level::InvalidateHostCache();
     Check(desktop_level::Host() == host.handle, "use only our stand-in desktop host");
 
     const lume::widget::Limits limits{340, 216, 320, 204, 720, 720};

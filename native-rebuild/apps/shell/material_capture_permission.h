@@ -18,7 +18,6 @@ inline bool IsGlassMaterialSelection(ui::PageCommand command) noexcept {
     case C::AlmanacLiquidGlass: case C::AlmanacFrostedGlass:
     case C::WeatherLiquidGlass: case C::WeatherFrostedGlass:
     case C::OrganizerLiquidGlass: case C::OrganizerFrostedGlass:
-    case C::RadialLiquidGlass: case C::RadialFrostedGlass:
     case C::DockLiquidGlass: case C::DockFrostedGlass:
     case C::TodayTodoLiquidGlass: case C::TodayTodoFrostedGlass:
     case C::IslandMaterialLiquid: case C::IslandMaterialFrosted:
@@ -33,14 +32,13 @@ inline bool IsMaterialSelection(ui::PageCommand command) noexcept {
     case C::WeatherAcrylic: case C::PerformanceAcrylic: case C::AlmanacAcrylic:
     case C::OrganizerAcrylic: case C::PomodoroAcrylic: case C::CountdownAcrylic:
     case C::MomentsAcrylic: case C::DockAcrylic: case C::IslandMaterialAcrylic:
-    case C::RadialAcrylic:
         return true;
     default: break;
     }
     return IsGlassMaterialSelection(command) || command == C::CalendarSolid ||
         command == C::TodayTodoSolid || command == C::DockNoMaterial || command == C::IslandMaterialNone ||
         command == C::CalendarMaterialNone || command == C::PerformanceMaterialNone || command == C::AlmanacMaterialNone ||
-        command == C::WeatherMaterialNone || command == C::OrganizerMaterialNone || command == C::RadialMaterialNone ||
+        command == C::WeatherMaterialNone || command == C::OrganizerMaterialNone ||
         command == C::TodayTodoMaterialNone || command == C::PomodoroMaterialNone || command == C::CountdownMaterialNone ||
         command == C::MomentsMaterialNone;
 }

@@ -589,6 +589,10 @@ int Scenario() {
               desktop_level::Above(dock.Handle(),browser)&&desktop_level::Above(dock.BarHandle(),browser),
               "summoned Dock layers rise above the fullscreen browser");
         dock.RestoreDesktopLayer();SendMessageW(dock.Handle(),desktop_level::Message(),0,0);
+        // A restack can leave the hide animation pending. Deliver real frames
+        // until Restore clears the summon, with the same fullscreen policy.
+        Check(WaitFor([&]{return !dock.IsTemporarilySummoned();}),
+              "fullscreen summon finishes retracting before the visibility check");
         Check(!IsWindowVisible(dock.Handle())&&!IsWindowVisible(dock.BarHandle()),
               "dismissing summon restores fullscreen protection");
         ShowWindow(browser,SW_HIDE);

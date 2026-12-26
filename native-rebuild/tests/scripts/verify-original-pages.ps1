@@ -35,7 +35,7 @@ $report.Add('visual-check=manual real-window screenshots required; unit tests do
 $todoViolations = Get-ChildItem (Join-Path $sourceRoot 'core\todo') -File | Select-String -Pattern '#include.*(windows|platform/)|\b(HWND|WebView|CreateThread)\b'
 if ($todoViolations) { throw 'Todo core leaks platform ownership' }
 $report.Add('pass=todo-core-module-boundary')
-foreach ($feature in @('weather','almanac','performance','organizer','desktop_icons','taskbar','minimize_animation')) {
+foreach ($feature in @('weather','almanac','performance','organizer','desktop_icons','taskbar')) {
     $featureViolations = Get-ChildItem (Join-Path $sourceRoot "core\$feature") -File |
         Select-String -Pattern '#include.*(windows\.h|platform/)|\b(HWND|WebView|CreateThread)\b' |
         Where-Object { $_.Line -notmatch '^\s*(//|\*)' }

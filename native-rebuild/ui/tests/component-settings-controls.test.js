@@ -13,7 +13,6 @@ import {performancePage} from '../performance.js';
 import {organizerPage} from '../organizer.js';
 import {desktopIconsPage} from '../desktop-icons.js';
 import {taskbarPage} from '../taskbar.js';
-import {minimizePage} from '../minimize.js';
 import {installStartupBrowserApis} from './startup-dom.mjs';
 
 const components=[
@@ -25,8 +24,6 @@ const components=[
   ['organizer',organizerPage,['organizer-title','organizer-material','organizer-icon-scale','organizer-icon-spacing','organizer-show-names']],
   ['icons',desktopIconsPage,['icons-autoHide','icons-delay','icons-restoreOnInput']],
   ['taskbar',taskbarPage,['taskbar-transparent','taskbar-autoHide']],
-  ['minimize',minimizePage,['minimize-durationMs','minimize-restore','minimize-launch','minimize-multiMonitor',
-    'minimize-unhideTaskbar','minimize-unhideDurationMs','minimize-engine']],
 ];
 const action=scope=>scope==='clock'?'toggle':`${scope}-toggle`;
 const reset=scope=>scope==='clock'?'reset':`${scope}-reset`;
@@ -50,9 +47,11 @@ for(const [scope,page,controls] of components) {
               `${language}/${status}/${tab} 不应出现主开关`);
             assert.doesNotMatch(html,/>启用组件<|>启用功能<|>Enable widget<|>Enable feature</);
             assert.ok(html.includes(`data-settings-scope="${scope}"`));
-            for(const key of ['data-action="back"','data-tab="settings"','data-tab="details"','class="status '])
+            for(const key of ['data-action="back"','class="status '])
               assert.ok(html.includes(key),`${scope} 保留 ${key}`);
             if(tab==='settings') {
+              assert.ok(html.includes('data-action="toggle-settings-info"'),`${scope} 保留说明按钮`);
+              assert.ok(html.includes('data-settings-info'),`${scope} 保留说明面板`);
               for(const control of controls)
                 assert.match(html,new RegExp(`(?:id|data-action)="${control}"`),`${scope} 保留 ${control}`);
               assert.ok(html.includes(`data-action="${reset(scope)}"`),`${scope} 保留重置`);
@@ -72,14 +71,12 @@ function hostMessage(scope,enabled,{error='',revision=0,applied=false}={}) {
   if(scope==='calendar')return {...common,type:'calendar-settings',calendar:preferences,materialStatus:'inactive'};
   if(scope==='taskbar')return {version:1,type:'taskbar-state',...preferences,error,loadStatus:'loaded',revision};
   if(scope==='icons')return {...common,type:'icons-state',...preferences,desktops:preferences.running?1:0};
-  if(scope==='minimize')return {...common,type:'minimize-state',...preferences,
-    x64:preferences.running,x86:false,hosts:preferences.running?1:0,hooks:preferences.running?2:0,
-    entries:0,pendingCleanup:0};
   if(scope==='organizer')preferences.collections=preferences.collections.map(item=>({
     ...item,enabled,running:preferences.running,
   }));
+  const multi=['weather','almanac','performance'].includes(scope)?{instance:1,instances:1}:{};
   const weather=scope==='weather'?{loading:false,weatherError:'',cacheWriteFailed:false,hasWeather:false,systemLocation:'unknown'}:{};
-  return {...common,type:`${scope}-state`,...preferences,materialStatus:'inactive',...weather};
+  return {...common,type:`${scope}-state`,...preferences,materialStatus:'inactive',...multi,...weather};
 }
 
 async function withApp(scope,id,exercise) {
@@ -88,11 +85,19 @@ async function withApp(scope,id,exercise) {
     virtualConsole.on('jsdomError',error=>errors.push(error.message));
     const dom=new JSDOM('<div id="app"><header id="titlebar"></header><main id="content"></main><div id="notice" hidden></div></div>',
       {url:'https://lume.local/',pretendToBeVisual:true,virtualConsole});
-    const originals=Object.fromEntries(['window','document','matchMedia'].map(key=>
+    const originals=Object.fromEntries(['window','document','matchMedia','fetch'].map(key=>
       [key,Object.getOwnPropertyDescriptor(globalThis,key)]));
     globalThis.window=dom.window;
     globalThis.document=dom.window.document;
     globalThis.matchMedia=()=>({matches:true});
+    if(scope==='weather'){
+      const locationsJson=readFileSync(new URL('../assets/weather/locations.json',import.meta.url),'utf8');
+      globalThis.fetch=async url=>{
+        if(String(url).endsWith('/assets/weather/locations.json'))
+          return {ok:true,json:async()=>JSON.parse(locationsJson)};
+        throw new Error(`Unexpected fetch in jsdom test: ${url}`);
+      };
+    }
     const finishStartup=installStartupBrowserApis(dom.window);
     const callbacks=new Set(),commands=[];
     dom.window.chrome={webview:{
@@ -109,7 +114,7 @@ async function withApp(scope,id,exercise) {
       assert.ok(element,`${scope} 缺少 ${query}`);return element;
     };
     const click=query=>find(query).click();
-    const cardToggle=()=>find(`.Card [data-action="${action(scope)}"]`);
+    const cardToggle=()=>find(`.hd-card [data-action="${action(scope)}"]`);
     try {
       await import(`../app.js?component-settings-controls=${scope}-${id}`);
       await finishStartup(commands);
@@ -182,21 +187,14 @@ for(const [scope,,controls] of components) {
       receive(hostMessage(scope,false));
       receive({version:1,type:'navigate',page:scope});
       checkSettings(false);
-      click('[data-tab="details"]');
+      click('[data-action="toggle-settings-info"]');
+      assert.equal(find('[data-settings-info]').hidden,false,'说明面板可展开');
       assert.equal(dom.window.document.querySelector(`[data-action="${action(scope)}"]`),null);
-      assert.ok(find('.settings-body').textContent.trim(),'详情仍有内容');
-      click('[data-tab="settings"]');
+      assert.ok(find('[data-settings-info]').textContent.trim(),'说明仍有内容');
+      click('[data-action="toggle-settings-info"]');
+      assert.equal(find('[data-settings-info]').hidden,true,'说明面板可收起');
       checkSettings(false);
       click('[data-action="back"]');
-      if(scope==='minimize'){
-        assert.equal(dom.window.document.querySelector('.Card [data-action="minimize-toggle"]'),null,'隐藏模块没有卡片开关');
-        assert.equal(dom.window.document.querySelector('[data-open="minimize"]'),null,'隐藏模块没有目录入口');
-        assert.deepEqual(commands.filter(command=>typeof command==='string'&&command.startsWith('v1|minimize|')),[]);
-        receive({version:1,type:'navigate',page:scope});checkSettings(false);
-        click('[data-action="minimize-restore"]');
-        assert.equal(commands.at(-1),'v1|minimize|restore|false','既有深链接设置仍可提交参数');
-        return;
-      }
       assert.equal(cardToggle().getAttribute('aria-checked'),'false');
       assert.equal(cardToggle().disabled,false);
       cardToggle().click();
@@ -255,36 +253,21 @@ for(const [scope,,controls] of components) {
 const fixtureCases=[
   ['icons','desktop_icons_manager_test.cpp',[['enabled',true],['delay',9],['restoreOnInput',false]]],
   ['taskbar','desktop_taskbar_test.cpp',[['enabled',true],['autoHide',true],['transparent',false],['hideBehavior','fully-hidden'],['hideBehavior','auto-hide'],['autoHide',false]]],
-  ['minimize','desktop_minimize_test.cpp',[['enabled',true],['durationMs',600],['engine','classic'],['restore',false]]],
   ['almanac','desktop_almanac_test.cpp',[['enabled',true],['material','liquid-glass']]],
   ['performance','desktop_performance_test.cpp',[['enabled',true],['material','liquid-glass']]],
   ['organizer','desktop_organizer_test.cpp',[['enabled',true],['iconScale',73],['material','liquid-glass']]],
-  ['weather','desktop_weather_test.cpp',[['enabled',true],['material','liquid-glass']]],
+  ['weather','desktop_weather_test.cpp',[['enabled',true],['material','liquid-glass'],['city','geo-6571345']]],
 ];
 const flushMutations=async()=>{
   for(let index=0;index<20;index++)await Promise.resolve();
 };
 for(const [scope,file,requests] of fixtureCases) {
-  test(`${scope}：${scope==='minimize'?'旧原生卡片夹具不会启用隐藏模块，深链接设置保留':'原生夹具脚本在应用 DOM 中仍走卡片和详情，保持命令及重开顺序'}`,{skip:!jsdomPath},async()=>{
+  test(`${scope}：原生夹具脚本在应用 DOM 中仍走卡片和详情，保持命令及重开顺序`,{skip:!jsdomPath},async()=>{
     const source=readFileSync(new URL(`../../tests/unit/${file}`,import.meta.url),'utf8');
     const script=source.match(/options\.readyScript=LR"JS\(([\s\S]*?)\)JS";/)?.[1];
     assert.ok(script,`${file} 保留 WebView 操作脚本`);
     const startScript=dom=>new Function('document','window','MutationObserver','Event',script)(
       dom.window.document,dom.window,dom.window.MutationObserver,dom.window.Event);
-    if(scope==='minimize'){
-      await withApp(scope,'fixture-hidden',async({dom,receive,commands,find})=>{
-        receive(hostMessage(scope,false));receive({version:1,type:'navigate',page:scope});
-        assert.equal(find('#minimize-durationMs').disabled,false);
-        startScript(dom);await flushMutations();
-        assert.equal(dom.window.document.querySelector('.Card [data-action="minimize-toggle"]'),null);
-        assert.deepEqual(commands.filter(command=>typeof command==='string'&&command.startsWith('v1|minimize|')),[],
-          '旧卡片脚本不能误发隐藏模块的启用或设置命令');
-        receive({version:1,type:'navigate',page:scope});
-        assert.equal(find('#minimize-durationMs').disabled,false,'深链接参数仍可操作');
-        assert.equal(find('[data-action="minimize-restore"]').disabled,false);
-      });
-      return;
-    }
     let preferences=scope==='weather'?{city:'shanghai'}:{},enabled=false;
     const reply=(applied,revision)=>({...hostMessage(scope,enabled,{applied,revision}),...preferences});
     await withApp(scope,'fixture-enable',async({dom,receive,commands,find})=>{
@@ -298,7 +281,7 @@ for(const [scope,file,requests] of fixtureCases) {
         assert.equal(writes().length,before+index+1,'夹具应逐项等待宿主确认，不能停在已移除的主开关');
         assert.equal(writes().at(-1),`v1|${scope}|${key}|${value}`,`${file} 第 ${index+1} 条命令`);
         if(key==='enabled') {
-          assert.ok(find(`.Card [data-action="${action(scope)}"]`),'只能通过外部卡片启用');
+          assert.ok(find(`.hd-card [data-action="${action(scope)}"]`),'只能通过外部卡片启用');
           enabled=value;
         } else {
           assert.ok(find(`[data-settings-scope="${scope}"]`),'参数仍通过详情页设置');
@@ -321,14 +304,21 @@ for(const [scope,file,requests] of fixtureCases) {
       const before=writes().length;
       startScript(dom);
       await flushMutations();
-      if(['icons','taskbar','minimize'].includes(scope)) {
+      if(['icons','taskbar'].includes(scope)) {
         assert.equal(writes().length,before+1);
         assert.equal(writes().at(-1),`v1|${scope}|enabled|false`,'重开管理页仍从卡片关闭服务');
-        assert.ok(find(`.Card [data-action="${action(scope)}"]`));
+        assert.ok(find(`.hd-card [data-action="${action(scope)}"]`));
         enabled=false;
         receive(reply(true,requests.length+1));
         await flushMutations();
         assert.equal(writes().length,before+1,'关闭确认后不重复提交');
+      } else if(scope==='weather') {
+        assert.equal(writes().length,before+1);
+        assert.equal(writes().at(-1),'v1|weather|style|2','重开天气页在回填区县后切换样式二');
+        preferences.style='2';
+        receive(reply(true,requests.length+1));
+        await flushMutations();
+        assert.equal(writes().length,before+1,'样式确认后不重复提交');
       } else assert.equal(writes().length,before,'重开组件页保留已经启用和保存的参数');
       assert.ok(find(`[data-settings-scope="${scope}"]`),'重开操作结束后仍回到详情页');
     });

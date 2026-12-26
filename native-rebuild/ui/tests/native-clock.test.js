@@ -66,10 +66,10 @@ test('all five card clocks offer a selectable no-material option',()=>{
 
 test('size, position and colour are sent from the settings page',()=>{
   const sent=[]; const bridge=createBridge({postMessage:value=>sent.push(value)});
-  for(const command of [['scale',50],['scale',137],['scale',300],['color'],['position'],['center'],['centerHorizontal']])
+  for(const command of [['scale',40],['scale',50],['scale',137],['scale',300],['color'],['position'],['center'],['centerHorizontal']])
     assert.equal(bridge.send('clock',...command),true,command.join('|'));
-  assert.deepEqual(sent,['v1|clock|scale|50','v1|clock|scale|137','v1|clock|scale|300','v1|clock|color','v1|clock|position','v1|clock|center','v1|clock|centerHorizontal']);
-  for(const command of [['scale',49],['scale',301],['scale','100'],['scale'],['color',1],['position',0,0],['center',true]])
+  assert.deepEqual(sent,['v1|clock|scale|40','v1|clock|scale|50','v1|clock|scale|137','v1|clock|scale|300','v1|clock|color','v1|clock|position','v1|clock|center','v1|clock|centerHorizontal']);
+  for(const command of [['scale',39],['scale',301],['scale','100'],['scale'],['color',1],['position',0,0],['center',true]])
     assert.equal(bridge.send('clock',...command),false,command.join('|'));
   const page=clockPage({clock:{...initialState().clock,scale:120,x:10,y:20,color:0x58b3ff},status:'saved'});
   for(const text of ['id="clock-scale"','data-action="clock-position"','data-action="clock-center"','data-action="clock-centerHorizontal"','data-action="clock-color"','#58B3FF','X 10 · Y 20'])

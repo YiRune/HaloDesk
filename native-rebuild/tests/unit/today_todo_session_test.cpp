@@ -1,4 +1,5 @@
 #include "apps/shell/today_todo_session.h"
+#include "support/persistent_window.h"
 #include "core/todo/todo_sheet.h"
 #include "platform/windows/calendar/todo_sheet_window.h"
 #include "apps/shell/todo_session.h"
@@ -47,7 +48,7 @@ void Menu(HWND owner,bool row,int selection,std::function<void()> before={}){
  POINT point{MulDiv(row?60:140,GetDpiForWindow(owner),96),MulDiv(row?56:24,GetDpiForWindow(owner),96)};ClientToScreen(owner,&point);
  SendMessageW(owner,WM_CONTEXTMENU,reinterpret_cast<WPARAM>(owner),MAKELPARAM(point.x,point.y));KillTimer(nullptr,timer);menuDrive=nullptr;Check(drive.driven,"real checklist context menu opened");
 }
-std::vector<HWND> Checklists(){std::vector<HWND> out;EnumThreadWindows(GetCurrentThreadId(),[](HWND h,LPARAM p)->BOOL{wchar_t title[80]{};GetWindowTextW(h,title,80);if(std::wstring(title)==L"Lume 今日待办")reinterpret_cast<std::vector<HWND>*>(p)->push_back(h);return TRUE;},reinterpret_cast<LPARAM>(&out));return out;}
+std::vector<HWND> Checklists(){std::vector<HWND> out;EnumThreadWindows(GetCurrentThreadId(),[](HWND h,LPARAM p)->BOOL{wchar_t title[80]{};GetWindowTextW(h,title,80);if(std::wstring(title)==L"HaloDesk 今日待办")reinterpret_cast<std::vector<HWND>*>(p)->push_back(h);return TRUE;},reinterpret_cast<LPARAM>(&out));return out;}
 HWND Editor(HWND owner){HWND found=nullptr;while((found=FindWindowExW(nullptr,found,L"LumeTodoSheetWindow",nullptr))){if(GetWindow(found,GW_OWNER)==owner)return found;}return nullptr;}
 // The shared task sheet is a WebView page; tests post its messages directly.
 bool SheetSave(HWND editor,const std::string& action,const std::string& fields){
@@ -182,7 +183,9 @@ int main(int argc,char** argv){try{
   files.fail=true;reply=session.HandlePage(ui::PageCommand::TodayTodoLiquidGlass);Check(reply&&reply->find(L"\"error\":\"save\"")!=std::wstring::npos&&session.Snapshot().frosted&&session.Running(),"preference failure rolls back material");files.fail=false;
   const auto total=repository.Read().tasks.size();session.HandlePage(ui::PageCommand::TodayTodoReset);Check(repository.Read().tasks.size()==total,"reset never removes calendar tasks");
   Menu(session.Handle(),true,0);const auto closingEditor=Editor(session.Handle());Check(closingEditor!=nullptr,"editor opened before disabling widget");
-  SendMessageW(session.Handle(),WM_CLOSE,0,0);Check(!IsWindow(closingEditor),"closing checklist also releases its shared editor");Check(!session.Running()&&!session.Snapshot().enabled,"native close persists disabled");Check(repository.Read().tasks.size()==total,"close preserves tasks");
+  Check(lume::test::SurvivesExternalClose(session.Handle()), "Alt+F4 and external WM_CLOSE keep the widget open");
+  session.HandlePage(lume::ui::PageCommand::TodayTodoDisable);
+  Check(!IsWindow(closingEditor),"closing checklist also releases its shared editor");Check(!session.Running()&&!session.Snapshot().enabled,"explicit disable persists disabled");Check(repository.Read().tasks.size()==total,"close preserves tasks");
   session.HandlePage(ui::PageCommand::TodayTodoEnable);Check(session.Running(),"reopen window");
   // The menu no longer offers a new checklist; Escape still cancels it normally.
   auto main=session.Handle();Menu(main,false,-1);Check(IsWindow(main)&&Checklists().size()==1,"context menu cancels without creating checklists");

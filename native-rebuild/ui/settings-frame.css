@@ -250,7 +250,6 @@ details[open] > summary.settings-group__head::after { transform: rotate(45deg); 
 .settings--sidebar:not(.settings--island) .settings-body > .setting-row:has(> .setting-select) { flex-direction: column; align-items: stretch; gap: 18px; }
 .settings--sidebar:not(.settings--island) .settings-body > .setting-row:has(> .setting-select) > label { flex: none; }
 .settings--sidebar:not(.settings--island) .settings-body > .setting-row > .setting-select { width: 100%; }
-.settings--sidebar:not(.settings--island) .setting-row > .radial-recorder-status { flex-basis: 100%; text-align: end; }
 .settings--sidebar:not(.settings--island) .settings-body .setting-help,
 .settings--sidebar:not(.settings--island) .settings-body .island-option small,
 .settings--sidebar:not(.settings--island) .settings-body .island-animation__hint,

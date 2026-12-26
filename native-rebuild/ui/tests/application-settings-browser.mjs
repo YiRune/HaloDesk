@@ -113,7 +113,7 @@ try {
       profile:{id:'test-user',displayName:'测试用户',avatarUrl:'',vip:true,vipExpiresAt:'2030-01-01T00:00:00Z'}}));
     assert.deepEqual(await page.locator('link[rel="stylesheet"]').evaluateAll(links=>links.map(link=>link.getAttribute('href'))),
       ['reference.css','titlebar.css','app.css','clock.css','calendar.css','radial.css','settings-frame.css','dynamic-island.css',
-        'island-notifications.css','island-tools.css','todo-board.css','lume-icons.css','application-settings.css','music.css','interaction-motion.css','settings-choice.css','theme.css']);
+        'island-notifications.css','todo-board.css','lume-icons.css','application-settings.css','music.css','interaction-motion.css','settings-choice.css','theme.css']);
     await page.locator('[data-titlebar-settings]').click();
     const updateReminders=page.getByRole('switch',{name:'更新提醒'});
     assert.equal(await updateReminders.isChecked(),true,'旧快照默认开启更新提醒');
@@ -359,49 +359,9 @@ try {
   await scalePage.addInitScript(installNativeFixture,{interfaceScale:75});
   await scalePage.goto(`http://127.0.0.1:${server.address().port}/`);
   await scalePage.locator('[data-titlebar-settings]').click();
-  const slider=scalePage.locator('#application-interface-scale');
-  const number=scalePage.locator('#application-interface-scale-number');
-  await slider.waitFor({state:'visible'});
-  await scalePage.waitForFunction(()=>document.querySelector('#application-interface-scale').getAttribute('aria-disabled')==='false');
-  assert.deepEqual(await slider.evaluate(node=>[node.min,node.max,node.step,node.value]),['50','75','1','75']);
-  assert.deepEqual(await scalePage.evaluate(()=>{
-    const language=document.querySelector('[data-setting="language"]').closest('.application-settings__field');
-    const startup=language.nextElementSibling;
-    const reminders=startup.nextElementSibling;
-    return [startup.querySelector('[data-setting="autostart"]')!==null,
-      reminders.querySelector('[data-setting="updateReminders"]')!==null,
-      reminders.nextElementSibling.hasAttribute('data-interface-scale-control')];
-  }),[true,true,true],'language, startup, update reminders, and scale are in order');
-  await number.fill('49');await number.press('Enter');
-  assert.equal(await number.inputValue(),'75','invalid numeric input restores the confirmed scale');
-  await scalePage.evaluate(()=>{harness.simulateScale=true;harness.commands.length=0;});
-  const track=await slider.boundingBox();
-  const left=track.x+8,right=track.x+track.width-8,y=track.y+track.height/2;
-  await scalePage.mouse.move(right,y);await scalePage.mouse.down();
-  await scalePage.mouse.move(left+(right-left)*.56,y,{steps:8});
-  await scalePage.waitForTimeout(80);
-  assert.equal(await slider.inputValue(),'64','pointer mapping stays stable after the control itself shrinks');
-  assert.equal(await scalePage.evaluate(()=>harness.commands.filter(c=>c?.action==='interfaceScale').length),0,
-    'drag preview does not persist on every frame');
-  await scalePage.mouse.move(left,y,{steps:10});await scalePage.mouse.up();
-  await scalePage.waitForTimeout(80);
-  const scaleCommands=await scalePage.evaluate(()=>harness.commands.filter(c=>c?.scope==='app-settings'));
-  assert.deepEqual(scaleCommands.filter(c=>c.action==='interfaceScale').map(c=>c.value),[50],
-    'one completed drag persists only its final value');
-  assert.ok(scaleCommands.filter(c=>c.action==='previewInterfaceScale').length>1,'drag previews update the whole interface');
-  await scalePage.evaluate(()=>{harness.settingsSnapshot({interfaceScale:75,error:'preferences-save'});document.documentElement.style.zoom='1';});
-  assert.equal(await slider.inputValue(),'75','failed save restores the confirmed scale and thumb');
-  await scalePage.evaluate(()=>{harness.settingsSnapshot({interfaceScale:75,error:''});document.activeElement?.blur();});
-  await scalePage.evaluate(()=>{const field=document.querySelector('#application-interface-scale-number');field.value='60';
-    field.dispatchEvent(new Event('input',{bubbles:true}));});
-  await scalePage.waitForTimeout(35);
-  assert.equal(await slider.inputValue(),'60','valid numeric input previews the shared interface scale');
-  await number.press('Escape');
-  assert.equal(await slider.inputValue(),'75','Escape restores the saved scale without a write');
-  await scalePage.waitForTimeout(30);
-  assert.equal(await scalePage.evaluate(()=>harness.commands.filter(c=>c?.action==='interfaceScale').length),1);
-  await number.blur();
-  await scalePage.screenshot({path:path.join(output,'interface-scale-general-75.png')});
+  await scalePage.locator('[data-setting="autostart"]').waitFor({state:'visible'});
+  assert.equal(await scalePage.locator('[data-interface-scale-control],#application-interface-scale').count(),0);
+  assert.equal(await scalePage.evaluate(()=>harness.commands.some(c=>['interfaceScale','previewInterfaceScale'].includes(c?.action))),false);
   await scalePage.close();
   for(const width of [1536,680]){
     const islandPage=await browser.newPage({viewport:{width,height:864}});

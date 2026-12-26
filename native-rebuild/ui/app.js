@@ -28,7 +28,6 @@ import {islandStyleWidgets} from './island-styles.js';
 import {mountExpandedWidgetPicker} from './expanded-widgets.js';
 import {mountTodoBoards} from './todo-board.js';
 import {mountIslandNotifications,syncIslandNotifications} from './island-notifications.js';
-import {mountIslandTools} from './island-tools.js';
 import {showWhatsNewIfNeeded, closeWhatsNew} from './whats-new.js';
 import {mountGlassSettings} from './glass-settings.js';
 import { modules, widgets, localizedItem } from "./catalog.js";
@@ -161,7 +160,6 @@ function sendIslandNotificationCommand(command) {
   return true;
 }
 const unmountIslandNotifications = mountIslandNotifications(content, { getState: () => state, send: sendIslandNotificationCommand });
-const islandTools = mountIslandTools(content, { send: ({ version, scope, action, ...fields }) => bridge.islandTools(action, fields) });
 const unmountExpandedWidgets = mountExpandedWidgetPicker(content, {
   getState: () => state,
   onChange: code => request('dynamicIsland', 'expandedLayout', code),
@@ -249,9 +247,6 @@ function render() {
     case "widgets":
       content.innerHTML = catalog({ ...state, musicDesktop: musicDesktopState }, true, { widgetFilter, themeResolved: theme.getResolved() });
       break;
-    case "dynamicIsland":
-      content.innerHTML = componentSettings.render(state.view, { ...state, ...islandTools.getState() }, tab);
-      break;
     case "musicDesktop":
       content.innerHTML = musicDesktopPage(musicDesktopState, tab);
       break;
@@ -292,7 +287,6 @@ function updateClock() {
 }
 const clockTimer = createClockPreviewTimer(updateClock);
 function updateVisibility() {
-  islandTools.setVisible(state.view === 'dynamicIsland' && tab === 'tools' && state.visible && !document.hidden);
   const visible = document.visibilityState === "visible" && state.visible;
   clockTimer.update({
     nativeVisible: state.visible,
@@ -461,12 +455,7 @@ content.addEventListener("toggle", (event) => {
 }, true);
 document.addEventListener("visibilitychange", updateVisibility);
 const unsubscribe = bridge.subscribe((message) => {
-  if (message.type === 'island-tools-state') {
-    state = { ...state, islandTools: message, islandToolsStatus: message.error ? 'error' : 'ready' };
-    islandTools.receive(message); return;
-  }
   if (message.type === 'glass-settings-state') { glass.receive(message); return; }
-  if (message.type === 'dynamicIsland-preview') return;
   if (message.type === 'todo-board-state') { todoBoards.receive(message); return; }
   if (applicationSettings.handleMessage(message)) return;
   if (message.type === "navigate") {
@@ -507,7 +496,7 @@ const unsubscribe = bridge.subscribe((message) => {
 });
 window.addEventListener("beforeunload", () => {
   closeWhatsNew(false);
-  islandTools.dispose(); glass.dispose();
+  glass.dispose();
   clearTimeout(islandNotificationTimeout); unmountIslandNotifications();
   interactionMotion.dispose();
   unmountExpandedWidgets();

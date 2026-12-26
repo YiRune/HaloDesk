@@ -168,8 +168,13 @@ bool RegisterWindowClass()
 	windowClass.hCursor = LoadCursor(nullptr, IDC_ARROW);
 	windowClass.hbrBackground = CreateSolidBrush(RGB(246, 246, 246));
 	windowClass.lpszClassName = kWindowClass;
-	registered = RegisterClassEx(&windowClass) != 0 ||
-		GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+	if (RegisterClassEx(&windowClass)) {
+		registered = true; // The window class owns the brush.
+	} else {
+		const DWORD error = GetLastError();
+		if (windowClass.hbrBackground) DeleteObject(windowClass.hbrBackground);
+		registered = error == ERROR_CLASS_ALREADY_EXISTS;
+	}
 	return registered;
 }
 }

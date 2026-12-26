@@ -8,13 +8,10 @@ export const initialSystemFeatureState = () => ({
     applying:false,pendingRecovery:false,taskbars:0,mode:"unavailable",effectStatus:'inactive',taskbarType:'unknown',stage:'',hresult:0,
     registeredTaskbars:0,backgrounds:0,appliedTaskbars:0,hideApplied:false,effectiveAutoHide:false,fullyHidden:false,autoHideDemand:false},
   taskbarStatus:"loading",taskbarError:"",taskbarLoadStatus:"fresh",taskbarRevision:0,taskbarRequestRevision:null,taskbarPending:null,
-  minimize:{enabled:false,running:false,durationMs:450,restore:true,launch:true,multiMonitor:false,
-    unhideTaskbar:true,unhideDurationMs:450,engine:"modern",x64:false,x86:false,hosts:0,hooks:0,workers:0,systemError:0},
-  minimizeStatus:"loading",minimizeError:"",minimizeLoadStatus:"fresh",
 });
 export const unavailableSystemFeatureState = () => ({
   taskbarStatus:'unavailable',taskbarRequestRevision:null,taskbarPending:null,
-  iconsStatus:'unavailable',minimizeStatus:'unavailable',
+  iconsStatus:'unavailable',
 });
 
 // A requested switch position is immediate feedback, not confirmation that
@@ -35,12 +32,10 @@ export function reduceSystemFeatureState(state,event) {
         property&&typeof event.value==='boolean'?{[property]:event.value}:null;
       return {...state,taskbarStatus:'saving',taskbarRequestRevision:state.taskbarRevision,taskbarPending:pending};
     }
-    if(event.scope==='minimize')return {...state,minimizeStatus:'saving'};
     if(event.scope==='icons')return {...state,iconsStatus:'saving'};
   }
   if(event.type==='unavailable') {
     if(event.scope==='taskbar')return {...state,taskbarStatus:'unavailable',taskbarRequestRevision:null,taskbarPending:null};
-    if(event.scope==='minimize')return {...state,minimizeStatus:'unavailable'};
     if(event.scope==='icons')return {...state,iconsStatus:'unavailable'};
   }
   if(event.type==='host') {
@@ -67,15 +62,6 @@ export function reduceSystemFeatureState(state,event) {
         taskbarPending:pending?state.taskbarPending:null,
         taskbarError:m.error,taskbarLoadStatus:m.loadStatus,
         taskbarStatus:pending?"saving":failed?"error":completed?"applied":"idle"};
-    }
-    if(m.type==="minimize-state") {
-      const failed=!!m.error || m.loadStatus==="failed" || m.enabled!==m.running;
-      const pending=state.minimizeStatus==="saving" && m.result==="snapshot" && !failed;
-      const {enabled,running,durationMs,restore,launch,multiMonitor,unhideTaskbar,unhideDurationMs,engine,
-        x64,x86,hosts,hooks,workers,systemError}=m;
-      return {...state,minimize:{enabled,running,durationMs,restore,launch,multiMonitor,unhideTaskbar,unhideDurationMs,engine,x64,x86,hosts,hooks,workers,systemError},
-        minimizeError:m.error,minimizeLoadStatus:m.loadStatus,
-        minimizeStatus:pending?"saving":failed?"error":m.saved?"saved":m.loadStatus==="recovered"?"recovered":"idle"};
     }
     if(m.type==="icons-state") {
       const failed=!!m.error || m.loadStatus==="failed" || m.enabled!==m.running;

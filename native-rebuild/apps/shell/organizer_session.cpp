@@ -50,7 +50,6 @@ constexpr widget::Limits Limits{DefaultWidth,DefaultHeight,ExpandedMinWidth,Orga
 constexpr UINT SearchEditor=43101,TitleEditor=43102,CheckFocus=43103,ItemEditor=43105;
 constexpr UINT PresentEditorMessage=WM_APP+0x6b1;
 constexpr UINT_PTR EditorCaretTimer=43104;
-constexpr UINT_PTR MotionTimer=43105;
 constexpr UINT_PTR DropHoverTimer=43107;
 constexpr UINT_PTR IconRetryTimer=43108;
 constexpr UINT_PTR ScrollBarFadeTimer=43109;
@@ -216,10 +215,14 @@ struct OrganizerSession::Impl {
                     const float dt=lastMotionTime>0.0?std::min(.05f,std::max(0.f,static_cast<float>(now-lastMotionTime))):0.f;
                     lastMotionTime=now;
                     const auto baseLayout=LayoutOrganizer(w,h,*c,view);
-                    view.scroll=std::clamp(view.scroll,0.f,baseLayout.maxScroll);
-                    view.tabScroll=std::clamp(view.tabScroll,0.f,baseLayout.maxTabScroll);
                     const float prevVisualScroll=visualScroll;
-                    visualScroll=std::clamp(visualScroll,0.f,baseLayout.maxScroll);
+                    // A folded strip has tabs but no list viewport. Clamp the
+                    // list position only when the expanded layout is available.
+                    if(!baseLayout.collapsed){
+                        view.scroll=std::clamp(view.scroll,0.f,baseLayout.maxScroll);
+                        visualScroll=std::clamp(visualScroll,0.f,baseLayout.maxScroll);
+                    }
+                    view.tabScroll=std::clamp(view.tabScroll,0.f,baseLayout.maxTabScroll);
                     visualTabScroll=std::clamp(visualTabScroll,0.f,baseLayout.maxTabScroll);
                     scrollAnimating=StepSmoothScroll(visualScroll,scrollVelocity,view.scroll,dt,reducedMotion||Collapsed());
                     tabScrollAnimating=StepSmoothScroll(visualTabScroll,tabScrollVelocity,view.tabScroll,dt,reducedMotion);
@@ -542,11 +545,18 @@ struct OrganizerSession::Impl {
             hover.reset();
             return true;
         }
-        void DrainPendingWheel(HWND hwnd){
+        bool DrainPendingWheel(HWND hwnd){
+            bool changed=false;
             MSG msg{};
             while(PeekMessageW(&msg,hwnd,WM_MOUSEWHEEL,WM_MOUSEWHEEL,PM_REMOVE)){
-                ApplyWheelDelta(hwnd,msg.wParam,msg.lParam);
+                // PeekMessage also retrieves WM_QUIT regardless of the message filter.
+                if(msg.message==WM_QUIT){
+                    PostQuitMessage(static_cast<int>(msg.wParam));
+                    break;
+                }
+                changed|=ApplyWheelDelta(hwnd,msg.wParam,msg.lParam);
             }
+            return changed;
         }
         void StepMotionFrame(){
             const double now=NowSeconds();
@@ -811,7 +821,7 @@ struct OrganizerSession::Impl {
             if(nameTip&&IsWindow(nameTip))DestroyWindow(nameTip);
             nameTip=nullptr;nameTipHit={};nameTipText.clear();
             motionClock.Pause();motionClockActive=false;pendingInteractivePaint=false;
-            if(window.Handle()){KillTimer(window.Handle(),MotionTimer);KillTimer(window.Handle(),TabPressTimer);KillTimer(window.Handle(),DropHoverTimer);KillTimer(window.Handle(),ScrollBarFadeTimer);}
+            if(window.Handle()){KillTimer(window.Handle(),TabPressTimer);KillTimer(window.Handle(),DropHoverTimer);KillTimer(window.Handle(),ScrollBarFadeTimer);}
             PlanIconRetry(false);missingIcons=false;
             shownId.clear();wasFolded=false;
             motion.Reset();interaction.Clear();interaction.EndDrag();pointer.reset();marquee.reset();
@@ -988,7 +998,6 @@ struct OrganizerSession::Impl {
             FinishTitle(true);FinishItemRename(false);DestroyEditor();
             editorKind=ItemEditor;
             renameItemIndex=index;
-            view.editingItem=index;
             renameItemId=item.id;
             renameOldPath=oldPath.wstring();
             renameHiddenExt=std::move(hiddenExt);
@@ -997,6 +1006,7 @@ struct OrganizerSession::Impl {
             if(!editor){renameItemIndex.reset();renameItemId.clear();renameOldPath.clear();renameHiddenExt.clear();owner.error="editor";return false;}
             window_layer::Register(editor,window_layer::Kind::Editor,window.Handle());
             if(!direct_write_edit::Attach(editor)){DestroyWindow(editor);editor=nullptr;renameItemIndex.reset();renameItemId.clear();renameOldPath.clear();renameHiddenExt.clear();owner.error="editor";return false;}
+            view.editingItem=index;
             SetPropW(editor,L"LumeOrganizerEditor",reinterpret_cast<HANDLE>(this));
             editorProcedure=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(editor,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(EditProcedure)));
             SendMessageW(editor,EM_SETLIMITTEXT,220,0);
@@ -1572,6 +1582,122 @@ struct OrganizerSession::Impl {
             nameTipHit=hit;
             SendMessageW(nameTip,TTM_TRACKACTIVATE,TRUE,reinterpret_cast<LPARAM>(&tool));
         }
+        std::optional<LRESULT> HandleTimer(HWND hwnd, WPARAM w) {
+            if(w==IconRetryTimer){
+                if(!iconRetryArmed)return 0;
+                if(!missingIcons||!window.ContentVisible()){PlanIconRetry(false);return 0;}
+                // The cache owns the five- and thirty-second cooldowns and
+                // per-path attempt limit. Successful icons are never reloaded.
+                SharedOrganizerIconCache().RetryMissing();
+                if(++iconRetryChecks>=7)PlanIconRetry(false);
+                return 0;
+            }
+            if(w==ScrollBarFadeTimer){
+                KillTimer(hwnd,ScrollBarFadeTimer);
+                if(!scrollBarHover&&!scrollBarDragging&&scrollBarAlpha>0.f){
+                    if(!reducedMotion&&lastMotionTime<=0.0)lastMotionTime=NowSeconds()-.008;
+                    window.Paint();
+                }
+                return 0;
+            }
+            if(w==DropHoverTimer){
+                if(!dropHoverPending)return 0;
+                if(GetTickCount64()<dropHoverDue)return 0;
+                KillTimer(hwnd,DropHoverTimer);dropHoverPending=false;
+                if(!externalDrop||dropHoverTarget.empty())return 0;
+                if(dropHoverTarget!=ContentId()){
+                    const auto tabs=organizer::Tabs(owner.state,id);
+                    for(std::size_t i=0;i<tabs.size();++i)if(tabs[i]->id==dropHoverTarget){Activate(i);break;}
+                }
+                if(Collapsed()){ExpandTemporarily(false);dropExpanded=view.temporaryExpanded;}
+                return 0;
+            }
+            if(w==TabPressTimer){
+                KillTimer(hwnd,TabPressTimer);
+                if(pressed&&pressed->kind==OrganizerHit::Kind::Tab&&!dragging&&view.tabs.size()>1){
+                    view.liftedTab=pressed->index;dragging=true;SetCursor(LoadCursorW(nullptr,IDC_SIZEALL));
+                    POINT cursor{};GetCursorPos(&cursor);ScreenToClient(hwnd,&cursor);
+                    TrackLiftedTab(hwnd,MAKELPARAM(cursor.x,cursor.y));window.Paint();
+                }
+                return 0;
+            }
+            return {};
+        }
+        std::optional<LRESULT> HandleKey(UINT message, WPARAM w, LPARAM l) {
+            if(w==VK_ESCAPE&&(interaction.Dragging()||marquee||pressed)){CancelDrag();return 0;}
+            if(interaction.Dragging()||marquee)return 0;
+            if(w==VK_ESCAPE&&view.searchOpen){CloseSearch();return 0;}
+            if(w==VK_ESCAPE&&view.temporaryExpanded){CollapseTemporary();return 0;}
+            if(Collapsed()&&(w==VK_RETURN||w==VK_SPACE)){ExpandTemporarily();return 0;}
+            if(w=='A'&&(GetKeyState(VK_CONTROL)&0x8000)){
+                interaction.SelectAll(ItemIds(true));SyncSelection();if(!view.selection.empty())view.selected=view.selection.front();
+                window.Paint();return 0;
+            }
+            if(w=='F'&&(GetKeyState(VK_CONTROL)&0x8000)){if(!view.searchOpen)ToggleSearch();else if(editor)SetFocus(editor);return 0;}
+            if(w==VK_APPS||(w==VK_F10&&(GetKeyState(VK_SHIFT)&0x8000))){Menu(MAKELPARAM(-1,-1));return 0;}
+            if((w==VK_RETURN||w==VK_F2)&&titleFocused){BeginEditor(TitleEditor);return 0;}
+            if(w==VK_F2&&view.selected){BeginItemRename(*view.selected);return 0;}
+            if((w==VK_RETURN||w==VK_SPACE)&&view.selected){Open(*view.selected);return 0;}
+            if(w==VK_DELETE&&!interaction.Selected().empty()){RemoveSelection();return 0;}
+            if(w==VK_TAB&&(GetKeyState(VK_CONTROL)&0x8000)){CycleTab((GetKeyState(VK_SHIFT)&0x8000)!=0);return 0;}
+            if(w==VK_TAB){
+                const auto visible=VisibleIndices();
+                if(!view.selected&&!titleFocused)titleFocused=true;
+                else if(titleFocused){titleFocused=false;if(!visible.empty())view.selected=visible.front();}
+                else{
+                    const auto found=std::find(visible.begin(),visible.end(),*view.selected);
+                    if(found!=visible.end()&&found+1!=visible.end())view.selected=*(found+1);
+                    else{view.selected.reset();titleFocused=true;}
+                }
+                if(view.selected)SelectFocus(*view.selected);else{interaction.Clear();SyncSelection();}
+                RevealSelection();window.Paint();return 0;
+            }
+            if((w==VK_LEFT||w==VK_RIGHT||w==VK_UP||w==VK_DOWN)&&view.selected){
+                const auto* c=Collection();const auto selected=*view.selected;
+                const bool back=w==VK_LEFT||w==VK_UP;
+                const bool alt=(GetKeyState(VK_MENU)&0x8000)||
+                    (message==WM_SYSKEYDOWN&&(l&(static_cast<LPARAM>(1)<<29)));
+                if(alt&&!view.filtered&&
+                    (w==VK_LEFT||w==VK_RIGHT||Collapsed())){
+                    if((back&&selected>0)||(!back&&selected+1<c->items.size())){
+                        std::vector<std::string> ids;for(const auto& item:c->items)ids.push_back(item.id);
+                        const auto next=back?selected-1:selected+1;std::swap(ids[selected],ids[next]);
+                        const auto content=ContentId();
+                        const bool ok=owner.Apply([&](auto& state){organizer::Reorder(*organizer::Find(state,content),ids);});
+                        if(ok)SelectFocus(next);
+                        owner.Publish(!ok);
+                    }
+                }else{
+                    const auto visible=VisibleIndices();
+                    const auto found=std::find(visible.begin(),visible.end(),selected);
+                    if(found!=visible.end()){
+                        if(back&&found!=visible.begin())SelectFocus(*(found-1),false,(GetKeyState(VK_SHIFT)&0x8000)!=0);
+                        else if(!back&&found+1!=visible.end())SelectFocus(*(found+1),false,(GetKeyState(VK_SHIFT)&0x8000)!=0);
+                    }
+                }
+                RevealSelection();window.Paint();return 0;
+            }
+            return {};
+        }
+        LRESULT HandleFileDrop(HDROP drop) {
+            struct FinishDrop {HDROP handle;~FinishDrop(){DragFinish(handle);}} finish{drop};
+            const UINT count=DragQueryFileW(drop,0xffffffff,nullptr,0);
+            bool valid=true;std::size_t pathBytes=0;std::vector<std::string> paths;
+            paths.reserve(std::min<std::size_t>(count,256));
+            for(UINT i=0;valid&&i<count;++i){
+                const UINT length=DragQueryFileW(drop,i,nullptr,0);
+                if(!length||length>32767){valid=false;break;}
+                std::wstring value(length+1,L'\0');
+                if(DragQueryFileW(drop,i,value.data(),length+1)!=length){valid=false;break;}
+                value.resize(length);const auto text=OrganizerUtf8(value);
+                constexpr auto overhead=1+2*sizeof(std::string);
+                const auto remaining=organizer::MaxStateBytes-pathBytes;
+                if(text.empty()||remaining<overhead||text.size()>remaining-overhead){valid=false;break;}
+                pathBytes+=text.size()+overhead;paths.push_back(text);
+            }
+            const bool ok=valid&&owner.AddPaths(ContentId(),paths);if(!valid)owner.error="invalid";
+            owner.Publish(!ok);return 0;
+        }
         std::optional<LRESULT> Event(HWND hwnd,UINT message,WPARAM w,LPARAM l){
             if(owner.stopped||stopping||!Collection())return {};
             static const UINT dragImageMessage=RegisterWindowMessageW(DI_GETDRAGIMAGE);
@@ -1600,15 +1726,7 @@ struct OrganizerSession::Impl {
                 else window.Paint();
                 return {};
             }
-            if(message==WM_TIMER&&w==IconRetryTimer){
-                if(!iconRetryArmed)return 0;
-                if(!missingIcons||!window.ContentVisible()){PlanIconRetry(false);return 0;}
-                // The cache owns the five- and thirty-second cooldowns and
-                // per-path attempt limit. Successful icons are never reloaded.
-                SharedOrganizerIconCache().RetryMissing();
-                if(++iconRetryChecks>=7)PlanIconRetry(false);
-                return 0;
-            }
+            if(message==WM_TIMER)return HandleTimer(hwnd,w);
             if(message==NativeWidgetWindow::FrameMessage){
                 // Release the vblank latch only AFTER this frame finishes painting,
                 // so a 240 Hz FrameClock cannot re-post FrameMessage mid-Paint
@@ -1621,31 +1739,8 @@ struct OrganizerSession::Impl {
                 DrainPendingWheel(hwnd);
                 StepMotionFrame();return 0;
             }
-            if(message==WM_TIMER&&w==ScrollBarFadeTimer){
-                KillTimer(hwnd,ScrollBarFadeTimer);
-                if(!scrollBarHover&&!scrollBarDragging&&scrollBarAlpha>0.f){
-                    if(!reducedMotion&&lastMotionTime<=0.0)lastMotionTime=NowSeconds()-.008;
-                    window.Paint();
-                }
-                return 0;
-            }
-            if(message==WM_TIMER&&w==MotionTimer){
-                StepMotionFrame();return 0;
-            }
             if(message==WM_CONTEXTMENU){Menu(l);return 0;}
             if(message==organizer_icon_ipc::ContextMenuFinishedMessage){owner.desktopSource.Refresh();return 0;}
-            if(message==WM_TIMER&&w==DropHoverTimer){
-                if(!dropHoverPending)return 0;
-                if(GetTickCount64()<dropHoverDue)return 0;
-                KillTimer(hwnd,DropHoverTimer);dropHoverPending=false;
-                if(!externalDrop||dropHoverTarget.empty())return 0;
-                if(dropHoverTarget!=ContentId()){
-                    const auto tabs=organizer::Tabs(owner.state,id);
-                    for(std::size_t i=0;i<tabs.size();++i)if(tabs[i]->id==dropHoverTarget){Activate(i);break;}
-                }
-                if(Collapsed()){ExpandTemporarily(false);dropExpanded=view.temporaryExpanded;}
-                return 0;
-            }
             if(message==WM_COMMAND){
                 const auto command=LOWORD(w);
                 if(command==CheckFocus||command==MergeCommand||command==LumeWidgetMenu::OrganizerMaterialNone||
@@ -1667,15 +1762,6 @@ struct OrganizerSession::Impl {
                     MulDiv(compact?OrganizerCollapsedHeight:ExpandedMaxHeight,dpi?dpi:96,96)};
                 return 0;
             }
-            if(message==WM_TIMER&&w==TabPressTimer){
-                KillTimer(hwnd,TabPressTimer);
-                if(pressed&&pressed->kind==OrganizerHit::Kind::Tab&&!dragging&&view.tabs.size()>1){
-                    view.liftedTab=pressed->index;dragging=true;SetCursor(LoadCursorW(nullptr,IDC_SIZEALL));
-                    POINT cursor{};GetCursorPos(&cursor);ScreenToClient(hwnd,&cursor);
-                    TrackLiftedTab(hwnd,MAKELPARAM(cursor.x,cursor.y));window.Paint();
-                }
-                return 0;
-            }
             if(message==WM_MOVE&&windowMoving){POINT cursor{};GetCursorPos(&cursor);owner.HighlightMerge(*this,cursor);}
             if(message==WM_SIZE||message==WM_MOVE||message==WM_DPICHANGED){
                 PositionEditor();
@@ -1690,9 +1776,7 @@ struct OrganizerSession::Impl {
             }
             if(message==WM_MOUSEWHEEL){
                 bool changed=ApplyWheelDelta(hwnd,w,l);
-                MSG msg{};
-                while(PeekMessageW(&msg,hwnd,WM_MOUSEWHEEL,WM_MOUSEWHEEL,PM_REMOVE))
-                    changed|=ApplyWheelDelta(hwnd,msg.wParam,msg.lParam);
+                changed|=DrainPendingWheel(hwnd);
                 if(!changed)return 0;
                 const double now=NowSeconds();
                 if(!motionClockActive||reducedMotion){
@@ -1940,81 +2024,8 @@ struct OrganizerSession::Impl {
                 }
                 return 0;
             }
-            if(message==WM_KEYDOWN||message==WM_SYSKEYDOWN){
-                if(w==VK_ESCAPE&&(interaction.Dragging()||marquee||pressed)){CancelDrag();return 0;}
-                if(interaction.Dragging()||marquee)return 0;
-                if(w==VK_ESCAPE&&view.searchOpen){CloseSearch();return 0;}
-                if(w==VK_ESCAPE&&view.temporaryExpanded){CollapseTemporary();return 0;}
-                if(Collapsed()&&(w==VK_RETURN||w==VK_SPACE)){ExpandTemporarily();return 0;}
-                if(w=='A'&&(GetKeyState(VK_CONTROL)&0x8000)){
-                    interaction.SelectAll(ItemIds(true));SyncSelection();if(!view.selection.empty())view.selected=view.selection.front();
-                    window.Paint();return 0;
-                }
-                if(w=='F'&&(GetKeyState(VK_CONTROL)&0x8000)){if(!view.searchOpen)ToggleSearch();else if(editor)SetFocus(editor);return 0;}
-                if(w==VK_APPS||(w==VK_F10&&(GetKeyState(VK_SHIFT)&0x8000))){Menu(MAKELPARAM(-1,-1));return 0;}
-                if((w==VK_RETURN||w==VK_F2)&&titleFocused){BeginEditor(TitleEditor);return 0;}
-                if(w==VK_F2&&view.selected){BeginItemRename(*view.selected);return 0;}
-                if((w==VK_RETURN||w==VK_SPACE)&&view.selected){Open(*view.selected);return 0;}
-                if(w==VK_DELETE&&!interaction.Selected().empty()){RemoveSelection();return 0;}
-                if(w==VK_TAB&&(GetKeyState(VK_CONTROL)&0x8000)){CycleTab((GetKeyState(VK_SHIFT)&0x8000)!=0);return 0;}
-                if(w==VK_TAB){
-                    const auto visible=VisibleIndices();
-                    if(!view.selected&&!titleFocused)titleFocused=true;
-                    else if(titleFocused){titleFocused=false;if(!visible.empty())view.selected=visible.front();}
-                    else{
-                        const auto found=std::find(visible.begin(),visible.end(),*view.selected);
-                        if(found!=visible.end()&&found+1!=visible.end())view.selected=*(found+1);
-                        else{view.selected.reset();titleFocused=true;}
-                    }
-                    if(view.selected)SelectFocus(*view.selected);else{interaction.Clear();SyncSelection();}
-                    RevealSelection();window.Paint();return 0;
-                }
-                if((w==VK_LEFT||w==VK_RIGHT||w==VK_UP||w==VK_DOWN)&&view.selected){
-                    const auto* c=Collection();const auto selected=*view.selected;
-                    const bool back=w==VK_LEFT||w==VK_UP;
-                    const bool alt=(GetKeyState(VK_MENU)&0x8000)||
-                        (message==WM_SYSKEYDOWN&&(l&(static_cast<LPARAM>(1)<<29)));
-                    if(alt&&!view.filtered&&
-                        (w==VK_LEFT||w==VK_RIGHT||Collapsed())){
-                        if((back&&selected>0)||(!back&&selected+1<c->items.size())){
-                            std::vector<std::string> ids;for(const auto& item:c->items)ids.push_back(item.id);
-                            const auto next=back?selected-1:selected+1;std::swap(ids[selected],ids[next]);
-                            const auto content=ContentId();
-                            const bool ok=owner.Apply([&](auto& state){organizer::Reorder(*organizer::Find(state,content),ids);});
-                            if(ok)SelectFocus(next);
-                            owner.Publish(!ok);
-                        }
-                    }else{
-                        const auto visible=VisibleIndices();
-                        const auto found=std::find(visible.begin(),visible.end(),selected);
-                        if(found!=visible.end()){
-                            if(back&&found!=visible.begin())SelectFocus(*(found-1),false,(GetKeyState(VK_SHIFT)&0x8000)!=0);
-                            else if(!back&&found+1!=visible.end())SelectFocus(*(found+1),false,(GetKeyState(VK_SHIFT)&0x8000)!=0);
-                        }
-                    }
-                    RevealSelection();window.Paint();return 0;
-                }
-            }
-            if(message==WM_DROPFILES){
-                const auto drop=reinterpret_cast<HDROP>(w);
-                struct FinishDrop {HDROP handle;~FinishDrop(){DragFinish(handle);}} finish{drop};
-                const UINT count=DragQueryFileW(drop,0xffffffff,nullptr,0);
-                bool valid=true;std::size_t pathBytes=0;std::vector<std::string> paths;
-                paths.reserve(std::min<std::size_t>(count,256));
-                for(UINT i=0;valid&&i<count;++i){
-                    const UINT length=DragQueryFileW(drop,i,nullptr,0);
-                    if(!length||length>32767){valid=false;break;}
-                    std::wstring value(length+1,L'\0');
-                    if(DragQueryFileW(drop,i,value.data(),length+1)!=length){valid=false;break;}
-                    value.resize(length);const auto text=OrganizerUtf8(value);
-                    constexpr auto overhead=1+2*sizeof(std::string);
-                    const auto remaining=organizer::MaxStateBytes-pathBytes;
-                    if(text.empty()||remaining<overhead||text.size()>remaining-overhead){valid=false;break;}
-                    pathBytes+=text.size()+overhead;paths.push_back(text);
-                }
-                const bool ok=valid&&owner.AddPaths(ContentId(),paths);if(!valid)owner.error="invalid";
-                owner.Publish(!ok);return 0;
-            }
+            if(message==WM_KEYDOWN||message==WM_SYSKEYDOWN)return HandleKey(message,w,l);
+            if(message==WM_DROPFILES)return HandleFileDrop(reinterpret_cast<HDROP>(w));
             return {};
         }
         Impl& owner;std::string id,shownId;OrganizerViewState view;

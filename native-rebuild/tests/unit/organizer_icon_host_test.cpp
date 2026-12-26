@@ -318,7 +318,15 @@ int main(int argc,char** argv) {
     if(probeLength&&probeLength<ARRAYSIZE(probeOutput))return RecordWorkingDirectoryProbe(probeOutput);
     // A fresh helper starts without COM. Verify initialization before handing
     // a folder/shortcut to the Shell, and balanced cleanup on both outcomes.
-    IconFiles folderFixture(std::filesystem::temp_directory_path()/
+    // TEMP can contain an 8.3 alias. Use long names from the outset so a
+    // Shell link round trip and the child CWD probe can require exact paths.
+    const auto temp=std::filesystem::temp_directory_path();
+    std::wstring longTemp(32768,L'\0');
+    const auto tempLength=GetLongPathNameW(temp.c_str(),longTemp.data(),static_cast<DWORD>(longTemp.size()));
+    Check(tempLength&&tempLength<longTemp.size(),"expand the existing temporary directory for Shell fixtures");
+    longTemp.resize(tempLength);
+    Check(std::filesystem::equivalent(temp,longTemp),"long and short paths identify the same temporary directory");
+    IconFiles folderFixture(std::filesystem::path(longTemp)/
         (L"lume-folder-open-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64())));
     if(argc==2&&std::string_view(argv[1])=="--shell-context-menu"){
         wchar_t executable[32768]{};

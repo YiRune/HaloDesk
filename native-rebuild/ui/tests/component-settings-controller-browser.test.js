@@ -8,8 +8,8 @@ test('real app routes registered component pages, native feedback and repeated D
 },async t=>{
   const output=fileURLToPath(new URL('../../../build-artifacts/decoupling-20261108-round2/ui/browser-controller/',import.meta.url));
   const harness=await createBrowserHarness(output);
-  const routes=['clock','calendar','performance','spectrum','todayTodo','almanac','weather',
-    'organizer','icons','taskbar','minimize','radial','dock','dynamicIsland'];
+  const routes=['clock','calendar','performance','deviceBattery','spectrum','todayTodo','almanac',
+    'pomodoro','countdown','moments','weather','organizer','icons','taskbar','dock','dynamicIsland'];
   let samples=0;
   try {
     for(const viewport of viewports) {
@@ -19,12 +19,25 @@ test('real app routes registered component pages, native feedback and repeated D
           await page.evaluate(scope=>componentFixture.navigate(scope),scope);
           const panel=page.locator(`[data-settings-scope="${scope}"]`);
           await panel.waitFor({state:'visible'});
-          for(const tab of ['settings','details','settings']) {
-            await panel.locator(`[data-tab="${tab}"]`).click();
+          if(scope==='dynamicIsland') {
+            for(const tab of ['home','notifications','settings','home']) {
+              await panel.locator(`[data-tab="${tab}"]`).click();
+              assert.equal(await panel.count(),1,`${scope}: only its registered page is mounted`);
+              assert.equal(await panel.locator(`[data-tab="${tab}"]`).getAttribute('aria-selected'),'true');
+              assert.ok((await panel.locator('.settings-body').textContent()).trim(),`${scope}: ${tab} content remains`);
+              samples++;
+            }
+          } else {
             assert.equal(await panel.count(),1,`${scope}: only its registered page is mounted`);
-            assert.equal(await panel.locator(`[data-tab="${tab}"]`).getAttribute('aria-selected'),'true');
-            assert.ok((await panel.locator('.settings-body').textContent()).trim(),`${scope}: ${tab} content remains`);
-            samples++;
+            assert.ok((await panel.locator('.settings-body').textContent()).trim(),`${scope}: settings content remains`);
+            const infoButton=panel.locator('[data-action="toggle-settings-info"]');
+            const infoPanel=panel.locator('[data-settings-info]');
+            await infoButton.click();
+            assert.equal(await infoPanel.evaluate(element=>element.hidden),false,`${scope}: info panel opens`);
+            assert.ok((await infoPanel.textContent()).trim(),`${scope}: info content remains`);
+            await infoButton.click();
+            assert.equal(await infoPanel.evaluate(element=>element.hidden),true,`${scope}: info panel closes`);
+            samples+=3;
           }
         }
         // The same controller sees both an inline status surface and a card
@@ -49,6 +62,6 @@ test('real app routes registered component pages, native feedback and repeated D
       } finally {await fixture.context.close();}
     }
   } finally {await harness.close();}
-  assert.equal(samples,routes.length*viewports.length*3);
+  assert.equal(samples,(routes.length-1)*viewports.length*3+viewports.length*4);
   t.diagnostic(`${samples} settings/details/back-to-settings samples across ${viewports.length} real viewports; ${output}`);
 });

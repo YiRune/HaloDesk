@@ -69,7 +69,6 @@ public:
     // Restore 前返回配置意图（新用户默认开启），异步恢复后自启值来自系统读回。
     application_settings::Preferences Preferences() const;
     application_settings::Preferences::PerformanceSettings PerformanceSettings() const;
-    bool BalancedMode() const;
     // UI thread: cancel, stop/wake the runtime dependency, then JoinShutdown.
     // HasWork stays true until the cancelled worker has actually exited.
     void Shutdown();

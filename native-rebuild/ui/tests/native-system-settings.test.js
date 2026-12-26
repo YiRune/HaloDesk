@@ -4,42 +4,27 @@ import {createBridge,validHostMessage} from '../bridge.js';
 import {initialState,reduce} from '../state.js';
 import {card} from '../pages.js';
 import {taskbarPage,taskbarStatus,taskbarNotice} from '../taskbar.js';
-import {minimizePage,minimizeStatus,minimizeNotice} from '../minimize.js';
 
 const taskbarMessage=(fields={})=>({
   version:1,type:'taskbar-state',enabled:false,running:false,transparentTaskbar:true,
   autoHideTaskbar:false,hideBehavior:'auto-hide',applying:false,pendingRecovery:false,taskbars:0,mode:'unavailable',
   error:'',loadStatus:'fresh',revision:0,...fields,
 });
-const minimizeMessage=(fields={})=>({
-  version:1,type:'minimize-state',enabled:false,running:false,durationMs:450,
-  restore:true,launch:false,multiMonitor:false,unhideTaskbar:true,unhideDurationMs:450,
-  engine:'modern',x64:false,x86:false,hosts:0,hooks:0,workers:0,entries:0,pendingCleanup:0,systemError:0,
-  error:'',loadStatus:'fresh',result:'snapshot',saved:false,...fields,
-});
-const enabledMinimize={enabled:true,running:true,x64:true,x86:true,hosts:2,hooks:4};
 
-test('taskbar and animation commands are exact and reject extra fields and coercion',()=>{
+test('taskbar commands are exact and reject extra fields, coercion and retired minimize commands',()=>{
   const sent=[],bridge=createBridge({postMessage:value=>sent.push(value)});
   for(const key of ['enabled','transparent','autoHide'])
     for(const value of [false,true])assert.equal(bridge.send('taskbar',key,value),true);
   for(const value of ['auto-hide','fully-hidden'])assert.equal(bridge.send('taskbar','hideBehavior',value),true);
-  for(const key of ['enabled','restore','launch','multiMonitor','unhideTaskbar'])
-    for(const value of [false,true])assert.equal(bridge.send('minimize',key,value),true);
-  for(const [key,values] of [['durationMs',[50,450,2000]],['unhideDurationMs',[0,450,5000]],['engine',['modern','classic']]])
-    for(const value of values)assert.equal(bridge.send('minimize',key,value),true);
-  for(const scope of ['taskbar','minimize'])assert.equal(bridge.send(scope,'reset'),true);
+  assert.equal(bridge.send('taskbar','reset'),true);
   assert.ok(sent.includes('v1|taskbar|transparent|false'));
-  assert.ok(sent.includes('v1|minimize|durationMs|2000'));
-  assert.equal(sent.at(-1),'v1|minimize|reset');
+  assert.equal(sent.at(-1),'v1|taskbar|reset');
   for(const args of [
     ['taskbar','enabled','true'],['taskbar','transparentTaskbar',true],['taskbar','reset',false],
     ['taskbar','hideBehavior',true],['taskbar','hideBehavior','hidden'],['taskbar','hideBehavior','fully-hidden','extra'],
-    ['minimize','durationMs',49],['minimize','durationMs',2001],['minimize','durationMs',50.5],
-    ['minimize','durationMs','450'],['minimize','durationMs',Infinity],['minimize','durationMs',NaN],
-    ['minimize','unhideDurationMs',-1],['minimize','unhideDurationMs',5001],
-    ['minimize','engine','modern|enabled|true'],['minimize','restore',1],['minimize','reset','extra'],
-    ['minimize','enabled',true,'extra'],
+    ['minimize','enabled',true],['minimize','restore',true],['minimize','launch',true],
+    ['minimize','multiMonitor',true],['minimize','unhideTaskbar',true],
+    ['minimize','durationMs',450],['minimize','unhideDurationMs',450],['minimize','engine','modern'],['minimize','reset'],
   ])assert.equal(bridge.send(...args),false,JSON.stringify(args));
 });
 
@@ -93,6 +78,27 @@ test('taskbar effect evidence crosses the bridge without treating core liveness 
   assert.equal(state.taskbar.taskbarType,'xaml');
 });
 
+test('taskbarType hidden is accepted across bridge and state reducer for fully hidden mode',()=>{
+  const evidence={effectStatus:'applied',taskbarType:'hidden',stage:'fully-hidden',hresult:0,registeredTaskbars:1,backgrounds:0,appliedTaskbars:0,
+    hideApplied:true,effectiveAutoHide:true,fullyHidden:true,autoHideDemand:false};
+  const msg=taskbarMessage({revision:2,loadStatus:'loaded',enabled:true,running:true,transparentTaskbar:false,
+    autoHideTaskbar:true,hideBehavior:'fully-hidden',...evidence});
+  assert.equal(validHostMessage(msg),true);
+  let state=reduce(initialState(),{type:'request',scope:'taskbar',key:'hideBehavior',value:'fully-hidden'});
+  state=reduce(state,{type:'host',message:msg});
+  assert.equal(state.taskbarStatus,'applied');
+  assert.equal(state.taskbar.taskbarType,'hidden');
+  assert.equal(state.taskbar.fullyHidden,true);
+  assert.equal(state.taskbar.hideApplied,true);
+  assert.match(taskbarStatus(state),/任务栏设置已应用/);
+  const partial=reduce(initialState(),{type:'host',message:taskbarMessage({revision:3,loadStatus:'loaded',enabled:true,running:true,
+    transparentTaskbar:true,autoHideTaskbar:true,hideBehavior:'fully-hidden',effectStatus:'pending',taskbarType:'hidden',
+    hideApplied:true,effectiveAutoHide:true,fullyHidden:true})});
+  assert.equal(partial.taskbar.taskbarType,'hidden');
+  assert.match(taskbarStatus(partial),/完全隐藏已应用/);
+  assert.equal(validHostMessage(taskbarMessage({taskbarType:'invalid'})),false);
+});
+
 test('taskbar reload, timeout and hiding have independent truthful notices',()=>{
   for(const [error,detail] of [['core-restart-required',/重启 Windows/],['core-attach-timeout',/0x80070102/],['core-failure',/已停止自动重试/]]) {
     const state=reduce(initialState(),{type:'host',message:taskbarMessage({revision:1,enabled:true,running:false,
@@ -113,82 +119,46 @@ test('taskbar reload, timeout and hiding have independent truthful notices',()=>
   assert.match(taskbarStatus(state),/等待任务栏隐藏效果确认/);
 });
 
-test('animation state validates runtime evidence and keeps legitimate failure snapshots',()=>{
-  assert.equal(validHostMessage(minimizeMessage()),true);
-  assert.equal(validHostMessage({version:1,type:'navigate',page:'minimize'}),true);
-  assert.equal(validHostMessage(minimizeMessage({...enabledMinimize,saved:true,result:'applied',loadStatus:'loaded'})),true);
-  for(const error of ['save','rollback','invalid-settings','missing-host','already-running','ipc',
-    'host-start','hook-install','stop-timeout','host-exited','unsupported-architecture','runtime'])
-    assert.equal(validHostMessage(minimizeMessage({error,systemError:2})),true,error);
-  for(const fields of [{durationMs:49},{durationMs:2001},{durationMs:'450'},{unhideDurationMs:-1},
-    {unhideDurationMs:5001},{engine:'future'},{restore:1},{hosts:3},{hooks:5},{workers:-1},
-    {entries:-1},{entries:0.5},{entries:'0'},{entries:4294967296},
-    {pendingCleanup:-1},{pendingCleanup:0.5},{pendingCleanup:false},{pendingCleanup:4294967296},
-    {systemError:4294967296},{x64:'true'},{hosts:1},{x86:true},{running:true},{error:'<script>'},{saved:true},{extra:true},
-    {saved:true,result:'applied',loadStatus:'loaded',error:'host-start'}])
-    assert.equal(validHostMessage(minimizeMessage(fields)),false,JSON.stringify(fields));
-  for(const key of Object.keys(minimizeMessage())) {
-    const message=minimizeMessage();delete message[key];assert.equal(validHostMessage(message),false,key);
-  }
+test('retired minimize state and navigation messages are rejected',()=>{
+  const legacy={version:1,type:'minimize-state',enabled:false,running:false,durationMs:450,
+    restore:true,launch:false,multiMonitor:false,unhideTaskbar:true,unhideDurationMs:450,
+    engine:'modern',x64:false,x86:false,hosts:0,hooks:0,workers:0,entries:0,pendingCleanup:0,systemError:0,
+    error:'',loadStatus:'fresh',result:'snapshot',saved:false};
+  assert.equal(validHostMessage(legacy),false);
+  assert.equal(validHostMessage({version:1,type:'navigate',page:'minimize'}),false);
+  const state=initialState();
+  assert.equal(Object.hasOwn(state,'minimize'),false);
+  assert.equal(Object.hasOwn(state,'minimizeStatus'),false);
+  assert.equal(reduce(state,{type:'navigate',view:'minimize'}),state);
+  assert.equal(reduce(state,{type:'host',message:legacy}),state);
 });
 
-test('native animation lifecycle snapshots reach the subscribed page state',()=>{
-  let receive,state=initialState();
-  const bridge=createBridge({addEventListener:(_,listener)=>{receive=listener;}});
-  bridge.subscribe(message=>{state=reduce(state,{type:'host',message});});
-  receive({data:minimizeMessage()});
-  assert.equal(state.minimizeStatus,'idle','the native snapshot must release the loading controls');
-  receive({data:minimizeMessage({...enabledMinimize,saved:true,result:'applied',loadStatus:'loaded'})});
-  assert.equal(state.minimizeStatus,'saved');
-  assert.equal(state.minimize.enabled,true);
-  receive({data:minimizeMessage({enabled:true,workers:1,entries:1,pendingCleanup:1,
-    error:'stop-timeout',result:'applied',loadStatus:'loaded'})});
-  assert.equal(state.minimizeStatus,'error','retained cleanup ownership must remain visible as a failure');
-  assert.equal(state.minimizeError,'stop-timeout');
-});
-
-test('pages preserve source controls and report recovery or incomplete runtime without success notices',()=>{
-  const initial=initialState(),taskbarHtml=taskbarPage(initial),minimizeHtml=minimizePage(initial);
+test('pages preserve source controls and report recovery without success notices',()=>{
+  const initial=initialState(),taskbarHtml=taskbarPage(initial);
   assert.match(taskbarHtml,/data-settings-scope="taskbar"/);
   assert.match(taskbarHtml,/任务栏透明化/);assert.match(taskbarHtml,/自动隐藏任务栏/);
-  assert.match(minimizeHtml,/data-settings-scope="minimize"/);
-  assert.match(minimizeHtml,/id="minimize-durationMs"[^>]+value="450"/);
-  assert.match(minimizeHtml,/id="minimize-unhideDurationMs"[^>]+value="450"/);
-  assert.match(minimizeHtml,/data-select-value="modern"/);
-  assert.match(minimizePage(initial,'details'),/默认关闭/);
   for(const fields of [{error:'core-start'},{pendingRecovery:true},{enabled:true}]) {
     const state=reduce(reduce(initial,{type:'request',scope:'taskbar'}),
       {type:'host',message:taskbarMessage({revision:1,loadStatus:'loaded',...fields})});
     assert.doesNotMatch(taskbarStatus(state),/已应用|已保存|保存成功/);
     assert.equal(taskbarNotice(state,{hasInlineStatus:true}),null);
   }
-  const unavailable=reduce(initial,{type:'unavailable',scope:'minimize'});
-  assert.match(minimizeNotice(unavailable),/宿主未连接/);
-  const missing=reduce(initial,{type:'host',message:minimizeMessage({error:'missing-host',systemError:2})});
-  assert.match(minimizeStatus(missing),/32 位.*64 位.*2/);
-  assert.doesNotMatch(minimizeNotice(missing),/已应用|已保存|运行中/);
-  assert.equal(minimizeNotice(missing,{hasInlineStatus:true}),null);
 });
 
-test('source defaults and direct settings routes are represented without optimistic enable',()=>{
+test('source defaults and direct taskbar route are represented without optimistic enable',()=>{
   let state=initialState();
-  assert.ok(state.taskbar);assert.ok(state.minimize);
+  assert.ok(state.taskbar);
   assert.deepEqual([state.taskbar.enabled,state.taskbar.transparentTaskbar,state.taskbar.autoHideTaskbar],[false,true,false]);
   const reset=reduce({...state,taskbar:{...state.taskbar,enabled:true,autoHideTaskbar:true}},
     {type:'request',scope:'taskbar',key:'reset'});
   assert.deepEqual(reset.taskbarPending,{transparentTaskbar:true,autoHideTaskbar:false,hideBehavior:'auto-hide'});
   assert.equal(reset.taskbar.enabled,true,'reset preserves the confirmed enable state');
-  assert.deepEqual([state.minimize.enabled,state.minimize.durationMs,state.minimize.restore,state.minimize.launch,
-    state.minimize.multiMonitor,state.minimize.unhideTaskbar,state.minimize.unhideDurationMs,state.minimize.engine],
-    [false,450,true,true,false,true,450,'modern']);
-  for(const scope of ['taskbar','minimize']) {
-    assert.equal(reduce(state,{type:'navigate',view:scope}).view,scope);
-    const pending=reduce(state,{type:'request',scope});
-    assert.equal(pending[scope].enabled,false);
-    assert.equal(pending[`${scope}Status`],'saving');
-    assert.match(card({id:scope,title:scope,toggle:true},pending),new RegExp(`data-action="${scope}-toggle" disabled`));
-    assert.equal(reduce(state,{type:'unavailable',scope:'all'})[`${scope}Status`],'unavailable');
-  }
+  assert.equal(reduce(state,{type:'navigate',view:'taskbar'}).view,'taskbar');
+  const pending=reduce(state,{type:'request',scope:'taskbar'});
+  assert.equal(pending.taskbar.enabled,false);
+  assert.equal(pending.taskbarStatus,'saving');
+  assert.match(card({id:'taskbar',title:'taskbar',toggle:true},pending),/data-action="taskbar-toggle" disabled/);
+  assert.equal(reduce(state,{type:'unavailable',scope:'all'}).taskbarStatus,'unavailable');
 });
 
 test('taskbar waits for a newer settled revision and holds confirmed preferences while applying',()=>{
@@ -202,7 +172,6 @@ test('taskbar waits for a newer settled revision and holds confirmed preferences
   state=reduce(state,{type:'host',message:taskbarMessage({revision:4,enabled:true,running:true,effectStatus:'applied',loadStatus:'loaded'})});
   assert.equal(state.taskbarStatus,'applied');
   assert.equal(state.taskbar.enabled,true);
-  assert.equal(state.minimizeStatus,'loading');
   const stale=reduce(state,{type:'host',message:taskbarMessage({revision:2,error:'save'})});
   assert.equal(stale,state,'late older snapshots cannot overwrite the current state');
 });
@@ -266,23 +235,6 @@ test('taskbar failures, unfinished recovery and stopped runtime cannot produce s
   assert.equal(state.taskbarStatus,'saving','operation is still running');
   state=reduce(state,{type:'host',message:taskbarMessage({revision:1,error:'core-start'})});
   assert.equal(state.taskbarStatus,'error');
-});
-
-test('animation snapshots cannot acknowledge requests and failed hosts never report saved',()=>{
-  let state=reduce(initialState(),{type:'request',scope:'minimize'});
-  state=reduce(state,{type:'host',message:minimizeMessage()});
-  assert.equal(state.minimizeStatus,'saving');
-  state=reduce(state,{type:'host',message:minimizeMessage({error:'missing-host',result:'applied',systemError:2})});
-  assert.equal(state.minimizeStatus,'error');
-  assert.equal(state.minimize.enabled,false);
-  assert.equal(state.taskbarStatus,'loading');
-  state=reduce(state,{type:'request',scope:'minimize'});
-  state=reduce(state,{type:'host',message:minimizeMessage({...enabledMinimize,result:'applied',saved:true,loadStatus:'loaded'})});
-  assert.equal(state.minimizeStatus,'saved');
-  state=reduce(state,{type:'host',message:minimizeMessage({enabled:true,error:'host-exited'})});
-  assert.equal(state.minimizeStatus,'error');
-  state=reduce(state,{type:'host',message:minimizeMessage({loadStatus:'recovered'})});
-  assert.equal(state.minimizeStatus,'recovered');
 });
 
 test('taskbar status only mentions restoring when the feature is off',async()=>{

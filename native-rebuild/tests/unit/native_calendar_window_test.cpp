@@ -1,4 +1,5 @@
 #include "platform/windows/calendar/native_calendar_window.h"
+#include "support/persistent_window.h"
 #include "platform/windows/calendar/calendar_renderer.h"
 #include "platform/windows/calendar/calendar_month_picker.h"
 #include "platform/windows/calendar_runtime.h"
@@ -799,7 +800,8 @@ int main(int argc,char** argv) {
     SendMessageW(hwnd,WM_CONTEXTMENU,0,MAKELPARAM(bounds.left+10,bounds.top+10));KillTimer(nullptr,timer);
     Check(!window.IsRunning(),"shutdown while modal original menu is active");
     Check(window.Start(),"restart after modal shutdown");
-    SendMessageW(window.Handle(),WM_CLOSE,0,0); Check(!window.Handle()&&!window.IsRunning(),"synchronous shutdown callback safe");
+    Check(lume::test::SurvivesExternalClose(window.Handle()), "Alt+F4 and external WM_CLOSE keep the widget open");
+    window.Stop(); Check(!window.Handle()&&!window.IsRunning(),"explicit shutdown releases calendar");
     for(int i=0;i<3;++i) { Check(window.Start(),"repeat start"); window.Stop(); window.Stop(); }
     NativeCalendarRuntime runtime(GetModuleHandleW(nullptr),[](calendar::Action){},[]{});
     Check(runtime.Apply(prefs)&&runtime.IsRunning(),"runtime start"); runtime.Shutdown();

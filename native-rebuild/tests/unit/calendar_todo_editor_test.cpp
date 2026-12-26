@@ -4,6 +4,8 @@
 #include <windows.h>
 #include <fstream>
 #include <memory>
+#include <string>
+#include <thread>
 #include <vector>
 using namespace lume::platform::windows;
 using namespace todo_test;
@@ -54,7 +56,7 @@ void Capture(HWND owner,HWND editor,const std::string &path){
  BITMAPFILEHEADER header{};header.bfType=0x4d42;header.bfOffBits=sizeof(header)+sizeof(info.bmiHeader);header.bfSize=header.bfOffBits+static_cast<DWORD>(width*height*4);std::ofstream out(path,std::ios::binary);out.write(reinterpret_cast<char*>(&header),sizeof(header));out.write(reinterpret_cast<char*>(&info.bmiHeader),sizeof(info.bmiHeader));out.write(static_cast<char*>(bits),width*height*4);Expect(out.good(),"screenshot written");SelectObject(dc,old);DeleteObject(bitmap);DeleteDC(dc);ReleaseDC(nullptr,screen);
 }
 }
-int main(int argc,char **argv){
+static void RunEditor(int argc,char **argv){
  char tracePath[MAX_PATH]{};
  HHOOK traceHook=nullptr;
  if(GetEnvironmentVariableA("LUME_TODO_TRACE",tracePath,MAX_PATH)) {
@@ -130,5 +132,22 @@ int main(int argc,char **argv){
  Expect(!dyingClock&&IsWindowEnabled(owner),"now callback self destruction is safe");
  auto dying=std::make_unique<CalendarTodoEditor>();Expect(dying->Open(instance,owner,bounds,96,prefs,time,seed,At(2026,9,25),{},[&](const todo::Command&){dying.reset();todo::CommandResult r;r.ok=true;return r;}),"self destruction case opens");Click(dying->Handle(),106);Expect(!dying&&IsWindowEnabled(owner),"synchronous callback destruction safe");
  Expect(editor.Open(instance,owner,bounds,144,prefs,time,seed,At(2026,9,25),{},[&](const todo::Command&){DestroyWindow(owner);todo::CommandResult r;r.ok=true;return r;}),"destroy owner callback opens");Click(editor.Handle(),106);Expect(!editor.IsOpen(),"synchronous owner destruction safe");
- Pump();if(traceHook)UnhookWindowsHookEx(traceHook);std::cout<<"calendar todo editor tests passed\n";
+ Pump();if(traceHook)UnhookWindowsHookEx(traceHook);
+}
+int main(int argc,char **argv){
+ // Keep the explicit screenshot run on the composited desktop. CTest sends
+ // its own input and must bind before creating windows or installing hooks.
+ if(argc>1)RunEditor(argc,argv);
+ else {
+  const auto name=L"LumeTodoEditor-"+std::to_wstring(GetCurrentProcessId());
+  const auto desktop=CreateDesktopW(name.c_str(),nullptr,nullptr,0,GENERIC_ALL,nullptr);
+  Expect(desktop!=nullptr,"create private todo editor desktop");
+  std::thread run([&]{
+   Expect(SetThreadDesktop(desktop)!=FALSE,"bind todo editor test to private desktop");
+   RunEditor(argc,argv);
+  });
+  run.join();
+  Expect(CloseDesktop(desktop)!=FALSE,"release private todo editor desktop");
+ }
+ std::cout<<"calendar todo editor tests passed\n";
 }

@@ -2,11 +2,6 @@
 #include <utility>
 
 namespace lume::taskbar {
-namespace {
-bool TransparencyDeferredByFullHide(const Preferences& p) {
-    return p.enabled && p.autoHideTaskbar && p.hideBehavior == HideBehavior::FullyHidden;
-}
-}  // namespace
 Controller::Controller(RecordStore& store, std::string path, ITaskbarPort& port)
     : store_(store), path_(std::move(path)), port_(port) {
     const auto loaded = store_.Load(path_);
@@ -247,7 +242,7 @@ bool Controller::MaintainHiding() {
 }
 void Controller::RepairOrphans() {
     const auto p = Effective();
-    if (p.enabled && p.autoHideTaskbar && p.hideBehavior == HideBehavior::FullyHidden) return;
+    if (TransparencyDeferredByFullHide(p)) return;
     if (record_.hiddenTaskbars.empty() && !orphansRepaired_) { port_.RepairHidden(); orphansRepaired_ = true; }
 }
 bool Controller::ApplyVisibility(bool fullyHidden, bool cloakOnly) {

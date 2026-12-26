@@ -1,4 +1,5 @@
 #include "apps/shell/desktop_application.h"
+#include "support/persistent_window.h"
 #include "core/weather/weather_preferences.h"
 #include "platform/windows/local_settings_file_store.h"
 #include <filesystem>
@@ -12,7 +13,7 @@ HWND WeatherWindow(){
     HWND result=nullptr;
     EnumThreadWindows(GetCurrentThreadId(),[](HWND hwnd,LPARAM data)->BOOL{
         wchar_t title[80]{};GetWindowTextW(hwnd,title,80);
-        if(std::wstring(title)==L"Lume 天气")*reinterpret_cast<HWND*>(data)=hwnd;
+        if(std::wstring(title)==L"HaloDesk 天气")*reinterpret_cast<HWND*>(data)=hwnd;
         return TRUE;
     },reinterpret_cast<LPARAM>(&result));
     return result;
@@ -53,7 +54,10 @@ struct Probe {
                 sawState=sawEnabled=sawMaterial=sawDistrict=sawRestoredDistrict=false;
                 stage=0;app->Open(shell::ManagerPage::Weather);
             }else{
-                stage=2;SendMessageW(widget,WM_CLOSE,0,0);Check(!IsWindow(widget),"native close releases weather window");
+                stage=2;
+                Check(lume::test::SurvivesExternalClose(widget), "Alt+F4 and external WM_CLOSE keep the widget open");
+                app->Dispatch(ui::PageCommand::WeatherDisable);
+                Check(!IsWindow(widget),"explicit disable releases window");
             }
         }
     }
@@ -94,6 +98,8 @@ int main(){
         return true;
       };
       const act=()=>{
+        const closeWhatsNew=document.querySelector('.hd-whats-new-backdrop[role="dialog"] [data-whats-new-close]');
+        if(closeWhatsNew){closeWhatsNew.click();return;}
         const province=document.querySelector('#weather-province');
         const prefecture=document.querySelector('#weather-prefecture');
         const district=document.querySelector('#weather-district');
@@ -108,7 +114,7 @@ int main(){
           settingsReady=true;document.querySelector('[data-action="back"]').click();return;
         }
         if(!opened){
-          const toggle=document.querySelector('.Card [data-action="weather-toggle"]');
+          const toggle=document.querySelector('.hd-card [data-action="weather-toggle"]');
           if(!toggle||toggle.disabled)return;
           if(toggle.getAttribute('aria-checked')!=='true'){
             if(!enabling){enabling=true;toggle.click();}return;
@@ -127,6 +133,7 @@ int main(){
       };
       const observer=new MutationObserver(act);
       observer.observe(document.querySelector('#content'),{subtree:true,childList:true,attributes:true});
+      observer.observe(document.body,{childList:true});
       act();
       window.addEventListener('beforeunload',()=>observer.disconnect(),{once:true});
     })();)JS";
@@ -140,6 +147,6 @@ int main(){
     const auto saved=store.Load(weatherPath);
     Check(saved.state==widget::LoadState::Loaded&&!saved.value.window.enabled&&!saved.value.window.frosted&&
         saved.value.city=="geo-6571345"&&saved.value.style==2,
-        "native close persisted district and appearance");
+        "explicit disable persisted district and appearance");
     return passed?0:1;
 }

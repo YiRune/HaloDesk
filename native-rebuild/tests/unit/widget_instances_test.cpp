@@ -281,7 +281,7 @@ int main() {
         reply = clocks.HandlePage(PageCommand::ClockSimple);
         Expect(reply && clocks.Selected().Snapshot().style == "simple" && clocks->Snapshot().style == "welfare", "a style chosen for the second leaves the first alone");
         // The page's size slider moves in single percents; sizes are kept in tens.
-        reply = clocks.HandlePage(static_cast<PageCommand>(static_cast<int>(PageCommand::ClockScaleFirst) + 137 - 50));
+        reply = clocks.HandlePage(static_cast<PageCommand>(static_cast<int>(PageCommand::ClockScaleFirst) + 137 - lume::clock::kMinScalePercent));
         Expect(reply && clocks.Selected().Snapshot().Active().scale == 140 && clocks->Snapshot().Active().scale == 100, "and so does its size");
         Expect(saved.size() == 2 && saved[clockPath].style == "welfare", "each time widget saved its own settings");
         reply = clocks.HandlePage(PageCommand::ClockDisable, clocks.Handle());

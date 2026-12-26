@@ -1,13 +1,11 @@
 #include "apps/shell/dynamic_island_session.h"
 #include "platform/windows/dynamic_island/off_work_voice_captions.h"
 #include "apps/shell/island_notification_preferences.h"
-#include "apps/shell/island_tools_preferences.h"
 #include "core/widget/widget_preferences_store.h"
 #include "platform/windows/local_settings_file_store.h"
 #include "platform/windows/text_util.h"
 #include "platform/windows/dynamic_island/island_window.h"
 #include "platform/windows/dynamic_island/island_helpers.h"
-#include "platform/windows/dynamic_island/island_tools_data.h"
 #include "platform/windows/dynamic_island/island_preview.h"
 #include "platform/windows/dynamic_island/notification_receiver.h"
 #include "platform/windows/dynamic_island/notification_audio.h"
@@ -126,7 +124,6 @@ struct DynamicIslandSession::Impl {
     std::deque<SavedReminder> reminderHistory;
     std::uint64_t nextReminderId = 0;
     std::shared_ptr<const std::vector<IslandHistoryEntry>> reminderHistoryView;
-    IslandToolsPreferences toolsPreferences;
     IslandReminderScheduler reminderScheduler;
     IslandNotificationReceiver notificationReceiver;
     struct PendingNotification { IslandNotification notice; std::uint64_t expires=0; bool deferredLogged=false; };
@@ -135,16 +132,12 @@ struct DynamicIslandSession::Impl {
     NotificationReceiverState lastReceiverState;
     bool notificationsEnabled=false;
     bool doNotDisturb=false;
-    std::string clipboardHotkey="Ctrl+Shift+V";
     static constexpr UINT NotificationWakeMessage=WM_APP+0x362;
     static constexpr UINT VolumeHudMessage=WM_APP+0x363;
-    static constexpr UINT LockKeyHudMessage=WM_APP+0x364;
     static constexpr UINT_PTR OffWorkTimer=1;
     static constexpr UINT_PTR LockKeyHudTimer=2;
-    static constexpr int ClipboardHotkeyId=0x4410;
     HWND hotkeyWindow=nullptr;
-    bool clipboardHotkeyRegistered=false;
-    bool rawInputRegistered=false;
+    bool lockKeyTimerActive=false;
     bool lastCapsLock=false,lastNumLock=false;
     IslandVolumeHudMonitor volumeHudMonitor;
     HWND notificationWakeWindow=nullptr;
@@ -162,11 +155,6 @@ struct DynamicIslandSession::Impl {
     widget::Preferences prefs;
     widget::LoadState load = widget::LoadState::Fresh;
     dynamic_island::Model model;
-    std::shared_ptr<IslandToolsData> tools;
-    HWND toolsWakeWindow=nullptr;
-    bool toolsWatching=false,toolsVisible=false,toolsApplying=false,toolsUpdatePending=false;
-    std::uint64_t toolsRevision=0;
-    std::string toolsError;
     IslandWindow window;
     std::vector<std::unique_ptr<IslandWindow>> mirrors;
     std::vector<IslandMonitor> screens;
@@ -205,19 +193,11 @@ struct DynamicIslandSession::Impl {
     }
     Impl(HINSTANCE module, DynamicIslandSessionOptions o, settings::IFileStore* f)
         : options(std::move(o)), instance(module), files(f?*f:local), notificationPreferences(files,options.preferencesPath),
-          toolsPreferences(files,options.preferencesPath),
           store(files,limits), prefs(widget::Defaults(limits)),
           window(module,[this](dynamic_island::Action action){Action(action);},options.notificationAllowed,
               options.editWidget) {
-        const auto path=std::filesystem::u8path(options.preferencesPath);
-        tools=std::make_shared<IslandToolsData>(!f&&path.is_absolute()?std::filesystem::path(path.wstring()+L".tools"):std::filesystem::path{});
-        const auto& toolSettings=toolsPreferences.Snapshot();
-        tools->ApplyPreferences(false,false,static_cast<std::size_t>(toolSettings.clipboardLimit));
-        toolsError=toolsPreferences.Error();
-        tools->onChanged=[this]{ToolsChanged();};
         LoadHistory();
         SyncHistory();
-        window.SetToolsData(tools);
         window.SetTodoSource(options.todos);
         const auto loaded=store.Load(options.preferencesPath);prefs=loaded.value;load=loaded.state;
         prefs.locked = true;
@@ -414,7 +394,7 @@ struct DynamicIslandSession::Impl {
     }
     void StopWindows() {analysisVisible=false;mirrors.clear();window.Stop();}
     bool ProjectDisplay(const widget::Preferences& next,const IslandDisplay& value) {
-        if(!next.enabled){StopWindows();StopHudAndHotkey();return true;}
+        if(!next.enabled){StopWindows();StopHud();return true;}
         if(screens.empty())return false;
         auto targets=screens;
         if(value.screen!=0){
@@ -428,7 +408,6 @@ struct DynamicIslandSession::Impl {
                 // Only the first window polls media and the display inventory.
                 if(action!=dynamic_island::Action::Tick)Action(action,mirrorIndex<mirrors.size()?mirrors[mirrorIndex]->Handle():nullptr);
             },options.notificationAllowed,options.editWidget);
-            mirror->SetToolsData(tools);
             mirror->SetDoNotDisturb(doNotDisturb);
             AttachHistory(*mirror);
             mirror->SetDeviceBattery(deviceBatterySnapshot, deviceBatteryBrandColors);
@@ -443,7 +422,7 @@ struct DynamicIslandSession::Impl {
         }
         mirrors.resize(targets.size()-1);
         RefreshAnalysisVisibility();
-        StartHudAndHotkey();
+        StartHud();
         return true;
     }
     void RefreshScreens() {
@@ -682,131 +661,6 @@ struct DynamicIslandSession::Impl {
         const bool receiving=notificationsEnabled&&((p.messagesQQ&&(runtime["qq"]=="connected"||runtime["qq"]=="attention"))||(p.messagesWeChat&&runtime["wechat"]=="listening"));
         state["runtime"]=runtime;state["receiving"]=receiving;state["availability"]=receiving?"ready":"not-connected";
         const auto encoded=state.dump(-1,' ',true);return {encoded.begin(),encoded.end()};
-    }
-    std::wstring ToolsState(const char* result="snapshot",bool saved=false,bool includeItems=true) const {
-        using Json=nlohmann::json;
-        Json items=Json::array();
-        if(includeItems)for(const auto& clip:tools->history){
-            if(!clip)continue;
-            const char* kind=clip->kind==IslandClip::Kind::Files?"files":clip->kind==IslandClip::Kind::Image?"image":"text";
-            std::wstring detail;
-            if(clip->kind==IslandClip::Kind::Files){
-                for(const auto& path:clip->files){
-                    if(!detail.empty())detail+=L"\n";
-                    detail+=path;
-                    if(detail.size()>IslandTextLimit){detail.resize(IslandTextLimit);break;}
-                }
-            }else if(clip->kind==IslandClip::Kind::Image){
-                detail=std::to_wstring(clip->imageWidth)+L" \u00d7 "+std::to_wstring(clip->imageHeight);
-            }
-            items.push_back({{"id",std::to_string(clip->id)},{"kind",kind},
-                {"label",text::Utf8(IslandClipLabel(*clip,english))},
-                {"text",clip->kind==IslandClip::Kind::Text?text::Utf8(clip->text):std::string{}},
-                {"detail",text::Utf8(detail)}});
-        }
-        const auto& p=toolsPreferences.Snapshot();
-        const Json state{{"version",1},{"type","island-tools-state"},
-            {"preferences",{{"clipboardEnabled",p.clipboardEnabled},{"stashEnabled",p.stashEnabled},{"clipboardLimit",p.clipboardLimit}}},
-            {"revision",toolsRevision},{"items",std::move(items)},{"stashCount",tools->files.size()},
-            {"result",result},{"saved",saved},{"error",toolsError}};
-        const auto encoded=state.dump(-1,' ',true);return {encoded.begin(),encoded.end()};
-    }
-    static LRESULT CALLBACK ToolsWakeProcedure(HWND hwnd,UINT message,WPARAM wparam,LPARAM lparam){
-        if(message==WM_NCCREATE){
-            const auto create=reinterpret_cast<CREATESTRUCTW*>(lparam);
-            SetWindowLongPtrW(hwnd,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(create->lpCreateParams));
-        }
-        const auto self=reinterpret_cast<Impl*>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
-        if(message==WM_TIMER&&wparam==1){
-            KillTimer(hwnd,1);
-            if(self){
-                self->toolsUpdatePending=false;
-                if(!self->stopped&&self->toolsWatching&&self->toolsVisible&&self->options.notify)
-                    self->options.notify(self->ToolsState());
-            }
-            return 0;
-        }
-        if(message==WM_NCDESTROY)SetWindowLongPtrW(hwnd,GWLP_USERDATA,0);
-        return DefWindowProcW(hwnd,message,wparam,lparam);
-    }
-    bool EnsureToolsWake(){
-        if(toolsWakeWindow)return true;
-        WNDCLASSW type{};type.hInstance=instance;type.lpfnWndProc=ToolsWakeProcedure;
-        type.lpszClassName=L"LumeIslandToolsDispatch";
-        if(!RegisterClassW(&type)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return false;
-        toolsWakeWindow=CreateWindowExW(0,type.lpszClassName,L"",0,0,0,0,0,HWND_MESSAGE,nullptr,instance,this);
-        return toolsWakeWindow!=nullptr;
-    }
-    void ClearToolsWake(){
-        if(toolsWakeWindow)DestroyWindow(toolsWakeWindow);
-        toolsWakeWindow=nullptr;toolsUpdatePending=false;
-    }
-    void ToolsChanged(){
-        ++toolsRevision;
-        if(stopped||toolsApplying||!toolsWatching||!toolsVisible||toolsUpdatePending||!EnsureToolsWake())return;
-        // The native model reports UI-thread mutations. A single timer folds
-        // bursts of clipboard changes into one snapshot only while requested.
-        toolsUpdatePending=SetTimer(toolsWakeWindow,1,80,nullptr)!=0;
-    }
-    void SetToolsVisible(bool visible){
-        toolsVisible=visible&&!stopped;
-        if(!toolsVisible){toolsWatching=false;ClearToolsWake();}
-    }
-    std::optional<std::wstring> HandleTools(std::wstring_view raw){
-        using Json=nlohmann::json;
-        if(stopped||raw.size()>1024||raw.find(L"island-tools")==std::wstring_view::npos)return {};
-        const auto message=Json::parse(raw,nullptr,false);
-        if(!message.is_object()||!message.contains("scope")||message["scope"]!="island-tools")return {};
-        const bool common=message.contains("version")&&message["version"].is_number_integer()&&message["version"]==1&&
-            message.contains("action")&&message["action"].is_string();
-        const auto action=common?message["action"].get<std::string>():std::string{};
-        const auto result=action=="set"?"applied":action=="copy"?"copied":action=="remove"?"removed":"snapshot";
-        const auto invalid=[&]{++toolsRevision;toolsError="invalid";return ToolsState(result,false);};
-        if(!common)return invalid();
-        if(action=="snapshot"&&message.size()==3)return ToolsState();
-        if(action=="watch"&&message.size()==4&&message.contains("value")&&message["value"].is_boolean()){
-            toolsWatching=message["value"].get<bool>();
-            if(toolsWatching&&toolsVisible)EnsureToolsWake();else ClearToolsWake();
-            return ToolsState("snapshot",false,toolsWatching);
-        }
-        if(action=="set"&&message.size()==5&&message.contains("key")&&message["key"].is_string()&&message.contains("value")){
-            auto next=toolsPreferences.Snapshot();
-            const auto key=message["key"].get<std::string>();const auto& value=message["value"];
-            if(key=="clipboardEnabled"&&value.is_boolean())next.clipboardEnabled=value.get<bool>();
-            else if(key=="stashEnabled"&&value.is_boolean())next.stashEnabled=value.get<bool>();
-            else if(key=="clipboardLimit"&&value.is_number_integer()&&value>=1&&value<=1000)next.clipboardLimit=value.get<int>();
-            else return invalid();
-            ++toolsRevision;
-            if(!toolsPreferences.Commit(next)){toolsError=toolsPreferences.Error();return ToolsState(result,false);}
-            toolsError.clear();toolsApplying=true;
-            tools->ApplyPreferences(false,false,static_cast<std::size_t>(next.clipboardLimit));
-            EachWindow([](auto& target){target.RefreshTools();});toolsApplying=false;
-            return ToolsState(result,true);
-        }
-        if((action!="copy"&&action!="remove")||message.size()!=4||!message.contains("id")||!message["id"].is_string())return invalid();
-        const auto idText=message["id"].get<std::string>();
-        std::uint64_t id=0;
-        if(idText.empty()||idText.front()=='0')return invalid();
-        for(const auto ch:idText){
-            if(ch<'0'||ch>'9'||id>(std::numeric_limits<std::uint64_t>::max()-static_cast<unsigned>(ch-'0'))/10)return invalid();
-            id=id*10+static_cast<unsigned>(ch-'0');
-        }
-        ++toolsRevision;
-        const auto clip=tools->FindClip(id);
-        if(!clip){toolsError="missing";return ToolsState(result,false);}
-        toolsError.clear();
-        if(action=="copy"){
-            const bool temporary=!toolsWakeWindow;
-            const auto owner=window.Handle()?window.Handle():EnsureToolsWake()?toolsWakeWindow:nullptr;
-            const bool copied=owner&&WriteIslandClipboard(owner,*clip);
-            if(copied)tools->selfCopySequence=GetClipboardSequenceNumber();else toolsError="clipboard";
-            if(temporary&&(!toolsWatching||!toolsVisible))ClearToolsWake();
-            return ToolsState(result,false);
-        }
-        toolsApplying=true;const bool removed=tools->RemoveClip(id);
-        EachWindow([](auto& target){target.RefreshTools();});toolsApplying=false;
-        if(!removed)toolsError="missing";
-        return ToolsState(result,removed);
     }
     void NotifyNotificationRuntime(){
         const auto runtime=NotificationRuntime();const auto encoded=runtime.dump();
@@ -1106,10 +960,6 @@ struct DynamicIslandSession::Impl {
         }
         const auto self=reinterpret_cast<Impl*>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
         if(!self||self->stopped)return DefWindowProcW(hwnd,message,wparam,lparam);
-        if(message==WM_HOTKEY&&static_cast<int>(wparam)==ClipboardHotkeyId){
-            self->TriggerClipboardQuick();
-            return 0;
-        }
         if(message==VolumeHudMessage&&wparam==1){
             const int packed=static_cast<int>(lparam);
             const bool muted=((packed>>16)&1)!=0;
@@ -1144,47 +994,27 @@ struct DynamicIslandSession::Impl {
         hotkeyWindow=CreateWindowExW(0,type.lpszClassName,L"",0,0,0,0,0,HWND_MESSAGE,nullptr,instance,this);
         return hotkeyWindow!=nullptr;
     }
-    void ApplyClipboardHotkey(){
-        if(!hotkeyWindow)return;
-        if(clipboardHotkeyRegistered){
-            UnregisterHotKey(hotkeyWindow,ClipboardHotkeyId);
-            clipboardHotkeyRegistered=false;
-        }
-    }
-    void StartHudAndHotkey(){
+    void StartHud(){
         if(stopped||!prefs.enabled||!EnsureHotkeyWindow())return;
-        ApplyClipboardHotkey();
         volumeHudMonitor.Start(hotkeyWindow,VolumeHudMessage,1);
-        if(!rawInputRegistered){
+        if(!lockKeyTimerActive){
             lastCapsLock=(GetKeyState(VK_CAPITAL)&1)!=0;
             lastNumLock=(GetKeyState(VK_NUMLOCK)&1)!=0;
             // Poll lock-key toggle bits lightly instead of registering keyboard
             // Raw Input, which is process-global and owned by DesktopIconsRuntime.
-            rawInputRegistered=SetTimer(hotkeyWindow,LockKeyHudTimer,150,nullptr)!=0;
+            lockKeyTimerActive=SetTimer(hotkeyWindow,LockKeyHudTimer,150,nullptr)!=0;
         }
     }
-    void StopHudAndHotkey(){
+    void StopHud(){
         volumeHudMonitor.Stop();
         if(hotkeyWindow){
-            if(rawInputRegistered){
+            if(lockKeyTimerActive){
                 KillTimer(hotkeyWindow,LockKeyHudTimer);
-                rawInputRegistered=false;
-            }
-            if(clipboardHotkeyRegistered){
-                UnregisterHotKey(hotkeyWindow,ClipboardHotkeyId);
-                clipboardHotkeyRegistered=false;
+                lockKeyTimerActive=false;
             }
             DestroyWindow(hotkeyWindow);
             hotkeyWindow=nullptr;
         }
-    }
-    void TriggerClipboardQuick(){
-        if(stopped||!prefs.enabled)return;
-        HWND prev=GetForegroundWindow();
-        DWORD fgPid=0;
-        if(prev)GetWindowThreadProcessId(prev,&fgPid);
-        if(fgPid==GetCurrentProcessId())prev=nullptr;
-        window.OpenClipboardQuick(prev);
     }
     void Paint() {
         SYSTEMTIME time{};GetLocalTime(&time);
@@ -1505,7 +1335,7 @@ struct DynamicIslandSession::Impl {
     }
     void Open() {if(stopped)return;auto next=prefs;next.enabled=true;if(Commit(next))EachWindow([](auto& target){target.Expand(true);});Notify();}
     void ReleasePreview(){previewRenderer.reset();window.ReleasePreview();previewActive=false;SyncWeatherConsumer(prefs.enabled);}
-    void Shutdown() {if(stopped)return;tools->onChanged={};SetToolsVisible(false);StopHudAndHotkey();ClearNotifications();notificationReceiver.SetWakeTarget(nullptr,0,0);notificationReceiver.Shutdown();SyncNotificationWake(false);notificationsEnabled=false;ReleasePreview();EachWindow([](auto& target){target.SetTodoSource({});});StopWindows();SyncWeatherConsumer(false);stopped=true;model.CancelFocus();options.notify={};options.control={};options.openSettings={};options.editWidget={};options.weatherActive={};}
+    void Shutdown() {if(stopped)return;StopHud();ClearNotifications();notificationReceiver.SetWakeTarget(nullptr,0,0);notificationReceiver.Shutdown();SyncNotificationWake(false);notificationsEnabled=false;ReleasePreview();EachWindow([](auto& target){target.SetTodoSource({});});StopWindows();SyncWeatherConsumer(false);stopped=true;model.CancelFocus();options.notify={};options.control={};options.openSettings={};options.editWidget={};options.weatherActive={};}
     ~Impl(){Shutdown();}
 };
 DynamicIslandSession::DynamicIslandSession(HINSTANCE instance,DynamicIslandSessionOptions options,settings::IFileStore* files)
@@ -1518,8 +1348,6 @@ std::optional<std::wstring> DynamicIslandSession::HandlePage(ui::PageCommand com
 std::optional<std::wstring> DynamicIslandSession::HandleNotifications(std::wstring_view message){
     return impl_->HandleNotifications(message);
 }
-std::optional<std::wstring> DynamicIslandSession::HandleTools(std::wstring_view message){return impl_->HandleTools(message);}
-void DynamicIslandSession::SetToolsVisible(bool visible){impl_->SetToolsVisible(visible);}
 std::wstring DynamicIslandSession::NotificationsState()const{return impl_->NotificationsState();}
 void DynamicIslandSession::PollNotifications(){impl_->PollNotifications();}
 std::wstring DynamicIslandSession::State()const{return impl_->State();}
@@ -1560,14 +1388,6 @@ void DynamicIslandSession::SetDoNotDisturb(bool enabled){
     if(enabled)impl_->ClearNotifications();
 }
 bool DynamicIslandSession::DoNotDisturb()const{return impl_->doNotDisturb;}
-void DynamicIslandSession::SetClipboardHotkey(const std::string& hotkey){
-    if(impl_->stopped)return;
-    impl_->clipboardHotkey=hotkey;
-    impl_->ApplyClipboardHotkey();
-}
-void DynamicIslandSession::ShowClipboardHistory(){
-    impl_->TriggerClipboardQuick();
-}
 void DynamicIslandSession::RecordTodoReminder(const std::wstring& title, const std::wstring& time, const std::string& taskId) {
     const auto record = impl_->RecordWhenShown("todo", title, time, taskId);
     if (record) record();

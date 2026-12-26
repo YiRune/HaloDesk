@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {createBrowserHarness} from './component-settings-browser.mjs';
+import {createBrowserHarness,dismissReleaseGuide} from './component-settings-browser.mjs';
 import {encodeExpandedLayout} from '../expanded-widgets.js';
 
 function fixture({language}){
@@ -54,22 +54,26 @@ test('expanded widgets and static styles preserve ordering, acknowledgements and
       page.on('response',response=>{if(response.status()>=400)failedRequests.push(response.url());});
       const report={width,language,passed:false};harness.report.viewports.push(report);
       try{
-        await page.addInitScript(fixture,{language});await page.goto(harness.origin);
+        await page.addInitScript(fixture,{language});await page.goto(harness.origin);await dismissReleaseGuide(page);
         const picker=page.locator('[data-island-expanded-picker]');await picker.waitFor({state:'visible'});
         await page.evaluate(()=>document.fonts.ready);
         await page.waitForFunction(()=>[...document.querySelectorAll('.island-expanded-icon')].every(image=>image.complete&&image.naturalWidth>0&&(image.src.endsWith('.svg')||image.naturalWidth===256)));
         assert.equal(await page.locator('[data-island-native-preview],[data-island-preview-mode],[data-island-compact-widget]').count(),0);
-        assert.deepEqual(await page.locator('.settings-side-nav [data-tab]').evaluateAll(nodes=>nodes.map(node=>node.dataset.tab)),['home','todo','notifications','settings','details']);
-        assert.deepEqual(await page.locator('[data-island-style-widget]').evaluateAll(nodes=>nodes.map(node=>node.dataset.islandStyleWidget)),['music','calendar-weather','todos','clock','system','countdown']);
+        assert.deepEqual(await page.locator('.settings-side-nav [data-tab]').evaluateAll(nodes=>nodes.map(node=>node.dataset.tab)),['home','todo','notifications','settings']);
+        assert.deepEqual(await page.locator('[data-island-style-widget]').evaluateAll(nodes=>nodes.map(node=>node.dataset.islandStyleWidget)),['music','calendar-weather','todos','clock','system','countdown','device-battery']);
         const categoriesBefore=await page.evaluate(()=>window.expandedFixture.commands.length);
         const waitImages=()=>page.waitForFunction(()=>[...document.querySelectorAll('[data-island-style-card] img')].every(image=>image.complete&&image.naturalWidth>0));
-        for(const widget of ['music','calendar-weather','todos','system','countdown','clock']){
+        for(const widget of ['music','calendar-weather','todos','system','countdown','device-battery','clock']){
           await page.locator(`[data-island-style-widget="${widget}"]`).click();
           assert.equal(await page.locator(`[data-island-style-widget="${widget}"]`).getAttribute('aria-pressed'),'true');
-          assert.equal(await page.locator('[data-island-style-card]').count(),widget==='clock'?6:widget==='calendar-weather'?2:widget==='countdown'?2:1);
+          assert.equal(await page.locator('[data-island-style-card]').count(),widget==='clock'?6:widget==='calendar-weather'?2:widget==='countdown'?2:widget==='device-battery'?3:1);
           if(widget==='countdown'){
             assert.equal(await page.locator('.island-countdown-preview').count(),2);
             assert.equal(await page.locator('[data-island-countdown-date]').count(),0);
+          }
+          else if(widget==='device-battery'){
+            assert.deepEqual(await page.locator('[data-island-battery-style]').evaluateAll(cards=>cards.map(card=>card.dataset.islandBatteryStyle)),['cards','rings','bars']);
+            continue;
           }
           else await waitImages();
           if(widget!=='countdown')assert.equal(await page.locator('[data-island-style-card] img').first().evaluate(image=>image.getAttribute('src').endsWith('-en.png')),language==='en','thumbnail language follows the page');
@@ -179,11 +183,11 @@ test('expanded widgets and static styles preserve ordering, acknowledgements and
         if(width>=1536)assert.ok(cardGeometry.slice(0,4).every(card=>Math.abs(card.y-cardGeometry[0].y)<1)&&cardGeometry[4].y>cardGeometry[0].y,'wide windows fill four compact columns before wrapping the new styles');
         else assert.ok(cardGeometry[2].y>cardGeometry[0].y,'narrow windows wrap style cards without enlarging them');
         const titleStyle=await page.locator('[data-island-style-title]').evaluate(node=>{const style=getComputedStyle(node);return {size:parseFloat(style.fontSize),weight:Number(style.fontWeight),color:style.color};});
-        assert.deepEqual(titleStyle,{size:14,weight:700,color:'rgb(224, 231, 240)'});
+        assert.deepEqual(titleStyle,{size:14,weight:700,color:'rgb(238, 242, 248)'});
         const sectionTitles=await page.locator('[data-island-component-title],.island-styles > h2').evaluateAll(nodes=>nodes.map(node=>{
           const style=getComputedStyle(node);return {size:parseFloat(style.fontSize),weight:Number(style.fontWeight),color:style.color};
         }));
-        assert.deepEqual(sectionTitles,Array(2).fill({size:18,weight:700,color:'rgb(244, 246, 250)'}),
+        assert.deepEqual(sectionTitles,Array(2).fill({size:18,weight:700,color:'rgb(238, 242, 248)'}),
           'main section headings take the previous category emphasis in wide and narrow layouts');
         assert.deepEqual(await page.locator('.island-styles').evaluate(node=>{
           const style=getComputedStyle(node);return {margin:style.marginTop,padding:style.paddingTop,transform:style.transform};
@@ -191,8 +195,8 @@ test('expanded widgets and static styles preserve ordering, acknowledgements and
         const choose=id=>picker.locator(`[data-island-expanded-toggle="${id}"]`);
         const music=choose(0),calendar=choose(1),clock=choose(5),todos=choose(4),performance=choose(3),countdown=choose(6);
         const toggle=async(widget,failed=false)=>{await widget.locator('.island-widget-enable').click();await page.evaluate(failed=>window.expandedFixture.reply(failed),failed);};
-        assert.deepEqual(await picker.locator('[data-island-expanded-chip]').evaluateAll(nodes=>nodes.map(node=>Number(node.dataset.islandExpandedChip))),[0,1,4,5,3,6]);
-        assert.equal(await picker.locator('[role="switch"]').count(),6);
+        assert.deepEqual(await picker.locator('[data-island-expanded-chip]').evaluateAll(nodes=>nodes.map(node=>Number(node.dataset.islandExpandedChip))),[0,1,2,4,5,3,6,7]);
+        assert.equal(await picker.locator('[role="switch"]').count(),8);
         assert.equal(await countdown.getAttribute('aria-label'),language==='en'?'Countdown':'倒数日');
         await toggle(countdown);assert.equal(await countdown.getAttribute('aria-checked'),'true');
         assert.equal(await page.evaluate(()=>window.expandedFixture.current()),encodeExpandedLayout([0,6]));
@@ -201,7 +205,7 @@ test('expanded widgets and static styles preserve ordering, acknowledgements and
         const moveEarlier=picker.locator('[data-island-expanded-move="1"][data-direction="-1"]');
         await moveEarlier.focus();await moveEarlier.press('Enter');await page.evaluate(()=>window.expandedFixture.reply());
         assert.equal(await page.evaluate(()=>window.expandedFixture.current()),encodeExpandedLayout([1,0]));
-        await clock.locator('.island-widget-enable').click();assert.equal(await picker.locator('[role="switch"][aria-disabled="true"]').count(),6);
+        await clock.locator('.island-widget-enable').click();assert.equal(await picker.locator('[role="switch"][aria-disabled="true"]').count(),8);
         const pendingLayouts=await page.evaluate(()=>window.expandedFixture.commands.length);await clock.click({force:true});
         assert.equal(await page.evaluate(()=>window.expandedFixture.commands.length),pendingLayouts);
         await page.evaluate(()=>window.expandedFixture.reply());
@@ -224,20 +228,26 @@ test('expanded widgets and static styles preserve ordering, acknowledgements and
         assert.equal(await page.evaluate(()=>window.expandedFixture.style()),'progress');
         await page.locator('[data-island-preference="material"][data-value="frosted-glass"]').click();await page.evaluate(()=>window.expandedFixture.reply());
         await page.locator('[data-tab="settings"]').click();assert.equal(await page.locator('#dynamicIsland-layer').count(),1);
-        await page.locator('[data-tab="details"]').click();assert.equal(await page.locator('.settings-details').count(),1);
+        const info=page.locator('[data-action="toggle-settings-info"]');
+        await info.click();assert.ok(await page.locator('[data-settings-info]').isVisible());
+        await info.click();
         await page.locator('[data-tab="notifications"]').click();assert.equal(await page.locator('[data-island-notifications]').count(),1);
-        await page.waitForFunction(()=>[...document.querySelectorAll('.in-icon img')].every(image=>image.complete&&image.naturalWidth===256));
+        await page.waitForFunction(()=>[...document.querySelectorAll('.in-icon img')].every(image=>{
+          const expected=/\/battery-(?:connect|full|low)\.png(?:\?|$)/.test(image.src)?96:256;
+          return image.complete&&image.naturalWidth===expected&&image.naturalHeight===expected;
+        }));
         await page.screenshot({path:path.join(output,`${width}-${language}-reminder-icons.png`)});
         await page.locator('[data-tab="home"]').click();assert.equal(await progress.getAttribute('aria-pressed'),'true');
         assert.equal(await picker.locator('[role="switch"][aria-checked="true"]').count(),5);
-        assert.deepEqual(await picker.locator('[data-island-expanded-chip]').evaluateAll(nodes=>nodes.map(node=>Number(node.dataset.islandExpandedChip))),[1,5,4,0,3,6]);
+        assert.deepEqual(await picker.locator('[data-island-expanded-chip]').evaluateAll(nodes=>nodes.map(node=>Number(node.dataset.islandExpandedChip))),[1,5,2,4,0,3,6,7]);
         await waitImages();await page.evaluate(()=>document.activeElement.blur());await page.waitForTimeout(230);
         await page.screenshot({path:path.join(output,`${width}-${language}-clock-styles.png`),animations:'disabled'});
         await page.locator('[data-island-styles]').screenshot({path:path.join(output,`${width}-${language}-clock-cards.png`),animations:'disabled'});
         await page.locator('[data-island-style-widget="system"]').click();await waitImages();
         await page.screenshot({path:path.join(output,`${width}-${language}-performance-style.png`),animations:'disabled'});
         assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
-        await page.locator('[data-tab="details"]').click();await page.waitForTimeout(300);
+        await page.locator('[data-action="toggle-settings-info"]').click();
+        assert.ok(await page.locator('[data-settings-info]').isVisible());
         assert.deepEqual(await page.evaluate(()=>window.expandedFixture.commands.filter(command=>typeof command==='string'&&command.startsWith('v1|dynamicIsland|preview|'))),[]);
         assert.deepEqual(errors,[]);assert.deepEqual(failedRequests,[]);report.passed=true;
       }finally{if(!report.passed)await page.screenshot({path:path.join(output,`${width}-${language}-failed.png`)}).catch(()=>{});await page.close();}

@@ -18,6 +18,16 @@ void Inside(CalendarRect r,float w,float h) {
 }
 }
 int main() {
+    const auto compact = MakeCalendarPickerLayout(304,203);
+    Rect(compact.previous,11,11,30,30);
+    Rect(compact.months.front(),11,49,67.5f,30);
+    Rect(compact.months.back(),225.5f,117,67.5f,30);
+    Rect(compact.today,104,163,96,28);
+    const auto regular = MakeCalendarPickerLayout(304,231);
+    Rect(regular.yearHit,55,15,194,30);
+    Rect(regular.months.front(),15,57,64,32);
+    Rect(regular.months.back(),225,133,64,32);
+    Rect(regular.today,104,187,96,28);
  try {
     auto a=CalculateCalendarLayout(Theme::Spacious,820,500);
     Rect(a.content,29,25,762,454); Rect(a.header,29,25,762,52);
@@ -122,8 +132,10 @@ int main() {
     Check(move.x==192 && snap.horizontal.active,"8px adjacency snap");
     move=ResolveCalendarMove({203,100,300,200},targets,{0,0,1920,1080},snap);
     Check(move.x==192,"sticky match held through 12 physical px");
+    move=ResolveCalendarMove({179,100,300,200},targets,{0,0,1920,1080},snap);
+    Check(move.x==179 && !snap.horizontal.active,"sticky match releases beyond 12px away from the neighbor");
     move=ResolveCalendarMove({205,100,300,200},targets,{0,0,1920,1080},snap);
-    Check(move.x==205,"sticky match releases beyond 12px");
+    Check(move.x==192,"an overlapping raw position is separated by the configured spacing");
     snap={}; move=ResolveCalendarMove({5,800,300,200},{},{0,0,1920,1080},snap);
     Check(move.x==0,"work area move snapping");
     auto alignment=DetectCalendarResize({191,100,300,200},CalendarEdgeRight,targets);
@@ -132,8 +144,10 @@ int main() {
     Check(!alignment.horizontal.active,"resize has no 8px move threshold");
     alignment=DetectCalendarResize({0,0,300,200},CalendarEdgeLeft,{});
     Check(!alignment.horizontal.active,"resize never snaps work area");
-    snap={}; move=ResolveCalendarMove({193,311,300,200},targets,{-500,-500,2500,2000},snap);
-    Check(move.x==193,"nonadjacent widgets excluded beyond perpendicular gap 10");
+    snap={}; move=ResolveCalendarMove({193,332,300,200},targets,{-500,-500,2500,2000},snap);
+    Check(move.x==192,"adjacent edge within spacing plus 24px");
+    snap={}; move=ResolveCalendarMove({193,333,300,200},targets,{-500,-500,2500,2000},snap);
+    Check(move.x==193,"nonadjacent widgets excluded beyond spacing plus 24px");
     std::cout<<"Calendar layout scaling and physical snapping passed\n";
  } catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
 }

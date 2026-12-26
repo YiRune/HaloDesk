@@ -8,7 +8,10 @@ void Expect(bool value, const char* message) {
     if (!value) { std::cerr << "FAIL: " << message << '\n'; std::exit(1); }
 }
 void Contains(const std::wstring& json, const wchar_t* value) {
-    Expect(json.find(value) != std::wstring::npos, "calendar state contains expected fixed field");
+    if (json.find(value) == std::wstring::npos) {
+        std::wcerr << L"Missing " << value << L" in " << json << L'\n';
+        std::exit(1);
+    }
 }
 struct Runtime final : calendar::ICalendarRuntime {
     bool apply = true, rollback = true, running = false;
@@ -42,7 +45,7 @@ void State() {
     p.ActiveAppearance().highlightColor={0xaabbcc,0};
     calendar::CalendarController controller(p,runtime,[&](const auto&){return save;});
     const auto initial=ui::CalendarPageState(controller);
-    Expect(initial==L"{\"version\":1,\"type\":\"calendar-settings\",\"calendar\":{\"enabled\":false,\"theme\":\"spacious\",\"material\":\"frosted-glass\",\"textColor\":\"#0102af80\",\"highlightColor\":\"#aabbcc00\",\"panelColor\":\"#2c2c2e\",\"locked\":true,\"running\":false},\"saved\":false,\"error\":\"\",\"materialStatus\":\"transparent-fallback\",\"loadStatus\":\"loaded\",\"result\":\"snapshot\"}","canonical calendar snapshot");
+    Expect(initial==L"{\"version\":1,\"type\":\"calendar-settings\",\"calendar\":{\"enabled\":false,\"theme\":\"spacious\",\"material\":\"frosted-glass\",\"textColor\":\"#0102af80\",\"highlightColor\":\"#aabbcc00\",\"panelColor\":\"#2c2c2e\",\"width\":400,\"height\":190,\"locked\":true,\"running\":false},\"saved\":false,\"error\":\"\",\"materialStatus\":\"transparent-fallback\",\"loadStatus\":\"loaded\",\"result\":\"snapshot\"}","canonical calendar snapshot");
     Contains(ui::CalendarPageState(controller,calendar::LoadStatus::Fresh),L"\"loadStatus\":\"fresh\"");
     Contains(ui::CalendarPageState(controller,calendar::LoadStatus::RecoveredBackup),L"\"saved\":false");
     Contains(ui::CalendarPageState(controller,calendar::LoadStatus::RecoveredBackup),L"\"loadStatus\":\"recovered-backup\"");

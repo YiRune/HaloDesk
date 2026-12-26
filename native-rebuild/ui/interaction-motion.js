@@ -5,7 +5,6 @@ const groups=[
   {selector:'.settings-side-nav__links',items:'button[data-tab]',selected:'[aria-selected="true"]',name:'component-navigation',fill:'var(--hd-accent-soft, rgba(56,189,248,.13))',duration:230},
   {selector:'.application-settings__nav',items:'button[data-settings-section]',selected:'.active',name:'application-navigation',fill:'var(--hd-accent-soft, rgba(56,189,248,.13))',duration:230},
   {selector:'.island-appearance__segments',items:'button',selected:'[aria-pressed="true"]',name:'island-segment',fill:'var(--hd-accent, #38bdf8)',duration:210},
-  {selector:'.island-home__preview-stage-modes',items:'button',selected:'[aria-pressed="true"]',name:'island-preview',duration:210},
   {selector:'.MusicSidebar',items:'.MusicNavItem',selected:'.is-active',name:'music-navigation',duration:230},
   {selector:'.MusicPanelTabs',items:'button',selected:'[aria-pressed="true"]',name:'music-panel',duration:200},
   {selector:'.MusicRailTabs',items:'button',selected:'[aria-selected="true"]',name:'music-rail',duration:200},
@@ -14,7 +13,7 @@ const groups=[
 const groupSelector=groups.map(group=>group.selector).join(',');
 const menuSelector='.setting-select-options,.wallpaper-select-menu,.settings-choice-popup,.cc-menu,.lume-titlebar__account-menu,'+
   '.wallpaper-detail-target-menu,.MusicVisualizerMenu,.MusicBackgroundSourceMenu,.MusicAudioQualityMenu,.MusicVolumePopover';
-const selectionKeys=['view','tab','settingsSection','value','islandShape','islandScreen','islandExpansion','islandPreviewMode',
+const selectionKeys=['view','tab','settingsSection','value','islandShape','islandScreen','islandExpansion',
   'musicNav','musicPanelTab','musicRailTab','musicPlaylistGroup'];
 const easing='cubic-bezier(.2,.8,.2,1)';
 const identity=(item,index)=>selectionKeys.map(key=>item.dataset[key]).find(value=>value!==undefined)??(item.id||String(index));

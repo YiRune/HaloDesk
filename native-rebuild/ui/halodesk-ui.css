@@ -1707,7 +1707,7 @@ button:focus-visible {
 }
 
 /* ==========================================================================
-   Dynamic Island Settings, Notifications & Tools
+   Dynamic Island Settings & Notifications
    ========================================================================== */
 .settings--island .settings-body .island-settings__card {
   border: 1px solid var(--hd-line);
@@ -1857,11 +1857,6 @@ button:focus-visible {
 .island-notifications .in-preview__app {
   background: var(--hd-accent-soft);
   color: var(--hd-accent);
-}
-.island-tools .settings-group__body {
-  border-color: var(--hd-line);
-  border-radius: var(--hd-radius-lg);
-  background: var(--hd-surface);
 }
 
 /* ==========================================================================
@@ -2075,7 +2070,7 @@ button:focus-visible {
     padding-top: 16px !important;
   }
   :is(.settings--sidebar, .application-settings) .settings-side-nav {
-    padding: 10px 148px 10px 16px;
+    padding: 10px 196px 10px 16px;
     gap: 10px;
   }
 }
@@ -2192,18 +2187,18 @@ button:focus-visible {
   background: var(--hd-accent) !important;
   color: var(--hd-accent-ink) !important;
 }
-.island-appearance__segments button[aria-pressed="true"]:disabled,
-.island-appearance .island-appearance__segments button[aria-pressed="true"]:disabled,
-.island-appearance__segments button[aria-pressed="true"][aria-disabled="true"],
-.island-appearance .island-appearance__segments button[aria-pressed="true"][aria-disabled="true"] {
+.island-appearance__segments button[aria-pressed="true"]:disabled:not([data-island-pending]):not([data-settings-pending]),
+.island-appearance .island-appearance__segments button[aria-pressed="true"]:disabled:not([data-island-pending]):not([data-settings-pending]),
+.island-appearance__segments button[aria-pressed="true"][aria-disabled="true"]:not([data-island-pending]):not([data-settings-pending]),
+.island-appearance .island-appearance__segments button[aria-pressed="true"][aria-disabled="true"]:not([data-island-pending]):not([data-settings-pending]) {
   background: var(--hd-accent) !important;
   color: var(--hd-accent-ink) !important;
   opacity: 0.78 !important;
 }
-.island-appearance__segments button:disabled:not([aria-pressed="true"]),
-.island-appearance .island-appearance__segments button:disabled:not([aria-pressed="true"]),
-.island-appearance__segments button[aria-disabled="true"]:not([aria-pressed="true"]),
-.island-appearance .island-appearance__segments button[aria-disabled="true"]:not([aria-pressed="true"]) {
+.island-appearance__segments button:disabled:not([aria-pressed="true"]):not([data-island-pending]):not([data-settings-pending]),
+.island-appearance .island-appearance__segments button:disabled:not([aria-pressed="true"]):not([data-island-pending]):not([data-settings-pending]),
+.island-appearance__segments button[aria-disabled="true"]:not([aria-pressed="true"]):not([data-island-pending]):not([data-settings-pending]),
+.island-appearance .island-appearance__segments button[aria-disabled="true"]:not([aria-pressed="true"]):not([data-island-pending]):not([data-settings-pending]) {
   color: var(--hd-text-secondary) !important;
   opacity: 0.74 !important;
 }
@@ -2370,15 +2365,15 @@ button:focus-visible {
 }
 
 /* Disabled controls, modal, device battery, clock & legacy fallbacks */
-.settings--sidebar .settings-reset-button:disabled,
-.settings--sidebar .settings-reset-button[aria-disabled="true"],
-.clock-position-button:disabled,
-.island-appearance button:disabled {
+.settings--sidebar .settings-reset-button:disabled:not([data-settings-pending]),
+.settings--sidebar .settings-reset-button[aria-disabled="true"]:not([data-settings-pending]),
+.clock-position-button:disabled:not([data-settings-pending]),
+.island-appearance button:disabled:not([data-island-pending]):not([data-settings-pending]) {
   opacity: 0.74 !important;
   color: var(--hd-text-secondary) !important;
 }
-.switch:disabled,
-.switch[aria-disabled="true"] {
+.switch:disabled:not([data-settings-pending]),
+.switch[aria-disabled="true"]:not([data-settings-pending]) {
   opacity: 0.72 !important;
 }
 .db-device-reading.is-low {

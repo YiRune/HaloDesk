@@ -338,7 +338,7 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
         hiddenByClose = true;
         ShowWindow(hwnd, SW_HIDE);
         UpdateVisibility(true);
-        if (visibilityHandler) visibilityHandler(false);
+        if (visibilityHandler) visibilityHandler(Visibility::Hidden);
         if (!verification) SetTimer(hwnd, kIdleReclaimTimeout, kIdleReclaimMs, nullptr);
     }
     void PresentWindow() {
@@ -360,7 +360,7 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
         NotifyManagerSelected();
         const bool synced = UpdateVisibility(false);
         Layout();
-        if (wasHidden && !synced && visibilityHandler) visibilityHandler(true);
+        if (wasHidden && !synced && visibilityHandler) visibilityHandler(Visibility::Resumed);
         if (!gameCovered && (wasHidden || wasIconic))
             Post(L"{\"version\":1,\"type\":\"visibility\",\"visible\":true,\"present\":true}");
     }
@@ -504,7 +504,7 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
                     if(action.visible)KillTimer(hwnd,kCleanupTimeout);
                     else SetTimer(hwnd,kCleanupTimeout,2000,nullptr);
                 }
-                if (!action.visible && !gameCovered && visibilityHandler) visibilityHandler(false);
+                if (!action.visible && !gameCovered && visibilityHandler) visibilityHandler(Visibility::Hidden);
                 Post(std::wstring(L"{\"version\":1,\"type\":\"visibility\",\"visible\":")+
                     (action.visible ? L"true" : L"false")+L",\"generation\":"+
                     std::to_wstring(action.generation)+L"}");
@@ -524,7 +524,7 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
                 break;
             case Type::RequestStateSync:
                 if (visibilityHandler) {
-                    visibilityHandler(true);
+                    visibilityHandler(Visibility::Resumed);
                     synced = true;
                 }
                 break;
@@ -595,7 +595,7 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
                 UpdateWindow(hwnd);
                 if (!verification) ForceWindowForeground(hwnd);
                 NotifyManagerSelected();
-                if (visibilityHandler) visibilityHandler(true);
+                if (visibilityHandler) visibilityHandler(Visibility::FirstPresentation);
             }
             if (gameCovered) UpdateVisibility(IsIconic(hwnd)!=FALSE);
         }

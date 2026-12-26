@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {readFile,writeFile} from 'node:fs/promises';
-import {createBrowserHarness} from './component-settings-browser.mjs';
+import {dismissReleaseGuide,createBrowserHarness} from './component-settings-browser.mjs';
 
 function installHost() {
   const listeners=new Set();
@@ -91,7 +91,10 @@ test('saving settings keeps the page, unrelated controls, focus and scroll stead
       try {await route.fulfill({body:await readFile(target),contentType:({'.html':'text/html','.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml','.png':'image/png','.webp':'image/webp'})[path.extname(target)]||'application/octet-stream'});}
       catch {await route.fulfill({status:404,body:''});}
     });
-    await page.addInitScript(installHost);await page.goto(harness.origin);await page.locator('#dock-icon-scale').waitFor();
+    await page.addInitScript(installHost);await page.goto(harness.origin);
+    await page.evaluate(()=>document.fonts.ready.then(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))));
+    await dismissReleaseGuide(page);
+    await page.locator('#dock-icon-scale').waitFor();
     await operation(page,report,{name:'dock-reflection',scope:'dock',source:'[data-action="dock-reflection"]',watch:['#dock-icon-scale','#dock-bottom-offset'],
       screenshot:path.join(output,'ink-night-dock-saving.png')});
     assert.equal(await page.locator('[data-action="dock-reflection"]').getAttribute('aria-checked'),'true');
@@ -102,7 +105,6 @@ test('saving settings keeps the page, unrelated controls, focus and scroll stead
     await operation(page,report,{name:'dock-size-failure',scope:'dock',source:'#dock-icon-scale-number',kind:'range',value:117,
       watch:['#dock-bottom-offset','[data-action="dock-reflection"]']});
     assert.equal(await page.locator('#dock-icon-scale-number').inputValue(),'105','failed save restores the confirmed value');
-    await page.locator('[data-tab="settings"]').click();
     await operation(page,report,{name:'dock-material',scope:'dock',source:'[data-dock-material="frosted-glass"]',
       watch:['#dock-launchpad-scale','[data-action="dock-show-running"]']});
     assert.equal(await page.locator('[data-dock-material="frosted-glass"]').getAttribute('aria-pressed'),'true');
@@ -124,8 +126,8 @@ test('saving settings keeps the page, unrelated controls, focus and scroll stead
     const feedback=await page.locator('#notice').evaluate(el=>{
       const style=getComputedStyle(el);return {color:style.color,background:style.backgroundColor};
     });
-    assert.equal(feedback.color,'rgba(255, 255, 255, 0.85)');
-    assert.equal(feedback.background,'rgba(20, 24, 30, 0.92)');
+    assert.equal(feedback.color,'rgb(238, 242, 248)');
+    assert.equal(feedback.background,'rgb(30, 36, 51)');
     report.push({name:'ink-night-save-notice',...feedback});
     await page.screenshot({path:path.join(output,'ink-night-save-notice.png')});
     assert.deepEqual(errors,[]);

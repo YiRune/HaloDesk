@@ -25,7 +25,6 @@
 | **miniz 3.0.2** | MIT | `native-rebuild/vendor/miniz/` | 仅使用有界 `inflate` 解压（用于歌词协议响应解压）；来源与许可见同目录 `SOURCES.md`、`LICENSE` |
 | **@neteasecloudmusicapienhanced/api 4.41.1** | MIT | `native-rebuild/platform/windows/music_providers/netease_playback.cpp` | 网易云 xeapi 原生 C++ 移植（外置歌词查询）；来源与原许可见同目录 `FOLIA-PLAYBACK-SOURCES.md`、`NETEASE-API-LICENSE.txt` |
 | **ybouane/liquidglass**、**iyinchao/liquid-glass-studio**、**Kyant0/AndroidLiquidGlass** | MIT / Apache-2.0 | `native-rebuild/platform/windows/material/` | 液态玻璃 / 磨砂玻璃光学与折射着色参考；完整声明见同目录 `LumeGlass.NOTICE` |
-| **macos-minimize-animation**（Windhawk 模组 v3.1.2） | MIT | `native-rebuild/platform/windows/minimize_animation/` | 窗口最小化/还原动效实现；声明与来源见 `LumeMinimize.NOTICE.md`、`LumeMinimize.SOURCES.md` |
 | **lunar-javascript 1.7.7** | MIT | `native-rebuild/core/calendar/`、`core/almanac/` | 离线农历、节气与黄历数据表 |
 | **OpenCC 数据**、**opencc-js 1.4.2** | Apache-2.0 / MIT | `native-rebuild/ui/vendor/opencc-js.js`、`core/weather/weather_places_data.inc` | 简体/繁体中文转换 |
 | **Lucide**、**Feather** | ISC / MIT | `native-rebuild/ui/assets/icons/`、`platform/windows/` | 界面与灵动岛紧凑组件图标；许可见 `ui/assets/icons/island-compact/LUCIDE-LICENSE.txt` |

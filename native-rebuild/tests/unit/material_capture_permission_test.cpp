@@ -19,7 +19,6 @@ int main() {
         C::AlmanacLiquidGlass, C::AlmanacFrostedGlass,
         C::WeatherLiquidGlass, C::WeatherFrostedGlass,
         C::OrganizerLiquidGlass, C::OrganizerFrostedGlass,
-        C::RadialLiquidGlass, C::RadialFrostedGlass,
         C::DockLiquidGlass, C::DockFrostedGlass,
         C::TodayTodoLiquidGlass, C::TodayTodoFrostedGlass,
         C::IslandMaterialLiquid, C::IslandMaterialFrosted
@@ -41,7 +40,7 @@ int main() {
         C::DockEnable, C::DockReset, C::CalendarEnable, C::CalendarReset,
         C::IslandMaterialNone, C::DockNoMaterial, C::CalendarSolid, C::TodayTodoSolid,
         C::DockAcrylic, C::CalendarAcrylic, C::TodayTodoAcrylic, C::ClockMaterialAcrylic,
-        C::IslandMaterialAcrylic, C::OrganizerAcrylic, C::RadialAcrylic
+        C::IslandMaterialAcrylic, C::OrganizerAcrylic
     }) {
         Expect(!ShouldRequestMaterialCaptureAccess(command, false, MaterialCaptureAccessPromptRequired),
                "restore, enable, reset and non-glass commands do not request consent");

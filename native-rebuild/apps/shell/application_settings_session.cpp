@@ -33,9 +33,7 @@ bool SavesPreferences(const Job& job) {
         job.command.action == ApplicationSettingsAction::UpdateReminders ||
         job.command.action == ApplicationSettingsAction::ChooseDataDirectory ||
         job.command.action == ApplicationSettingsAction::SetWallpaperDirectory ||
-        job.command.action == ApplicationSettingsAction::SetLaunchpadHotkey ||
-        job.command.action == ApplicationSettingsAction::SetClipboardHotkey ||
-        job.command.action == ApplicationSettingsAction::SetScreenshotHotkey);
+        job.command.action == ApplicationSettingsAction::SetLaunchpadHotkey);
 }
 struct UpdateCompletion {
     bool manual = true;
@@ -142,8 +140,7 @@ struct UpdateCallbacks {
     ApplicationSettingsSession::UpdateObserver observer;
 };
 void SetSessionError(Snapshot& snapshot, const char* error) {
-    if (snapshot.error == "performance-rollback" || snapshot.error == "performance-runtime" ||
-        snapshot.error == "balanced-rollback" || snapshot.error == "balanced-runtime") return;
+    if (snapshot.error == "performance-rollback" || snapshot.error == "performance-runtime") return;
     snapshot.error = error;
 }
 }
@@ -423,10 +420,6 @@ struct ApplicationSettingsSession::Impl {
             service->SetInterfaceScale(job.command.scalePercent); break;
         case ApplicationSettingsAction::SetLaunchpadHotkey:
             service->SetLaunchpadHotkey(job.command.hotkey); break;
-        case ApplicationSettingsAction::SetClipboardHotkey:
-            service->SetClipboardHotkey(job.command.hotkey); break;
-        case ApplicationSettingsAction::SetScreenshotHotkey:
-            service->SetScreenshotHotkey(job.command.hotkey); break;
         case ApplicationSettingsAction::ExportConfigBackup: {
             auto& status = completedJob.backup.emplace();
             try {
@@ -455,8 +448,6 @@ struct ApplicationSettingsSession::Impl {
             }
             return completedJob;
         }
-        case ApplicationSettingsAction::TriggerScreenshot:
-            break;
         case ApplicationSettingsAction::CheckUpdate: {
             if (!service->BeginCheck()) break;
             const auto response = updates->Fetch(cancellation);
@@ -656,10 +647,7 @@ std::optional<std::wstring> ApplicationSettingsSession::HandlePage(const ui::App
         if (!next.directory.empty()) impl_->Enqueue({false, std::move(next)});
         return State();
     }
-    case ApplicationSettingsAction::TriggerScreenshot:
-        return State();
     case ApplicationSettingsAction::PreviewInterfaceScale:
-    case ApplicationSettingsAction::BalancedMode:
         return {};
     case ApplicationSettingsAction::RemoveGame:
     case ApplicationSettingsAction::Language:
@@ -668,8 +656,6 @@ std::optional<std::wstring> ApplicationSettingsSession::HandlePage(const ui::App
     case ApplicationSettingsAction::InterfaceScale:
     case ApplicationSettingsAction::PerformanceSettings:
     case ApplicationSettingsAction::SetLaunchpadHotkey:
-    case ApplicationSettingsAction::SetClipboardHotkey:
-    case ApplicationSettingsAction::SetScreenshotHotkey:
     case ApplicationSettingsAction::Autostart:
     case ApplicationSettingsAction::EnableHighPriorityStartup:
     case ApplicationSettingsAction::DisableHighPriorityStartup:
@@ -693,7 +679,6 @@ application_settings::Preferences ApplicationSettingsSession::Preferences() cons
 application_settings::Preferences::PerformanceSettings ApplicationSettingsSession::PerformanceSettings() const {
     return Preferences().performanceSettings;
 }
-bool ApplicationSettingsSession::BalancedMode() const { return Preferences().balancedMode; }
 void ApplicationSettingsSession::Shutdown() { impl_->Shutdown(); }
 void ApplicationSettingsSession::FlushPreferences() { impl_->FlushPreferences(); }
 void ApplicationSettingsSession::JoinShutdown() { impl_->JoinShutdown(); }

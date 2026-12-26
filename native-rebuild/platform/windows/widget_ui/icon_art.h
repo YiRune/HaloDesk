@@ -4,7 +4,6 @@
 #include <gdiplus.h>
 
 namespace lume::platform::windows::icon_art {
-// The first thirteen values intentionally match screenshot::Command.
 enum class Icon {
     Shape, Arrow, Pen, Marker, Mosaic, Text, Eraser, Undo, Redo,
     Close, Pin, Save, Copy, Size, Position, Color, Lock, Center,

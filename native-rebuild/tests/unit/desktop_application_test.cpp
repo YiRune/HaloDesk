@@ -71,7 +71,7 @@ std::vector<HWND> NativeMenus(HWND owner){
 }
 void PostMenuKey(HWND owner,UINT key){const LPARAM scan=static_cast<LPARAM>(MapVirtualKeyW(key,MAPVK_VK_TO_VSC))<<16;PostMessageW(owner,WM_KEYDOWN,key,scan|1);PostMessageW(owner,WM_KEYUP,key,scan|0xc0000001u);}
 void CloseMenus(HWND owner){for(const auto window:NativeMenus(owner))PostMessageW(window,WM_CLOSE,0,0);}
-struct MenuDriver{HWND owner=nullptr,root=nullptr;UINT command=0;unsigned rootDown=0,rootMovesRemaining=0;bool clicked=false,timedOut=false;unsigned stage=0;UINT_PTR timer=0;ULONGLONG deadline=0;};
+struct MenuDriver{HWND owner=nullptr,root=nullptr;unsigned rootMovesRemaining=0;bool clicked=false,timedOut=false;unsigned stage=0;UINT_PTR timer=0;ULONGLONG deadline=0;};
 MenuDriver* menuDriver=nullptr;
 void CALLBACK MenuTimer(HWND,UINT,UINT_PTR id,DWORD){
     if(!menuDriver)return;
@@ -81,17 +81,21 @@ void CALLBACK MenuTimer(HWND,UINT,UINT_PTR id,DWORD){
     if(driver.stage==0){
         driver.root=OwnWindow(window_ids::WidgetMenuClass,driver.owner);
         if(!driver.root||!IsWindowVisible(driver.root))return;
-        driver.rootMovesRemaining=driver.rootDown;PostMenuKey(driver.root,VK_HOME);driver.stage=1;
+        driver.rootMovesRemaining=3;PostMenuKey(driver.root,VK_HOME);driver.stage=1;
     }
     else if(driver.stage==1){if(driver.rootMovesRemaining){PostMenuKey(driver.root,VK_DOWN);--driver.rootMovesRemaining;return;}PostMenuKey(driver.root,VK_RETURN);driver.stage=2;}
     else if(menus.empty()){driver.clicked=true;KillTimer(nullptr,id);}
 }
-void BeginMenuDriver(MenuDriver& driver,HWND owner,UINT command,bool postContext,unsigned rootDown){
-    driver={};driver.owner=owner;driver.command=command;driver.rootDown=rootDown;driver.deadline=GetTickCount64()+5000;menuDriver=&driver;driver.timer=SetTimer(nullptr,0,25,MenuTimer);Check(driver.timer!=0,"start native menu keyboard driver");
-    if(postContext)Check(PostMessageW(owner,WM_CONTEXTMENU,0,MAKELPARAM(80,80))!=FALSE,"queue native context menu");
-}
-void SettingsMenu(HWND owner,bool calendar){
-    MenuDriver driver;BeginMenuDriver(driver,owner,11,true,calendar?6u:3u);const auto deadline=GetTickCount64()+5500;
+void SettingsMenu(HWND owner){
+    // Calendar and Clock both put Open Settings after three selectable commands.
+    MenuDriver driver;
+    driver.owner=owner;
+    driver.deadline=GetTickCount64()+5000;
+    menuDriver=&driver;
+    driver.timer=SetTimer(nullptr,0,25,MenuTimer);
+    Check(driver.timer!=0,"start native menu keyboard driver");
+    Check(PostMessageW(owner,WM_CONTEXTMENU,0,MAKELPARAM(80,80))!=FALSE,"queue native context menu");
+    const auto deadline=GetTickCount64()+5500;
     while(!driver.clicked&&!driver.timedOut&&GetTickCount64()<deadline){MSG message{};if(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){if(message.message==WM_QUIT){PostQuitMessage(static_cast<int>(message.wParam));break;}TranslateMessage(&message);DispatchMessageW(&message);}else Sleep(1);}
     if(!driver.clicked&&!driver.timedOut){driver.timedOut=true;CloseMenus(owner);}if(driver.timer)KillTimer(nullptr,driver.timer);menuDriver=nullptr;Check(driver.clicked&&!driver.timedOut,"native settings menu command completed");
 }
@@ -103,7 +107,6 @@ struct Probe {
     int ready=0,stage=0,mode=0;
     bool sawClock=false,sawCalendar=false,sawNavigation=false;
     bool menuBusy=false;
-    MenuDriver menuAction;
     ManagerPage expectedPage=ManagerPage::Calendar;
     HWND calendar=nullptr,clock=nullptr;
     std::vector<std::wstring> messages;
@@ -156,13 +159,15 @@ struct Probe {
             return;
         }
         if(mode==4){
-            const auto owner=OwnWindow(L"LumeNativeDesktopClock");
             if(stage==0&&app->ManagerReady()){
-                stage=1;Record("clock-menu-opening");PostMessageW(owner,WM_CONTEXTMENU,0,MAKELPARAM(80,80));
-            }else if(stage==1){
-                const auto picker=OwnWindow(L"LumeWidgetColorPickerWindow",owner);
-                if(picker){stage=3;Record("clock-native-editor");app->OnTray(platform::windows::TrayAction::Exit);}
-                else if(!menuDriver)BeginMenuDriver(menuAction,owner,IDM_LUME_WIDGET_COLOR,false,3);
+                // The clock menu now routes to Settings, which owns the color picker.
+                expectedPage=ManagerPage::Clock;
+                stage=1;Record("clock-menu-opening");
+                menuBusy=true;SettingsMenu(OwnWindow(L"LumeNativeDesktopClock"));menuBusy=false;
+            }else if(stage==1&&app->ManagerReady()){
+                stage=2;app->Dispatch(P::ClockColor);
+            }else if(stage==2&&OwnWindow(L"LumeWidgetColorPickerWindow",app->ManagerHandle())){
+                stage=3;Record("clock-native-editor");app->OnTray(platform::windows::TrayAction::Exit);
             }
             return;
         }
@@ -203,7 +208,7 @@ struct Probe {
             if(ready<3){
                 stage=0;sawClock=sawCalendar=sawNavigation=false;
                 expectedPage=mode==1&&ready==1?ManagerPage::Clock:ManagerPage::Calendar;
-                menuBusy=true;SettingsMenu(expectedPage==ManagerPage::Calendar?app->CalendarHandle():OwnWindow(L"LumeNativeDesktopClock"),expectedPage==ManagerPage::Calendar);menuBusy=false;
+                menuBusy=true;SettingsMenu(expectedPage==ManagerPage::Calendar?app->CalendarHandle():OwnWindow(L"LumeNativeDesktopClock"));menuBusy=false;
                 return;
             }
             stage=2;
@@ -243,7 +248,7 @@ void Scenario(const std::filesystem::path& root,int mode){
     MSG quit{};Check(!PeekMessageW(&quit,nullptr,WM_QUIT,WM_QUIT,PM_REMOVE),"application consumes its own quit before next independent instance");
     Check(result==0,"actual desktop application run exits cleanly");Check(!app.ClockRunning()&&!app.CalendarRunning()&&!app.ManagerHandle(),"all owned UI cleaned after run");
     if(mode<2)Check(probe.ready==3,"three manager open/close rounds completed");
-    else if(mode==4)Check(probe.stage==3,"clock native menu editor reached tray exit");
+    else if(mode==4)Check(probe.stage==3,"tray exit interrupts the clock color editor opened from Settings");
     else Check(probe.stage>=1,"real page protocol opened before close or exit");
     WaitChildren(probe);
     if(mode==1){const auto saved=clockStore.Load(clockPath);Check(saved.schemaVersion==3&&saved.clock.profiles[1].x==321&&saved.clock.profiles[1].y==123,"clock save retains unrelated schema3 theme profile fields");}

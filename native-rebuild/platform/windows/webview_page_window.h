@@ -13,7 +13,8 @@ class WebViewPageWindow final {
 public:
     using CommandHandler = std::function<std::wstring(ui::PageCommand)>;
     using ApplicationCommandHandler = std::function<void(std::wstring_view)>;
-    using VisibilityHandler = std::function<void(bool)>;
+    enum class Visibility { Hidden, FirstPresentation, Resumed };
+    using VisibilityHandler = std::function<void(Visibility)>;
     // The composition root owns the exact domain parsers. This window only
     // validates the page origin, bounds the envelope, and defers delivery.
     void ConfigureApplicationCommands(ApplicationCommandHandler handler);

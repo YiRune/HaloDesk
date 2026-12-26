@@ -928,7 +928,10 @@ bool CalendarRenderer::Render(const calendar::Preferences& prefs,const calendar:
 bool CalendarRenderer::RenderPicker(const calendar::Preferences& prefs,const CalendarPickerRenderState& v,float width,float height,unsigned dpi,CalendarBitmap& bitmap) {
     if(!calendar::ValidPreferences(prefs)||dpi<48||dpi>768||!Initialize()) return false;
     Canvas c(state_->write.get(),state_->draw.get(),state_->wic.get(),width,height,dpi); if(!c.ready) return false;
-    const bool compact=height<=203; const float p=compact?11.0f:15.0f,gap=compact?8.0f:12.0f,mg=compact?4.0f:6.0f,mh=compact?30.0f:32.0f;
+    const auto layout = MakeCalendarPickerLayout(width, height);
+    const auto& prev = layout.previous;
+    const auto& next = layout.next;
+    const float p = prev.y;
     // Layered HWNDs need nonzero alpha in blank controls for mouse hit testing.
     // Reaching past its calendar (a strip) there is no glass under the lower
     // part, so the picker brings a panel of its own.
@@ -936,8 +939,7 @@ bool CalendarRenderer::RenderPicker(const calendar::Preferences& prefs,const Cal
         prefs.MaterialChoice()==calendar::Material::Acrylic?D2D1::ColorF(0,0,0,1.f/255):
         v.opaque?D2D1::ColorF(.11f,.11f,.12f,.94f):v.materialReady?D2D1::ColorF(0,0,0,1.f/255):D2D1::ColorF(.706f,.773f,.788f,.14f));
     c.Rounded({.5f,.5f,width-1,height-1},8,D2D1::ColorF(1,1,1,.24f),1);
-    const auto text=Color(prefs.TextColor()); const float available=width-2*p;
-    const CalendarRect prev{p,p,30,30},next{width-p-30,p,30,30};
+    const auto text=Color(prefs.TextColor());
     const float yearLabelWidth=c.Measure(L"年",14,DWRITE_FONT_WEIGHT_NORMAL),yearGroupWidth=64+3+yearLabelWidth;
     const CalendarRect year{(width-yearGroupWidth)/2,p,64,30};
     c.Chevron(prev,false,Color(prefs.TextColor(),v.year==1?.3f:1)); c.Chevron(next,true,Color(prefs.TextColor(),v.year==9999?.3f:1));
@@ -951,15 +953,15 @@ bool CalendarRenderer::RenderPicker(const calendar::Preferences& prefs,const Cal
     }
     if(v.focus==1)c.Line(year.x,year.Bottom()-1,year.Right(),year.Bottom()-1,text);
     else if(v.focus==0||v.focus==2)c.Rounded(v.focus==0?prev:next,5,text,1);
-    const float top=p+30+gap,cw=(available-3*mg)/4;
-    for(int i=0;i<12;++i) { CalendarRect r{p+static_cast<float>(i%4)*(cw+mg),top+static_cast<float>(i/4)*(mh+mg),cw,mh};
+    for(int i=0;i<12;++i) {
+        const auto& r = layout.months[i];
         if(v.selected.year==v.year&&v.selected.month==i+1) c.Rounded(r,6,Color(prefs.HighlightColor()));
         if(v.today.year==v.year&&v.today.month==i+1) c.Rounded(r,6,D2D1::ColorF(1,1,1,.3f),1);
         if(v.focus==i+3) c.Rounded(r,6,text,1.5f);
         c.Text(std::to_wstring(i+1)+L"月",r,13,text,DWRITE_FONT_WEIGHT_MEDIUM);
     }
-    const float footer=top+3*mh+2*mg+gap; c.Line(p,footer,width-p,footer,D2D1::ColorF(1,1,1,.16f));
-    CalendarRect today{(width-96)/2,footer+(compact?8.0f:10.0f),96,28};
+    c.Line(p,layout.footer,width-p,layout.footer,D2D1::ColorF(1,1,1,.16f));
+    const auto& today = layout.today;
     if(v.focus==15) c.Rounded(today,6,text,1.5f);
     c.Text(L"回到本月",today,12,text,DWRITE_FONT_WEIGHT_MEDIUM);
     if(!c.Finish(bitmap))return false;

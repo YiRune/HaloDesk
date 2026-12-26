@@ -78,13 +78,6 @@ TaskbarPaths TaskbarConfiguration(const DesktopApplicationOptions& options) {
     if(options.verification)paths.allowSystemEffects=false;
     return paths;
 }
-MinimizeAnimationScope AnimationScope(const DesktopApplicationOptions& options) {
-    if(!options.verification)return {};
-    auto scope=options.verificationMinimizeScope;
-    // An omitted verification fixture must never install desktop-wide hooks.
-    if(!scope.threadId){scope.threadId=GetCurrentThreadId();scope.processId=GetCurrentProcessId();}
-    return scope;
-}
 ApplicationSettingsOptions SettingsOptions(const DesktopApplicationOptions& options) {
     auto settings=options.applicationSettings;settings.verification=options.verification;return settings;
 }
@@ -463,7 +456,6 @@ struct DesktopApplication::State {
             Notifier(ManagerPage::Organizer),
             [this]{Open(ManagerPage::Organizer);},nullptr,{},{},!this->options.verification),
         dock(instance,[this]{auto value=this->options.dock;value.verification=this->options.verification;
-                value.animationScope=AnimationScope(this->options);
                 value.managerWindow=[this]{return window.Handle();};
                 value.presentManager=[this]{if(!exiting&&window.Handle())window.Present();};
                 value.taskbarFullyHidden=[this]{return taskbar.FullyHidden();};
@@ -557,7 +549,6 @@ struct DesktopApplication::State {
             else if(const auto notificationReply=dynamicIsland.HandleNotifications(message)){
                 Post(*notificationReply);
             }
-            else if(const auto toolsReply=dynamicIsland.HandleTools(message))Post(*toolsReply);
             else if(const auto glassReply=glassSettings.Handle(message))Post(*glassReply);
             else if(const auto batteryReply=deviceBattery.HandleMessage(message)){Post(*batteryReply);Wake();}
             else if(const auto boardReply=todoBoard.Handle(message))Post(*boardReply);
@@ -614,16 +605,19 @@ struct DesktopApplication::State {
         dock.SetMaterialSelectionHandler(selectMaterial);
         dynamicIsland.SetMaterialSelectionHandler(selectMaterial);
         window.ConfigureHideOnClose(!this->options.verification);
-        window.ConfigureVisibility([this](bool shown){
-            visible = shown;
-            dynamicIsland.SetToolsVisible(shown&&ready&&!exiting);
-            if(!shown){
+        window.ConfigureVisibility([this](WebViewPageWindow::Visibility event){
+            using Visibility = WebViewPageWindow::Visibility;
+            if (event == Visibility::Hidden && !visible) return;
+            visible = event != Visibility::Hidden;
+            if(!visible){
                 materialPermission.Cancel();
                 dynamicIsland.ReleasePreview();
                 calendar.ForEach([](CalendarSession& session){session.CancelEditor();});
             }
             dock.Refresh();
-            if(shown && ready && !exiting) PostCurrentState();
+            // Ready sends a complete snapshot before the first presentation.
+            // Always resync after suspension, including when a game covered the page.
+            if (event == Visibility::Resumed) PostCurrentState();
         });
         ConfigureServiceLifecycle();
     }
@@ -1178,7 +1172,7 @@ struct DesktopApplication::State {
             return;
         }
         if(command==ui::PageCommand::Ready){
-            ready=true;dynamicIsland.SetToolsVisible(visible&&!exiting);PostCurrentState();
+            ready=true;PostCurrentState();
             if(!exiting)Navigate();
             return;
         }
@@ -1310,7 +1304,7 @@ struct DesktopApplication::State {
                 opening=false;visible=false;ready=false;
                 window.SetInterfaceScale(applicationSettings.Preferences().interfaceScale);
                 result=window.Run(instance,[this](ui::PageCommand command){Dispatch(command);return std::wstring{};},options.verification,options.readyScript);
-                visible=false;ready=false;dynamicIsland.SetToolsVisible(false);dynamicIsland.ReleasePreview();calendar.ForEach([](CalendarSession& session){session.CancelEditor();});dock.Refresh();
+                visible=false;ready=false;dynamicIsland.ReleasePreview();calendar.ForEach([](CalendarSession& session){session.CancelEditor();});dock.Refresh();
                 if(!options.verification){lastHeapCompactTick=GetTickCount64();TrimProcessWorkingSet();}
             }
             // WebView Run consumes its own WM_QUIT and releases all COM ownership.

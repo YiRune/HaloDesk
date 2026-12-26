@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {createBrowserHarness} from './component-settings-browser.mjs';
+import {createBrowserHarness,dismissReleaseGuide} from './component-settings-browser.mjs';
 
 test('Dock running-area switch uses the real page, acknowledgement and saved state in both languages',{
   skip:process.env.LUME_UI_BROWSER_TESTS!=='1',timeout:90000,
@@ -29,8 +29,8 @@ test('Dock running-area switch uses the real page, acknowledgement and saved sta
             if(!this.pending)throw new Error('No Dock request is pending');
             const [,,key,value]=this.pending.split('|');this.pending=null;
             if(!fail){
-              if(['showRunning','runningPreview','animation','animateRestore','animateLaunch','animateClose','showStartMenu','launchpadEnabled','summonEnabled','reflection'].includes(key))state[key]=value==='true';
-              else if(['screen','animationDuration','reflectionRatio','reflectionTransparency'].includes(key))state[key]=Number(value);
+              if(['showRunning','runningPreview','showStartMenu','launchpadEnabled','summonEnabled','reflection'].includes(key))state[key]=value==='true';
+              else if(['screen','reflectionRatio','reflectionTransparency'].includes(key))state[key]=Number(value);
               else if(['material','edge','summonMode'].includes(key))state[key]=value;
               else if(key==='summonShortcut')Object.assign(state,{summonShortcutCode:Number(value),summonHotkeyRegistered:!!Number(value)});
               else if(key==='reset')Object.assign(state,{screen:1,showRunning:true,showStartMenu:true,launchpadEnabled:true,edge:'bottom',material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,
@@ -61,16 +61,11 @@ test('Dock running-area switch uses the real page, acknowledgement and saved sta
         },{language});
         const openSettings=async()=>{
           await page.locator('#dock-bottom-offset').waitFor();
-          await page.locator('[data-settings-scope="dock"] [data-tab="settings"]').click();
           await page.locator('[data-action="dock-show-running"]').waitFor();
           await page.evaluate(()=>document.fonts.ready);
         };
         const toggle=page.locator('[data-action="dock-show-running"]');
         const capture=async name=>{
-          await page.locator('.settings-side-nav__links').evaluate(async nav=>{
-            await new Promise(resolve=>requestAnimationFrame(resolve));
-            await Promise.all(nav.getAnimations({subtree:true}).map(animation=>animation.finished.catch(()=>{})));
-          });
           await page.screenshot({path:path.join(harness.output,`dock-running-${language}-${width}-${name}.png`),fullPage:true});
         };
         const checkSummon=async()=>{
@@ -94,7 +89,7 @@ test('Dock running-area switch uses the real page, acknowledgement and saved sta
           await page.evaluate(()=>runningAreaFixture.reply());assert.ok(await clear.isHidden());
           report.cases.push('summon off by default, edge option hidden, shortcut recorded and cleared');
         };
-        await page.goto(harness.origin);await openSettings();
+        await page.goto(harness.origin);await dismissReleaseGuide(page);await openSettings();
         if(process.env.LUME_DOCK_SUMMON_ONLY==='1'){
           await checkSummon();
           assert.deepEqual(errors,[]);
@@ -133,32 +128,18 @@ test('Dock running-area switch uses the real page, acknowledgement and saved sta
         const optionBox=await toggle.evaluate(button=>{const frame=getComputedStyle(button.closest('.settings-group__body'));
           return {radius:frame.borderRadius,background:frame.backgroundColor,checked:getComputedStyle(button).backgroundColor};});
         assert.equal(optionBox.radius,'18px');
-        assert.equal(optionBox.background,'rgb(25, 27, 32)');
-        assert.equal(optionBox.checked,'rgb(91, 123, 234)');
+        assert.equal(optionBox.background,'rgb(21, 25, 35)');
+        assert.equal(optionBox.checked,'rgb(56, 189, 248)');
         const groups=await page.locator('[data-settings-scope="dock"] .settings-group__body').evaluateAll(boxes=>boxes.map(box=>
-          [...box.querySelectorAll('[data-action],[data-dock-material],[data-dock-summon-shortcut]')].map(control=>
-            control.dataset.action||control.dataset.dockMaterial||'shortcut')));
-        assert.deepEqual(groups,[['liquid-glass','frosted-glass','acrylic','none'],['dock-animation','dock-animateRestore','dock-animateLaunch','dock-animateClose'],['dock-launchpad-enabled'],['dock-show-start-menu','dock-show-running','dock-system-tray','dock-show-notification-area'],
-          ['dock-summon-enabled','shortcut','dock-summon-clear']]);
-        const motion=page.locator('[data-action="dock-animation"]');
-        const options=page.locator('[data-dock-animation-options]');
-        assert.equal(await options.isVisible(),false);
-        await motion.click();
-        assert.equal(await page.evaluate(()=>runningAreaFixture.pending),'v1|dock|animation|true');
-        await page.evaluate(()=>runningAreaFixture.reply());
-        assert.ok(await options.isVisible());
-        const duration=options.locator('[data-setting-number]');
-        assert.equal(await duration.inputValue(),'400');
-        await duration.fill('680');await duration.press('Enter');
-        assert.equal(await page.evaluate(()=>runningAreaFixture.pending),'v1|dock|animationDuration|680');
-        await page.evaluate(()=>runningAreaFixture.reply());
-        for(const key of ['animateRestore','animateLaunch','animateClose']){
-          await options.locator('[data-action="dock-'+key+'"]').click();
-          assert.equal(await page.evaluate(()=>runningAreaFixture.pending),'v1|dock|'+key+'|false');
-          await page.evaluate(()=>runningAreaFixture.reply());
-        }
-        await motion.click();await page.evaluate(()=>runningAreaFixture.reply());
-        assert.equal(await options.isVisible(),false);
+          [...box.querySelectorAll('[data-action^="dock-"],[data-dock-material],[data-dock-summon-shortcut]')].map(control=>
+            control.dataset.action||control.dataset.dockMaterial||'shortcut')).filter(group=>group.length));
+        assert.deepEqual(groups,[
+          ['dock-show-start-menu','dock-show-running','dock-system-tray','dock-show-notification-area',
+           'dock-show-status-network','dock-show-status-volume','dock-show-status-battery','dock-show-ime-indicator','dock-show-clock'],
+          ['liquid-glass','frosted-glass','acrylic','none'],['dock-reflection'],
+          ['dock-launchpad-enabled'],
+          ['dock-summon-enabled','shortcut','dock-summon-clear'],
+        ]);
         const style=page.locator('[data-dock-running-style]');
         const icons=style.getByRole('button',{name:language==='en'?'Icon':'图标',exact:true});
         const preview=style.getByRole('button',{name:language==='en'?'Preview':'预览',exact:true});
@@ -223,8 +204,6 @@ test('Dock running-area switch uses the real page, acknowledgement and saved sta
         await page.evaluate(()=>runningAreaFixture.reply());
         assert.equal(await startMenu.getAttribute('aria-checked'),'false');
 
-        const dockTab=page.locator('[data-settings-scope="dock"] [data-tab="dock"]');
-        await dockTab.click();
         const edge=page.locator('#dock-edge'),edgeDropdown=edge.locator('..').getByRole('combobox');
         assert.equal(await edge.inputValue(),'bottom');
         const edgeNames=language==='en'?['Top','Bottom','Left','Right']:['顶部','底部','左侧','右侧'];
@@ -266,7 +245,6 @@ test('Dock running-area switch uses the real page, acknowledgement and saved sta
         report.cases.push('single busy request, snapshot and saved off acknowledgement');
 
         await page.locator('[data-settings-scope="dock"] [data-action="back"]').click();
-        await page.locator('[data-view="desktopBeauty"]').click();
         await page.locator('[data-open="dock"]').click();await openSettings();
         assert.equal(await toggle.getAttribute('aria-checked'),'false','catalog reopening preserves confirmed off');
         await page.reload();
@@ -299,7 +277,7 @@ test('Dock running-area switch uses the real page, acknowledgement and saved sta
         assert.equal(await toggle.getAttribute('aria-checked'),'true');
         assert.equal(await preview.getAttribute('aria-pressed'),'true','the selected preview style survives reset and reload');
         report.cases.push('running area default and selected style survive reload');await capture('reset-on');
-        await dockTab.click();assert.ok(await page.locator('#dock-reflection-ratio').isDisabled());
+        assert.ok(await page.locator('#dock-reflection-ratio').isDisabled());
         assert.equal(await page.locator('#dock-reflection-ratio').inputValue(),'50');
         assert.equal(await page.locator('#dock-reflection-transparency').inputValue(),'50');
         assert.deepEqual(errors,[]);report.passed=true;

@@ -32,7 +32,7 @@ test('settings registry rejects ambiguous scope and host message ownership',()=>
 });
 
 test('settings controller checks the current DOM for inline feedback on every update',()=>{
-  let inline=false;const notices=[],root={querySelector:()=>inline?{}:null};
+  let inline=false;const notices=[],root={querySelector:selector=>selector.endsWith('.status')?(inline?{}:null):null};
   const controller=createSettingsPageController({root,showNotice:text=>notices.push(text),
     pages:[{scope:'weather',messages:['weather-state'],notice:(_state,options)=>options.hasInlineStatus?null:'error'}]});
   const event={type:'host',message:{type:'weather-state'}},state={weatherStatus:'error'};
@@ -73,8 +73,10 @@ test('real component registrations retain localized clock feedback, aliases and 
   assert.equal(controller.receive({type:'host',message:{type:'reminder-status'}},previous,state),true);
   assert.equal(controller.receive({type:'host',message:{type:'dynamicIsland-state'}},previous,state),false,
     'island runtime feedback remains owned by the dedicated preview controller');
-  for(const scope of ['clock','calendar','performance','spectrum','todayTodo','almanac','weather','organizer','icons','taskbar','minimize','dock','radial','dynamicIsland']) {
+  for(const scope of ['clock','calendar','performance','deviceBattery','spectrum','todayTodo','almanac','pomodoro','countdown','moments','weather','organizer','icons','taskbar','dock','dynamicIsland']) {
     assert.match(controller.render(scope,state,'details'),new RegExp(`data-settings-scope="${scope}"`));
   }
-  assert.equal(controller.render('wallpaperDetail',state,'details'),undefined);
+  for(const retired of ['minimize','radial','wallpaperDetail']) {
+    assert.equal(controller.render(retired,state,'details'),undefined,retired);
+  }
 });

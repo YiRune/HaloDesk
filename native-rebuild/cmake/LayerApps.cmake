@@ -105,7 +105,6 @@ add_custom_target(lume-ui-assets ALL
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${LUME_WEBVIEW2_PACKAGE}/NOTICE.txt" "${CMAKE_BINARY_DIR}/WebView2-NOTICE.txt")
 add_dependencies(LumeShell lume-ui-assets)
 add_dependencies(lume-ui-integrity lume-ui-assets)
-add_dependencies(LumeShell LumeMinimizeHost)
 add_custom_target(lume-taskbar-assets ALL
   COMMAND ${CMAKE_COMMAND}
     "-DTASKBAR_SOURCE=${lume_taskbar_source}"

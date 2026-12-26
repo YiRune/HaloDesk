@@ -135,7 +135,14 @@ int main(){
         reply=session.HandlePage(PageCommand::WeatherCityShanghai);
         Expect(reply&&reply->find(L"\"error\":\"save\"")!=std::wstring::npos&&session.Snapshot().city=="auto"&&session.Running(),"city persistence failure restores previous runtime");
         Expect(files.data["weather.json"]==old,"failed city save preserves settings");
-        files.fail=false;session.HandlePage(district);
+        files.fail=false;
+        const auto closePoint=MAKELPARAM(rect.right-MulDiv(16,static_cast<int>(dpi),96),MulDiv(14,static_cast<int>(dpi),96));
+        SendMessageW(hwnd,WM_MOUSEMOVE,0,closePoint);
+        SendMessageW(hwnd,WM_LBUTTONDOWN,MK_LBUTTON,closePoint);SendMessageW(hwnd,WM_LBUTTONUP,0,closePoint);
+        Expect(session.Running()&&session.Handle()==hwnd&&session.Snapshot().window.locked,"locked weather widget ignores header close click");
+        session.HandlePage(PageCommand::WeatherReset);
+        Expect(session.Running()&&session.Handle()==hwnd&&!session.Snapshot().window.locked,"reset unlocks weather widget before header close test");
+        session.HandlePage(district);
         Expect(!session.Reading().snapshot||session.Reading().snapshot->cityId=="geo-1809103","switch never displays old city");
         for(int i=0;i<100&&(!session.Reading().snapshot||session.Reading().snapshot->cityId!="geo-1809103");++i)Pump(10);
         Expect(session.Reading().snapshot&&session.Reading().snapshot->cityId=="geo-1809103","new district delivered");
@@ -143,7 +150,6 @@ int main(){
         Expect(session.Snapshot().window.frosted&&requests==calls,"material change retains weather backend and avoids fetch");
         block=true;session.HandlePage(PageCommand::WeatherRefresh);Pump(25);
         Expect(session.Snapshot().city=="geo-1809103"&&session.Snapshot().window.frosted,"refresh retains the district and appearance");
-        const auto closePoint=MAKELPARAM(rect.right-MulDiv(16,static_cast<int>(dpi),96),MulDiv(14,static_cast<int>(dpi),96));
         const auto beforeClose=requests.load();const auto start=GetTickCount64();
         SendMessageW(hwnd,WM_MOUSEMOVE,0,closePoint);
         SendMessageW(hwnd,WM_LBUTTONDOWN,MK_LBUTTON,closePoint);SendMessageW(hwnd,WM_LBUTTONUP,0,closePoint);

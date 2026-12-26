@@ -23,6 +23,7 @@ bool CalendarMonthPicker::Open(HINSTANCE instance,HWND owner,CalendarRect screen
     Paint(); ShowWindow(window_,SW_SHOW); SetFocus(window_); return true;
 }
 void CalendarMonthPicker::Close(bool restoreFocus) {
+    surface_.Release();
     if(!window_) {renderer_.reset();return;}
     const auto notify=closed_; const auto owner=owner_; const auto old=window_;
     window_=nullptr; DestroyWindow(old);renderer_.reset();acrylicCanvas_.reset();acrylicBackground_={};
@@ -37,12 +38,11 @@ void CalendarMonthPicker::Paint() {
         BlendAcrylicBehind(*acrylicCanvas_,acrylicBackground_,frame.pixels,frame.width,frame.height,dpi_,
             window_,glassScope_,8.f);
     }
-    BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);info.bmiHeader.biWidth=static_cast<LONG>(frame.width);info.bmiHeader.biHeight=-static_cast<LONG>(frame.height);info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;
-    HDC screen=GetDC(nullptr),dc=CreateCompatibleDC(screen);void* pixels=nullptr;HBITMAP dib=CreateDIBSection(screen,&info,DIB_RGB_COLORS,&pixels,nullptr,0);
-    if(dc&&dib&&pixels) { std::memcpy(pixels,frame.pixels.data(),frame.pixels.size()*4);auto old=SelectObject(dc,dib);POINT source{};SIZE size{static_cast<LONG>(frame.width),static_cast<LONG>(frame.height)};BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};UpdateLayeredWindow(window_,screen,nullptr,&size,dc,&source,0,&blend,ULW_ALPHA);SelectObject(dc,old); }
-    if(dib) DeleteObject(dib);
-    if(dc) DeleteDC(dc);
-    if(screen) ReleaseDC(nullptr,screen);
+    if (frame.pixels.size() != static_cast<std::size_t>(frame.width) * frame.height) return;
+    if (auto* pixels = surface_.LockTarget(frame.width, frame.height)) {
+        std::memcpy(pixels, frame.pixels.data(), frame.pixels.size() * sizeof(frame.pixels[0]));
+        surface_.PresentLocked(window_);
+    }
 }
 void CalendarMonthPicker::SetMaterialReady(bool ready) {
     if(view_.materialReady==ready)return;
@@ -101,13 +101,12 @@ void CalendarMonthPicker::Key(UINT key) {
     }
 }
 int CalendarMonthPicker::Hit(float x,float y) const {
-    const bool compact=height_<=203;const float p=compact?11.0f:15.0f,gap=compact?8.0f:12.0f,mg=compact?4.0f:6.0f,mh=compact?30.0f:32.0f;
-    if(CalendarRect{p,p,30,30}.Contains(x,y)) return 0;
-    if(CalendarRect{width_-p-30,p,30,30}.Contains(x,y)) return 2;
-    if(CalendarRect{p+40,p,width_-2*p-80,30}.Contains(x,y)) return 1;
-    const float top=p+30+gap,cw=(width_-2*p-3*mg)/4;
-    for(int i=0;i<12;++i) if(CalendarRect{p+static_cast<float>(i%4)*(cw+mg),top+static_cast<float>(i/4)*(mh+mg),cw,mh}.Contains(x,y)) return i+3;
-    if(CalendarRect{(width_-96)/2,top+3*mh+2*mg+gap+(compact?8.0f:10.0f),96,28}.Contains(x,y)) return 15;
+    const auto layout = MakeCalendarPickerLayout(width_, height_);
+    if (layout.previous.Contains(x,y)) return 0;
+    if (layout.next.Contains(x,y)) return 2;
+    if (layout.yearHit.Contains(x,y)) return 1;
+    for (int i=0; i<12; ++i) if (layout.months[i].Contains(x,y)) return i+3;
+    if (layout.today.Contains(x,y)) return 15;
     return -1;
 }
 LRESULT CALLBACK CalendarMonthPicker::WindowProc(HWND w,UINT m,WPARAM wp,LPARAM lp) {

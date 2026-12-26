@@ -302,10 +302,24 @@ inline bool DesktopFamily(HWND window) {
     return role==static_cast<ULONG_PTR>(Kind::Desktop)+1 || role==static_cast<ULONG_PTR>(Kind::Popup)+1 ||
         role==static_cast<ULONG_PTR>(Kind::Island)+1;
 }
+inline bool OwnerBlocks(const Entry& entry) {
+    // A submenu can be visited before its parent in Update(). Follow only
+    // popup owners, using the same bound as Overlay and IslandPolicy.
+    const Entry* current = &entry;
+    for (unsigned depth = 0; depth < 8 && current->owner; ++depth) {
+        const HWND owner = current->owner;
+        if (!IsWindow(owner) || Suppressed(owner)) return true;
+        if (current->kind != Kind::Popup) break;
+        if (!IsWindowVisible(owner)) return true;
+        const auto parent = windows.find(owner);
+        if (parent == windows.end() || parent->second.kind != Kind::Popup || parent->second.fullscreenBypass) break;
+        current = &parent->second;
+    }
+    return false;
+}
 inline bool Blocked(HWND window, const Entry& entry, const Context& state, const RECT* proposed = nullptr) {
     if (!enabled || entry.kind == Kind::ExplicitTool || entry.fullscreenBypass) return false;
-    if (entry.owner && (!IsWindow(entry.owner) || Suppressed(entry.owner))) return true;
-    if (entry.owner && entry.kind == Kind::Popup && !IsWindowVisible(entry.owner)) return true;
+    if (OwnerBlocks(entry)) return true;
     RECT bounds{}; if(proposed)bounds=*proposed;else GetWindowRect(window, &bounds);
     if (IsRectEmpty(&bounds) && entry.owner) GetWindowRect(entry.owner, &bounds);
     const auto* island=IslandPolicy(entry);
@@ -423,7 +437,13 @@ inline void Refresh() {
     // while fullscreen/allDisplays is active so widget moves update promptly.
     if (contextInitialized && nextIdle == balancedIdle && nextPolicyIdle == balancedPolicyIdle &&
         SameContext(context, next) && context.fullscreen.empty() && !context.allDisplays) {
-        return;
+        // Owner visibility can change without changing the foreground context.
+        // Let Update take a snapshot before WM_CANCELMODE can destroy a menu.
+        const bool cancelPopup = std::any_of(windows.begin(), windows.end(), [](const auto& pair) {
+            const auto& entry = pair.second;
+            return entry.kind == Kind::Popup && !entry.suppressed && !entry.fullscreenBypass && OwnerBlocks(entry);
+        });
+        if (!cancelPopup) return;
     }
     balancedPolicyIdle=nextPolicyIdle;
     balancedIdle=nextIdle;

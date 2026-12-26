@@ -14,8 +14,8 @@ const selects={
   'moments-material':['moments','material'],'moments-style':['moments','style'],'spectrum-style':['spectrum','style'],
   'todayTodo-material':['todayTodo','material'],'almanac-material':['almanac','material'],
   'weather-material':['weather','material'],'weather-style':['weather','style'],'weather-city':['weather','city'],
-  'organizer-material':['organizer','material'],'minimize-engine':['minimize','engine'],
-  'taskbar-hide-behavior':['taskbar','hideBehavior'],'radial-material':['radial','material'],
+  'organizer-material':['organizer','material'],
+  'taskbar-hide-behavior':['taskbar','hideBehavior'],
   'dock-material':['dock','material'],'dynamicIsland-size':['dynamicIsland','size'],
   'dynamicIsland-material':['dynamicIsland','material'],
 };
@@ -28,13 +28,12 @@ import {countdownDays} from './countdown.js';
 const toggles={
   toggle:['clock','enabled','enabled'],
   ...Object.fromEntries(['calendar','performance','deviceBattery','spectrum','todayTodo','almanac','weather','pomodoro','countdown','moments',
-    'organizer','icons','taskbar','minimize','radial','dock'].map(scope=>[`${scope}-toggle`,[scope,'enabled','enabled']])),
+    'organizer','icons','taskbar','dock'].map(scope=>[`${scope}-toggle`,[scope,'enabled','enabled']])),
   ...Object.fromEntries(['includeSystemBattery','showSleeping','showDisconnected','brandColors','autoDetectUnknown','pauseOnFullscreen','pauseOnMaximized'].map(key=>[`deviceBattery-${key}`,['deviceBattery',key,key]])),
   'pomodoro-autoStart':['pomodoro','autoStart','autoStart'],'pomodoro-sound':['pomodoro','sound','sound'],
   'countdown-yearly':['countdown','yearly','yearly'],
   'moments-shuffle':['moments','shuffle','shuffle'],
   'dock-reflection':['dock','reflection','reflection'],'dock-show-running':['dock','showRunning','showRunning'],
-  ...Object.fromEntries(['animation','animateRestore','animateLaunch','animateClose'].map(key=>['dock-'+key,['dock',key,key]])),
   'dock-launchpad-enabled':['dock','launchpadEnabled','launchpadEnabled'],
   'organizer-show-names':['organizer','showNames','showNames'],
   'organizer-hover-magnify':['organizer','hoverMagnify','hoverMagnify'],
@@ -50,10 +49,9 @@ const toggles={
   'dock-summon-enabled':['dock','summonEnabled','summonEnabled'],
   'icons-autoHide':['icons','autoHide','enableAutoHide'],'icons-restoreOnInput':['icons','restoreOnInput','showIconsOnAnyInput'],
   'taskbar-transparent':['taskbar','transparent','transparentTaskbar'],'taskbar-autoHide':['taskbar','autoHide','autoHideTaskbar'],
-  ...Object.fromEntries(['restore','launch','multiMonitor','unhideTaskbar'].map(key=>[`minimize-${key}`,['minimize',key,key]])),
 };
 const resets=new Map(['calendar','performance','deviceBattery','spectrum','todayTodo','almanac','weather',
-  'organizer','icons','taskbar','minimize','radial','dock'].map(scope=>[`${scope}-reset`,scope]));
+  'organizer','icons','taskbar','dock'].map(scope=>[`${scope}-reset`,scope]));
 
 // Component intent only. The caller owns navigation, lifecycle and the request
 // busy guard; the bridge remains authoritative for wire validation and ranges.
@@ -158,18 +156,6 @@ export function createComponentSettingsCommands({getState,request,send,showNotic
       if(target.matches('[data-dock-range]')) {
         const key=dockRanges[target.id];
         if(key&&Number.isInteger(value))request('dock',key,value);
-        return true;
-      }
-      if(['minimize-durationMs','minimize-unhideDurationMs'].includes(target.id)) {
-        const key=target.id.slice('minimize-'.length);
-        const min=key==='durationMs'?50:0,max=key==='durationMs'?2000:5000;
-        if(state.minimizeStatus==='saving'||state.minimizeStatus==='loading')return true;
-        if(Number.isInteger(value)&&value>=min&&value<=max)request('minimize',key,value);
-        else {
-          target.value=String(state.minimize[key]);
-          showNotice(t(`${key==='durationMs'?'动画时长':'任务栏显示时长'}需要填写 ${min} 到 ${max} 毫秒的整数`,
-            `${key==='durationMs'?'Animation duration':'Taskbar display duration'} must be an integer between ${min} and ${max} milliseconds.`));
-        }
         return true;
       }
       if(target.id==='icons-delay') {

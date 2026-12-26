@@ -8,7 +8,6 @@
 #include "platform/windows/widget_ui/display_layout_memory.h"
 #include "platform/windows/widget_ui/native_widget_window.h"
 #include "vendor/nlohmann/json.hpp"
-#include <atomic>
 #include <utility>
 
 namespace lume::shell {
@@ -77,15 +76,6 @@ struct DeviceBatterySession::Impl {
           loaded(store.Load(this->path)),
           prefs(loaded.value),
           window(inst, L"HaloDesk 设备电量", kLimits, Ports()) {
-        if (service) {
-            subscriptionToken = service->SubscribeSnapshots([this](auto) {
-                const HWND hwnd = target.load();
-                if (hwnd && !pending.exchange(true) &&
-                    !PostMessageW(hwnd, NativeWidgetWindow::UpdateMessage, 0, 0)) {
-                    pending = false;
-                }
-            });
-        }
     }
 
     ~Impl() { Shutdown(); }
@@ -98,7 +88,7 @@ struct DeviceBatterySession::Impl {
                 DrawDeviceBatteryWidget(c, w, h, *snap, {dp.style, dp.brandColors, english}, 1.f);
             },
             [this](WidgetAction action, const auto& bounds) { HandleNative(action, bounds); },
-            [this] { RepaintFromService(); },
+            {}, // DesktopApplication coalesces service snapshots on the UI thread.
             [this] { if (!stopped && !applying && notify) notify(State(), false); }
         };
         ports.glassScope = glass_scope::DeviceBattery;
@@ -162,24 +152,12 @@ struct DeviceBatterySession::Impl {
 
     bool Running() const { return window.Handle() != nullptr; }
 
-    void StopRuntime() {
-        target = nullptr;
-        pending = false;
-        const HWND hwnd = window.Handle();
-        MSG msg{};
-        if (hwnd) {
-            while (PeekMessageW(&msg, hwnd, NativeWidgetWindow::UpdateMessage, NativeWidgetWindow::UpdateMessage, PM_REMOVE)) {}
-        }
-        window.Stop();
-    }
-
     bool Runtime(const widget::Preferences& value) {
         if (!value.enabled) {
-            StopRuntime();
+            window.Stop();
             return window.Configure(value);
         }
         if (!window.Configure(value) || !window.Start()) return false;
-        target = window.Handle();
         if (service) service->RefreshNow(50);
         return true;
     }
@@ -199,7 +177,7 @@ struct DeviceBatterySession::Impl {
         }
         if (!ok) {
             const bool layer = window.PlacementFailed();
-            StopRuntime();
+            window.Stop();
             error = layer ? L"layer" : L"runtime";
         }
         return ok;
@@ -429,13 +407,6 @@ struct DeviceBatterySession::Impl {
         }
     }
 
-    void RepaintFromService() {
-        pending = false;
-        if (stopped) return;
-        if (window.Handle() && window.ContentVisible()) window.Paint();
-        if (!applying && notify) notify(State(), false);
-    }
-
     void NotifySnapshotUpdated() {
         if (stopped || applying) return;
         if (window.Handle() && window.ContentVisible()) window.Paint();
@@ -445,16 +416,11 @@ struct DeviceBatterySession::Impl {
     void Shutdown() {
         if (stopped) return;
         stopped = true;
-        if (service && subscriptionToken) {
-            service->UnsubscribeSnapshots(subscriptionToken);
-            subscriptionToken = 0;
-        }
-        StopRuntime();
+        window.Stop();
     }
 
     std::string path;
     std::shared_ptr<WirelessBatteryService> service;
-    std::uint64_t subscriptionToken = 0;
     Notify notify;
     std::function<void()> openSettings;
     MaterialSelectionHandler materialSelection;
@@ -466,8 +432,6 @@ struct DeviceBatterySession::Impl {
     bool stopped = false;
     bool applying = false;
     std::wstring error;
-    std::atomic<HWND> target{nullptr};
-    std::atomic<bool> pending{false};
     NativeWidgetWindow window;
 };
 

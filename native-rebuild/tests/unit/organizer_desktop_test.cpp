@@ -2,6 +2,7 @@
 #include "platform/windows/organizer/organizer_text.h"
 #include "platform/windows/organizer/organizer_icons.h"
 #include "platform/windows/organizer/organizer_view.h"
+#include "unique_test_directory.h"
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <filesystem>
@@ -46,7 +47,7 @@ int main(){
     Check(SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)),"COM");
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     wchar_t executable[32768]{};GetModuleFileNameW(nullptr,executable,32768);
-    const auto fixture=std::filesystem::path(executable).parent_path()/L"organizer-desktop-fixtures"/std::to_wstring(GetCurrentProcessId());
+    const auto fixture=UniqueTestDirectory(std::filesystem::path(executable).parent_path()/L"organizer-desktop-fixtures");
     const auto user=fixture/L"Desktop",common=fixture/L"Public Desktop";
     std::filesystem::create_directories(user/L"Folder");std::filesystem::create_directories(common);
     for(const auto* name:{L"report.docx",L"photo.png",L"movie.mp4",L"tool.exe",L"hidden.txt"})std::ofstream(user/name)<<"fixture";
@@ -58,19 +59,25 @@ int main(){
     {
         shell::OrganizerSession session(GetModuleHandleW(nullptr),"organizer.json",[&](const auto&,bool value){attention+=value?1:0;},[]{},&files,{},{},true,{user.wstring(),common.wstring()});
         Check(session.Restore()&&!session.Running()&&files.writes==0,"fresh defaults remain disabled and do not scan or write");
-        Check(session.Snapshot().collections.size()==3&&Role(session,organizer::DesktopRole::Applications)->title==u8"桌面"&&
-            Role(session,organizer::DesktopRole::Files)->title==u8"文件"&&
-            organizer::Find(session.Snapshot(),organizer::NewEntriesDefaultCollectionId)->title==u8"新增",
-            "first use creates Desktop, Files and New tabs");
+        const auto* initialDesktop=Role(session,organizer::DesktopRole::Applications);
+        const auto* initialFiles=Role(session,organizer::DesktopRole::Files);
+        Check(session.Snapshot().collections.size()==2&&initialDesktop&&initialFiles&&
+            initialDesktop->id==organizer::DefaultCollectionId&&initialDesktop->title==u8"桌面"&&
+            initialFiles->title==u8"文件"&&initialFiles->parent==initialDesktop->id&&
+            !organizer::Find(session.Snapshot(),organizer::NewEntriesDefaultCollectionId),
+            "first use groups Desktop and Files without the legacy New tab");
         Check(session.HandlePage(ui::PageCommand::OrganizerEnable).has_value(),"enable grouped organizer");
-        // This fixture checks the desktop tabs themselves.
-        Check(session.HandlePage(ui::PageCommand::OrganizerCollectNewOff).has_value(),"new entries go to the desktop tabs");
+        // With collection off, new paths are ignored. Turn it back on for the real scans below.
+        Check(session.HandlePage(ui::PageCommand::OrganizerCollectNewOff)&&!session.Snapshot().newEntries.enabled,
+            "automatic collection can be disabled");
+        Check(session.HandlePage(ui::PageCommand::OrganizerCollectNewOn)&&session.Snapshot().newEntries.enabled,
+            "automatic collection routes new entries into Desktop and Files");
         const auto filesId=Role(session,organizer::DesktopRole::Files)->id;
         Check(session.Handle()&&!session.Handle(filesId)&&organizer::Host(session.Snapshot(),filesId)->id=="default","one native window contains Desktop and Files tabs");
-        Check(organizer::Tabs(session.Snapshot(),"default").size()==3&&organizer::ActiveTab(session.Snapshot(),"default")->id=="default","Desktop tab is shown first");
+        Check(organizer::Tabs(session.Snapshot(),"default").size()==2&&organizer::ActiveTab(session.Snapshot(),"default")->id=="default","Desktop tab is shown first");
         auto settings=session.State();
-        Check(settings.find(L"\"instance\":1")!=std::wstring::npos&&settings.find(L"\"instances\":3")!=std::wstring::npos,
-            "organizer settings list all three default tabs");
+        Check(settings.find(L"\"instance\":1,")!=std::wstring::npos&&settings.find(L"\"instances\":2,")!=std::wstring::npos,
+            "organizer settings list both default tabs");
         Check(session.HandlePage(ui::ParsePageCommand(L"v1|organizer|instance|2"))&&
               organizer::ActiveTab(session.Snapshot(),"default")->id==filesId&&session.State().find(L"\"title\":\"文件\"")!=std::wstring::npos,
             "selecting the second settings entry activates the Files tab");
@@ -107,14 +114,18 @@ int main(){
         Tab(session,1);
         Check(Role(session,organizer::DesktopRole::Applications)->bounds->width==180,"user narrow width saved");
         session.HandlePage(ui::PageCommand::OrganizerDisable);
-        Check(!session.Running()&&OrganizerIconCache::ActiveWorkers()==0,"disable releases grouped window and icon workers");
+        Check(!session.Running()&&!IsWindow(groupedWindow),"disable releases the grouped window");
+        Check(Until([]{return OrganizerIconCache::ActiveWorkers()==0;}),"shared icon workers finish their pending batch");
         session.Shutdown();
     }
     {
         shell::OrganizerSession restored(GetModuleHandleW(nullptr),"organizer.json",{},[]{},&files,{},{},true,{user.wstring(),common.wstring()});
-        Check(restored.Restore()&&!restored.Running()&&restored.Snapshot().collections.size()==3&&Role(restored,organizer::DesktopRole::Files)->items.size()==306&&
+        Check(restored.Restore()&&!restored.Running()&&restored.Snapshot().collections.size()==2&&
+            organizer::Tabs(restored.Snapshot(),"default").size()==2&&restored.Snapshot().newEntries.enabled&&
+            Role(restored,organizer::DesktopRole::Applications)&&Role(restored,organizer::DesktopRole::Applications)->items.size()==2&&
+            Role(restored,organizer::DesktopRole::Files)&&Role(restored,organizer::DesktopRole::Files)->items.size()==306&&
             organizer::Host(restored.Snapshot(),Role(restored,organizer::DesktopRole::Files)->id)->id=="default",
-            "classified references and three grouped tabs persist after restart");
+            "classified references and both grouped tabs persist after restart");
         const auto* desktop=Role(restored,organizer::DesktopRole::Applications);
         Check(desktop->iconScale==83&&!desktop->frosted&&desktop->bounds&&desktop->bounds->width==180&&
               desktop->bounds->height==500&&Role(restored,organizer::DesktopRole::Files)->iconScale==83&&

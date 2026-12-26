@@ -81,7 +81,7 @@ test('weather settings offer manual city selection and retain material and saved
   assert.match(html,/data-action="weather-reset"/);
   assert.doesNotMatch(weatherPage(state,'details'),/数据来源与许可|Data sources and licenses|CC BY 4.0/);
   assert.doesNotMatch(weatherPage(state,'details'),/右上角刷新|刷新按钮的提示|top-right button|refresh button tooltip/);
-  assert.match(weatherPage(state,'details'),/右键菜单或 F5/);
+  assert.match(weatherPage(state,'details'),/右键菜单可依次选择省份、城市和区县定位；按 F5 可刷新天气/);
   assert.doesNotMatch(html,/未接入/);
   const pending=reduce(state,{type:'request',scope:'weather'});
   assert.match(card({id:'weather',title:'天气'},pending,true),/data-action="weather-toggle" disabled/);

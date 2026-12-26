@@ -304,7 +304,11 @@ void RetryRegression(const TaskbarPaths& paths) {
         Check(state.starts == 2, "appearance events cannot reset the increasing retry delay");
         PostMessageW(watch, RegisterWindowMessageW(L"TaskbarCreated"), 0, 0);
         Check(Wait([&] { return state.starts == 3; }, 700), "Explorer restart notification permits an immediate retry");
-        Check(runtime.Shutdown() && !state.autoHide, "failed startup still restores independent auto-hide ownership");
+        Check(runtime.Shutdown() && state.autoHide, "core startup failure preserves the explicit Windows auto-hide choice");
+        RecordStore store(files);
+        const auto saved = store.Load(paths.stateFile);
+        Check(saved.state == LoadState::Loaded && saved.record.preferences.autoHideTaskbar && !HasRecovery(saved.record),
+              "native auto-hide persists without leaving a recovery lease");
     }
     for (const auto failure : {Error::FrameworkInstall, Error::CoreAccessDenied, Error::CoreRestartRequired,
                                Error::CoreFailure, Error::CoreAttachTimeout}) {
@@ -322,11 +326,15 @@ void RetryRegression(const TaskbarPaths& paths) {
         state.autoHide = false;
         Check(Wait([&] { return !runtime.Snapshot().state.effectiveAutoHide; }, 1700) && !state.autoHide.load() && state.starts == 1,
               "periodic independent hiding yields to a native change without retrying the blocked core");
+        // Retry the synchronized settings. Reusing 'on' would be a hiding-only edit,
+        // which must not clear a blocked transparency core.
+        const auto retry = runtime.Snapshot().state.preferences;
+        Check(!retry.autoHideTaskbar, "Windows auto-hide changes reach the retry snapshot");
         state.startError = Error::None;
-        Check(runtime.Apply(on) && Wait([&] { return runtime.Snapshot().state.running; }),
+        Check(runtime.Apply(retry) && Wait([&] { return runtime.Snapshot().state.running; }),
               "explicit user retry can start after the environment is repaired");
-        Check(state.starts == 2 && state.resets == 2 && runtime.Shutdown() && !state.autoHide,
-              "explicit retry succeeds once and retains normal shutdown recovery");
+        Check(state.starts == 2 && state.resets == 2, "explicit retry resets the core failure before the second start");
+        Check(runtime.Shutdown() && !state.autoHide, "retry preserves the updated Windows auto-hide choice");
     }
     {
         Files files; Shared state; state.startError = Error::CoreRestartRequired;
@@ -342,13 +350,19 @@ void RetryRegression(const TaskbarPaths& paths) {
         Files files; Shared state; state.startError = failure;
         TaskbarRuntime runtime(paths, {}, &files,
             [&](const auto&, const auto& cancel) { return std::make_unique<Port>(state, cancel); });
-        Check(runtime.Apply(on) && Wait([&] { return state.starts == 1 && !runtime.Snapshot().applying; }),
-              "synthetic terminal failure owns an independent auto-hide change");
+        // Only a temporary Dock demand owns a reversible auto-hide change.
+        // The direct setting belongs to Windows and survives shutdown.
+        auto transparent = on;
+        transparent.autoHideTaskbar = false;
+        Check(runtime.Apply(transparent) && Wait([&] { return state.starts == 1 && !runtime.Snapshot().applying; }) &&
+              runtime.RequireAutoHide(true) && Wait([&] { return state.autoHide && !runtime.Snapshot().applying; }),
+              "a Dock demand owns an independent auto-hide change after a terminal failure");
         Check(runtime.RevealForTray(200) && Wait([&] { return !state.autoHide && !runtime.Snapshot().applying; }) &&
               Wait([&] { return state.autoHide.load(); }) && state.starts == 1,
               "tray reveal and lease expiry never restart a terminal transparency failure");
-        Check(runtime.RequireAutoHide(true) && Wait([&] { return !runtime.Snapshot().applying; }) &&
-              runtime.RequireAutoHide(false) && Wait([&] { return !runtime.Snapshot().applying; }) && state.starts == 1,
+        Check(runtime.RequireAutoHide(false) && Wait([&] { return !state.autoHide && !runtime.Snapshot().applying; }) &&
+              runtime.RequireAutoHide(true) && Wait([&] { return state.autoHide && !runtime.Snapshot().applying; }) &&
+              runtime.RequireAutoHide(false) && Wait([&] { return !state.autoHide && !runtime.Snapshot().applying; }) && state.starts == 1,
               "Dock hiding demand changes never unlock a terminal core failure");
         Check(runtime.Apply({}) && Wait([&] {
             const auto snapshot = runtime.Snapshot();
@@ -958,6 +972,7 @@ int main(int count, char** args) {
             return s.state.running && s.state.fullyHidden && !s.applying;
         }), "runtime applies FullyHidden without launching transparency core");
         Check(gateState.starts == 0 && gated.Snapshot().transparency.effectStatus == "applied" &&
+              gated.Snapshot().transparency.taskbarType == "hidden" &&
               gated.Snapshot().transparency.stage == "deferred-fully-hidden",
               "FullyHidden defers core launch and reports deferred-fully-hidden applied status");
         Preferences autoHide = fullHidden; autoHide.hideBehavior = HideBehavior::AutoHide;
@@ -969,7 +984,8 @@ int main(int count, char** args) {
             const auto s = gated.Snapshot();
             return s.state.running && s.state.fullyHidden && gateState.stops == 1;
         }), "switching back to FullyHidden stops transparency core");
-        Check(gated.Shutdown() && !gateState.autoHide, "gated runtime shuts down cleanly");
+        Check(gated.Shutdown() && gateState.autoHide && !HasRecovery(RecordStore(gateFiles).Load(paths.stateFile).record),
+              "leaving FullyHidden preserves the explicit Windows auto-hide choice and clears recovery");
     }
     std::cout << "taskbar runtime passed\n";
 }

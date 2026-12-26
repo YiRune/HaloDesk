@@ -253,7 +253,9 @@ void CALLBACK CloseVerificationWindow(HWND, UINT, UINT_PTR id, DWORD) {
         const double scale=(verificationRasterDpi?verificationRasterDpi:GetDpiForWindow(target))/96.0;
         const auto zoom=lume::ui::CalculateOriginalZoom(static_cast<int>(std::lround(client.right/scale)),
             static_cast<int>(std::lround(client.bottom/scale)));
-        smooth=CheckComposedCorners(target,34.0*zoom*scale,occluder);
+        // halodesk-ui.css clips #app to 18px (matching production radiusDip=18.f
+        // in webview_page_window.cpp:470; verification mode still passes 34.f to DWM).
+        smooth=CheckComposedCorners(target,18.0*zoom*scale,occluder);
         std::cout<<"corner render DPI="<<(verificationRasterDpi?verificationRasterDpi:GetDpiForWindow(target))
             <<" physical monitor DPI="<<GetDpiForWindow(target)<<" client="<<client.right<<'x'<<client.bottom<<'\n';
         if(!occluder||(GetWindowLongPtrW(target,GWL_EXSTYLE)&WS_EX_TOPMOST)!=originalTopmost) {

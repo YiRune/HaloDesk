@@ -42,6 +42,7 @@ int main() {
     lume::settings::SettingsSnapshot persisted;
     persisted.widgets.push_back({"weather", 10, 20, 320, 152, true, false});
     persisted.clock.profiles[Index(Style::Mond)].legacySize = true;
+    persisted.clock.profiles[Index(Style::InsideDream)].legacySize = true;
     ClockController controller(persisted.clock, runtime, [&](const lume::settings::ClockSettings& value) {
         ++saves;
         auto next = persisted;
@@ -55,23 +56,26 @@ int main() {
     Expect(controller.Handle({ActionType::SelectStyle,1}) && !runtime.running, "switching disabled style does not enable");
     Expect(runtime.appearance.x == initialPosition.x && runtime.appearance.y == initialPosition.y,
         "disabled style switch keeps the current position");
-    Expect(controller.Handle({ActionType::Enable,1}) && runtime.running && runtime.style == Style::Mond, "enable selected real runtime");
+    Expect(controller.Handle({ActionType::Enable,1}) && runtime.running && runtime.style == Style::Mond &&
+        runtime.appearance.legacySize, "enable selected real runtime with its legacy size basis");
     Expect(persisted.schemaVersion == 3 && persisted.widgets.size() == 1 && persisted.widgets.front().x == 42,
         "clock save merges into the latest application settings and preserves other modules");
     Expect(controller.Handle({ActionType::Position,-300,100}), "menu updates coordinates");
-    Expect(controller.Handle({ActionType::Scale,170}), "menu updates size");
+    Expect(controller.Handle({ActionType::Scale,170}) && !runtime.appearance.legacySize,
+        "menu updates size and migrates off legacy size basis");
     Expect(controller.Handle({ActionType::Color,0x123456,128}), "menu updates RGB and alpha");
     Expect(controller.Handle({ActionType::Lock,1}), "menu locks position");
     Expect(controller.Handle({ActionType::SelectStyle,0}), "switch to independent style");
     Expect(runtime.appearance.x == -300 && runtime.appearance.y == 100 && !runtime.appearance.locked,
         "style switch keeps position and restores independent appearance");
     Expect(controller.Handle({ActionType::Position,420,260}), "move the newly selected style");
-    Expect(controller.Handle({ActionType::SelectStyle,2}) && runtime.appearance.x == 420 && runtime.appearance.y == 260,
-        "third style follows the latest position instead of its saved default");
+    Expect(controller.Handle({ActionType::SelectStyle,2}) && runtime.appearance.x == 420 &&
+        runtime.appearance.y == 260 && runtime.appearance.legacySize,
+        "third style follows the latest position and preserves its unresized legacy size basis");
     Expect(controller.Handle({ActionType::SelectStyle,1}), "return style");
     Expect(runtime.appearance.x == 420 && runtime.appearance.y == 260 && runtime.appearance.scale == 170 &&
-           runtime.appearance.alpha == 128 && runtime.appearance.locked && runtime.appearance.legacySize,
-           "returning style keeps latest position and restores independent appearance and size basis");
+           runtime.appearance.alpha == 128 && runtime.appearance.locked && !runtime.appearance.legacySize,
+           "returning style keeps latest position and restores independent appearance and migrated size basis");
     const int priorSaves = saves;
     Expect(!controller.Handle({ActionType::Scale,55}) && !controller.Handle({ActionType::Position,32768,0}) &&
         !controller.Handle({ActionType::Color,-1,20}) && !controller.Handle({ActionType::SelectStyle,static_cast<int>(kStyleCount)}), "invalid actions rejected");

@@ -31,20 +31,16 @@ test('calendar progress handles leap years and Monday, month, quarter and year b
   assert.deepEqual(compactTimeReadings(NaN),[]);
 });
 
-test('first native snapshot wins over calendar fallback and later preview animation frames',()=>{
-  let state={...initialState(),islandCompactCapturedAt:new Date(2026,10,5,12).getTime()};
-  const frame=readings=>({type:'host',message:{type:'dynamicIsland-preview',readings}});
-  state=reduce(state,frame([]));assert.equal(state.islandCompactReadings,null);
+test('a captured reading takes precedence over calendar fallback without a preview stream',()=>{
   const first=[{id:3,text:'11/6',available:true,progress:null},{id:6,text:'7%',available:true,progress:.07}];
-  state=reduce(state,frame(first));
+  const state={...initialState(),islandCompactCapturedAt:new Date(2026,10,5,12).getTime(),islandCompactReadings:first};
   const captured=compactWidgetPicker(state);
   assert.match(captured,/11\//);assert.match(captured,/>7%<\/text>/);
-  state=reduce(state,frame([{id:6,text:'99%',available:true,progress:.99}]));
-  assert.equal(state.islandCompactReadings,first);
-  assert.equal(compactWidgetPicker(state),captured,'preview changes do not update the open picker');
-  state=reduce({...state,islandCompactReadings:null,islandCompactCapturedAt:new Date(2026,10,6,12).getTime()},
-    frame([{id:6,text:'99%',available:true,progress:.99}]));
-  assert.match(compactWidgetPicker(state),/>99%<\/text>/,'a new visit accepts a new snapshot');
+  const readings=[{id:6,text:'99%',available:true,progress:.99}];
+  const next=reduce(state,{type:'host',message:{type:'dynamicIsland-preview',readings}});
+  assert.equal(next.islandCompactReadings,first);
+  assert.equal(compactWidgetPicker(next),captured);
+  assert.match(compactWidgetPicker({...state,islandCompactReadings:readings}),/>99%<\/text>/);
 });
 
 test('system chooser icons stay visible without readings and captured date text stays escaped',()=>{

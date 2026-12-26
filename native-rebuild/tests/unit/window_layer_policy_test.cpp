@@ -10,7 +10,11 @@ void Check(bool value,const char* why){if(!value){std::fprintf(stderr,"FAIL: %s\
 LRESULT CALLBACK Proc(HWND h,UINT m,WPARAM w,LPARAM l){return DefWindowProcW(h,m,w,l);}
 HWND Make(const wchar_t* name,RECT r,DWORD ex=WS_EX_TOOLWINDOW,HWND owner=nullptr,DWORD style=WS_POPUP|WS_VISIBLE){
     WNDCLASSW c{};c.hInstance=GetModuleHandleW(nullptr);c.lpfnWndProc=Proc;c.lpszClassName=name;RegisterClassW(&c);
-    return CreateWindowExW(ex,name,L"Layer policy fixture",style,r.left,r.top,r.right-r.left,r.bottom-r.top,owner,nullptr,c.hInstance,nullptr);
+    // Keep fixture creation from repeatedly activating each synthetic desktop
+    // window. Scenarios that check focus explicitly activate their application.
+    const auto window=CreateWindowExW(ex,name,L"Layer policy fixture",style&~WS_VISIBLE,r.left,r.top,r.right-r.left,r.bottom-r.top,owner,nullptr,c.hInstance,nullptr);
+    if(window&&(style&WS_VISIBLE))ShowWindow(window,SW_SHOWNOACTIVATE);
+    return window;
 }
 void Pump(){MSG m{};while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){TranslateMessage(&m);DispatchMessageW(&m);}}
 DWORD peekAttribute=0,peekBytes=0;BOOL peekValue=FALSE;bool failPeekAttribute=false;
@@ -614,6 +618,28 @@ void ImmediateRestackScenario(){
     desktop_level::foregroundDesktop=nullptr;desktop_level::desktopPlacementAnchor.Reset();
     DestroyWindow(widget);DestroyWindow(view);DestroyWindow(host);
 }
+void NestedMenuOwnerScenario(){
+    using namespace window_layer;
+    contextReader=[] { return Context{}; };
+    Start();
+    HWND widget=Make(L"LumeOwnerVisibilityWidget",{30,30,230,200});
+    HWND menu=Make(L"LumeOwnerVisibilityMenu",{40,40,180,160},WS_EX_TOOLWINDOW,widget);
+    HWND child=Make(L"LumeOwnerVisibilityChild",{180,40,310,160},WS_EX_TOOLWINDOW,menu);
+    Check(Register(widget,Kind::Desktop)&&Register(menu,Kind::Popup,widget)&&Register(child,Kind::Popup,menu),
+          "register nested menu family");
+    Check(IsWindowVisible(child)&&IsWindowVisible(menu),"both levels of the menu are open");
+    ShowWindow(widget,SW_HIDE);
+    // The policy visits owned popups in hash order. Check the submenu
+    // before its parent receives cancellation as well as after Refresh.
+    const auto entry=windows.find(child);
+    Check(entry!=windows.end()&&Blocked(child,entry->second,context),
+          "submenu sees a hidden ancestor even if evaluated before its parent");
+    Refresh();
+    Check(Suppressed(menu)&&Suppressed(child)&&!IsWindowVisible(menu)&&!IsWindowVisible(child),
+          "a single refresh cancels the whole menu when its desktop owner disappears");
+    Stop();contextReader={};
+    for(HWND window:{child,menu,widget})DestroyWindow(window);
+}
 void MaximizedRefreshNoOpScenario(){
     using namespace window_layer;
     const RECT monitor{0,0,2560,1440};
@@ -666,7 +692,7 @@ int main(){
     wchar_t name[80]{};swprintf_s(name,L"LumeLayerPolicy-%lu",GetCurrentProcessId());
     HDESK desktop=CreateDesktopW(name,nullptr,nullptr,0,GENERIC_ALL,nullptr);
     if(!desktop)return 2;
-    std::thread test([&]{if(!SetThreadDesktop(desktop)){++failures;return;}BalancedGames();FullscreenProtectionDisabled();PopupContentOcclusion();DesktopPeekScenario();BlockedMaterialRestackScenario();ShellTransitionScenario();MaximizedWorkAreaTransitionScenario();FullscreenInputReleaseScenario();Scenario();DesktopRestoreScenario();DesktopMenuScenario();ImmediateRestackScenario();MaximizedRefreshNoOpScenario();});test.join();CloseDesktop(desktop);
+    std::thread test([&]{if(!SetThreadDesktop(desktop)){++failures;return;}BalancedGames();FullscreenProtectionDisabled();PopupContentOcclusion();DesktopPeekScenario();BlockedMaterialRestackScenario();ShellTransitionScenario();MaximizedWorkAreaTransitionScenario();FullscreenInputReleaseScenario();Scenario();DesktopRestoreScenario();DesktopMenuScenario();ImmediateRestackScenario();NestedMenuOwnerScenario();MaximizedRefreshNoOpScenario();});test.join();CloseDesktop(desktop);
     if(!failures)std::puts("PASS isolated display policy: fullscreen, multimonitor, families, late callbacks and application ceilings");
     return failures?1:0;
 }

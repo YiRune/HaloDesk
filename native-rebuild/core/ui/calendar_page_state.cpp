@@ -26,6 +26,8 @@ std::wstring CalendarPageState(const calendar::CalendarController& controller,
     calendar::LoadStatus loadStatus,CalendarPageResult result) {
     const auto& p = controller.Snapshot();
     const auto* bounds = p.Active();
+    // Preserve the invalid error but keep the snapshot consumable by the page.
+    const auto theme = calendar::ThemeName(bounds ? p.theme : calendar::Theme::Spacious);
     const auto boolean = [](bool value) { return value ? L"true" : L"false"; };
     const auto rgba = [](calendar::Rgba value,calendar::Rgba fallback) {
         const auto color=calendar::FormatRgba(calendar::ValidRgba(value)?value:fallback);
@@ -58,7 +60,7 @@ std::wstring CalendarPageState(const calendar::CalendarController& controller,
     const bool saved=result==CalendarPageResult::Applied && !*error;
     // Every string comes from a fixed enum or validated hexadecimal formatter.
     return std::wstring(L"{\"version\":1,\"type\":\"calendar-settings\",\"calendar\":{\"enabled\":") + boolean(p.enabled) +
-        L",\"theme\":\"" + [&]{const auto name=calendar::ThemeName(p.theme);return std::wstring(name.begin(),name.end());}() +
+        L",\"theme\":\"" + std::wstring(theme.begin(), theme.end()) +
         L"\",\"material\":\"" + (p.MaterialChoice()==calendar::Material::None?L"none":p.MaterialChoice()==calendar::Material::FrostedGlass?L"frosted-glass":p.MaterialChoice()==calendar::Material::Solid?L"solid":p.MaterialChoice()==calendar::Material::Acrylic?L"acrylic":L"liquid-glass") +
         L"\",\"textColor\":\"" + rgba(p.TextColor(),{0xffffff,255}) + L"\",\"highlightColor\":\"" + rgba(p.HighlightColor(),{0x0a84ff,255}) +
         L"\",\"panelColor\":\"" + rgba(p.PanelColor(),{0x2c2c2e,255}) +

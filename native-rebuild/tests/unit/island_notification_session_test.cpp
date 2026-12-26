@@ -133,6 +133,10 @@ void CheckNotificationDispatcher() {
     {
         shell::DynamicIslandSession session(GetModuleHandleW(nullptr), options, &files);
         Check(session.Restore() && NotificationDispatchers().empty(), "default opt-out never creates a notification dispatcher");
+        // Isolate the messaging subscriber from the shared battery alert wake window.
+        Saved(session, "batteryLowEnabled", false);
+        Saved(session, "batteryFullEnabled", false);
+        Saved(session, "batteryConnectEnabled", false);
         Saved(session, "messagesWeChat", true);
         auto state = Notifications(session);
         Check(NotificationDispatchers().empty() && state["runtime"]["islandEnabled"] == false,
@@ -411,7 +415,7 @@ void CheckReminderHistory() {
             "adding a twenty-first reminder evicts the oldest");
         session.Open();
         Pump(320);
-        ClickHistory(session.Handle(), 110, 14);
+        ClickHistory(session.Handle(), 54, 14);  // History follows the home icon.
         Pump(250);
         RECT client{};
         Check(GetClientRect(session.Handle(), &client) != FALSE, "expanded history has a client area");
@@ -479,6 +483,7 @@ void Scenario() {
         HWND window = session.Handle(); const HWND foreground = GetForegroundWindow();
         Check(!Overlay(window), "idle island keeps its selected desktop layer");
         Advance(session, context, 14); Check(!Overlay(window), "no care reminder before the configured interval");
+        const HWND batteryDispatcher = OnlyNotificationDispatcher();
         const auto savedFile = files.values.at("notification-session-notifications.json");
         files.fail = true; state = Set(session, "waterIntervalMinutes", 240);
         Check(state["saved"] == false && state["error"] == "save" && state["preferences"]["waterIntervalMinutes"] == 15 &&
@@ -493,7 +498,8 @@ void Scenario() {
             failureSnapshot["availability"] == "not-connected" && failureSnapshot["preferences"] == state["preferences"],
             "snapshot preserves confirmed preferences and never turns a failed save into a listening claim");
         NoMessaging(failureSnapshot);
-        Check(NotificationDispatchers().empty(), "a failed message opt-in cannot create a receiver dispatcher");
+        Check(OnlyNotificationDispatcher() == batteryDispatcher,
+              "failed message opt-in must leave the existing battery dispatcher unchanged");
         NoMessaging(state); files.fail = false;
         Advance(session, context, 1);
         Check(Overlay(window) && GetForegroundWindow() == foreground, "confirmed care timer reaches a real native transient notice without activation");

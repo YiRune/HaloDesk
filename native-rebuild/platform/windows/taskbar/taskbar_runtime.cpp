@@ -95,9 +95,7 @@ struct TaskbarRuntime::Impl {
         const auto nextState = controller->Snapshot();
         taskbar::TransparencyStatus transparency;
         if (nextState.preferences.enabled && nextState.preferences.transparentTaskbar) {
-            const bool deferredByFullHide = nextState.preferences.autoHideTaskbar &&
-                nextState.preferences.hideBehavior == taskbar::HideBehavior::FullyHidden;
-            if (deferredByFullHide) {
+            if (taskbar::TransparencyDeferredByFullHide(nextState.preferences)) {
                 transparency.effectStatus = nextState.running && nextState.error == taskbar::Error::None ? "applied" : "pending";
                 transparency.stage = "deferred-fully-hidden";
                 transparency.taskbarType = "hidden";
@@ -346,8 +344,7 @@ struct TaskbarRuntime::Impl {
                     const bool hidingPreferred = (state.preferences.enabled && state.preferences.autoHideTaskbar) || demand;
                     const bool startMenuNow = !reveal && hidingPreferred && StartMenuInteractionActive();
                     const bool fullyHiddenActive = state.fullyHidden || startSuppress || startMenuNow ||
-                        (state.preferences.enabled && state.preferences.autoHideTaskbar &&
-                         state.preferences.hideBehavior == taskbar::HideBehavior::FullyHidden);
+                        taskbar::TransparencyDeferredByFullHide(state.preferences);
                     if (startMenuNow && !startSuppress) {
                         repeat = true;
                         break;

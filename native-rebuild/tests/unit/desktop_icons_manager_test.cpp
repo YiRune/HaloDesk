@@ -106,16 +106,19 @@ int main(){
     options.readyScript=LR"JS((()=>{
       let mode=null,step=0;
       const act=()=>{
-        if(step===0){
-          const toggle=document.querySelector('.Card [data-action="icons-toggle"]');
+        const closeWhatsNew=document.querySelector('.hd-whats-new-backdrop[role="dialog"] [data-whats-new-close]');
+        if(closeWhatsNew){closeWhatsNew.click();return;}
+        // A queued native navigation can replace the overview before the toggle ACK.
+        if(step<2){
+          const toggle=document.querySelector('.hd-card [data-action="icons-toggle"]');
           if(!toggle){document.querySelector('[data-action="back"]')?.click();return;}
-          if(toggle.disabled)return;
-          mode=toggle.getAttribute('aria-checked')==='true'?'disable':'enable';
-          step=1;toggle.click();return;
-        }
-        if(step===1){
-          const toggle=document.querySelector('.Card [data-action="icons-toggle"]');
-          if(!toggle||toggle.disabled||toggle.getAttribute('aria-checked')!==(mode==='enable'?'true':'false'))return;
+          if(toggle.disabled||toggle.getAttribute('aria-disabled')==='true')return;
+          const checked=toggle.getAttribute('aria-checked');
+          if(step===0){
+            mode=checked==='true'?'disable':'enable';
+            step=1;toggle.click();return;
+          }
+          if(checked!==(mode==='enable'?'true':'false'))return;
           step=2;document.querySelector('[data-open="icons"]').click();return;
         }
         if(mode==='disable')return;
@@ -128,6 +131,7 @@ int main(){
       };
       const observer=new MutationObserver(act);
       observer.observe(document.querySelector('#content'),{subtree:true,childList:true,attributes:true});
+      observer.observe(document.body,{childList:true});
       act();window.addEventListener('beforeunload',()=>observer.disconnect(),{once:true});
     })();)JS";
     shell::DesktopApplication app(GetModuleHandleW(nullptr),std::move(options));

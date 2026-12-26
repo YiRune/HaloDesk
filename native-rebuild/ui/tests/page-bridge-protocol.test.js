@@ -6,7 +6,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createBridge} from '../bridge.js';
-import {validRadialShortcut} from '../radial.js';
 import {validExpandedLayout} from '../expanded-widgets.js';
 
 const source = readFileSync(new URL('../../core/ui/page_bridge.cpp', import.meta.url), 'utf8');
@@ -28,11 +27,11 @@ const dropMessages = ['v1|wallpaper|dropFiles', 'v1|music|dropFiles'];
 const hostAccepts = message => exact.has(message) || numeric.some(({prefix, min, max}) => {
   if (!message.startsWith(prefix)) return false;
   const digits = message.slice(prefix.length);
-  if (!/^(0|[1-9]\d{0,3})$/.test(digits)) return false;
+  if (!/^(0|[1-9]\d{0,6})$/.test(digits)) return false;
   const value = Number(digits);
   if (value < min || value > max) return false;
   if (prefix === 'v1|dock|summonShortcut|') return hostSummonShortcut(value);
-  return prefix !== 'v1|radial|shortcut|' || hostRadialShortcut(value);
+  return true;
 });
 
 // Evaluate the same shortcut predicates as the native host.
@@ -41,7 +40,6 @@ function shortcutPredicate(cpp, pattern) {
     .replace('code / 256', 'Math.trunc(code / 256)');
   return new Function('code', body);
 }
-const hostRadialShortcut = shortcutPredicate(source, /bool ValidRadialShortcut\(int code\) noexcept \{([\s\S]*?)\n\}/);
 const dockSource = readFileSync(new URL('../../core/dock/dock_model.cpp', import.meta.url), 'utf8');
 const hostSummonShortcut = shortcutPredicate(dockSource, /bool ValidSummonShortcut\(unsigned code\) noexcept \{([\s\S]*?)\n\}/);
 
@@ -70,22 +68,29 @@ test('numeric ranges agree at and beyond both ends', () => {
   for (const {prefix, min, max} of numeric) {
     // Per-style settings carry an extra word: v1|spectrum|blocks|barWidth|9.
     const words = prefix.split('|').slice(1, -1);
-    if (words[0] === 'radial' || prefix === 'v1|dock|summonShortcut|') continue;  // checked value by value below
+    if (prefix === 'v1|dock|summonShortcut|') continue;  // checked value by value below
+    const stringStyle = ['v1|pomodoro|style|', 'v1|countdown|style|', 'v1|moments|style|'].includes(prefix);
     for (const value of [min, max]) {
-      const message=pageSends([...words, value]);
+      const message=pageSends([...words, stringStyle ? String(value) : value]);
       if(prefix==='v1|dynamicIsland|expandedLayout|') {
         assert.equal(message!==null,validExpandedLayout(value),prefix+value);
         if(message!==null)assert.equal(hostAccepts(message),true,message);
       } else assert.equal(message,prefix+value,prefix+value);
     }
-    for (const value of [min - 1, max + 1]) assert.equal(pageSends([...words, value]), null, prefix + value);
+    for (const value of [min - 1, max + 1]) assert.equal(pageSends([...words, stringStyle ? String(value) : value]), null, prefix + value);
   }
 });
 
-test('radial shortcuts agree for every code', () => {
+test('neither end accepts retired radial, minimize or Dock genie commands or preview streams', () => {
+  for (const message of ['v1|radial|enabled|true','v1|radial|reset','v1|dynamicIsland|preview|expanded',
+    'v1|minimize|enabled|true','v1|minimize|reset','v1|minimize|durationMs|450','v1|minimize|unhideDurationMs|450','v1|minimize|engine|modern',
+    'v1|dock|animation|true','v1|dock|animateRestore|true','v1|dock|animateLaunch|true','v1|dock|animateClose|true','v1|dock|animationDuration|400']) {
+    assert.equal(hostAccepts(message), false, message);
+    assert.equal(pageSends(toParts(message)), null, message);
+  }
   for (let code = -1; code <= 4096; ++code) {
-    assert.equal(validRadialShortcut(code), code >= 1 && code <= 4095 && hostRadialShortcut(code), String(code));
-    assert.equal(pageSends(['radial', 'shortcut', code]) !== null, hostAccepts(`v1|radial|shortcut|${code}`), String(code));
+    assert.equal(hostAccepts('v1|radial|shortcut|' + code), false);
+    assert.equal(pageSends(['radial', 'shortcut', code]), null);
   }
 });
 
@@ -134,7 +139,7 @@ test('settings page controls use the host ranges', () => {
   const host = Object.fromEntries(numeric.map(({prefix, min, max}) => [prefix, [min, max]]));
   const found = [];
   const expect = (where, prefix, min, max) => found.push({where, prefix, actual: [Number(min), Number(max)]});
-  const dock = read('dock.js'), organizer = read('organizer.js'), minimize = read('minimize.js'),
+  const dock = read('dock.js'), organizer = read('organizer.js'),
     icons = read('desktop-icons.js'), controls = read('component-settings-commands.js');
   const dockKey = {'dock-icon-scale': 'iconScale', 'dock-bottom-offset': 'bottomOffset', 'dock-icon-spacing': 'iconSpacing',
     'dock-position-offset': 'positionOffset', 'dock-reflection-ratio': 'reflectionRatio', 'dock-reflection-transparency': 'reflectionTransparency',
@@ -153,14 +158,8 @@ test('settings page controls use the host ranges', () => {
     assert.ok(range,`organizer.js declares ${label} range`);
     expect(`organizer.js ${label}`, `v1|organizer|${key}|`, range[1], range[2]);
   }
-  for (const m of minimize.matchAll(/'(durationMs|unhideDurationMs)',(\d+),(\d+)\)/g))
-    expect(`minimize.js ${m[1]}`, `v1|minimize|${m[1]}|`, m[2], m[3]);
-  const duration = controls.match(/const min=key==='durationMs'\?(\d+):(\d+),max=key==='durationMs'\?(\d+):(\d+);/);
-  assert.ok(duration,'component number controller declares both duration limits');
-  expect('component durationMs', 'v1|minimize|durationMs|', duration[1], duration[3]);
-  expect('component unhideDurationMs', 'v1|minimize|unhideDurationMs|', duration[2], duration[4]);
   const delay = icons.match(/id="icons-delay" type="number" min="(\d+)" max="(\d+)"/);
   expect('desktop-icons.js delay', 'v1|icons|delay|', delay[1], delay[2]);
-  assert.ok(found.length >= 19, `controls found: ${found.length}`);
+  assert.ok(found.length >= 16, `controls found: ${found.length}`);
   for (const {where, prefix, actual} of found) assert.deepEqual(actual, host[prefix], `${where} (${prefix})`);
 });

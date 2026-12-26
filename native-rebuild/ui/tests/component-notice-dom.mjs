@@ -37,7 +37,7 @@ try {
   await import("../app.js?component-notice");
   await finishStartup(commands);
   receive(message());
-  click('[data-view="desktopBeauty"]'); click('[data-open="widgets"]');
+  click('[data-view="widgets"]');
   click('[data-action="calendar-toggle"]');
   receive(message({ calendar: { ...calendar, enabled: true }, saved: true, result: "applied" }));
   const notice = document.querySelector("#notice");
@@ -52,7 +52,7 @@ try {
   assert.match(notice.textContent, /启动失败/);
   assert.equal(notice.hidden, false);
   assert.equal(timers.size, 0, "错误替换成功提示后清除成功计时");
-  click('[data-action="back"]');
+  click('[data-workspace="beauty"]');
   assert.equal(notice.hidden, true);
   console.log("PASS: 真实 app 日历成功提示淡出、错误保留、导航清理");
 } finally {

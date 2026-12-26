@@ -1,4 +1,5 @@
 #include "apps/shell/desktop_application.h"
+#include "support/persistent_window.h"
 #include "core/organizer/desktop_organization.h"
 #include "core/organizer/organizer_store.h"
 #include "platform/windows/local_settings_file_store.h"
@@ -13,7 +14,7 @@ void Check(bool ok,const char* reason){if(!ok){passed=false;std::cerr<<"FAIL: "<
 HWND OrganizerWindow(){
     HWND result=nullptr;EnumThreadWindows(GetCurrentThreadId(),[](HWND hwnd,LPARAM data)->BOOL{
         wchar_t title[80]{};GetWindowTextW(hwnd,title,80);
-        if (std::wstring(title) == L"Lume 图标收纳") {
+        if (std::wstring(title) == L"HaloDesk 图标收纳") {
             *reinterpret_cast<HWND*>(data) = hwnd;
         }
         return TRUE;
@@ -36,7 +37,10 @@ struct Probe {
         }else if(stage==1&&!app->ManagerHandle()&&GetTickCount64()-closedAt>800){
             Check(IsWindow(widget),"organizer remains alive after manager close");
             if(ready<expectedReady){enabled=material=false;stage=0;app->Open(shell::ManagerPage::Organizer);}
-            else {stage=2;SendMessageW(widget,WM_CLOSE,0,0);Check(!IsWindow(widget),"organizer native close releases window");}
+            else {stage=2;
+                Check(lume::test::SurvivesExternalClose(widget), "Alt+F4 and external WM_CLOSE keep the widget open");
+                app->Dispatch(ui::PageCommand::OrganizerDisable);
+                Check(!IsWindow(widget),"explicit disable releases window");}
         }
     }
 };
@@ -47,19 +51,33 @@ int InstanceSettings(const std::filesystem::path& root,bool split){
     organizer::Store store(fixtureFiles,[](std::string_view text){return std::string(text);});
     const auto path=(root/L"organizer.json").u8string();
     auto fixture=organizer::DesktopDefaults();
+    if(fixture.collections.size()!=2||fixture.collections[0].id!=organizer::DefaultCollectionId||
+       fixture.collections[0].desktopRole!=organizer::DesktopRole::Applications||
+       fixture.collections[1].desktopRole!=organizer::DesktopRole::Files||fixture.collections[1].parent!=organizer::DefaultCollectionId){
+        Check(false,"instance settings start with the default Desktop and Files tabs");
+        return 1;
+    }
     const auto secondId=fixture.collections[1].id;
+    // Merge before detaching Files so storage order stays Desktop, Files, New in both cases.
+    const std::string customId="11111111-1111-4111-8111-111111111111";
+    if(organizer::CreateCollection(fixture,customId,u8"新增")!=organizer::Change::Changed||
+       organizer::MergeGroup(fixture,customId,organizer::DefaultCollectionId)!=organizer::Change::Changed||
+       organizer::ActivateTab(fixture,organizer::DefaultCollectionId,organizer::DefaultCollectionId)!=organizer::Change::Changed){
+        Check(false,"merge a custom third tab and return to Desktop");
+        return 1;
+    }
     fixture.collections[0].enabled=true;
     fixture.collections[0].transparent=true;
     fixture.collections[0].bounds=organizer::Bounds{40,40,260,400};
     if(split){
         Check(organizer::DetachTab(fixture,secondId,{325,40,260,400})==organizer::Change::Changed,
             "detach the second collection before opening settings");
-        fixture.collections[1].iconScale=105;
+        organizer::Find(fixture,secondId)->iconScale=105;
     }
     const auto report=root/L"report.txt";
     std::ofstream(report)<<"organizer instance fixture";
     const auto reportPath=report.u8string();
-    fixture.collections[1].items.push_back({"12345678-1234-1234-1234-1234567890ab",reportPath,
+    organizer::Find(fixture,secondId)->items.push_back({"12345678-1234-1234-1234-1234567890ab",reportPath,
         organizer::DisplayName(reportPath,organizer::ItemKind::File),organizer::ItemKind::File});
     organizer::SyncGroups(fixture);
     if(!store.Save(path,fixture)){
@@ -89,6 +107,8 @@ int InstanceSettings(const std::filesystem::path& root,bool split){
       const filesIndex=split?3:2,newIndex=split?2:3;
       let step=0;
       const timer=setInterval(()=>{
+        const closeWhatsNew=document.querySelector('.hd-whats-new-backdrop[role="dialog"] [data-whats-new-close]');
+        if(closeWhatsNew){closeWhatsNew.click();return;}
         const tab=n=>document.querySelector(`[data-action="organizer-instance-${n}"]`);
         const selected=n=>tab(n)?.getAttribute('aria-selected')==='true';
         const title=document.querySelector('[data-organizer-title]');
@@ -122,7 +142,13 @@ int InstanceSettings(const std::filesystem::path& root,bool split){
     app.Open(shell::ManagerPage::Organizer);
     const auto deadline=GetTickCount64()+30000;
     static std::function<void()> step;
-    step=[&]{if(completed||GetTickCount64()>deadline)app.Exit();};
+    bool exiting=false;
+    step=[&]{
+        if(!exiting&&(completed||GetTickCount64()>deadline)){
+            exiting=true;
+            app.Exit();
+        }
+    };
     const auto timer=SetTimer(nullptr,0,40,[](HWND,UINT,UINT_PTR,DWORD){step();});
     Check(timer!=0,"instance verification timer");
     const auto result=app.Run();
@@ -130,8 +156,12 @@ int InstanceSettings(const std::filesystem::path& root,bool split){
     Check(result==0&&created&&completed,"WebView2 clicks selected organizer tabs and received the new collection without reopening settings");
     const auto saved=store.Load(path);
     const auto& collections=saved.value.collections;
-    Check(saved.state==organizer::LoadState::Loaded&&collections.size()==4,"three default tabs and one manual collection saved");
+    Check(saved.state==organizer::LoadState::Loaded&&collections.size()==4,"two defaults, a custom tab and one live creation saved");
     if(collections.size()==4){
+        Check(collections[0].id==organizer::DefaultCollectionId&&collections[1].id==secondId&&collections[2].id==customId&&
+            (split?collections[1].parent.empty():collections[1].parent==organizer::DefaultCollectionId)&&
+            collections[2].parent==organizer::DefaultCollectionId&&collections[3].parent.empty(),
+            "saved identities and window groups match the selected fixture");
         Check(collections[0].iconScale==76&&collections[1].iconScale==(split?89:76)&&
             collections[2].iconScale==76&&collections[3].iconScale==96,
             "scale changes follow the selected window and leave independent windows alone");
@@ -170,8 +200,10 @@ int main(int argc,char** argv){
     options.readyScript=LR"JS((()=>{
       let enabling=false,material=false,opened=false,cycle=window.organizerNarrowVerification?0:3;
       const act=()=>{
+        const closeWhatsNew=document.querySelector('.hd-whats-new-backdrop[role="dialog"] [data-whats-new-close]');
+        if(closeWhatsNew){closeWhatsNew.click();return;}
         if(!opened){
-          const toggle=document.querySelector('.Card [data-action="organizer-toggle"]');
+          const toggle=document.querySelector('.hd-card [data-action="organizer-toggle"]');
           if(!toggle){document.querySelector('[data-action="back"]')?.click();return;}
           if(toggle.disabled)return;
           if(cycle===0){if(toggle.getAttribute('aria-checked')!=='true')return;cycle=1;toggle.click();return;}
@@ -187,7 +219,7 @@ int main(int argc,char** argv){
         if(!select||select.disabled||material||select.textContent.includes('液态玻璃'))return;
         material=true;select.click();document.querySelector('[data-select-owner="organizer-material"][data-select-value="liquid-glass"]').click();
       };
-      const observer=new MutationObserver(act);observer.observe(document.querySelector('#content'),{subtree:true,childList:true,attributes:true});act();
+      const observer=new MutationObserver(act);observer.observe(document.querySelector('#content'),{subtree:true,childList:true,attributes:true});observer.observe(document.body,{childList:true});act();
       window.addEventListener('beforeunload',()=>observer.disconnect(),{once:true});
     })();)JS";
     if(narrow)options.readyScript=L"window.organizerNarrowVerification=true;\n"+options.readyScript;
@@ -200,7 +232,7 @@ int main(int argc,char** argv){
     platform::windows::LocalSettingsFileStore files;organizer::Store store(files,[](std::string_view text){return std::string(text);});
     const auto saved=store.Load((root/L"organizer.json").u8string());
     Check(saved.state==organizer::LoadState::Loaded&&saved.value.collections[0].enabled==false&&!saved.value.collections[0].frosted,
-        "organizer native close persisted disabled and material");
+        "organizer explicit disable persisted disabled and material");
     Check(saved.value.collections[0].iconScale==73&&saved.value.collections[0].mode==
         (narrow?organizer::Mode::Collapsed:organizer::Mode::Expanded),"real slider saves icon size without changing the persisted folding mode");
     if(narrow)Check(saved.value.collections[0].bounds&&saved.value.collections[0].bounds->width==120,

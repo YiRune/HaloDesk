@@ -34,7 +34,12 @@ test('独立设置模块验证固定快照，不接受旧更新协议或凭据',
   assert.match(await readFileSync(new URL('../application-settings.js',import.meta.url),'utf8'),/data-setting="autostart"/);
   assert.match(await readFileSync(new URL('../application-settings.js',import.meta.url),'utf8'),/data-settings-section/);
   assert.match(await readFileSync(new URL('../application-settings.js',import.meta.url),'utf8'),/exportConfigBackup/);
-  assert.match(await readFileSync(new URL('../application-settings.js',import.meta.url),'utf8'),/screenshotHotkey/);
+  const {validApplicationSettingsCommand}=await import('../settings-account-protocol.js');
+  assert.equal(validApplicationSettingsCommand('launchpadHotkey',{value:'Alt+Space'}),true);
+  assert.equal(validApplicationSettingsCommand('triggerScreenshot',{}),false);
+  for(const key of ['clipboardHotkey','screenshotHotkey'])
+    assert.equal(validApplicationSettingsCommand(key,{value:'Alt+A'}),false);
+  assert.doesNotMatch(readFileSync(moduleUrl,'utf8'),/data-interface-scale-control|application-interface-scale|screenshotHotkey|clipboardHotkey/);
   assert.doesNotMatch(await readFileSync(new URL('../application-settings.js',import.meta.url),'utf8'),/data-support-note/);
 });
 test('设置 DOM 的 pending、语言、返回与更新兼容性回归',t=>{

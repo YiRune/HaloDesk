@@ -10,8 +10,6 @@ export { validApplicationSettingsState as isApplicationSettingsSnapshot };
 const sections = ["general", "performance", "about"];
 const DEFAULT_HOTKEYS = {
   launchpadHotkey: "Alt+Space",
-  clipboardHotkey: "Ctrl+Shift+V",
-  screenshotHotkey: "Alt+A",
 };
 const defaultPerformanceSettings = {
   fullscreenBehavior: "pause",
@@ -117,6 +115,9 @@ const text = {
     updateCancelled: "已取消更新操作。",
     loading: "正在读取设置...",
     save: "保存失败，已恢复此前设置，请重试。",
+    performanceRuntime: "性能设置应用失败，请重试。",
+    performanceRollback: "性能设置恢复失败，请重新应用。",
+    updateDisabled: "当前版本不支持下载或安装更新。",
     startupError: "开机启动设置保存失败，请重试。",
     startupRollback: "开机启动设置恢复失败，请重试。",
     startupConflict: "检测到其他安装目录或未知启动项，未作更改。",
@@ -218,6 +219,9 @@ const text = {
     updateCancelled: "Update cancelled.",
     loading: "Loading settings...",
     save: "Could not save. Your previous settings have been restored.",
+    performanceRuntime: "Could not apply performance settings. Please try again.",
+    performanceRollback: "Could not restore performance settings. Apply them again.",
+    updateDisabled: "This version cannot download or install updates.",
     startupError: "Could not save the startup setting. Please try again.",
     startupRollback: "Could not restore the startup setting.",
     startupConflict: "A startup entry belongs to another installation or is unrecognized. It has not been changed.",
@@ -235,6 +239,10 @@ const errorKeys = {
   storage: "save",
   language: "save",
   "preferences-save": "save",
+  "performance-runtime": "performanceRuntime",
+  "performance-rollback": "performanceRollback",
+  "update-disabled": "updateDisabled",
+  "update-unavailable": "updateDisabled",
   "preferences-read": "readError",
   "preferences-load": "readError",
   "preferences-invalid": "readError",
@@ -425,27 +433,17 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
     performanceSettings: { ...defaultPerformanceSettings },
     gamePrograms: [],
     launchpadHotkey: DEFAULT_HOTKEYS.launchpadHotkey,
-    clipboardHotkey: DEFAULT_HOTKEYS.clipboardHotkey,
-    screenshotHotkey: DEFAULT_HOTKEYS.screenshotHotkey,
     backupStatus: "",
     backupError: "",
     backupFileCount: 0,
     autostart: true,
     highPriorityStartup: false,
-    updateReminders: false,
     busy: false,
     error: "",
     update: { status: "idle", version: "", progress: 0 },
   };
-  let confirmed = {
-    language: "zh-CN",
-    performanceSettings: { ...defaultPerformanceSettings },
-    autostart: true,
-    updateReminders: false,
-    launchpadHotkey: DEFAULT_HOTKEYS.launchpadHotkey,
-    clipboardHotkey: DEFAULT_HOTKEYS.clipboardHotkey,
-    screenshotHotkey: DEFAULT_HOTKEYS.screenshotHotkey,
-  };
+  // Keep the last committed snapshot while the next revision is in flight.
+  let confirmed = state;
   let section = "general";
   let pending = null;
   let capturingHotkey = "";
@@ -680,10 +678,9 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
   function request(action, fields = {}) {
     if (disposed) return false;
     const snapshot = action === "snapshot";
-    const immediate = action === "triggerScreenshot";
     const picking = ["chooseDataDirectory", "chooseGame", "exportConfigBackup", "importConfigBackup"].includes(action);
-    if (!snapshot && !immediate && (state.revision < 0 || state.busy || pending)) return false;
-    if (!snapshot && !picking && !immediate) {
+    if (!snapshot && (state.revision < 0 || state.busy || pending)) return false;
+    if (!snapshot && !picking) {
       pending = { action, fields, revision: state.revision };
       localError = "";
       sync();
@@ -693,7 +690,7 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
       sent = bridge?.applicationSettings?.(action, fields) === true;
     } catch {}
     if (!sent) {
-      if (!snapshot && !picking && !immediate) pending = null;
+      if (!snapshot && !picking) pending = null;
       localError = "unavailable";
       sync();
     }
@@ -714,26 +711,15 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
         (message.dataDirectoryError && message.dataDirectoryError !== state.dataDirectoryError));
     state = {
       ...message,
+      performanceSettings: { ...message.performanceSettings },
       gamePrograms: Array.isArray(message.gamePrograms) ? [...message.gamePrograms] : [],
       launchpadHotkey: Object.hasOwn(message, "launchpadHotkey") ? message.launchpadHotkey : DEFAULT_HOTKEYS.launchpadHotkey,
-      clipboardHotkey: Object.hasOwn(message, "clipboardHotkey") ? message.clipboardHotkey : DEFAULT_HOTKEYS.clipboardHotkey,
-      screenshotHotkey: Object.hasOwn(message, "screenshotHotkey") ? message.screenshotHotkey : DEFAULT_HOTKEYS.screenshotHotkey,
       backupStatus: message.backupStatus || "",
       backupError: message.backupError || "",
       backupFileCount: message.backupFileCount || 0,
       update: { ...message.update },
     };
-    if (!message.busy) {
-      confirmed = {
-        language: message.language,
-        performanceSettings: { ...message.performanceSettings },
-        autostart: message.autostart,
-        updateReminders: false,
-        launchpadHotkey: state.launchpadHotkey,
-        clipboardHotkey: state.clipboardHotkey,
-        screenshotHotkey: state.screenshotHotkey,
-      };
-    }
+    if (!state.busy) confirmed = state;
     if (pending && !message.busy && message.revision > pending.revision) pending = null;
     localError = "";
     sync();

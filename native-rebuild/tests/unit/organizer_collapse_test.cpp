@@ -2,6 +2,7 @@
 #include "platform/windows/organizer/organizer_text.h"
 #include "platform/windows/organizer/organizer_view.h"
 #include "platform/windows/organizer/organizer_icons.h"
+#include "platform/windows/widget_ui/display_layout_memory.h"
 #include "unique_test_directory.h"
 #include "vendor/nlohmann/json.hpp"
 #include <objbase.h>
@@ -113,6 +114,9 @@ organizer::State Seed(const std::filesystem::path& item,int width,int height){
     return state;
 }
 void SaveSeed(Files& files,const std::string& path,const organizer::State& state){
+    // Only independent seeds should start with empty display layouts. They
+    // all use the same organizer:default key.
+    SetDisplayLayoutFilePath({});
     Check(organizer::Encode(state,files.values[path]),"isolated organizer seed encodes");
 }
 void CheckStored(Files& files,const std::string& path,organizer::Mode mode,int width,int height){
@@ -181,6 +185,9 @@ void UnfoldFrames(const std::filesystem::path& item){
     Check(PaintedHeight(window)==(animations?compact:expanded.bottom),"persistent unfold uses the same reveal");
     CheckStored(files,path,organizer::Mode::Expanded,420,392);
     PumpFor(350);
+    SendMessageW(window,WM_SETTINGCHANGE,SPI_SETWORKAREA,0);
+    Size(window,420,392,"a cached strip cannot shrink an expanded organizer on work-area refresh");
+    CheckStored(files,path,organizer::Mode::Expanded,420,392);
     SendMessageW(window,WM_COMMAND,4,0);
     CheckStored(files,path,organizer::Mode::Collapsed,420,392);
     Check(PaintedHeight(window)==(animations?expanded.bottom:compact),"menu fold follows the same return transition");
@@ -190,6 +197,8 @@ void UnfoldFrames(const std::filesystem::path& item){
 void SingleCollection(const std::filesystem::path& item,int width,int height){
     Files files;const std::string path="single-"+std::to_string(width)+".json";
     SaveSeed(files,path,Seed(item,width,height));unsigned opened=0;
+    const auto layouts=item.parent_path()/("display-"+path);
+    SetDisplayLayoutFilePath(layouts);
     const auto open=[&](HWND,const std::wstring&){++opened;return true;};
     {
         shell::OrganizerSession session(GetModuleHandleW(nullptr),path,{},[]{},&files,open);
@@ -257,9 +266,17 @@ void SingleCollection(const std::filesystem::path& item,int width,int height){
         session.Shutdown();WaitForIcons();Check(!IsWindow(window),"single organizer releases its window");
     }
     {
+        // Reload the same file as on process startup. An empty cache would
+        // let the strip restore pass without exercising the conflicting size.
+        SetDisplayLayoutFilePath(layouts);
+        const auto cached=LoadDisplayLayout(CurrentDisplayTopologyKey(),MakeWidgetLayoutKey("organizer",organizer::DefaultCollectionId));
+        Check(cached&&cached->width==width&&cached->height==height,"display layout retains the expanded size on disk");
         shell::OrganizerSession reopened(GetModuleHandleW(nullptr),path,{},[]{},&files,open);
         Check(Host(reopened).mode==organizer::Mode::Collapsed&&reopened.Restore(),"folding remains enabled after session recreation");
         Size(reopened.Handle(),StripWidth,StripHeight,"recreated session restores the title strip");
+        SendMessageW(reopened.Handle(),WM_SETTINGCHANGE,SPI_SETWORKAREA,0);
+        Size(reopened.Handle(),StripWidth,StripHeight,"work-area refresh preserves the restored title strip");
+        CheckStored(files,path,organizer::Mode::Collapsed,width,height);
         Command(reopened.Handle(),5);Size(reopened.Handle(),width,height,"recreated session restores the saved expanded size");
         Check(Host(reopened).items.size()==1&&Host(reopened).iconScale==73&&Host(reopened).accent==organizer::Accent::None,
             "folding and restart retain contents, settings-page icon scale and marker color");

@@ -237,12 +237,10 @@ std::string GetAlmanacPreferencesPath() { return PreferencesPath(L"almanac-prefe
 std::string GetTodayTodoPreferencesPath(){return PreferencesPath(L"today-todo-preferences.json");}
 std::string GetWeatherPreferencesPath() { return PreferencesPath(L"weather-preferences.json"); }
 std::string GetOrganizerPreferencesPath() { return PreferencesPath(L"organizer-preferences.json"); }
-std::string GetRadialPreferencesPath() { return PreferencesPath(L"radial-preferences.json"); }
 std::string GetDockPreferencesPath() { return PreferencesPath(L"dock-preferences.json"); }
 std::string GetDynamicIslandPreferencesPath() { return PreferencesPath(L"dynamic-island-preferences.json"); }
 std::string GetDesktopIconsPreferencesPath() { return PreferencesPath(L"desktop-icons-preferences.json"); }
 std::string GetTaskbarPreferencesPath() { return PreferencesPath(L"taskbar-state.json"); }
-std::string GetMinimizePreferencesPath() { return PreferencesPath(L"minimize-animation-preferences.json"); }
 std::string GetMusicPreferencesPath() { return PreferencesPath(L"music-preferences.json"); }
 std::string GetMusicBackgroundRootPath() { return PathUnderLume(L"MusicBackground", true); }
 std::string GetMusicBackgroundPreferencesPath() {

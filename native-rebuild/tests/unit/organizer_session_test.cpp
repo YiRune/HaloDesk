@@ -1,4 +1,5 @@
 #include "apps/shell/organizer_session.h"
+#include "support/persistent_window.h"
 #include "platform/windows/organizer/organizer_text.h"
 #include "platform/windows/organizer/organizer_view.h"
 #include "platform/windows/organizer/organizer_icons.h"
@@ -53,14 +54,17 @@ void DropFiles(HWND window,const std::vector<std::wstring>& paths){
     // The real receiver owns DragFinish, just as it does for an Explorer drop.
     SendMessageW(window,WM_DROPFILES,reinterpret_cast<WPARAM>(memory),0);
 }
-void WaitForIconBatch(){
+// The process-wide icon cache drains its finite queue after a window closes.
+bool IconBatchFinished(){
     const auto deadline=GetTickCount64()+8000;
     while(platform::windows::OrganizerIconCache::ActiveWorkers()!=0&&GetTickCount64()<deadline){
         Pump();MsgWaitForMultipleObjects(0,nullptr,FALSE,20,QS_ALLINPUT);
     }
     Pump();
-    Expect(platform::windows::OrganizerIconCache::ActiveWorkers()==0,
-        "file drop finishes its bounded extraction batch while organizer stays open");
+    return platform::windows::OrganizerIconCache::ActiveWorkers()==0;
+}
+void WaitForIconBatch(){
+    Expect(IconBatchFinished(), "file drop finishes its bounded extraction batch while organizer stays open");
 }
 void WriteShortcut(const std::filesystem::path& destination,const std::wstring& target){
     IShellLinkW* link=nullptr;IPersistFile* file=nullptr;
@@ -120,17 +124,24 @@ int MaterialUnavailable(){
     Expect(disabled.has_value(),"material-unavailable organizer disables");
     ExpectMaterial(*disabled,"inactive",false,"material fallback becomes inactive only after window stops");
     session.Shutdown();Pump();
-    Expect(OrganizerIconCache::ActiveWorkers()==0,"unavailable-material session releases workers");
+    Expect(IconBatchFinished(),"unavailable-material session releases workers");
     std::cout<<"PASS organizer missing material DLL feedback\n";return 0;
 }
 int InstanceSelection(){
     using namespace platform::windows;
     auto seed=organizer::DesktopDefaults();
-    Expect(seed.collections.size()==3&&seed.collections[1].parent==organizer::DefaultCollectionId&&
-        seed.collections[2].parent==organizer::DefaultCollectionId,
-        "instance-selection fixture begins with the default Desktop, Files and New tabs");
-    const auto secondId=seed.collections[1].id,defaultNewId=seed.collections[2].id;
-    seed.collections[1].items.push_back({"12345678-1234-1234-1234-1234567890ab",R"(C:\Lume-fixture\report.txt)","report.txt"});
+    Expect(seed.collections.size()==2&&seed.collections[0].id==organizer::DefaultCollectionId&&
+        seed.collections[0].desktopRole==organizer::DesktopRole::Applications&&
+        seed.collections[1].desktopRole==organizer::DesktopRole::Files&&seed.collections[1].parent==organizer::DefaultCollectionId,
+        "instance-selection fixture begins with the default Desktop and Files tabs");
+    const auto secondId=seed.collections[1].id;
+    // A user tab can still be named New. The legacy inbox ID is reserved for migration.
+    const std::string customId="11111111-1111-4111-8111-111111111111";
+    Expect(organizer::CreateCollection(seed,customId,u8"新增")==organizer::Change::Changed&&
+        organizer::MergeGroup(seed,customId,organizer::DefaultCollectionId)==organizer::Change::Changed&&
+        organizer::ActivateTab(seed,organizer::DefaultCollectionId,organizer::DefaultCollectionId)==organizer::Change::Changed,
+        "merge a custom third tab and return to Desktop");
+    organizer::Find(seed,secondId)->items.push_back({"12345678-1234-1234-1234-1234567890ab",R"(C:\Lume-fixture\report.txt)","report.txt"});
     const auto checkSelection=[](const std::wstring& snapshot,int instance,int total,const std::string& id,const char* title,int count,int scale){
         const auto state=nlohmann::json::parse(OrganizerUtf8(snapshot));
         Expect(state.at("instance")==instance&&state.at("instances")==total&&state.at("selectedCollectionId")==id&&
@@ -150,7 +161,7 @@ int InstanceSelection(){
         shell::OrganizerSession session(GetModuleHandleW(nullptr),"instance-selection.json",
             [&](const auto& snapshot,bool failed){notification=snapshot;attention|=failed;},[]{},&files);
         Expect(session.Restore()&&session.Handle()&&static_cast<bool>(session.Handle(secondId))==split,
-            "restore the default collections with their expected window arrangement");
+            "restore the seeded collections with their expected window arrangement");
         const auto command=[&](const wchar_t* message){
             const auto reply=session.HandlePage(ui::ParsePageCommand(message));
             Expect(reply.has_value(),"the organizer command replies with current settings");return *reply;
@@ -169,17 +180,17 @@ int InstanceSelection(){
         }
         checkSelection(command(L"v1|organizer|instance|1"),1,3,organizer::DefaultCollectionId,u8"桌面",0,70);
         checkSelection(command(split?L"v1|organizer|instance|2":L"v1|organizer|instance|3"),
-            newInstance,3,defaultNewId,u8"新增",0,70);
+            newInstance,3,customId,u8"新增",0,70);
         notification.clear();SendMessageW(session.Handle(),WM_COMMAND,3,0);Pump();
         Expect(!notification.empty()&&!attention&&session.Snapshot().collections.size()==4,"the desktop new collection command publishes another component");
-        checkSelection(notification,newInstance,4,defaultNewId,u8"新增",0,70);
+        checkSelection(notification,newInstance,4,customId,u8"新增",0,70);
         const auto fourthId=session.Snapshot().collections.back().id;
         Expect(session.Handle(fourthId)!=nullptr,"the manually-created fourth collection has a desktop window");
         checkSelection(command(L"v1|organizer|instance|4"),4,4,fourthId,u8"新建收纳",0,70);
         session.Shutdown();Pump();
-        Expect(OrganizerIconCache::ActiveWorkers()==0,"instance-selection fixture releases icon workers");
+        Expect(IconBatchFinished(),"instance-selection fixture releases icon workers");
     }
-    std::cout<<"PASS organizer settings select three defaults and a newly created collection\n";return 0;
+    std::cout<<"PASS organizer settings select Desktop, Files, a custom tab and a newly created collection\n";return 0;
 }
 int MaterialFeedback(){
     using ui::PageCommand;using namespace platform::windows;
@@ -250,7 +261,8 @@ int MaterialFeedback(){
             !organizer::Find(session.Snapshot(),"default")->transparent&&users()==1&&
             nlohmann::json::parse(OrganizerUtf8(session.State())).at("material")=="none",
             "removing the second window's material preserves its layout and the first window's glass");
-        SendMessageW(second,WM_CLOSE,0,0);Pump();
+        Expect(lume::test::SurvivesExternalClose(second), "Alt+F4 and external WM_CLOSE keep the widget open");
+        SendMessageW(second,WM_COMMAND,1,0);Pump();
         Expect(session.Running()&&session.Handle()==root&&!session.Handle(secondId)&&users()==1,
             "closing extra collection preserves default collection and releases only its material");
         ExpectMaterial(session.State(),"native-ready",true,"stopped extra collection does not mask live ready material");
@@ -268,7 +280,7 @@ int MaterialFeedback(){
         ExpectMaterial(*disabled,"inactive",false,"all collections stopped reports inactive");
         Expect(users()==0,"module disable releases every material lease");
         session.Shutdown();Pump();
-        Expect(OrganizerIconCache::ActiveWorkers()==0,"material feedback session releases workers");
+        Expect(IconBatchFinished(),"material feedback session releases workers");
     }
     Expect(users()==0,"fixture session destruction leaves no material leases");
     FreeLibrary(module);std::cout<<"PASS organizer four-state material notifications and multiple collection recovery\n";return 0;
@@ -418,7 +430,7 @@ int EditorMaterial(){
     SendMessageW(editor,WM_KEYDOWN,VK_ESCAPE,0);
     Expect(!Editor(root),"cancelled title edit releases the composition window");
     session.Shutdown();Pump();
-    Expect(!IsWindow(root)&&OrganizerIconCache::ActiveWorkers()==0,"editor fixture shuts down without a window or worker");
+    Expect(!IsWindow(root)&&IconBatchFinished(),"editor fixture shuts down without a window or worker");
     std::cout<<"PASS organizer transparent native editing, selection, IME routing, resize and cleanup\n";
     return 0;
 }
@@ -468,7 +480,7 @@ int BatchDrop(){
     DropFiles(session.Handle(),paths);
     Expect(organizer::Find(session.Snapshot(),"default")->items.size()==48,"collapsed preview does not truncate imported items or duplicate paths");
     session.HandlePage(PageCommand::OrganizerDisable);
-    Expect(!session.Running()&&OrganizerIconCache::ActiveWorkers()==0,"bulk organizer stops its window and extraction worker");
+    Expect(!session.Running()&&IconBatchFinished(),"bulk organizer stops its window and extraction worker");
     session.Shutdown();return 0;
 }
 void LargeIconRequests(organizer::Collection collection){
@@ -615,7 +627,7 @@ int LargeCollection(){
         Expect(opened==widePaths.back(),"native filtered hit opens the final reference");
         SendMessageW(hwnd,WM_KEYDOWN,VK_ESCAPE,0);Pump();
         session.Shutdown();
-        Expect(OrganizerIconCache::ActiveWorkers()==0,"large-session shutdown releases icon extraction workers");
+        Expect(IconBatchFinished(),"large-session shutdown releases icon extraction workers");
     }
     {
         shell::OrganizerSession reopened(GetModuleHandleW(nullptr),"large.json",{},[]{},&files);
@@ -1211,8 +1223,9 @@ int main(int argc,char** argv){
         SendMessageW(session.Handle(),WM_COMMAND,13,0);
         Expect(organizer::Find(session.Snapshot(),"default")->items.size()==2,"删除图标 removes the selected reference");
         Expect(std::filesystem::exists(file)&&std::filesystem::exists(shortcut),"reference removal never deletes source files");
-        SendMessageW(session.Handle(),WM_CLOSE,0,0);
-        Expect(!session.Handle()&&!session.Running()&&notifications>0&&OrganizerIconCache::ActiveWorkers()==0,
+        Expect(lume::test::SurvivesExternalClose(session.Handle()), "Alt+F4 and external WM_CLOSE keep the widget open");
+        SendMessageW(session.Handle(),WM_COMMAND,1,0);
+        Expect(!session.Handle()&&!session.Running()&&notifications>0&&IconBatchFinished(),
             "native close releases window, icon worker and notifies host");
         Expect(!organizer::Find(session.Snapshot(),"default")->enabled,"native close persisted disabled");
         session.Shutdown();Expect(!session.HandlePage(PageCommand::OrganizerEnable),"shutdown cannot revive");
@@ -1239,7 +1252,8 @@ int main(int argc,char** argv){
         Expect(count==2,"every enabled collection restores an independent native window");
         const auto second=session.Handle("00000000-0000-4000-8000-000000000001");
         Expect(second&&second!=session.Handle(),"collection IDs map to distinct windows");
-        SendMessageW(second,WM_CLOSE,0,0);
+        Expect(lume::test::SurvivesExternalClose(second), "Alt+F4 and external WM_CLOSE keep the widget open");
+        SendMessageW(second,WM_COMMAND,1,0);
         Expect(session.Running()&&session.Handle()&&!session.Handle("00000000-0000-4000-8000-000000000001"),
             "closing one extra collection leaves the default window alive");
     }
@@ -1551,18 +1565,19 @@ int main(int argc,char** argv){
         Expect(!Editor(root)&&MulDiv(rectangle.right-rectangle.left,96,dpi)==420&&collection().mode==organizer::Mode::Expanded,
             "focus loss closes search without changing organizer geometry");
         session.HandlePage(PageCommand::OrganizerDisable);
-        Expect(!session.Running()&&!session.Handle(secondId)&&OrganizerIconCache::ActiveWorkers()==0,
+        Expect(!session.Running()&&!session.Handle(secondId)&&IconBatchFinished(),
             "module disable releases every collection window and icon worker");
         session.HandlePage(PageCommand::OrganizerEnable);
         Expect(session.Handle()&&session.Handle(secondId),"module enable restores still-enabled extra collections");
         SendMessageW(session.Handle(secondId),WM_COMMAND,3,0);Pump();
         const auto emptyId=session.Snapshot().collections.back().id;
         Expect(emptyId!=secondId&&session.Handle(emptyId),"a further empty box is created");
-        SendMessageW(session.Handle(emptyId),WM_CLOSE,0,0);Pump();
+        Expect(lume::test::SurvivesExternalClose(session.Handle(emptyId)), "Alt+F4 and external WM_CLOSE keep the widget open");
+        SendMessageW(session.Handle(emptyId),WM_COMMAND,1,0);Pump();
         Expect(session.Handle()&&session.Handle(secondId)&&!organizer::Find(session.Snapshot(),emptyId),
             "closing an empty extra box deletes it instead of hiding it forever");
         session.Shutdown();Pump();
-        Expect(OrganizerIconCache::ActiveWorkers()==0,"interaction session shutdown releases all icon workers");
+        Expect(IconBatchFinished(),"interaction session shutdown releases all icon workers");
     }
     {
         // Tab groups through real windows: merge on header release, click

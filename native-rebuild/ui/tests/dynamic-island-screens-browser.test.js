@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import {writeFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
-import {createBrowserHarness} from './component-settings-browser.mjs';
+import {createBrowserHarness,dismissReleaseGuide} from './component-settings-browser.mjs';
 import {validHostMessage} from '../bridge.js';
 
 const island={version:1,type:'dynamicIsland-state',enabled:true,running:true,locked:true,
@@ -77,7 +77,7 @@ test('real settings entry: display, expansion and animation settings follow nati
         harness.report.viewports.push(report);
         try {
           await page.addInitScript(installFixture,{island,settings,language});
-          await page.goto(harness.origin);
+          await page.goto(harness.origin);await dismissReleaseGuide(page);
           const options=page.locator('[data-island-screen-options]');
           await options.waitFor();
           await page.evaluate(()=>document.fonts.ready);
@@ -89,19 +89,20 @@ test('real settings entry: display, expansion and animation settings follow nati
             const columns=await page.evaluate(()=>{
               const box=selector=>{
                 const element=document.querySelector(selector),r=element.getBoundingClientRect();
-                return {x:r.x,y:r.y,width:r.width,height:r.height,right:r.right,overflow:element.scrollWidth-element.clientWidth};
+                return {x:r.x,y:r.y,width:r.width,height:r.height,right:r.right,bottom:r.bottom,overflow:element.scrollWidth-element.clientWidth};
               };
               return {nav:box('.settings-side-nav'),main:box('.island-home__main'),settings:box('.island-appearance')};
             });
             assert.ok(Object.values(columns).every(column=>column.overflow<=1),'each column fits without horizontal scrolling');
+            assert.ok(columns.nav.bottom<=columns.main.y+1&&columns.nav.bottom<=columns.settings.y+1,'top subbar sits above components and settings');
             if(viewport.width>=960) {
-              assert.ok(columns.nav.right<columns.main.x&&columns.main.right<columns.settings.x,'navigation, components and settings follow the reference column order');
+              assert.ok(columns.main.right<columns.settings.x,'components and settings follow the horizontal two-column order');
               if(viewport.width>=1280) {
-                const total=columns.nav.width+columns.main.width+columns.settings.width;
-                for(const [name,share] of [['nav',.16],['main',.64],['settings',.20]])
+                const total=columns.main.width+columns.settings.width;
+                for(const [name,share] of [['main',62/86],['settings',24/86]])
                   assert.ok(Math.abs(columns[name].width/total-share)<.025,`${name} keeps its reference proportion`);
               }
-            } else assert.ok(columns.settings.y>columns.main.y,'small surfaces stack the inspector instead of squeezing three columns');
+            } else assert.ok(columns.settings.y>columns.main.y,'small surfaces stack the inspector instead of squeezing two columns');
             report.layouts.push({viewport,columns});
             await page.screenshot({path:path.join(harness.output,`${viewport.width}-${language}-three-columns.png`)});
           }
@@ -337,14 +338,14 @@ test('real settings entry: playback popup waits for native confirmation and pres
       try {
         // Older hosts omit the preference, and the switch also works with the island disabled.
         await page.addInitScript(installFixture,{island:{...island,enabled:false,running:false},settings,language});
-        await page.goto(harness.origin);
+        await page.goto(harness.origin);await dismissReleaseGuide(page);
         await page.locator('[data-island-screen-options]').waitFor();
         await page.locator('[data-tab="settings"]').click();
         const popup=page.getByRole('switch',{name:language==='zh-CN'?'播放弹出':'Pop up on playback',exact:true});
         const commands=()=>page.evaluate(()=>window.islandScreensFixture.commands.filter(
           command=>typeof command==='string'&&command.startsWith('v1|dynamicIsland|autoPopupEnabled|')));
         assert.equal(await popup.getAttribute('aria-checked'),'true');
-        assert.match(await page.locator(`#${await popup.getAttribute('aria-describedby')}`).textContent(),language==='zh-CN'?/复制内容/:/copy something/);
+        assert.match(await page.locator(`#${await popup.getAttribute('aria-describedby')}`).textContent(),language==='zh-CN'?/开始播放或切换歌曲、视频时显示胶囊。/:/Show the island when a song or video starts or changes\./);
         await popup.click();
         assert.equal(await popup.getAttribute('aria-disabled'),'true');
         assert.equal(await popup.getAttribute('aria-checked'),'true');

@@ -91,9 +91,6 @@ public:
     bool OpenNotificationApp(std::string_view source);
     bool UpdateRemindersEnabled() const;
     bool ShowUpdateNotice(const std::string& version);
-    std::optional<std::wstring> HandleTools(std::wstring_view);
-    // The management host gates history updates on its visible, ready lifetime.
-    void SetToolsVisible(bool);
     std::wstring State() const;
     void Update(dynamic_island::Media);
     void UpdateExternal(dynamic_island::Media);
@@ -114,8 +111,6 @@ public:
     void RecordPomodoroReminder(pomodoro::Phase phase);
     void SetDoNotDisturb(bool enabled);
     bool DoNotDisturb() const;
-    void SetClipboardHotkey(const std::string& hotkey);
-    void ShowClipboardHistory();
     const widget::Preferences& Snapshot() const;
     void Shutdown();
     bool Running() const;

@@ -31,6 +31,11 @@ public:
         dib_ = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &pixels_, nullptr, 0);
         if (!dc_ || !dib_ || !pixels_) { Release(); return false; }
         original_ = SelectObject(dc_, dib_);
+        if (!original_ || original_ == HGDI_ERROR) {
+            original_ = nullptr;
+            Release();
+            return false;
+        }
         width_ = width;
         height_ = height;
         return true;

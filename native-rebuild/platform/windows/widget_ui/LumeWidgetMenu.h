@@ -16,8 +16,6 @@ public:
 	static UINT ShowActions(HWND owner, POINT position, bool canRefresh, bool canCreate, bool compact = false, bool list = false, bool frosted = false, bool canMaterial = false, bool locked = false, bool canCalendarTheme = false, int calendarTheme = 0, bool solid = false, const wchar_t* createLabel = nullptr, bool none = false, bool supportsNone = true, bool acrylicAvailable = false, bool acrylic = false);
 	static UINT Show(HWND owner, POINT position, int x, int y,
 		int scalePercent, bool locked, int timeStyle = 0, int material = -1, bool acrylicAvailable = false);
-    // Radial popup has no draggable position; command 13 opens shortcut settings.
-	static UINT ShowRadial(HWND owner, POINT position, bool frosted, bool none = false, bool acrylicAvailable = false, bool acrylic = false);
     static constexpr UINT OrganizerRemoveIcon=13, OrganizerDeleteIcon=14, OrganizerOpenSystemItem=40, OrganizerMaterialNone=93;
     static UINT ShowOrganizer(HWND, POINT, bool collapsed, bool list, bool frosted, bool locked,
                               bool none = false, bool acrylicAvailable = false, bool acrylic = false);
@@ -58,7 +56,6 @@ public:
 	// Compact text-only layout for short menus such as the application tray.
 	static UINT ShowItems(HWND owner, POINT position, const std::vector<Action>& items, bool compact = false,
 		Scope scope = Scope::Desktop, bool centerAbove = false);
-	static UINT ShowScreenshotPin(HWND owner, POINT position);
 	// Audio spectrum: 30 + style index, IDM_LUME_WIDGET_SIZE_FIRST.. for 50..300%,
 	// shared position commands, then 11 settings, 12 lock and 1 close.
 	// 天气：样式子菜单返回 WeatherStyleCommand + 0..3，其余同 ShowActions。

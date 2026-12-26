@@ -14,13 +14,6 @@ export const modules = [
     toggle: true,
   },
   {
-    id: "minimize",
-    title: "macOS 最小化动画",
-    description: "窗口流畅缩小",
-    toggle: true,
-    hidden: true, // Temporarily keep the feature and preferences, but omit its entry.
-  },
-  {
     id: "dock",
     title: "Dock栏美化",
     description: "应用与常用程序",
@@ -104,7 +97,6 @@ const englishItems = {
   todayTodo:["Today’s tasks","Manage today’s tasks on your desktop: complete, edit or delete them."],
   taskbar: ["Taskbar appearance", "Transparent taskbar"],
   icons: ["Icon hiding", "Double-click the desktop to hide icons"],
-  minimize: ["macOS minimize animation", "Smooth window minimizing"],
   dock: ["Dock", "Launchpad and favourite apps"],
   dynamicIsland: ["Dynamic Island", "Music playback information and controls"],
   radial: ["Radial menu", "Quick access to screenshot and desktop tools"],

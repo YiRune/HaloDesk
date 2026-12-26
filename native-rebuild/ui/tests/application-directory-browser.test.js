@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {fileURLToPath} from 'node:url';
-import {createBrowserHarness} from './component-settings-browser.mjs';
+import {createBrowserHarness,dismissReleaseGuide} from './component-settings-browser.mjs';
 
 test('data folder cancellation, pending migration, errors and applied path in the real settings page',
   {skip:process.env.LUME_UI_BROWSER_TESTS!=='1',timeout:45000}, async()=>{
@@ -33,23 +33,21 @@ test('data folder cancellation, pending migration, errors and applied path in th
           },
         }};
       },current);
-      await page.goto(harness.origin);
+      await page.goto(harness.origin);await dismissReleaseGuide(page);
       const data=page.locator('[data-settings-action="chooseDataDirectory"]');
-      const wallpaper=page.locator('[data-settings-action="chooseWallpaperDirectory"]');
+      assert.equal(await page.locator('[data-settings-action="chooseWallpaperDirectory"]').count(),0);
       const path=page.locator('[data-settings-path="data"]'),notice=page.locator('[data-directory-notice]');
       const error=page.locator('[data-directory-error]');
       const reply=fields=>page.evaluate(fields=>folders.reply(fields),fields);
-      const downloads=page.locator('[data-settings-text="wallpaperFolderDescription"]');
       await notice.waitFor();
       assert.match(await notice.textContent(),/设置、待办/);
-      assert.match(await downloads.textContent(),/下次启动.*新下载.*已有壁纸不会移动/);
-      await data.click();await wallpaper.click();await data.click();
-      assert.deepEqual(await page.evaluate(()=>folders.commands),['chooseDataDirectory','chooseWallpaperDirectory','chooseDataDirectory']);
+      await data.click();await data.click();
+      assert.deepEqual(await page.evaluate(()=>folders.commands),['chooseDataDirectory','chooseDataDirectory']);
       await data.evaluate(el=>el.scrollIntoView({block:'end'}));
       await reply({pendingDataDirectory:target});
       assert.equal(await path.textContent(),current);
       assert.ok((await notice.textContent()).includes(target));
-      assert.match(await notice.textContent(),/完全退出 Lume 再启动/);
+      assert.match(await notice.textContent(),/完全退出 HaloDesk 再启动/);
       assert.equal(await page.locator('[data-settings-text="dataFolderCancel"]').isVisible(),true);
       assert.equal(await notice.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
       assert.equal(await notice.evaluate(el=>el.getBoundingClientRect().bottom<=
@@ -64,15 +62,14 @@ test('data folder cancellation, pending migration, errors and applied path in th
       assert.match(await error.textContent(),/original folder/);
       assert.equal(await page.locator('[data-settings-text="dataFolderCancel"]').isVisible(),false);
       await reply({dataDirectoryError:'data-directory-unavailable'});
-      assert.match(await error.textContent(),/fallback folder.*original drive.*fully quit and restart Lume/);
-      assert.match(await downloads.textContent(),/restart Lume.*new wallpapers/);
+      assert.match(await error.textContent(),/temporarily unavailable.*fallback folder/);
       await reply({language:'zh-CN'});
-      assert.match(await error.textContent(),/本次使用备用目录.*磁盘.*完全退出 Lume 后再启动/);
+      assert.match(await error.textContent(),/使用备用目录.*磁盘.*完全退出后再启动/);
       await reply({dataDirectory:target,dataDirectoryError:''});
       assert.equal(await path.textContent(),target);
       assert.equal(await error.isVisible(),false);
       assert.equal(await page.locator('[data-setting="autostart"]').isEnabled(),true);
       await reply({busy:true});
-      for(const control of [data,wallpaper])assert.equal(await control.getAttribute('aria-disabled'),'true');
+      assert.equal(await data.getAttribute('aria-disabled'),'true');
     } finally {await harness.close();}
   });

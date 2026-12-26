@@ -126,8 +126,10 @@ void Scenario() {
     Check(app != nullptr, "create ordinary application ceiling");
     context.foreignForeground = true; context.foreground = app;
     window_layer::applicationCeiling = [=] { return app; };
-    callback(WM_CONTEXTMENU, 1, Operation::Select, TrayAction::ExportDiagnostics);
-    callback(WM_RBUTTONUP, 2, Operation::Select, TrayAction::Exit);
+    // Diagnostics are hidden in this release (diagnostics::FeatureEnabled == false),
+    // so the tray menu exposes Open (0) and Exit (1, skipping the separator).
+    callback(WM_CONTEXTMENU, 1, Operation::Select, TrayAction::Exit);
+    callback(WM_RBUTTONUP, 1, Operation::Select, TrayAction::Exit);
     callback(WM_RBUTTONUP, 0, Operation::Escape, TrayAction::Open);
     callback(WM_CONTEXTMENU, 0, Operation::Outside, TrayAction::Open);
     // This explicit user action remains reachable even when desktop widgets are
@@ -184,6 +186,6 @@ int main() {
     Scenario();
     Check(SetThreadDesktop(original) != FALSE, "restore the test thread desktop after closing all windows");
     Check(CloseDesktop(desktop) != FALSE, "release the isolated desktop");
-    if (!failures) std::puts("PASS tray right-click/context menus: Open, Export, Exit, dismiss, app ceiling, fullscreen; desktop menu protections retained");
+    if (!failures) std::puts("PASS tray right-click/context menus: Open, Exit, dismiss, app ceiling, fullscreen; desktop menu protections retained");
     return failures ? 1 : 0;
 }

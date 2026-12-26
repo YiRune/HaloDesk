@@ -215,7 +215,6 @@ int Run(const std::filesystem::path& phasePath, int rounds, DWORD dwell, DWORD c
     options.weatherPreferencesPath = (config / "weather.json").u8string();
     options.organizerPreferencesPath = (config / "organizer.json").u8string();
     options.desktopIconsPreferencesPath = (config / "icons.json").u8string();
-    options.minimizePreferencesPath = (config / "minimize.json").u8string();
     options.applicationSettings.preferencesPath = (config / "application.json").u8string();
     options.accountOptions.storageDirectory = (config / "account").u8string();
     options.updateNotification.statePath = (config / "updates.json").u8string();

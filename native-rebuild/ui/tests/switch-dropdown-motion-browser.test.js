@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {writeFile} from 'node:fs/promises';
-import {createBrowserHarness} from './component-settings-browser.mjs';
+import {createBrowserHarness,dismissReleaseGuide} from './component-settings-browser.mjs';
 import {defaultIslandNotificationPreferences} from '../island-notifications-protocol.js';
 
 function installHost({defaults,theme}) {
@@ -125,7 +125,8 @@ test('actual management pages animate every switch family and both dropdown impl
       try {
         await page.addInitScript(installHost,{defaults:defaultIslandNotificationPreferences(),theme});
         await page.goto(harness.origin);
-        await page.locator('[data-view="desktopBeauty"]').click();
+        await dismissReleaseGuide(page);
+        await page.locator('.hd-nav [data-workspace="beauty"]').click();
         const record={theme};report.push(record);
         record.card=await sampleSwitch(page,'[data-action="dock-toggle"]',theme+'-card',output);
         record.cardOff=await sampleSwitch(page,'[data-action="dock-toggle"]',theme+'-card-off',output);
@@ -133,9 +134,9 @@ test('actual management pages animate every switch family and both dropdown impl
         record.component=await sampleSwitch(page,'[data-action="dock-reflection"]',theme+'-component',output);
         record.componentOff=await sampleSwitch(page,'[data-action="dock-reflection"]',theme+'-component-off',output);
         await page.evaluate(()=>motionRegression.navigate('applicationSettings'));
-        await page.locator('[data-settings-section="performance"]').click();
-        record.application=await sampleSwitch(page,'[data-performance-setting="restartAfterLockScreen"]',theme+'-application',output);
-        record.applicationOff=await sampleSwitch(page,'[data-performance-setting="restartAfterLockScreen"]',theme+'-application-off',output);
+        await page.locator('[data-settings-section="general"]').click();
+        record.application=await sampleSwitch(page,'[data-setting="autostart"]',theme+'-application',output);
+        record.applicationOff=await sampleSwitch(page,'[data-setting="autostart"]',theme+'-application-off',output);
         record.choice=await sampleMenu(page,'[data-setting="language"] + [data-settings-choice-trigger]','.settings-choice-popup',theme+'-choice',output);
         assert.equal(record.choice.portalled,true,'language dropdown exercises the body portal');
         await page.evaluate(()=>motionRegression.navigate('dynamicIsland'));

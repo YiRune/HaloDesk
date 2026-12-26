@@ -2,6 +2,26 @@
 #include <algorithm>
 #include <cmath>
 namespace lume::platform::windows {
+CalendarPickerLayout MakeCalendarPickerLayout(float width, float height) noexcept {
+    const bool compact = height <= 203;
+    const float padding = compact ? 11.f : 15.f;
+    const float sectionGap = compact ? 8.f : 12.f;
+    const float gap = compact ? 4.f : 6.f;
+    const float rowHeight = compact ? 30.f : 32.f;
+    const float columnWidth = (width - 2 * padding - 3 * gap) / 4;
+    const float top = padding + 30 + sectionGap;
+    CalendarPickerLayout layout{};
+    layout.previous = {padding, padding, 30, 30};
+    layout.next = {width - padding - 30, padding, 30, 30};
+    layout.yearHit = {padding + 40, padding, width - 2 * padding - 80, 30};
+    for (unsigned index = 0; index < layout.months.size(); ++index) {
+        layout.months[index] = {padding + static_cast<float>(index % 4) * (columnWidth + gap),
+            top + static_cast<float>(index / 4) * (rowHeight + gap), columnWidth, rowHeight};
+    }
+    layout.footer = top + 3 * rowHeight + 2 * gap + sectionGap;
+    layout.today = {(width - 96) / 2, layout.footer + (compact ? 8.f : 10.f), 96, 28};
+    return layout;
+}
 namespace {
 void Cells(CalendarLayout& l,int rows) noexcept {
     const float column=l.days.width/7,row=l.days.height/static_cast<float>(rows);

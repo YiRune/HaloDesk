@@ -28,7 +28,6 @@ struct DockAppearance {
     dock::Edge edge = dock::Edge::Bottom;
     int iconSpacing = dock::DefaultIconSpacing;
     std::optional<DisplayMonitor> monitor;
-    bool animation = false;
     bool topmost = false;
 };
 struct DockSystemTrayStatus {
@@ -78,10 +77,9 @@ struct DockWindowPorts {
     std::function<bool(const std::vector<std::string>& paths, std::size_t slot)> drop;
     std::function<bool(const std::string& path, const std::string& collectionKey)> collect;
     std::function<bool(const std::vector<std::string>& paths, const std::string& collectionKey)> dropCollection;
-    // A pinned item that takes dropped files itself (the Recycle Bin): the
-    // drop highlights it instead of opening a gap, then calls dropOnto.
+    // Accepting external files does not make an app an internal discard target.
     std::function<bool(const dock::Item&)> acceptsDrop;
-    std::function<bool(const std::vector<std::string>& paths, const dock::Item&)> dropOnto;
+    std::function<bool(const std::vector<std::string>& paths, const dock::Item&)> openWithFiles;
     // A Dock icon dragged onto such an item (the Recycle Bin): removes the
     // icon from the Dock. Never touches the program or file itself.
     // Also called on drag-out: pinned/Lume items are removed, running items close.
@@ -89,20 +87,13 @@ struct DockWindowPorts {
     // A minimized window whose program is playing music shows the cover
     // instead of the window; null otherwise.
     std::function<std::shared_ptr<const WidgetBitmap>(const dock::Item&)> cover = {};
-    // Shared table of icon positions for the minimize animation; tests use their own.
-    std::wstring slotsName = {};
     std::function<std::vector<dock::ProgramWindow>(const dock::Item&)> windowsFor;
     std::function<void(std::uint64_t handle)> focusWindow;
     std::function<DockSystemTrayStatus()> systemTray;
-    bool publishSlots = true;
-    // Queue an internal drop onto the bin. Completion arrives on the Dock UI thread.
-    std::function<bool(const dock::Item& source, const dock::Item& bin)> recycleItem;
     std::function<void()> workAreaChanged = {};
     std::function<void(std::size_t index)> middleClick = {};
     std::function<void(std::uint64_t handle)> closeWindow = {};
     std::function<void(std::size_t index, int delta)> wheel = {};
-    // Optional override deciding whether dragging an internal Dock icon onto `item`
-    // discards the dragged icon (Recycle Bin). When unset, falls back to `acceptsDrop`.
     std::function<bool(const dock::Item&)> acceptsDiscard = {};
     // Right-clicking a window preview card opens window actions (always-on-top, move screen, close).
     std::function<void(std::uint64_t handle, POINT screen)> previewContext = {};
@@ -171,7 +162,6 @@ public:
     std::size_t DragSlot() const;
     std::string CollectionTarget() const;
     bool DropPathsAt(const std::vector<std::string>& paths, POINT screen);
-    void CompleteRecycle(const std::string& targetPath, bool recycled);
     // Testing: true while springs are still settling.
     bool Animating() const;
     // Testing: an item's current animated scale.
@@ -180,7 +170,6 @@ public:
     float GapOpen() const;
     // Testing: an icon's current on-screen rectangle (animated).
     RECT IconBounds(std::size_t index) const;
-    void RecordAppClick(std::size_t index, const std::string& program);
     // Testing: the dragged icon is outside the Dock and would be removed on release.
     bool Removing() const;
     // Testing: the window drawn as a live thumbnail for items[index], if any.
@@ -191,9 +180,6 @@ public:
     const WidgetBitmap& PreviewBitmap() const;
     // Testing: the last composited icon layer, including drag feedback.
     const WidgetBitmap& IconLayerBitmap() const;
-    // Testing: retained minimize snapshots, including entries without pixels.
-    std::size_t CachedSnapshotCount() const;
-    bool HasCachedSnapshot(std::uint64_t window) const;
     // The displayed snapshot can lag the session during a drag. Resolve actions
     // by this item's identity, never by an index into a newer session snapshot.
     std::optional<dock::Item> ItemAt(std::size_t index) const;

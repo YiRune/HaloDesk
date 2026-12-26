@@ -62,8 +62,6 @@ struct Probe {
         Check(stored.is_object()&&stored.contains("showRunning")&&stored.value("showRunning",!expected)==expected,
               "real WebView toggle writes the selected running-area value to disk");
         if(!stored.is_object())return;
-        Check(!stored.value("animation",true) && stored.value("animateClose",false) &&
-              stored.value("animationDuration",0)==400,"unmodified Dock animation settings survive reopening the native WebView");
         Check(!stored.value("runningPreview",true),"unmodified preview style survives reopening the native WebView");
         Check(stored.value("enabled",false)&&stored.value("controlCenter",false)&&stored.value("lumeVisible",false)&&
               stored.value("pinned",std::vector<std::string>{})==pinned,
@@ -99,9 +97,9 @@ struct Probe {
             Check(initialDefault,"legacy preferences reach WebView with running area enabled by default");
             Check(enabled&&!showRunning&&controlCenter&&pinnedCount==pinned.size(),
                   "real settings click updates native state while retaining fixed controls");
-            // Two pins, fixed Lume, launchpad, Start, Control Center, its
-            // separator and the separate notification-area icon remain.
-            Check(visibleItems==pinned.size()+6,"native Dock hides its running section and retains both fixed tray icons");
+            // Launchpad, Start, HaloDesk, separator and six status tiles.
+            // In verification the battery tile is independent of the physical device.
+            Check(visibleItems==pinned.size()+10,"hiding running apps retains all fixed Dock and status tiles");
             dock=DockWindow();Check(dock&&IsWindow(dock),"Dock window remains alive with running area hidden");
             CheckStored(false);
             phase=1;app->CloseManager();closedAt=GetTickCount64();
@@ -153,18 +151,16 @@ int main(int argc,char** argv){
     options.dynamicIslandPreferencesPath=(root/L"island.json").u8string();
     options.organizerPreferencesPath=(root/L"organizer.json").u8string();
     options.desktopIconsPreferencesPath=(root/L"desktop-icons.json").u8string();
-    options.minimizePreferencesPath=(root/L"minimize.json").u8string();
     options.diagnosticsPath=(root/L"diagnostics.json").u8string();
     options.applicationSettings.preferencesPath=(root/L"application-settings.json").u8string();
-    options.wallpaperOptions.root=(root/L"wallpaper").u8string();
-    options.accountOptions.storageDirectory=(root/L"account").u8string();
-    options.radial.preferencesPath=(root/L"radial.json").u8string();
-    options.radialVisible=options.notesVisible=options.minimizeVisible=false;
+    options.musicDesktop.path=(root/L"music-desktop.json").u8string();
     options.dock.preferencesPath=probe.preferences.u8string();
     options.onMessage=[&](const auto& text){probe.Message(text);};
     options.readyScript=probe.acrylicOnly?LR"JS((()=>{
       let clicked=false;
       const timer=setInterval(()=>{
+        const closeWhatsNew=document.querySelector('.hd-whats-new-backdrop[role="dialog"] [data-whats-new-close]');
+        if(closeWhatsNew){closeWhatsNew.click();return;}
         const section=document.querySelector('[data-settings-scope="dock"]');
         const settings=section?.querySelector('[data-tab="settings"]');
         if(settings&&settings.getAttribute('aria-selected')!=='true'){settings.click();return;}
@@ -178,6 +174,8 @@ int main(int argc,char** argv){
     })();)JS":probe.summonOnly?LR"JS((()=>{
       let clicked=false;
       const act=()=>{
+        const closeWhatsNew=document.querySelector('.hd-whats-new-backdrop[role="dialog"] [data-whats-new-close]');
+        if(closeWhatsNew){closeWhatsNew.click();return;}
         const section=document.querySelector('[data-settings-scope="dock"]');
         if(!section)return;
         const settings=section.querySelector('[data-tab="settings"]');
@@ -197,6 +195,8 @@ int main(int argc,char** argv){
       let clicked=false;
       const act=()=>{
         if(clicked)return;
+        const closeWhatsNew=document.querySelector('.hd-whats-new-backdrop[role="dialog"] [data-whats-new-close]');
+        if(closeWhatsNew){closeWhatsNew.click();return;}
         const section=document.querySelector('[data-settings-scope="dock"]');
         if(!section)return;
         const settings=section.querySelector('[data-tab="settings"]');

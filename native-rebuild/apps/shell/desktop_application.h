@@ -8,7 +8,6 @@
 #include "platform/windows/application_tray.h"
 #include "platform/windows/desktop_icons/desktop_icons_runtime.h"
 #include "platform/windows/taskbar/taskbar_runtime.h"
-#include "platform/windows/minimize_animation/minimize_animation_runtime.h"
 #include <functional>
 #include <memory>
 #include <string>
@@ -44,7 +43,6 @@ struct DesktopApplicationOptions {
     // Used only when verification=true; production always discovers actual Explorer desktops.
     platform::windows::DesktopIconsRuntime::Discover verificationDesktopIcons;
     platform::windows::TaskbarRuntime::PortFactory verificationTaskbar;
-    platform::windows::MinimizeAnimationScope verificationMinimizeScope;
     // Test-only; ignored unless verification is enabled.
     std::function<bool()> verificationReminderAllowed;
     bool verification=false;

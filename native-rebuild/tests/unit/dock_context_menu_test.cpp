@@ -61,7 +61,7 @@ HWND Find(const wchar_t* name, HWND owner = nullptr) {
     }, reinterpret_cast<LPARAM>(&search));
     return search.result;
 }
-enum class Action { Cancel, Settings, UnpinAfterRefresh, DisableWhileOpen, NewCollection, Rename, Delete, PinLume, AddStart, MaterialLiquid };
+enum class Action { Cancel, Settings, LastSettings, UnpinAfterRefresh, DisableWhileOpen, NewCollection, Rename, Delete, ActivateLume, AddStart, MaterialLiquid };
 struct Drive { DockSession* session; Action action; unsigned opened = 0; HWND rootMenu = nullptr; };
 Drive* drive = nullptr;
 void CALLBACK MenuTimer(HWND, UINT, UINT_PTR timer, DWORD) {
@@ -90,17 +90,15 @@ void CALLBACK MenuTimer(HWND, UINT, UINT_PTR timer, DWORD) {
     switch (drive->action) {
     case Action::NewCollection:
     case Action::AddStart:
-    case Action::PinLume:
+    case Action::ActivateLume:
     case Action::Rename:
     case Action::Delete:
         PostMessageW(menu, WM_KEYDOWN, VK_HOME, 0);
-        if (drive->action == Action::PinLume) {
-            PostMessageW(menu, WM_KEYDOWN, VK_DOWN, 0);
-        } else if (drive->action == Action::AddStart) {
+        if (drive->action == Action::AddStart) {
             PostMessageW(menu, WM_KEYDOWN, VK_DOWN, 0);
             PostMessageW(menu, WM_KEYDOWN, VK_DOWN, 0);
         }
-        if (drive->action == Action::Delete) PostMessageW(menu, WM_KEYDOWN, VK_DOWN, 0);
+        if (drive->action == Action::Delete) PostMessageW(menu, WM_KEYDOWN, VK_END, 0);
         PostMessageW(menu, WM_KEYDOWN, VK_RETURN, 0);
         break;
     case Action::UnpinAfterRefresh:
@@ -114,6 +112,10 @@ void CALLBACK MenuTimer(HWND, UINT, UINT_PTR timer, DWORD) {
     case Action::Settings:
         PostMessageW(menu, WM_KEYDOWN, VK_END, 0);
         PostMessageW(menu, WM_KEYDOWN, VK_UP, 0);
+        PostMessageW(menu, WM_KEYDOWN, VK_RETURN, 0);
+        break;
+    case Action::LastSettings:
+        PostMessageW(menu, WM_KEYDOWN, VK_END, 0);
         PostMessageW(menu, WM_KEYDOWN, VK_RETURN, 0);
         break;
     case Action::DisableWhileOpen:
@@ -148,13 +150,27 @@ void Pump(DWORD ms) {
         Sleep(2);
     } while (GetTickCount64() < end);
 }
-void ToggleLatencyProbe(bool animation = false) {
+// Projection changes animate the width of each slot. Wait for the real
+// bar to reach its rest width before sending coordinates into a narrow tile.
+void WaitForBarWidth(DockSession& session, const std::vector<lume::dock::Item>& items) {
+    const auto expected = DockWindow::Width(items) * GetDpiForWindow(session.Handle()) / 96.f *
+                          session.Snapshot().iconScale / 100.f;
+    const auto deadline = GetTickCount64() + 2000;
+    RECT bounds{};
+    do {
+        Pump(15);
+        Check(GetWindowRect(Find(L"LumeNativeDesktopDockBar"), &bounds), "read real Dock bar bounds");
+        if (std::abs(bounds.right - bounds.left - expected) <= 2) return;
+    } while (GetTickCount64() < deadline);
+    std::fprintf(stderr, "Dock width %ld, expected %.1f\n", bounds.right - bounds.left, expected);
+    Check(false, "real Dock reaches the projected width");
+}
+void ToggleLatencyProbe() {
     using namespace lume;
     Check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "initialize toggle fixture COM");
     Files files;
     dock::Preferences prefs;
     prefs.transparent = true;
-    prefs.animation = animation;
     prefs.lumeVisible = false;
     prefs.showRunning = false;
     wchar_t windows[MAX_PATH]{};
@@ -187,8 +203,8 @@ void ToggleLatencyProbe(bool animation = false) {
         Check(disabled && !session.Running(), "disable real native Dock");
         Check(nlohmann::json::parse(session.State()).value("iconCachePaths", 0u) >= prefs.pinned.size(),
               "disable retains completed bounded icon cache without a worker");
-        std::printf("dock-toggle animation=%u cycle=%u enable_ms=%.2f ready_ms=%.2f disable_ms=%.2f first_missing=%u cache=%u\n",
-                    animation, cycle, enabledMs, readyMs, disabledMs, initial.value("missingIcons", 0u),
+        std::printf("dock-toggle cycle=%u enable_ms=%.2f ready_ms=%.2f disable_ms=%.2f first_missing=%u cache=%u\n",
+                    cycle, enabledMs, readyMs, disabledMs, initial.value("missingIcons", 0u),
                     nlohmann::json::parse(session.State()).value("iconCachePaths", 0u));
         Pump(20);
     }
@@ -223,12 +239,14 @@ void RunningAreaScenario() {
     dock::Preferences prefs;
     prefs.enabled = prefs.transparent = true;
     prefs.controlCenter = prefs.lumeVisible = true;
+    // Exercise the standalone Control Center next to the overflow button.
+    // Enabling any quick status tile replaces that standalone button.
+    prefs.showStatusNetwork = prefs.showStatusVolume = prefs.showStatusBattery = false;
     prefs.pinned = {"C:\\LumeContextFixture\\running-area-first.exe", "C:\\LumeContextFixture\\running-area-second.exe"};
     Check(dock::Encode(prefs, files.values["running-area.json"]), "encode running-area fixture");
     auto legacy = nlohmann::json::parse(files.values["running-area.json"]);
     legacy.erase("showRunning");
     legacy.erase("runningPreview");
-    legacy.erase("animationDuration");
     legacy.erase("edge");
     legacy.erase("showStartMenu");
     legacy.erase("launchpadEnabled");
@@ -242,7 +260,6 @@ void RunningAreaScenario() {
     Check(session.Snapshot().showRunning, "old configuration without showRunning defaults to enabled");
     Check(session.Restore() && session.Running(), "restore running-area session");
     const auto initial = nlohmann::json::parse(session.State());
-    Check(initial.value("animationDuration", 0) == 400, "missing Dock animation duration defaults to 400 ms");
     Check(initial.value("showRunning", false), "native snapshot publishes the default running-area state");
     Check(initial.value("edge", "") == "bottom" && initial.value("showStartMenu", false),
           "legacy preferences keep the bottom edge and show Start");
@@ -323,7 +340,7 @@ void RunningAreaScenario() {
         SendMessageW(session.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, point);
         SendMessageW(session.Handle(), WM_LBUTTONUP, 0, point);
     };
-    Pump(350);
+    WaitForBarWidth(session, hidden);
     clickSystem(hidden, dock::Kind::SystemTray);
     Check(trayActivations == 0, "Control Center does not open the system tray");
     clickSystem(hidden, dock::Kind::NotificationArea);
@@ -369,7 +386,7 @@ void RunningAreaScenario() {
           "disabled running area survives session destruction and reopening");
     const auto reset = reopened.HandlePage(PageCommand::DockReset);
     Check(reset.has_value() && nlohmann::json::parse(*reset).value("saved", false) &&
-          reopened.Snapshot().animationDuration == 400 && reopened.Snapshot().runningPreview && reopened.Snapshot().showRunning && reopened.Snapshot().pinned == prefs.pinned && reopened.Snapshot().controlCenter,
+          reopened.Snapshot().runningPreview && reopened.Snapshot().showRunning && reopened.Snapshot().pinned == prefs.pinned && reopened.Snapshot().controlCenter,
           "restore defaults enables the running area and preserves previews, fixed apps and control center");
     const auto resetPreferences=nlohmann::json::parse(files.values["running-area.json"]);
     Check(resetPreferences.value("showRunning", false)&&resetPreferences.value("runningPreview", false),
@@ -658,11 +675,12 @@ void ShellMenuScenario() {
     const auto nextFolder = DockWindow::Slot(items, 2);
     RightClick(session, (folder.x + folder.width + nextFolder.x) / 2, 50);
     Check(requests == 0 && settings == 1, "bar space under and between icons keeps the original Dock menu");
-    for (const auto index : {std::size_t{0}, items.size() - 1}) {
-        const auto slot = DockWindow::Slot(items, index);
-        RightClick(session, slot.x + slot.width / 2, 50, Action::Settings);
-    }
-    Check(requests == 0 && settings == 3, "Launchpad and Control Center expose Dock settings on their root menu");
+    const auto launchpadSlot = DockWindow::Slot(items, 0);
+    RightClick(session, launchpadSlot.x + launchpadSlot.width / 2, 50, Action::Settings);
+    Check(requests == 0 && settings == 2, "Launchpad exposes Dock settings above Close Dock on its root menu");
+    const auto clockSlot = DockWindow::Slot(items, items.size() - 1);
+    RightClick(session, clockSlot.x + clockSlot.width / 2, 50, Action::LastSettings);
+    Check(requests == 0 && settings == 3, "Control Center (Kind::Clock) exposes Dock settings as the last root menu item");
     settings = 0;
     const auto first = click(1);
     Check(requests == 1 && owner == session.Handle() && anchor.x == first.x && anchor.y == first.y &&
@@ -878,11 +896,19 @@ void Scenario() {
         Check(restarted.Restore() && restarted.Snapshot().dockCollections == std::vector<std::string>{id} &&
               lume::dock::FindCollection(restarted.Snapshot(), id)->title == "我的 Dock 收纳" && restarted.Snapshot().pinned.size() == 1,
               "collection binding title members and Dock items persist after restart");
-        restarted.HandlePage(lume::ui::ParsePageCommand(L"v1|dock|iconScale|100"));
-        Pump(400);
-        RightClick(restarted, groupSlot.x + groupSlot.width / 2, 50, Action::Delete); Pump(300);
+        Pump(600);
+        const auto restored = lume::dock::DockItemsFor(restarted.Snapshot(), restarted.Snapshot().pinned, {},
+            lume::platform::windows::dock_sources::PathKey);
+        const auto group = std::find_if(restored.begin(), restored.end(), [&](const auto& item) {
+            return item.kind == lume::dock::Kind::Collection && item.path == "collection:" + id;
+        });
+        Check(group != restored.end(), "the restarted Dock contains the original collection");
+        const auto restoredSlot = DockWindow::Slot(restored, static_cast<std::size_t>(group - restored.begin()));
+        RightClick(restarted, restoredSlot.x + restoredSlot.width / 2, restoredSlot.y + restoredSlot.height / 2, Action::Delete); Pump(300);
         Check(restarted.Snapshot().dockCollections.empty() && restarted.Snapshot().collections.empty() &&
               restarted.Snapshot().pinned.size() == 2, "delete collection returns members to Dock without deleting files");
+        restarted.HandlePage(lume::ui::ParsePageCommand(L"v1|dock|iconScale|100"));
+        Pump(400);
         RightClick(restarted, 2, 50, Action::DisableWhileOpen);
         Check(!restarted.Running() && !restarted.Snapshot().enabled, "closing owner unwinds modal menu safely");
         restarted.Shutdown();
@@ -908,11 +934,7 @@ void Scenario() {
                 lume::platform::windows::dock_sources::PathKey, path, managerOpen);
         };
         const auto checkWidth = [&] {
-            Pump(400);
-            RECT bounds{};
-            Check(GetWindowRect(Find(L"LumeNativeDesktopDockBar"), &bounds), "read real Dock bar bounds");
-            const auto expected = DockWindow::Width(currentItems()) * GetDpiForWindow(session.Handle()) / 96.f;
-            Check(std::abs(bounds.right - bounds.left - expected) <= 2, "real Dock follows manager visibility");
+            WaitForBarWidth(session, currentItems());
         };
         checkWidth();
         managerOpen = true;
@@ -932,21 +954,32 @@ void Scenario() {
         SendMessageW(session.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, point);
         SendMessageW(session.Handle(), WM_LBUTTONUP, 0, point);
         Check(activations == 1, "running Lume activates the existing manager callback");
-        RightClick(session, slot.x + slot.width / 2, 50, Action::PinLume);
+        RightClick(session, slot.x + slot.width / 2, 50, Action::ActivateLume);
+        Check(activations == 2 && !session.Snapshot().lumeVisible,
+              "the running manager menu activates its window without changing the pin");
+        // Running entries are pinned by dragging them into the app area.
+        const auto app = std::find_if(items.begin(), items.end(), [](const auto& item) {
+            return item.kind == lume::dock::Kind::Pinned;
+        });
+        Check(app != items.end(), "find the last pinned app for a trailing drop");
+        const auto appSlot = DockWindow::Slot(items, static_cast<std::size_t>(app - items.begin()));
+        Drag(session.Handle(), point, At(session, appSlot.x + appSlot.width - 2, 50));
         Check(session.Snapshot().lumeVisible && session.Snapshot().lumePosition == 1 &&
               session.Snapshot().pinned == prefs.pinned, "pinning running Lume restores its saved slot without a duplicate executable");
         checkWidth();
         const auto withPin = currentItems();
         const auto pinnedLume = std::find_if(withPin.begin(), withPin.end(), [](const auto& item) { return item.kind == lume::dock::Kind::Lume; });
+        Check(pinnedLume != withPin.end(), "the dropped manager is a resident pin");
         const auto pinnedSlot = DockWindow::Slot(withPin, static_cast<std::size_t>(pinnedLume - withPin.begin()));
         RightClick(session, pinnedSlot.x + pinnedSlot.width / 2, 50, Action::UnpinAfterRefresh);
+        Check(!session.Snapshot().lumeVisible, "the pinned manager menu removes its pin");
         checkWidth();
+        // On removal the bar can reach its final width before its icons
+        // finish sliding back to their resting positions.
+        Pump(550);
         const auto start = At(session, slot.x + slot.width / 2, 50);
-        const auto front = At(session, DockWindow::Padding + DockWindow::IconSize / 2, 50);
-        SendMessageW(session.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, start);
-        SendMessageW(session.Handle(), WM_MOUSEMOVE, MK_LBUTTON, front);
-        SendMessageW(session.Handle(), WM_LBUTTONUP, 0, front);
-        SendMessageW(session.Handle(), WM_MOUSELEAVE, 0, 0);
+        const auto front = At(session, appSlot.x + 2, 50);
+        Drag(session.Handle(), start, front);
         const auto stored = nlohmann::json::parse(files.values.at("self.json"));
         Check(stored.at("lumeVisible") == true && stored.at("lumePosition") == 0 && stored.at("pinned") == prefs.pinned,
               "dropping running Lume in the app section persists the chosen slot without pinning its exe twice");
@@ -954,7 +987,7 @@ void Scenario() {
         managerOpen = false;
         session.Refresh();
         checkWidth();
-        Check(activations == 1 && session.Running(), "closing manager retains the resident Dock and fixed Lume pin");
+        Check(activations == 2 && session.Running(), "closing manager retains the resident Dock and fixed Lume pin");
         session.Shutdown();
     }
     RunningAreaScenario();
@@ -1131,9 +1164,10 @@ void DragGhostProbe(bool acrylic = false) {
     const HWND ghost = Find(L"LumeLaunchpadDragIcon");
     Check(ghost != nullptr, "a drag creates the pointer window");
     Check(IsWindowVisible(ghost) != FALSE, "the pointer window is visible during the drag");
-    Check(!(GetWindowLongW(ghost,GWL_EXSTYLE)&WS_EX_TOPMOST)&&
-          lume::platform::windows::desktop_level::Above(ghost,pad.Handle()),
-          "the pointer window stays above its launchpad within the non-topmost application band");
+    Check(((GetWindowLongW(ghost, GWL_EXSTYLE) & WS_EX_TOPMOST) ==
+           (GetWindowLongW(pad.Handle(), GWL_EXSTYLE) & WS_EX_TOPMOST)) &&
+          lume::platform::windows::desktop_level::Above(ghost, pad.Handle()),
+          "the pointer window matches its launchpad band and stays above it");
     RECT startGhost{};
     GetWindowRect(ghost, &startGhost);
     // Far outside the client area: the icon must follow the pointer there.
@@ -1142,7 +1176,10 @@ void DragGhostProbe(bool acrylic = false) {
     RECT frame{};
     GetWindowRect(pad.Handle(), &frame);
     RECT ghostRect{};
-    GetWindowRect(ghost, &ghostRect);
+    // Pointer moves are coalesced and applied on the next display frame.
+    const auto moveDeadline = GetTickCount64() + 1000;
+    while (GetWindowRect(ghost, &ghostRect) && ghostRect.right <= frame.right && GetTickCount64() < moveDeadline)
+        Pump(5);
     Check(IsWindowVisible(ghost) != FALSE, "the pointer window survives leaving the panel");
     Check(ghostRect.right > frame.right, "the dragged icon is drawn outside the panel");
     // The icon keeps its grab offset, so compare the window's own movement with
@@ -1342,11 +1379,6 @@ int wmain(int argc, wchar_t** argv) {
         std::puts("PASS isolated real Dock repeated toggle latency and first-frame icons");
         return 0;
     }
-    if (argc > 1 && wcscmp(argv[1], L"--toggle-animation-latency-scenario") == 0) {
-        ToggleLatencyProbe(true);
-        std::puts("PASS isolated animated Dock repeated toggle latency and first-frame icons");
-        return 0;
-    }
     if (argc > 1 && wcscmp(argv[1], L"--preview") == 0) { PopupProbe(true); return 0; }
     if (argc > 1 && wcscmp(argv[1], L"--startup-recovery-scenario") == 0) {
         StartupRecoveryScenario();
@@ -1370,11 +1402,9 @@ int wmain(int argc, wchar_t** argv) {
     wchar_t executable[32768]{}; GetModuleFileNameW(nullptr, executable, 32768);
     const bool diagnosticOnly = argc > 1 && wcscmp(argv[1], L"--drag-diagnostics") == 0;
     const bool toggleOnly = argc > 1 && wcscmp(argv[1], L"--toggle-latency") == 0;
-    const bool animationToggleOnly = argc > 1 && wcscmp(argv[1], L"--toggle-animation-latency") == 0;
     const bool recoveryOnly = argc > 1 && wcscmp(argv[1], L"--startup-recovery") == 0;
     const bool managerCompatOnly = argc > 1 && wcscmp(argv[1], L"--manager-compat") == 0;
     auto command = std::wstring(L"\"") + executable + (managerCompatOnly ? L"\" --manager-compat-scenario" :
-        animationToggleOnly ? L"\" --toggle-animation-latency-scenario" :
         toggleOnly ? L"\" --toggle-latency-scenario" :
         recoveryOnly ? L"\" --startup-recovery-scenario" :
         diagnosticOnly ? L"\" --drag-diagnostics-scenario" : L"\" --scenario");
