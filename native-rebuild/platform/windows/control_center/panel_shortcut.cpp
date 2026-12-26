@@ -27,6 +27,8 @@ struct SharedState {
     std::atomic<UINT> startMessage{0};
     std::atomic<bool> active{false};
     PanelShortcutMachine machine{};
+    std::shared_ptr<StartGestures> gestures;
+    StartGestures::Token winPress = 0;
 };
 
 struct StartSync {
@@ -70,11 +72,11 @@ UINT InjectMaskKey() noexcept {
     return inserted;
 }
 
-void PostShortcutMessage(const SharedState& state, UINT msg) noexcept {
+void PostShortcutMessage(const SharedState& state, UINT msg, WPARAM press = 0) noexcept {
     if (!state.active.load(std::memory_order_acquire) || msg == 0) return;
     const HWND target = state.owner.load(std::memory_order_acquire);
     if (target && IsWindow(target)) {
-        PostMessageW(target, msg, 0, 0);
+        PostMessageW(target, msg, press, 0);
     }
 }
 
@@ -99,6 +101,9 @@ LRESULT CALLBACK KeyboardHookProc(int code, WPARAM wParam, LPARAM lParam) {
                             key == PanelShortcutMachine::kVkRWin ||
                             (opts.quickEnabled && key == PanelShortcutMachine::kVkA)) {
                             const ShortcutModifiers held = CurrentModifiers();
+                            if (opts.startEnabled && !injected && down && !machine.winDown &&
+                                (key == PanelShortcutMachine::kVkLWin || key == PanelShortcutMachine::kVkRWin))
+                                state->winPress = state->gestures->Current();
                             ShortcutVerdict verdict =
                                 machine.Step(key, down, held, opts, injected);
                             if (verdict.maskWinRelease) {
@@ -108,7 +113,7 @@ LRESULT CALLBACK KeyboardHookProc(int code, WPARAM wParam, LPARAM lParam) {
                                 PostShortcutMessage(*state, quickMsg);
                             }
                             if (verdict.triggerStart) {
-                                PostShortcutMessage(*state, startMsg);
+                                PostShortcutMessage(*state, startMsg, state->winPress);
                             }
                             if (verdict.swallow) {
                                 return 1;
@@ -125,9 +130,10 @@ LRESULT CALLBACK KeyboardHookProc(int code, WPARAM wParam, LPARAM lParam) {
 LRESULT CALLBACK MouseHookProc(int code, WPARAM wParam, LPARAM lParam) {
     if (code == HC_ACTION && wParam != WM_MOUSEMOVE) {
         const auto state = gHookState;
-        if (state && state->active.load(std::memory_order_acquire) && state->machine.winDown) {
+        if (state && state->active.load(std::memory_order_acquire)) {
             const auto* info = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
             if (info) {
+                if (wParam == WM_LBUTTONDOWN) state->gestures->PointerDown();
                 switch (wParam) {
                 case WM_LBUTTONDOWN:
                 case WM_RBUTTONDOWN:
@@ -149,6 +155,7 @@ LRESULT CALLBACK MouseHookProc(int code, WPARAM wParam, LPARAM lParam) {
 }  // namespace
 
 struct PanelShortcut::Impl {
+    std::shared_ptr<StartGestures> gestures = std::make_shared<StartGestures>();
     std::shared_ptr<SharedState> shared;
     std::shared_ptr<StartSync> sync;
     std::thread worker;
@@ -173,6 +180,7 @@ struct PanelShortcut::Impl {
         Stop();
 
         auto nextShared = std::make_shared<SharedState>();
+        nextShared->gestures = gestures;
         nextShared->owner.store(targetOwner, std::memory_order_relaxed);
         nextShared->quickMessage.store(targetQuickMessage, std::memory_order_relaxed);
         nextShared->startMessage.store(targetStartMessage, std::memory_order_relaxed);
@@ -304,6 +312,7 @@ struct PanelShortcut::Impl {
 
 PanelShortcut::PanelShortcut() : impl_(std::make_unique<Impl>()) {}
 PanelShortcut::~PanelShortcut() { Stop(); }
+std::shared_ptr<StartGestures> PanelShortcut::Gestures() const { return impl_->gestures; }
 bool PanelShortcut::Start(HWND owner, UINT message, UINT startMessage) {
     return impl_ && impl_->Start(owner, message, startMessage);
 }

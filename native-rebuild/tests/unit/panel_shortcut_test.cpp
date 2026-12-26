@@ -8,6 +8,7 @@ using lume::platform::windows::control_center::PanelShortcutMachine;
 using lume::platform::windows::control_center::ShortcutModifiers;
 using lume::platform::windows::control_center::ShortcutOptions;
 using lume::platform::windows::control_center::ShortcutVerdict;
+using lume::platform::windows::control_center::StartGestures;
 
 constexpr std::uint32_t kLWin = PanelShortcutMachine::kVkLWin;
 constexpr std::uint32_t kRWin = PanelShortcutMachine::kVkRWin;
@@ -39,6 +40,44 @@ bool IsEmpty(const ShortcutVerdict& v) {
 
 bool SwallowOnly(const ShortcutVerdict& v) {
     return v.swallow && !v.maskWinRelease && !v.triggerQuick && !v.triggerStart;
+}
+
+void TestStartToggle() {
+    using Action = StartGestures::Action;
+    for (const auto key : {kLWin, kRWin}) {
+        StartGestures gestures;
+        PanelShortcutMachine machine;
+        const auto tap = [&](const ShortcutOptions& options) {
+            machine.Step(key, true, kNoMod, options);
+            machine.Step(key, true, kWinHeld, options);
+            return machine.ConfirmMask(machine.Step(key, false, kNoMod, options), 2);
+        };
+        Expect(tap(kBoth).triggerStart && StartGestures::Resolve(0, 0, false) == Action::Open,
+               "a single physical Win tap opens Start");
+        gestures.Opened();
+        const auto opening = gestures.Current();
+        Expect(opening && tap(kBoth).triggerStart &&
+               StartGestures::Resolve(opening, gestures.Current(), true) == Action::Close,
+               "a second tap closes the whole session regardless of animation, IME or popup");
+        gestures.PointerDown();
+        Expect(StartGestures::Resolve(gestures.TakePointer(), opening, true) == Action::Close,
+               "a magnified or moved Dock icon still closes the same Start");
+        gestures.PointerDown();
+        gestures.Closed();
+        Expect(StartGestures::Resolve(gestures.TakePointer(), 0, false) == Action::Consumed &&
+               StartGestures::Resolve(opening, 0, false) == Action::Consumed,
+               "deactivation before release consumes both close gestures even after the visual hides");
+        gestures.PointerDown();
+        Expect(StartGestures::Resolve(gestures.TakePointer(), 0, false) == Action::Open,
+               "a fresh press during retreat reopens without a debounce interval");
+        gestures.Opened();
+        Expect(gestures.Current() != opening &&
+               StartGestures::Resolve(opening, gestures.Current(), true) == Action::Consumed,
+               "late release cannot dismiss the next session");
+        Expect(StartGestures::Resolve(0, gestures.Current(), true) == Action::Close,
+               "two queued releases before first presentation still toggle twice");
+        Expect(IsEmpty(tap(kQuickOnly)) && IsEmpty(tap(kNone)), "native Start is left to Windows");
+    }
 }
 
 void TestBareWinTap() {
@@ -214,6 +253,7 @@ void TestInjectedAndStuckWin() {
 }  // namespace
 
 int main() {
+    TestStartToggle();
     TestBareWinTap();
     TestWinA();
     TestWinAOwnership();

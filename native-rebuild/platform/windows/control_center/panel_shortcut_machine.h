@@ -4,9 +4,34 @@
 // (see vendor/smooth/LICENSE-GPL-3.0). Adapted to C++ on 2026-12-27.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 
 namespace lume::platform::windows::control_center {
+
+// A press belongs to the Start session it began on, even if Windows
+// deactivates the panel before button-up or delivery of the posted shortcut.
+// Only the UI thread opens/closes sessions. Hooks never inspect a window.
+class StartGestures {
+public:
+    using Token = std::uintptr_t;
+    enum class Action { Open, Close, Consumed };
+    void Opened() noexcept {
+        if (++sequence_ == 0) ++sequence_;
+        current_.store(sequence_);
+    }
+    void Closed() noexcept { current_.store(0); }
+    Token Current() const noexcept { return current_.load(); }
+    void PointerDown() noexcept { pointer_.store(Current()); }
+    Token TakePointer() noexcept { return pointer_.exchange(0); }
+    static Action Resolve(Token pressed, Token current, bool startOpen) noexcept {
+        if (pressed && (!startOpen || pressed != current)) return Action::Consumed;
+        return startOpen ? Action::Close : Action::Open;
+    }
+private:
+    Token sequence_ = 0;
+    std::atomic<Token> current_{0}, pointer_{0};
+};
 
 struct ShortcutVerdict {
     bool swallow = false;

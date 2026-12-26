@@ -10,6 +10,7 @@
 #include <memory>
 
 namespace lume::platform::windows::control_center {
+class StartGestures;
 
 // Intercepts bare Win+A (when `message != 0`) and/or single-tap LWin/RWin on
 // release (when `startMessage != 0`), posting asynchronously to `owner`.
@@ -28,6 +29,7 @@ public:
     PanelShortcut& operator=(const PanelShortcut&) = delete;
 
     bool Start(HWND owner, UINT message, UINT startMessage = 0);
+    std::shared_ptr<StartGestures> Gestures() const;
     void Stop();
 
 private:

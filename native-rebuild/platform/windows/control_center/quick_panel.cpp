@@ -1,6 +1,7 @@
 // Adapted from Smooth crates/shell/src/surface.rs, overlay.rs, views/quick.rs.
 // Copyright 2026 Smooth contributors, GPL-3.0-only. Ported 2026-12-26.
 #include "platform/windows/control_center/quick_panel.h"
+#include "platform/windows/control_center/panel_shortcut_machine.h"
 #include "platform/windows/control_center/system_controls.h"
 #include "platform/windows/dock/dock_sources.h"
 #include "platform/windows/dock/dock_spring.h"
@@ -129,8 +130,17 @@ struct QuickPanel::Impl {
         backend = std::make_shared<Backend>(Results);
         return true;
     }
-    void Hide() {
+    void EndInput() {
+        // ImmNotifyIME and ReleaseCapture may synchronously dispatch more
+        // messages. Stop accepting input before unwinding the composition.
+        entering = false;
+        if (!std::exchange(open, false)) return;
+        if (anchor.startGestures) anchor.startGestures->Closed();
         CancelComposition();
+        if (view.page == Page::Start && hwnd) ImmAssociateContext(hwnd, nullptr);
+    }
+    void Hide() {
+        EndInput();
         if (anchor.notifications) anchor.notifications->ShowDetails(false);
         const bool restore = visible;
         secret.reset();
@@ -138,7 +148,7 @@ struct QuickPanel::Impl {
         drag.Finish(view.devices.tray, false);
         dragPlace = 0;
         scrollStep = 0;
-        open = entering = sliding = visible = queued = false;
+        sliding = visible = queued = false;
         deferredResults.reset();
         if (backend) backend->Begin();
         if (hwnd) {
@@ -158,7 +168,6 @@ struct QuickPanel::Impl {
         }
         surface.Reset();
         if (restore && anchor.expanded) anchor.expanded(false);
-        if (view.page == Page::Start && hwnd) ImmAssociateContext(hwnd, nullptr);
         start = {};
         anchor = {};
         view = {};
@@ -168,15 +177,15 @@ struct QuickPanel::Impl {
     }
     void Close(bool deactivated = false) {
         if (!open) return;
-        CancelComposition();
+        EndInput();
         if (anchor.notifications) anchor.notifications->ShowDetails(false);
         CancelTip();
         EndTrayMenu();
         secret.reset();
         changing = false;
-        if (deactivated) dismissed = AnimationSeconds();
+        if (deactivated && anchor.entry != Page::Start) dismissed = AnimationSeconds();
         if (reduced) { Hide(); return; }
-        open = entering = sliding = false;
+        sliding = false;
         if (GetCapture() == hwnd) ReleaseCapture();
         KillTimer(hwnd, RefreshWifi);
         backend->Begin();
@@ -913,6 +922,14 @@ struct QuickPanel::Impl {
         ProjectStart();
     }
     bool Toggle(PanelAnchor next, const DockSnapshot& snapshot, Action action) {
+        if (!next.background && next.entry == Page::Start) {
+            // The Dock magnifies, relocates and may be on another monitor.
+            // Geometry positions a new Start but never identifies an open one.
+            const auto current = anchor.startGestures ? anchor.startGestures->Current() : 0;
+            const auto toggle = StartGestures::Resolve(next.startPress, current, open && anchor.entry == Page::Start);
+            if (toggle == StartGestures::Action::Consumed) return true;
+            if (toggle == StartGestures::Action::Close) { Close(); return true; }
+        }
         if (IsRectEmpty(&next.capsule) || !Create()) return false;
         const auto target = MonitorFromRect(&next.capsule, MONITOR_DEFAULTTONEAREST);
         const auto page = next.background ? Page::Background : next.entry;
@@ -932,7 +949,7 @@ struct QuickPanel::Impl {
             return true;
         }
         const double now = AnimationSeconds();
-        if (!open && sameAnchor && now - dismissed < .20 && anchor.entry == page) return true;
+        if (page != Page::Start && !open && sameAnchor && now - dismissed < .20 && anchor.entry == page) return true;
         const bool resume = visible && sameAnchor && anchor.entry == page;
         if (!resume) Hide();
         else {
@@ -960,6 +977,7 @@ struct QuickPanel::Impl {
         SetStatus(snapshot);
         RefreshClock(snapshot, true);
         open = true;
+        if (anchor.startGestures) anchor.startGestures->Opened();
         entering = !reduced;
         changedAt = now;
         backend->Begin();
@@ -967,10 +985,13 @@ struct QuickPanel::Impl {
         if (!open || window_layer::Suppressed(hwnd)) { Hide(); return true; }
         visible = true;
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW);
+        if (!open) return true;
         SetWindowPos(visual, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        if (!open) return true;
         changedAt = AnimationSeconds();
         if (!Paint(true)) { Hide(); return false; }
         SetForegroundWindow(hwnd);
+        if (!open) return true;
         if (!IsWindowVisible(hwnd) || !IsWindowVisible(visual)) { Hide(); return true; }
         if (!resume && anchor.expanded) anchor.expanded(true);
         if (page == Page::Main) Fetch();
@@ -1514,7 +1535,8 @@ struct QuickPanel::Impl {
             return 0;
         case WM_ACTIVATE:
             if (self->trackingMenu) self->CheckTrayMenu(false);
-            else if (LOWORD(w) == WA_INACTIVE) self->Close(true);
+            else if (LOWORD(w) == WA_INACTIVE &&
+                     (self->view.page != Page::Start || reinterpret_cast<HWND>(l) != self->visual)) self->Close(true);
             return 0;
         case WM_CANCELMODE:
             if (self->view.MovingTile() && GetCapture() == window) { ReleaseCapture(); return 0; }

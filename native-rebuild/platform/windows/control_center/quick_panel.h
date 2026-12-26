@@ -4,6 +4,7 @@
 #include <memory>
 
 namespace lume::platform::windows::control_center {
+class StartGestures;
 struct DockSnapshot {
     DockSystemTrayStatus status;
     std::wstring network;
@@ -31,6 +32,8 @@ struct PanelAnchor {
     MediaTransport media;
     std::vector<std::string> quickTileOrder;
     std::function<bool(const std::vector<std::string>&)> saveQuickTiles;
+    std::shared_ptr<StartGestures> startGestures;
+    WPARAM startPress = 0;
 };
 class QuickPanel {
 public:

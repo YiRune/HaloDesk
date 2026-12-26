@@ -5,6 +5,7 @@
 #include "platform/windows/control_center/quick_panel.h"
 #include "platform/windows/control_center/panel_feed.h"
 #include "platform/windows/control_center/panel_shortcut.h"
+#include "platform/windows/control_center/panel_shortcut_machine.h"
 #include "platform/windows/diagnostics/runtime_log.h"
 #include "platform/windows/dock/dock_sources.h"
 #include "platform/windows/dock/dock_summon_edge.h"
@@ -2529,7 +2530,7 @@ struct DockSession::Impl {
                     if (PtInRect(&self->projected[slot].bounds, cursor)) { self->activeSlot = slot; break; }
                 }
             }
-            if (start) self->OpenPanel(false, DockWindow::None, control_center::Page::Start);
+            if (start) self->OpenPanel(false, DockWindow::None, control_center::Page::Start, w);
             else self->OpenPanel(false, DockWindow::None);
             return 0;
         }
@@ -2961,7 +2962,8 @@ struct DockSession::Impl {
         }
         else if (command == Cmd::Settings) { if (openSettings) openSettings(); }
     }
-    void OpenPanel(bool background, std::size_t index, control_center::Page entry = control_center::Page::Main) {
+    void OpenPanel(bool background, std::size_t index, control_center::Page entry = control_center::Page::Main,
+                   WPARAM startPress = 0) {
         if (stopped || gameIdle || !ready || options.verification || activeSlot >= projected.size()) return;
         launchpad.Hide();
         collectionPopup.Hide();
@@ -2994,6 +2996,8 @@ struct DockSession::Impl {
             return;
         }
         if (start) {
+            origin.startGestures = panelShortcut.Gestures();
+            origin.startPress = startPress;
             origin.pins = prefs.startPins;
             origin.hidden = prefs.startHiddenPins;
             origin.savePins = [this](const auto& pins, const auto& hidden) {
@@ -3055,7 +3059,7 @@ struct DockSession::Impl {
         case dock::Kind::SystemTray: OpenPanel(false, index); return;
         case dock::Kind::Launchpad: ToggleLaunchpad(); return;
         case dock::Kind::StartMenu:
-            if (SmoothStart()) OpenPanel(false, index, control_center::Page::Start);
+            if (SmoothStart()) OpenPanel(false, index, control_center::Page::Start, panelShortcut.Gestures()->TakePointer());
             else {
                 quickPanel.Hide();
                 if (prefs.startMenuUsesLaunchpad && prefs.launchpadEnabled) ToggleLaunchpad();
