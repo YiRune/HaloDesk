@@ -9,7 +9,7 @@ Set-Location -LiteralPath 'D:\lume_se-antigravity'
 git status --short --branch
 git log -4 --oneline
 git worktree list
-git merge-base --is-ancestor 0df6377 HEAD
+git merge-base --is-ancestor f474825 HEAD
 Get-FileHash '.\build-artifacts\native-rebuild\release\HaloDesk.exe','D:\Program Files\HaloDesk\HaloDesk.exe' | Format-List Path,Hash
 ```
 
@@ -19,19 +19,21 @@ Get-FileHash '.\build-artifacts\native-rebuild\release\HaloDesk.exe','D:\Program
 | 原 Orca 工作区 | `C:\Users\DARLINGYI\orca\workspaces\lume_se\scylla`，分支 `YiRune/feature-next`，交接时与新目录相同 |
 | 主仓库 | `D:\lume_se` 保存共享 Git 元数据，保留此目录。本地 `main` 停在 `c9c4888`，其旧部署脚本指向旧产物 |
 | 已发布 | GitHub YiRune/HaloDesk 的 v2.2.0 和 `origin/main` 均为 `6ac4919`。已含 Smooth 署名、发布文案和更新引导。用户已完成在线更新 |
-| 已安装 | `4eff5af`，SHA-256 前 12 位为 `6BCEEA7A1004`，首次补注册仍有漏项 |
-| 最新本地修复 | `0df6377`，SHA-256 前 12 位为 `C72F7A1A3B89`，已编译。后续交接提交仅改文档和检查脚本。未部署、未推送、未打包 |
+| 已安装 | `0df6377`，SHA-256 前 12 位为 `C72F7A1A3B89`，仍有重复及字母占位 |
+| 最新本地修复 | `f474825`，SHA-256 前 12 位为 `5932F1A8843E`，已编译。未部署、未推送、未打包 |
 
 用户可能已经手动部署过，接手时以文件哈希为准。仅看 2.2.0 版本号分不出这几版。若工作区和本机已是新版本，等待用户手测结果，避免重复部署或全量测试。
 
 ## 当前问题与待验收项
 
-用户要求从共用机制解决漏图标，避免任何按应用名称、路径、硬件型号的特判。两张实机截图中，Windows 有 13 个图标，Smooth 有 11 个，少了 NVIDIA 和火绒。这两个名称只用于描述复现。实机数量会随进程变化，不要写死 13。
+用户要求保留 Smooth 托盘，优先从共同原因解决问题。只有确认无法可靠解决时才考虑单独用 Windows 原生托盘，并保留 Smooth 控制中心和 Win+A。本轮没有切换到原生托盘。避免按应用、路径或硬件型号特判。早期漏掉 NVIDIA 和火绒。用户更新到 `0df6377` 后，原生托盘显示 13 项，Smooth 显示 15 格，微信和机械革命控制中心除了正常图标又各多了一个空格，Wallpaper 有时变为 W。不要把 13 作为固定目标。
 
 - 首次修复在 `platform/windows/control_center/rust/tray_host.rs` 与 `tray_recovery.rs`。接收窗口与 Explorer 都叫 `Shell_TrayWnd`。接管后请求应用重新注册，按实时窗口和数字 ID 核对遗漏项。有的应用不响应重发，单靠此路径不能保证完整。
 - 最新修复在 `native-rebuild/platform/windows/control_center/`。看 `tray_explorer.cpp`、`tray_catalog.cpp`、`quick_panel.cpp`。用 `FindExplorerTaskbar()` 校验 Explorer，后台读取溢出区和主任务栏的 `Windows.UI.Composition.DesktopWindowContentBridge`。隐藏的顶层窗口可返回零项，子窗口仍有 `NotifyItemIcon`。复用早期版本的 UIA 和 WIC 代码。
 - 按稳定键、完整标签、首行依次一对一合并。优先用 Smooth 原始注册和回调，按实际 UIA 节点补缺。禁止用注册表历史条目创建按钮。仅在能确认图像时使用 `IconSnapshot`，否则沿用 Smooth 的首字占位。面板打开期间每 2.5 秒复核，关闭后停止这个定时器。补充项在调用前重查 Explorer 进程、所属窗口及 UIA 运行时标识。
-- 只读检查识别到 13 个实时节点，6 项可匹配注册表 PNG，其中包括截图第 11、12 项。模拟任意两条注册丢失共 78 种组合，均合并到 13 项。隔离桌面的 `lume-dock-tray_host-test` 通过。模拟结果不能代替新版本的实机验收。
+- 最新改动 `f474825` 统一首尾空白处理，并在同一 Windows 节点存续期间保留已匹配的注册和图像。两个重复项的 UIA 名称都带 U+0020 前缀，原始注册可能只提供文件名。对来源未明、没有图像且可能是系统补出的名称，若另有未匹配的原始注册，先保留可操作的原始图标。这条规则仍需用户验证，尤其是确有新图标但也缺少图像时。
+- Wallpaper 的两个注册表来源不同，PNG 内容一致。现在接受一致图像，放弃有歧义的应用标识。实机只读检查识别到 13 个节点，7 项可匹配 PNG，包括截图第 5、11、12 项。其余图像优先从应用的实时注册取得。隔离测试、78 种模拟漏两项和 21 种带别名且检查所补图像身份的组合通过。此检查没有直接读取运行中的 Smooth 列表。
+- **手测重点**。请留意微信和机械革命控制中心各只有一格，Wallpaper 经数次刷新仍有图像。若出现异常，记下首次出现时机、两侧提示文字及两个面板当时的截图。无需抓取用户进程内存。
 - **等用户手测**。同一时刻比较原生与后台应用的数量、图形和重复项。检查提示、左键、右键、拖动顺序、应用退出后消失、重新启动和原生模式来回切换。补充项走 UIA 默认动作和上下文菜单，无法提供原始中键回调。若 Explorer 未公开按钮或 UIA 操作不受支持，仍可能缺项或操作失败。Windows 10、混合 DPI 多屏和刚登录时从未展开过的托盘尚未验证。不要自动点击用户桌面。
 - 若仍缺项，先运行下面的只读命令，区别 Windows 未提供节点、节点合并错误和有按钮但图像缺失。避免修改用户托盘提升设置、模拟输入、重启 Explorer 或持续广播 `TaskbarCreated`。
 
