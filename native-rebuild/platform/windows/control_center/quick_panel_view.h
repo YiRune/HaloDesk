@@ -9,7 +9,7 @@ namespace lume::platform::windows::control_center {
 enum class Command {
     Empty, Wifi, NetworkPage, Bluetooth, BluetoothPage, Mute, SoundPage, Power,
     Brightness, Volume, Mixer, Channel, Quiet, Focus, Screenshot, Night, Cast,
-    Accessibility, Picker, SessionMenu, Tray, TrayPin, Lock, Settings,
+    Accessibility, Picker, SessionMenu, Tray, Lock, Settings,
     Back, TrayPage, WifiSettings, BluetoothSettings, AudioSettings, PowerSettings,
     Privacy, Network, Output, Mode, Plan, ChannelMute, Appearance
 };
@@ -32,10 +32,9 @@ struct Spot {
 struct PanelView {
     DockSystemTrayStatus status;
     DockStatusLayout layout;
-    bool quiet = false, focus = false, mixer = false, loading = true, reading = false;
+    bool quiet = false, focus = false, mixer = false, reading = false;
     Page page = Page::Main;
     std::wstring networkName;
-    std::vector<std::string> pins;
     WindowsThemeColors theme;
     Devices devices;
     float scroll = 0, scrollLimit = 0;

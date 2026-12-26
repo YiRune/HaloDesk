@@ -62,15 +62,27 @@ void Draw(SmoothSurface& surface, PanelView& view, unsigned dpi) {
 }
 
 void TestTrayIdentity() {
-    TrayItem item{reinterpret_cast<HWND>(1), 100, {42, 3}, L"label", {}};
+    TrayItem item{1, L"label", {}, "a"};
     auto updated = item;
     updated.label = L"updated";
     Check(item.SameIdentity(updated), "tooltip changed identity");
-    updated.id.back()++;
+    updated.registration++;
     Check(!item.SameIdentity(updated), "replaced tray item");
-    updated = item;
-    updated.explorer++;
-    Check(!item.SameIdentity(updated) && !TrayItem{}.SameIdentity({}), "invalid Explorer identity");
+    Check(!TrayItem{}.SameIdentity({}), "invalid notification registration");
+    std::vector<TrayItem> items{item, {2, L"second", {}, "b"}, {3, L"third", {}, "c"}};
+    TrayDrag drag;
+    drag.Begin(items, 0);
+    Check(drag.Preview(items, 2) && items[2].SameIdentity(item), "drag to last slot");
+    Check(!drag.Preview(items, 3) && drag.Preview(items, 1), "reject invalid drop and reverse");
+    drag.Finish(items, false);
+    Check(items.front().SameIdentity(item) && !drag.Started(), "capture loss restores the original order");
+    drag.Begin(items, 2);
+    Check(drag.Preview(items, 0), "drag across row to first slot");
+    drag.Finish(items, true);
+    Check(MergeTrayOrder({"a","offline","b"}, items) == TrayOrder{"c","a","offline","b"},
+          "inserting a newcomer preserves the offline neighbour");
+    Check(MergeTrayOrder({"a","offline","b","c"}, items) == TrayOrder{"c","offline","a","b"},
+          "reordering existing apps preserves the offline slot");
 }
 
 void TestCapsule(SmoothSurface& surface) {
@@ -129,7 +141,6 @@ void TestPanel() {
                      Command::Picker, Command::Night, Command::Cast, Command::Accessibility,
                      Command::SessionMenu, Command::Settings})
         Check(view.Find({cmd}), "missing localized Smooth command");
-    view.loading = false;
     view.status.networkConnected = view.status.networkWifi = true;
     view.status.audioAvailable = true;
     view.status.audioVolume = 55;
@@ -148,10 +159,9 @@ void TestPanel() {
         item.label = L"Test";
         item.image = icon;
     }
-    view.devices.tray[0].pinKey = "tray:v1:0123456789abcdef0123456789abcdef";
     view.devices.tray[0].label.clear();
     view.devices.tray[1].label = L"  后台应用";
-    view.devices.tray[16].image.reset(); // A live UIA target can lack a reliable snapshot.
+    view.devices.tray[16].image.reset(); // Exercise the renderer's missing-image fallback.
     view.devices.tray[2].label = L"\U0001F4AC";
     view.devices.tray[3].label = std::wstring(1, static_cast<wchar_t>(0xd800));
     view.devices.mixer.resize(4);
@@ -195,7 +205,7 @@ void TestPanel() {
         view.page = Page::Tray;
         view.scroll = 0;
         Draw(surface, view, dpi);
-        Check(view.Find({Command::Back}) && view.Find({Command::TrayPin}), "tray page");
+        Check(view.Find({Command::Back}) && view.Find({Command::Tray}), "reorderable tray rows");
         view.page = Page::Background;
         Draw(surface, view, dpi);
         Check(view.Find({Command::Tray, 16}) && view.Find({Command::TrayPage}), "Dock background grid");

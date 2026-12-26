@@ -1,4 +1,5 @@
 #include "platform/windows/control_center/system_controls.h"
+#include "platform/windows/taskbar/explorer_taskbar.h"
 #include "platform/windows/diagnostics/runtime_log.h"
 #include <dwmapi.h>
 #include <objbase.h>
@@ -21,7 +22,8 @@ std::mutex nativeControlsMutex;
 
 // --- notification area overflow --------------------------------------------
 HWND Win10Chevron() {
-    const HWND notify = FindWindowExW(FindWindowW(L"Shell_TrayWnd", nullptr), nullptr, L"TrayNotifyWnd", nullptr);
+    const HWND primary = FindExplorerTaskbar();
+    const HWND notify = primary ? FindWindowExW(primary, nullptr, L"TrayNotifyWnd", nullptr) : nullptr;
     const HWND button = notify ? FindWindowExW(notify, nullptr, L"Button", nullptr) : nullptr;
     // IsWindowVisible also tests the parent, which Lume may have hidden.
     return button && (GetWindowLongPtrW(button, GWL_STYLE) & WS_VISIBLE) ? button : nullptr;
@@ -507,7 +509,7 @@ bool OpenTrayOverflow(POINT anchor, TrayPlacement placement) {
                   " elapsed-ms=" + std::to_string(GetTickCount64() - started));
         return ok;
     };
-    const HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    const HWND tray = FindExplorerTaskbar();
     if (!tray) return finish(false, "taskbar-missing");
     // Defensive uncloak in case a silent tray-wake cloak was ever interrupted.
     constexpr wchar_t cloakMark[] = L"Lume.TrayOverflow.Cloaked.v1";
@@ -575,7 +577,7 @@ bool CloseTrayOverflowFast() {
     if (!overflow) return true;
     overflowAnchorGeneration.fetch_add(1, std::memory_order_acq_rel);
     WakeGuardThread(overflowGuardThreadId);
-    const HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    const HWND tray = FindExplorerTaskbar();
     if (tray && InvokeChevron(tray)) {
         const auto deadline = GetTickCount64() + 220;
         while (!controlsShuttingDown.load(std::memory_order_acquire) &&

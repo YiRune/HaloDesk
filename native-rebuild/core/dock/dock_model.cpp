@@ -219,7 +219,7 @@ static bool ValidScreen(const Preferences& value) {
            (value.screen > 0 || value.screenIdentity.empty()) &&
            value.screenIdentity.size() <= 1024 && value.screenIdentity.find('\0') == std::string::npos;
 }
-static bool ValidTrayPinKey(std::string_view key) {
+static bool ValidTrayOrderKey(std::string_view key) {
     constexpr std::string_view prefix = "tray:v1:";
     if (key.size() != prefix.size() + 32 || key.substr(0, prefix.size()) != prefix) return false;
     for (unsigned char c : key.substr(prefix.size())) {
@@ -228,17 +228,17 @@ static bool ValidTrayPinKey(std::string_view key) {
     }
     return true;
 }
-static bool ValidTrayPins(const std::vector<std::string>& pins) {
-    if (pins.size() > MaxTrayPins) return false;
+static bool ValidTrayOrder(const std::vector<std::string>& order) {
+    if (order.size() > MaxTrayOrder) return false;
     std::set<std::string_view> seen;
-    for (const auto& key : pins) {
-        if (!ValidTrayPinKey(key) || !seen.insert(key).second) return false;
+    for (const auto& key : order) {
+        if (!ValidTrayOrderKey(key) || !seen.insert(key).second) return false;
     }
     return true;
 }
 bool Valid(const Preferences& value, const TextKey& pathKey) {
     std::set<std::string> dockIds;
-    if (value.dockCollections.size() > MaxCollections || !ValidDockSlots(value) || !ValidTrayPins(value.trayPins)) return false;
+    if (value.dockCollections.size() > MaxCollections || !ValidDockSlots(value) || !ValidTrayOrder(value.trayOrder)) return false;
     for (const auto& id : value.dockCollections)
         if (!FindCollection(value, id) || !dockIds.insert(id).second) return false;
     return ValidScreen(value) && value.iconScale >= MinIconScale && value.iconScale <= MaxIconScale &&
@@ -257,7 +257,7 @@ bool Valid(const Preferences& value, const TextKey& pathKey) {
 }
 
 bool Encode(const Preferences& value, std::string& output) {
-    if (!ValidScreen(value) || !ValidDockSlots(value) || !ValidTrayPins(value.trayPins)) return false;
+    if (!ValidScreen(value) || !ValidDockSlots(value) || !ValidTrayOrder(value.trayOrder)) return false;
     try {
         Json collections = Json::array();
         for (const auto& collection : value.collections)
@@ -277,7 +277,7 @@ bool Encode(const Preferences& value, std::string& output) {
                          {"pinned", value.pinned}, {"added", value.added}, {"order", value.order},
                          {"collections", collections}, {"dockCollections", value.dockCollections}};
         if (!value.dockCollectionSlots.empty()) text["dockCollectionSlots"] = value.dockCollectionSlots;
-        if (!value.trayPins.empty()) text["trayPins"] = value.trayPins;
+        if (!value.trayOrder.empty()) text["trayOrder"] = value.trayOrder;
         // A missing mode is the original shortcut behavior and keeps older
         // clients able to read preferences that still use that behavior.
         if (value.summonMode != SummonMode::Shortcut) {
@@ -314,7 +314,10 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
         optional += hasCollections ? 1 : 0;
         optional += json.contains("dockCollections") ? 1 : 0;
         optional += json.contains("dockCollectionSlots") ? 1 : 0;
-        optional += json.contains("trayPins") ? 1 : 0;
+        const bool hasTrayOrder = json.contains("trayOrder");
+        const bool hasLegacyTrayPins = json.contains("trayPins");
+        if (hasTrayOrder && hasLegacyTrayPins) return false;
+        optional += (hasTrayOrder || hasLegacyTrayPins) ? 1 : 0;
         optional += json.contains("removed") ? 1 : 0;
         optional += json.contains("launchpadMaximized") ? 1 : 0;
         optional += json.contains("showStartMenu") ? 1 : 0;
@@ -465,11 +468,12 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
                 value.dockCollectionSlots.push_back(gap.get<std::size_t>());
             }
         }
-        if (const auto pins = json.find("trayPins"); pins != json.end()) {
-            if (!pins->is_array() || pins->size() > MaxTrayPins) return false;
-            for (const auto& entry : *pins) {
+        if (hasTrayOrder || hasLegacyTrayPins) {
+            const auto& order = json.at(hasTrayOrder ? "trayOrder" : "trayPins");
+            if (!order.is_array() || order.size() > MaxTrayOrder) return false;
+            for (const auto& entry : order) {
                 if (!entry.is_string()) return false;
-                value.trayPins.push_back(entry.get<std::string>());
+                value.trayOrder.push_back(entry.get<std::string>());
             }
         }
         if (!ReadPaths(json.at("pinned"), value.pinned) || !ReadPaths(json.at("added"), value.added) ||
@@ -1206,31 +1210,6 @@ Change MoveFromDockCollection(Preferences& value, std::string_view id, std::stri
     if (pinned == Change::Invalid || pinned == Change::Limit) return pinned;
     if (RemoveFromCollection(next, id, path, pathKey) != Change::Changed) return Change::Invalid;
     value = std::move(next);
-    return Change::Changed;
-}
-Change SetTrayPin(Preferences& value, const std::string& key, bool pin) {
-    if (!ValidTrayPinKey(key) || !ValidTrayPins(value.trayPins)) return Change::Invalid;
-    const auto found = std::find(value.trayPins.begin(), value.trayPins.end(), key);
-    if (pin) {
-        if (found != value.trayPins.end()) return Change::Unchanged;
-        if (value.trayPins.size() >= MaxTrayPins) return Change::Limit;
-        value.trayPins.push_back(key);
-        return Change::Changed;
-    }
-    if (found == value.trayPins.end()) return Change::Unchanged;
-    value.trayPins.erase(found);
-    return Change::Changed;
-}
-Change MoveTrayPin(Preferences& value, const std::string& key, std::size_t destination) {
-    if (!ValidTrayPinKey(key) || !ValidTrayPins(value.trayPins)) return Change::Invalid;
-    const auto found = std::find(value.trayPins.begin(), value.trayPins.end(), key);
-    if (found == value.trayPins.end()) return Change::Invalid;
-    const auto from = static_cast<std::size_t>(found - value.trayPins.begin());
-    const auto to = std::min(destination, value.trayPins.size() - 1);
-    if (from == to) return Change::Unchanged;
-    auto moved = std::move(*found);
-    value.trayPins.erase(found);
-    value.trayPins.insert(value.trayPins.begin() + static_cast<std::ptrdiff_t>(to), std::move(moved));
     return Change::Changed;
 }
 bool Movable(const Item& item) {

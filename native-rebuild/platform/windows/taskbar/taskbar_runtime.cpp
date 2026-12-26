@@ -1,4 +1,5 @@
 #include "platform/windows/taskbar/taskbar_runtime.h"
+#include "platform/windows/taskbar/explorer_taskbar.h"
 #include "platform/windows/taskbar/taskbar_port.h"
 #include "platform/windows/taskbar/taskbar_watch.h"
 #include "platform/windows/local_settings_file_store.h"
@@ -17,8 +18,8 @@ bool TrayInteractionActive() {
     const auto foreground = GetForegroundWindow();
     wchar_t name[96]{};
     if (!foreground || !GetClassNameW(foreground, name, 96)) return false;
-    return wcscmp(name,L"Shell_TrayWnd")==0 || wcscmp(name,L"NotifyIconOverflowWindow")==0 ||
-        wcscmp(name,L"TopLevelWindowForOverflowXamlIsland")==0;
+    if (!wcscmp(name, L"Shell_TrayWnd")) return IsExplorerTaskbar(foreground);
+    return !wcscmp(name, L"NotifyIconOverflowWindow") || !wcscmp(name, L"TopLevelWindowForOverflowXamlIsland");
 }
 bool StartMenuInteractionActive() {
     const auto foreground = GetForegroundWindow();
@@ -55,7 +56,7 @@ bool StartMenuInteractionActive() {
     return match;
 }
 bool TaskbarSlidOutOnScreen() {
-    const HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    const HWND tray = FindExplorerTaskbar();
     if (!tray || !IsWindowVisible(tray)) return false;
     RECT rc{};
     if (!GetWindowRect(tray, &rc)) return false;

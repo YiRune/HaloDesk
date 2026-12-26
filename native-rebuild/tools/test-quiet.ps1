@@ -9,12 +9,13 @@
 .NOTES
   All 仅含已审核的用例。Isolated 使用用例自建的非活动桌面，UI 和 Motion 启动无头 Edge。
   Dock 和 Island 仅执行对应模块的原生与隔离桌面用例，适合改动后的局部回归。
+  Tray 验证托盘收发、原始图标、拖动排序和独立任务栏接口，不在当前桌面注册托盘。
   只有显式选择 -Suite Pointer 才执行会使用真实鼠标的两项测试，它们不包含在 All。
   -Build 需在 VS 2022 x64 开发环境中运行。日志与 summary.json 在 build-artifacts/quiet-tests 下。
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Quick', 'Native', 'UI', 'Isolated', 'Motion', 'Dock', 'Island', 'All', 'Pointer')]
+    [ValidateSet('Quick', 'Native', 'UI', 'Isolated', 'Motion', 'Dock', 'Island', 'Tray', 'All', 'Pointer')]
     [string]$Suite = 'Quick',
     [switch]$Build,
     [switch]$List
@@ -40,7 +41,7 @@ icon-art static-wallpaper-image calendar-layout calendar-todo-form_layout calend
 calendar-antialias organizer-motion source-boundaries
 '@ -split '\s+'
 $privateDesktop = @'
-dock-window-isolated dock-application-layer dock-context-menu launchpad-diagnostics dock-interaction launchpad-collection
+dock-tray_host dock-window-isolated dock-application-layer dock-context-menu launchpad-diagnostics dock-interaction launchpad-collection
 dynamic-island island-reminder-history island-animation-updates island-content-motion island-notification-session
 '@ -split '\s+'
 $node = @'
@@ -57,6 +58,7 @@ $nativeNames = @(
     if ($Suite -in 'Quick','Native','All') { $core }
     if ($Suite -in 'Isolated','All') { $privateDesktop }
     if ($Suite -eq 'Dock') { ($core + $privateDesktop) -match '^(dock|launchpad)-' }
+    if ($Suite -eq 'Tray') { 'dock-model'; 'dock-quick_panel'; 'dock-tray_host'; 'taskbar-port' }
     if ($Suite -eq 'Island') { ($core + $privateDesktop) -match '^(dynamic-)?island-' }
     if ($Suite -eq 'Pointer') { 'dock-window'; 'webview-island-release' }
 ) | ForEach-Object { "lume-$_-test" }

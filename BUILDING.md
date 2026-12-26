@@ -54,10 +54,13 @@ cmake --build build-artifacts/native-rebuild/release --target LumeShell LumeIcon
 
 ```powershell
 pwsh -NoProfile -File .\native-rebuild\tools\test-quiet.ps1
+pwsh -NoProfile -File .\native-rebuild\tools\test-quiet.ps1 -Suite Tray
 pwsh -NoProfile -File .\native-rebuild\tools\test-quiet.ps1 -Suite All
 ```
 
-`All` 包含已审核的离屏、私有桌面、通知接收和无头浏览器用例。单模块可选 `Dock`、`Island`、`UI` 或 `Motion`。加 `-List` 只列出用例。每次的原始日志和 `summary.json` 存在 `build-artifacts/quiet-tests/`。只有显式使用 `-Suite Pointer` 才会运行使用真实鼠标的两项测试。
+`All` 包含已审核的离屏、私有桌面、通知接收和无头浏览器用例。单模块可选 `Dock`、`Island`、`Tray`、`UI` 或 `Motion`。加 `-List` 只列出用例。每次的原始日志和 `summary.json` 存在 `build-artifacts/quiet-tests/`。只有显式使用 `-Suite Pointer` 才会运行使用真实鼠标的两项测试。
+
+`Tray` 使用离屏面板与非活动私有桌面，覆盖应用注册和更新、图标绘制、点击回调、拖放保存和恢复顺序，并检查任务栏接口。托盘窗口只在通过桌面名称和 `UOI_IO` 检查的子进程内启动。双击、右键和拖动通过进程内测试窗口验证，不操作真实后台应用。
 
 DOM 用例使用 `build-artifacts/ui-test-deps/node_modules/jsdom/lib/api.js` 或环境变量 `LUME_JSDOM_PATH`，缺少依赖时会提示跳过。浏览器用例使用无头 Edge 和 Playwright。通过 `LUME_PLAYWRIGHT_DIR` 指定 Playwright 包目录，未设置时使用用户目录下的 `.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright`。共用浏览器测试框架的用例也支持 `LUME_BROWSER_EXECUTABLE`。旧登录、壁纸配额两项浏览器场景仍依赖已撤下的协议，脚本会报告跳过。
 

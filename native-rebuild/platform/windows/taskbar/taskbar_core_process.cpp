@@ -1,4 +1,5 @@
 #include "platform/windows/taskbar/taskbar_core_process.h"
+#include "platform/windows/taskbar/explorer_taskbar.h"
 #include "platform/windows/diagnostics/runtime_log.h"
 #include "vendor/nlohmann/json.hpp"
 #include <string>
@@ -32,7 +33,7 @@ bool IsCurrentProcessElevated() {
 bool CreateDeElevatedTaskbarProcess(LPCWSTR application, LPWSTR command, LPCWSTR directory,
                                     HANDLE job, PROCESS_INFORMATION& created) {
     HWND shellWindow = GetShellWindow();
-    if (!shellWindow) shellWindow = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!shellWindow) shellWindow = FindExplorerTaskbar();
     if (!shellWindow) return false;
     DWORD shellPid = 0;
     GetWindowThreadProcessId(shellWindow, &shellPid);
@@ -195,7 +196,7 @@ TaskbarCoreDiagnostics ReadTaskbarCoreDiagnostics(const std::filesystem::path& p
 namespace {
 DWORD CurrentExplorerPid() {
     DWORD pid = 0;
-    if (const auto window = FindWindowW(L"Shell_TrayWnd", nullptr)) GetWindowThreadProcessId(window, &pid);
+    if (const auto window = FindExplorerTaskbar()) GetWindowThreadProcessId(window, &pid);
     return pid;
 }
 HWND CoreWindow(DWORD pid) {
@@ -254,7 +255,7 @@ bool TaskbarXamlReady() {
     const auto ntdll = GetModuleHandleW(L"ntdll.dll");
     const auto get = ntdll ? reinterpret_cast<RtlGetVersionFn>(GetProcAddress(ntdll, "RtlGetVersion")) : nullptr;
     if (!get || get(&version) != 0 || version.dwBuildNumber < 22000) return true;
-    const auto tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    const auto tray = FindExplorerTaskbar();
     return tray && FindWindowExW(tray, nullptr, L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr);
 }
 }

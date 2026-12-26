@@ -2,6 +2,7 @@
 #include "apps/shell/resource_snapshot.h"
 #include "apps/shell/self_check.h"
 #include "platform/windows/diagnostics/runtime_log.h"
+#include "platform/windows/taskbar/explorer_taskbar.h"
 #include "platform/windows/text_util.h"
 
 #include <windows.h>
@@ -352,12 +353,14 @@ Json ProcessSecurity(DWORD pid) {
 // Explorer with Lume (StartAllBack, ExplorerPatcher, Windhawk...).
 Json ShellEnvironment() {
     Json result = Json::object();
-    const auto tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    const auto tray = platform::windows::FindExplorerTaskbar();
     result["taskbarWindow"] = tray != nullptr;
     result["taskbarXamlIsland"] = tray && FindWindowExW(tray, nullptr, L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr);
     result["secondaryTaskbars"] = 0;
-    for (HWND window = nullptr; (window = FindWindowExW(nullptr, window, L"Shell_SecondaryTrayWnd", nullptr));)
+    for (HWND window = nullptr; (window = FindWindowExW(nullptr, window, L"Shell_SecondaryTrayWnd", nullptr));) {
+        if (!platform::windows::IsExplorerTaskbar(window)) continue;
         result["secondaryTaskbars"] = result["secondaryTaskbars"].get<int>() + 1;
+    }
     result["progman"] = FindWindowW(L"Progman", nullptr) != nullptr;
     DWORD explorer = 0;
     if (tray) GetWindowThreadProcessId(tray, &explorer);

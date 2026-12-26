@@ -1,4 +1,5 @@
 #include "platform/windows/taskbar/taskbar_visibility.h"
+#include "platform/windows/taskbar/explorer_taskbar.h"
 
 namespace lume::platform::windows::taskbar_visibility {
 namespace {
@@ -78,10 +79,7 @@ bool Restore(HWND window, const taskbar::Visibility& original) {
 int RepairOrphans() {
     struct State { int repaired = 0; } state;
     EnumWindows([](HWND window, LPARAM data) -> BOOL {
-        wchar_t name[64]{};
-        if (!GetClassNameW(window, name, 64) ||
-            (wcscmp(name, L"Shell_TrayWnd") && wcscmp(name, L"Shell_SecondaryTrayWnd")) ||
-            !GetPropW(window, OwnerMark) || !LooksHidden(window)) return TRUE;
+        if (!IsExplorerTaskbar(window) || !GetPropW(window, OwnerMark) || !LooksHidden(window)) return TRUE;
         taskbar::Visibility normal;
         normal.extendedStyle = static_cast<std::uint32_t>(GetWindowLongPtrW(window, GWL_EXSTYLE)) &
             ~static_cast<std::uint32_t>(WS_EX_LAYERED | WS_EX_TRANSPARENT);

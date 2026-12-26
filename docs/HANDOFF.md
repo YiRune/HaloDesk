@@ -20,9 +20,10 @@ git merge-base --is-ancestor ad1c064 HEAD
 ## Smooth 移植进度
 
 - [来源与许可](../native-rebuild/vendor/smooth/SOURCES.md)记录了上游提交和本地修改。Dock 内的悬浮岛使用 `platform/windows/control_center/rust/bar.rs` 绘制状态内容，`quick.rs` 负责控制中心与后台应用。Cargo 静态链接上游合成、动效和几何库。跨语言接口仅在同步调用期间借用文本和图像，修改时同步检查 `quick_panel_view.cpp`、`rust/snapshot.rs` 和多 DPI 测试。
-- `quick_panel.cpp` 管理窗口与异步读写。Dock 入口与 Win+A 使用同一面板，后台应用入口直达图标网格。验证模式不接管热键。系统活动连接来自 Windows 的 Internet 配置，输入法仍跟踪原前台窗口。首次配对与新网络凭据交给 Windows。`tray_catalog.cpp` 在调用前复核 Explorer 图标身份，持久化配置仅保留固定项的排序键。
+- `quick_panel.cpp` 管理窗口与异步读写。Dock 入口与 Win+A 使用同一面板，后台应用入口直达图标网格。验证模式不接管热键、托盘或输入。系统活动连接来自 Windows 的 Internet 配置，输入法仍跟踪原前台窗口。首次配对与新网络凭据交给 Windows。
 - Dock 的应用、收藏和 HaloDesk 图标共享排序。旧配置继续可读。灵动岛与 Dock 的过渡使用 `core/ui/smooth_motion.h`，窗口静止后停止请求动画帧。
-- 本轮范围限于 Dock 状态胶囊和控制中心。后台应用仍从 Explorer 读取。本机一次采样中，14 项有 8 项能可靠取得图标，12 项有唯一固定键。后续应从图标来源和身份匹配机制入手，避免按应用名添加例外。全局右键菜单样式暂未合入。
+- 后台应用由 Smooth 的 `rust/tray.rs`、`tray_host.rs` 和 `tray_image.rs` 接收应用发出的托盘消息并提取原始图标。`tray_menu.rs` 处理右键焦点交接。Dock 启动时请求应用重发注册，停止时销毁接收窗口。仍向 Explorer 转发消息以维护正常任务栏。访问真实任务栏使用 `platform/windows/taskbar/explorer_taskbar.h`，不要依赖首个 `Shell_TrayWnd`。
+- 主面板、后台应用网格和列表共用拖放顺序，松手提交一次。配置 `trayOrder` 只保存不透明键。旧 `trayPins` 尽量按可信身份匹配，不再投影到 Dock。无法从应用消息复原的旧注册表编号不作猜测。回归运行 `pwsh -NoProfile -File .\native-rebuild\tools\test-quiet.ps1 -Suite Tray`。全局右键菜单样式暂未合入。
 - 验证时区分模拟数据的离屏绘制和真实设备写入。混合 DPI 跨屏切换、全屏游戏和第三方托盘菜单仍需实机验收。不要为了验收修改用户的无线连接、电源计划或默认音频设备。
 
 ## 重构阶段的代码变动和后续维护

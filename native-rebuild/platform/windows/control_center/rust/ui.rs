@@ -20,7 +20,7 @@ pub mod g {
     pub const LOCK: char = '\u{E72E}';
     pub const BELL: char = '\u{EA8F}';
     pub const ADD: char = '\u{E710}';
-    pub const PIN: char = '\u{E718}';
+    pub const REORDER: char = '\u{E8CB}';
     pub const CHECK: char = '\u{E73E}';
     pub const RIGHT: char = '\u{E76C}';
     pub const LEFT: char = '\u{E76B}';

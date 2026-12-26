@@ -106,10 +106,6 @@ struct DockWindowPorts {
     std::function<bool(const dock::Item&)> acceptsDiscard = {};
     // Right-clicking a window preview card opens window actions (always-on-top, move screen, close).
     std::function<void(std::uint64_t handle, POINT screen)> previewContext = {};
-    // itemIndex is in the displayed Dock snapshot. destination is the final
-    // index in Preferences::trayPins after removing the source, including
-    // pins that are currently unavailable and absent from the snapshot.
-    std::function<void(std::size_t itemIndex, std::size_t destination)> moveTrayPin = {};
     // Transparent premultiplied BGRA foreground only. The Dock supplies
     // glass, hover and press feedback, attention dots and the volume HUD.
     std::function<std::shared_ptr<const WidgetBitmap>(const DockSystemTrayStatus&, const DockStatusLayout&)> statusImage = {};
@@ -128,8 +124,7 @@ public:
                            ExtraWidth = 200, SystemTrayWidth = 34, NotificationWidth = 32,
                            NetworkWidth = 30, VolumeWidth = 25, BatteryWidth = 60,
                            ImeWidth = 48, ClockWidth = 104, StatusGap = 0, StatusZoneLeadGap = 8,
-                           StatusHeight = 40, StatusPadding = 6, StatusInset = 4,
-                           TrayPinWidth = 32, TrayPinSize = 16, TrayPadding = 5;
+                           StatusHeight = 40, StatusPadding = 6, StatusInset = 4;
     // Magnification reaches two icons on each side and none beyond.
     static constexpr float Reach = 2.8f;
     static constexpr std::size_t None = static_cast<std::size_t>(-1);

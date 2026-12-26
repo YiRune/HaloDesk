@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <shellapi.h>
+#include "platform/windows/taskbar/explorer_taskbar.h"
 #include <cwchar>
 #include <iostream>
 
@@ -12,9 +13,7 @@ bool validRequests = true;
 HWND writtenWindow = nullptr;
 int failures = 0;
 
-HWND WINAPI TestFindWindow(LPCWSTR name, LPCWSTR) {
-    return name && !std::wcscmp(name, L"Shell_TrayWnd") ? tray : nullptr;
-}
+HWND TestExplorerTaskbar() { return tray; }
 UINT_PTR WINAPI TestAppBarMessage(DWORD message, PAPPBARDATA data) {
     if (!data || data->cbSize != sizeof(APPBARDATA)) {
         validRequests = false;
@@ -44,13 +43,13 @@ void Check(bool ok, const char* message) {
 
 // Compile the production port against an isolated Shell API boundary. No
 // message in this test reaches Explorer; no transparency core is launched.
-#define FindWindowW TestFindWindow
+#define FindExplorerTaskbar TestExplorerTaskbar
 #define SHAppBarMessage TestAppBarMessage
 #define CreateMutexW TestCreateMutex
 #include "platform/windows/taskbar/taskbar_port.cpp"
 #undef CreateMutexW
 #undef SHAppBarMessage
-#undef FindWindowW
+#undef FindExplorerTaskbar
 
 int main() {
     using namespace lume::platform::windows;

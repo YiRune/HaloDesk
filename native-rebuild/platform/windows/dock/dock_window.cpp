@@ -44,7 +44,7 @@ constexpr UINT FrameMessage = WM_APP + 0x7c1;
 constexpr UINT PaintMessage = WM_APP + 0x7c3;
 constexpr float DragThreshold = 5, DragLift = 12, DragScale = 1.12f;
 // Smooth contributors, GPL-3.0-only. Ported 2026-12-26 from Smooth 54532c4,
-// crates/shell/src/views/{bar,quick,widgets}.rs, crates/shell/src/{overlay,surface}.rs
+// crates/shell/src/views/{bar,widgets}.rs, crates/shell/src/{overlay,surface}.rs
 // crates/shell/src/{ui,render}.rs, crates/shapes/src/color.rs and
 // crates/compose/src/{painter,play,glass}.rs. All transforms are in Dock DIPs.
 constexpr std::uint32_t DropAccent = 0x9ee5ff;
@@ -55,7 +55,6 @@ constexpr float RemoveDistance = 36;
 constexpr float ThumbnailHeight = .82f, BadgeSize = .44f;
 float ItemWidth(const dock::Item& item) {
     if (item.kind == dock::Kind::Separator) return 1.f;
-    if (item.kind == dock::Kind::TrayPin) return DockWindow::TrayPinWidth;
     if (item.kind == dock::Kind::NotificationArea) return DockWindow::NotificationWidth;
     if (item.kind == dock::Kind::Network) return DockWindow::NetworkWidth;
     if (item.kind == dock::Kind::Volume) return DockWindow::VolumeWidth;
@@ -87,35 +86,24 @@ float RestItemWidth(const std::vector<dock::Item>& items, std::size_t i) {
         ? DockWindow::BatteryWidth - HalfGap - ChunkPad : GlyphWidth;
     return BeforeQuick(items, i) + content + AfterQuick(items, i);
 }
-// bar.rs::tray is an island of its own. The Quick panel only takes over
-// Island::Status, so its anchor must never grow to encompass the tray pins.
-constexpr bool StatusZoneItem(dock::Kind kind) {
-    return kind != dock::Kind::TrayPin && dock::IsSystemRightItem(kind);
-}
-constexpr bool CompactItem(dock::Kind kind) {
-    return kind == dock::Kind::TrayPin || StatusZoneItem(kind);
-}
-constexpr float IslandPadding(dock::Kind kind) {
-    if (kind == dock::Kind::TrayPin) return DockWindow::TrayPadding;
-    return StatusZoneItem(kind) ? DockWindow::StatusPadding : DockWindow::Padding;
-}
 float StepGap(const dock::Item& prev, const dock::Item& next, float spacing) {
-    if (CompactItem(prev.kind) && CompactItem(next.kind)) {
-        if (StatusZoneItem(prev.kind) == StatusZoneItem(next.kind)) return DockWindow::StatusGap;
-        return IslandPadding(prev.kind) + DockWindow::StatusZoneLeadGap + IslandPadding(next.kind);
-    }
-    if (CompactItem(next.kind)) {
+    if (dock::IsSystemRightItem(prev.kind) && dock::IsSystemRightItem(next.kind))
+        return DockWindow::StatusGap;
+    if (dock::IsSystemRightItem(next.kind)) {
         // The model's trailing separator reserves the split instead of drawing a rule.
-        return DockWindow::Padding + DockWindow::StatusZoneLeadGap + IslandPadding(next.kind) -
+        return DockWindow::Padding + DockWindow::StatusZoneLeadGap + DockWindow::StatusPadding -
                (prev.kind == dock::Kind::Separator ? spacing + 1.f : 0.f);
     }
     return spacing;
 }
+constexpr bool StatusZoneItem(dock::Kind kind) {
+    return dock::IsSystemRightItem(kind);
+}
 float Lead(const std::vector<dock::Item>& items) {
-    return items.empty() ? DockWindow::Padding : IslandPadding(items.front().kind);
+    return !items.empty() && StatusZoneItem(items.front().kind) ? DockWindow::StatusPadding : DockWindow::Padding;
 }
 float Trail(const std::vector<dock::Item>& items) {
-    return items.empty() ? DockWindow::Padding : IslandPadding(items.back().kind);
+    return !items.empty() && StatusZoneItem(items.back().kind) ? DockWindow::StatusPadding : DockWindow::Padding;
 }
 using dock_motion::Mix;
 float MidX(WidgetRect r) { return r.x + r.width * .5f; }
@@ -472,7 +460,7 @@ WidgetRect DockWindow::Slot(const std::vector<dock::Item>& items, std::size_t in
     float x = Lead(items);
     for (std::size_t i = 0; i < index && i < items.size(); ++i)
         x += RestItemWidth(items, i) + (i + 1 < items.size() ? StepGap(items[i], items[i + 1], spacing) : spacing);
-    if (index < items.size() && CompactItem(items[index].kind))
+    if (index < items.size() && StatusZoneItem(items[index].kind))
         return {x, (BarHeight - StatusHeight) / 2 + StatusInset, RestItemWidth(items, index), StatusHeight - 2 * StatusInset};
     return {x, BarHeight - IconBottom - IconSize, index < items.size() ? ItemWidth(items[index]) : 0.f, IconSize};
 }
@@ -481,8 +469,8 @@ std::size_t DockWindow::Hit(const std::vector<dock::Item>& items, float x, float
     for (std::size_t i = 0; i < items.size(); ++i) {
         if (items[i].kind == dock::Kind::Separator) continue;
         const auto slot = Slot(items, i);
-        const float pad = CompactItem(items[i].kind) ? StatusGap / 2.f : Gap / 2.f;
-        if (CompactItem(items[i].kind) && (y < slot.y || y >= slot.y + slot.height)) continue;
+        const float pad = StatusZoneItem(items[i].kind) ? StatusGap / 2.f : Gap / 2.f;
+        if (StatusZoneItem(items[i].kind) && (y < slot.y || y >= slot.y + slot.height)) continue;
         if (x >= slot.x - pad && x < slot.x + slot.width + pad) return i;
     }
     return None;
@@ -570,19 +558,17 @@ struct DockWindow::Impl {
     POINT overlayOrigin{};
     POINT baseOverlayOrigin{};
     RECT baseMonitor{};
-    // All islands share the existing layered HWND pair. Its origin follows
-    // the outermost carrier so the fixed-size icon DIB can follow every edge.
-    dock_motion::Carrier apps, tray, status;
-    DockSpring trayLift, statusLift, statusPress{1, 0};
-    std::size_t trayFirst = None, trayLast = None;
-    bool trayDragging = false;
+    // The two islands share the existing layered HWND pair. Its origin follows
+    // the outermost carrier so the fixed-size icon DIB can follow either edge.
+    dock_motion::Carrier apps, status;
+    DockSpring statusLift, statusPress{1, 0};
     std::size_t statusFirst = None, quickFirst = None, quickLast = None;
     bool statusExpanded = false;
     float stageOffset = 0;
     StatusType statusType;
     StatusArtwork statusArt;
     bool statusArtDirty = true;
-    StatusGlass trayGlass, statusGlass;
+    StatusGlass statusGlass;
     struct StatusMetrics {
         std::wstring time, percent;
         float dateWidth = 0, timeWidth = 0, percentWidth = 0;
@@ -599,7 +585,7 @@ struct DockWindow::Impl {
     bool pointerKnown = false;
     std::size_t hover = None, pressed = None, middlePressed = None, dragged = None, dropSlot = 0;
     HWND organizerDrop = nullptr;
-    POINT pressPoint{}, trayPressScreen{};
+    POINT pressPoint{};
     float dragX = 0, dragY = 0, grabOffset = 0, grabOffsetY = 0;
     // The dragged icon follows the pointer anywhere on screen in its own window.
     HWND ghost = nullptr;
@@ -638,12 +624,11 @@ struct DockWindow::Impl {
             std::shared_ptr<const WidgetBitmap> bodyFrame;
             int bodyPxLeft = 0, bodyPxTop = 0, bodyPxW = 0, bodyPxH = 0;
             float bodyRadius = 0.f;
-        } application, pins, capsule;
+        } application, capsule;
         void Reset() {
             strip = {};
             valid = false;
             application = {};
-            pins = {};
             capsule = {};
         }
     } acrylicCache;
@@ -701,34 +686,8 @@ struct DockWindow::Impl {
         if (kind == dock::Kind::Battery)
             return BeforeQuick(items, index) + BatteryGlyphWidth + 3.f +
                    (Vertical() ? 16.f : metrics.percentWidth) + AfterQuick(items, index);
-        if (CompactItem(kind)) return RestItemWidth(items, index);
+        if (StatusZoneItem(kind)) return RestItemWidth(items, index);
         return ItemWidth(items[index], scale);
-    }
-    bool TrayPinAt(std::size_t index) const {
-        return index < items.size() && items[index].kind == dock::Kind::TrayPin;
-    }
-    bool TrayMoveTarget(std::size_t index) const {
-        if (!ports.moveTrayPin || !TrayPinAt(pressed) || !TrayPinAt(index) || index == pressed) return false;
-        const auto& from = items[pressed];
-        const auto& to = items[index];
-        return !from.path.empty() && !to.path.empty() && from.path != to.path &&
-               from.orderIndex != None && to.orderIndex != None && from.orderIndex != to.orderIndex;
-    }
-    bool SameTraySlots(const std::vector<dock::Item>& next) const {
-        // Names can change while held. A new key, position in the projection
-        // or position in the full list invalidates this gesture.
-        for (std::size_t i = 0; i < std::max(items.size(), next.size()); ++i) {
-            const bool wasPin = TrayPinAt(i);
-            const bool nowPin = i < next.size() && next[i].kind == dock::Kind::TrayPin;
-            if (wasPin != nowPin) return false;
-            if (wasPin && (items[i].path != next[i].path || items[i].orderIndex != next[i].orderIndex)) return false;
-        }
-        return true;
-    }
-    WidgetRect TrayRest() const {
-        if (trayFirst >= layoutX.size() || trayLast >= layoutX.size()) return {};
-        return {barLeft + layoutX[trayFirst] - TrayPadding, Headroom + (BarHeight - StatusHeight) * .5f,
-                layoutX[trayLast] - layoutX[trayFirst] + TrayPinWidth + 2 * TrayPadding, StatusHeight};
     }
     WidgetRect StatusRest() const {
         if (statusFirst >= layoutX.size()) return {};
@@ -736,15 +695,12 @@ struct DockWindow::Impl {
         return {x, Headroom + (BarHeight - StatusHeight) * .5f, barLeft + barWidth - x, StatusHeight};
     }
     WidgetRect AppsRest() const {
-        const auto first = trayFirst != None ? TrayRest() : StatusRest();
-        const float width = first.width > 0.f ? std::max(0.f, first.x - StatusZoneLeadGap - barLeft) : barWidth;
+        const float width = statusFirst == None ? barWidth :
+            std::max(0.f, StatusRest().x - StatusZoneLeadGap - barLeft);
         return {barLeft, Headroom, width, BarHeight};
     }
     WidgetRect AppFrame(WidgetRect r) const {
         return Transformed(r, AppsRest(), apps.scale, apps.x, apps.y - stageOffset);
-    }
-    WidgetRect TrayFrame(WidgetRect r) const {
-        return Transformed(r, TrayRest(), tray.scale, tray.x, tray.y - stageOffset - trayLift.value);
     }
     WidgetRect StatusFrame(WidgetRect r) const {
         return Transformed(r, StatusRest(), status.scale * statusPress.value,
@@ -758,35 +714,30 @@ struct DockWindow::Impl {
     bool ShadowOnly(float x, float y) {
         // An alpha-bearing shadow in a layered HWND otherwise steals clicks
         // from the desktop. Preserve the Dock's blank area and lifted icons.
+        if (statusExpanded || statusFirst == None || status.opacity <= 0.f) return false;
         if (x >= barLeft && x < barLeft + barWidth && y >= Headroom && y < Headroom + BarHeight) return false;
-        const auto shadow = [x, y](WidgetRect zone, float scale) {
-            const float dx = std::abs(x - MidX(zone)) - zone.width * .5f;
-            const float dy = std::abs(y - MidY(zone)) - zone.height * .5f;
-            const float distance = std::max(dx, dy);
-            return distance > 0.f && distance <= StatusGlass::Reach * scale;
-        };
-        const bool inShadow = (trayFirst != None && tray.opacity > 0.f && shadow(TrayFrame(TrayRest()), tray.scale)) ||
-            (!statusExpanded && statusFirst != None && status.opacity > 0.f &&
-             shadow(StatusFrame(StatusRest()), status.scale * statusPress.value));
-        return inShadow && HitAt(x, y) == None;
+        const auto zone = StatusFrame(StatusRest());
+        const float margin = StatusGlass::Reach * status.scale * statusPress.value;
+        const float dx = std::abs(x - MidX(zone)) - zone.width * .5f;
+        const float dy = std::abs(y - MidY(zone)) - zone.height * .5f;
+        return std::max(dx, dy) > 0.f && std::max(dx, dy) <= margin && HitAt(x, y) == None;
     }
-    WidgetRect CompactSlot(std::size_t index) const {
-        return {barLeft + layoutX[index], Headroom + (BarHeight - StatusHeight) * .5f + StatusInset,
-                SlotWidth(index), StatusHeight - 2 * StatusInset};
+    WidgetRect StatusSlot(std::size_t index) const {
+        const auto zone = StatusRest();
+        return {barLeft + layoutX[index], zone.y + StatusInset, SlotWidth(index), zone.height - 2 * StatusInset};
     }
     std::size_t Group(std::size_t index) const {
         return index < items.size() && QuickClusterItem(items[index].kind) ? quickFirst : index;
     }
     WidgetRect StatusPlate(std::size_t index) const {
-        auto slot = CompactSlot(Group(index));
+        auto slot = StatusSlot(Group(index));
         if (Group(index) == quickFirst && quickLast != None)
             slot.width = barLeft + layoutX[quickLast] + SlotWidth(quickLast) - slot.x;
         return slot;
     }
     // One path for drawing, live DWM destinations, clicks and popup anchors.
     WidgetRect ItemRect(std::size_t index) {
-        if (TrayPinAt(index)) return TrayFrame(CompactSlot(index));
-        if (StatusZoneItem(items[index].kind)) return StatusFrame(CompactSlot(index));
+        if (StatusZoneItem(items[index].kind)) return StatusFrame(StatusSlot(index));
         const auto& m = MotionOf(index);
         const float size = IconSize * m.scale.value;
         const WidgetRect slot{barLeft + Visual(index), Headroom + BarHeight - IconBottom - size -
@@ -882,14 +833,14 @@ struct DockWindow::Impl {
     void Layout() {
         layoutX.assign(items.size(), 0);
         float x = Lead(items);
-        trayFirst = trayLast = statusFirst = quickFirst = quickLast = None;
+        statusFirst = quickFirst = quickLast = None;
         std::size_t pinned = 0;
         bool gapPlaced = gap.value < .001f;
         for (std::size_t n = 0; n < order.size(); ++n) {
             const auto i = order[n];
             const auto kind = items[i].kind;
             const bool pastPinned = kind == dock::Kind::Separator || kind == dock::Kind::Running ||
-                                    kind == dock::Kind::Window || CompactItem(kind);
+                                    kind == dock::Kind::Window || dock::IsSystemRightItem(kind);
             if (!gapPlaced && ((dock::IsDockPin(kind) && pinned == lastGapSlot) || pastPinned)) {
                 x += GapWidth();
                 gapPlaced = true;
@@ -897,10 +848,7 @@ struct DockWindow::Impl {
             if (dock::IsDockPin(kind)) ++pinned;
             const float scale = MotionOf(i).scale.value;
             const float width = SlotWidth(i, scale);
-            if (kind == dock::Kind::TrayPin) {
-                if (trayFirst == None) trayFirst = i;
-                trayLast = i;
-            } else if (StatusZoneItem(kind)) {
+            if (StatusZoneItem(kind)) {
                 if (statusFirst == None) statusFirst = i;
                 if (QuickClusterItem(kind)) {
                     if (quickFirst == None) quickFirst = i;
@@ -960,7 +908,7 @@ struct DockWindow::Impl {
     }
     BYTE LayerAlpha() const { return static_cast<BYTE>(std::lround(apps.opacity * 255.f)); }
     void UpdateOverlayOrigin() {
-        const float offset = std::max(apps.y, std::max(tray.y, status.y) - (BarHeight - StatusHeight) * .5f);
+        const float offset = std::max(apps.y, status.y - (BarHeight - StatusHeight) * .5f);
         const auto px = std::lround(Px(std::max(0.f, offset)));
         const float previous = stageOffset;
         stageOffset = static_cast<float>(px) * 96 / dpi;
@@ -976,7 +924,6 @@ struct DockWindow::Impl {
     void SnapDock(bool show) {
         carrying = false;
         apps.Snap(show);
-        tray.Snap(show);
         status.Snap(show);
         for (auto& [key, m] : motion) {
             m.away.Set(0.f);
@@ -994,17 +941,12 @@ struct DockWindow::Impl {
         if (reducedMotion || window_layer::balancedIdle) { SnapDock(show); return; }
         const auto now = AnimationSeconds();
         const float x = WaveOrigin();
-        const auto a = AppsRest(), t = TrayRest(), s = StatusRest();
+        const auto a = AppsRest(), s = StatusRest();
         const auto distanceTo = [x](WidgetRect r) { return std::max({0.f, r.x - x, x - r.x - r.width}); };
         const auto pull = [x](WidgetRect r) { return std::clamp((x - MidX(r)) * .24f, -150.f, 150.f); };
-        float first = distanceTo(a.width > 0.f ? a : t.width > 0.f ? t : s), last = first;
-        for (const auto r : {t, s}) {
-            if (r.width <= 0.f) continue;
-            first = std::min(first, distanceTo(r));
-            last = std::max(last, distanceTo(r));
-        }
-        if (t.width > 0.f) tray.Carry(now, show, pull(t), distanceTo(t), first, last);
-        else tray.Snap(show);
+        const bool both = a.width > 0.f && s.width > 0.f;
+        const float first = both ? std::min(distanceTo(a), distanceTo(s)) : distanceTo(a.width > 0.f ? a : s);
+        const float last = both ? std::max(distanceTo(a), distanceTo(s)) : first;
         if (s.width > 0.f) status.Carry(now, show, pull(s), distanceTo(s), first, last);
         else status.Snap(show);
         if (a.width > 0.f) {
@@ -1012,7 +954,7 @@ struct DockWindow::Impl {
             const float delay = apps.Carry(now, show, pull(a), distanceTo(a), first, last);
             const float farthest = std::max(x - a.x, a.x + a.width - x);
             for (const auto i : order) {
-                if (CompactItem(items[i].kind) || items[i].kind == dock::Kind::Separator) continue;
+                if (StatusZoneItem(items[i].kind) || items[i].kind == dock::Kind::Separator) continue;
                 auto& m = MotionOf(i);
                 const float distance = std::abs(barLeft + Visual(i) + SlotWidth(i, m.scale.value) * .5f - x);
                 const float stagger = show ? (fresh ? smooth::Wave(distance * 2.2f) : 0.f)
@@ -1033,9 +975,8 @@ struct DockWindow::Impl {
         if (!carrying) return false;
         if (reducedMotion || window_layer::balancedIdle) { SnapDock(!hiding); return false; }
         const bool appsMoving = apps.Sample(now);
-        const bool trayMoving = tray.Sample(now);
         const bool statusMoving = status.Sample(now);
-        carrying = appsMoving || trayMoving || statusMoving;
+        carrying = appsMoving || statusMoving;
         for (auto& [key, m] : motion) {
             m.departure = m.away.Value(now);
             if (!hiding && !m.away.Settled(now)) carrying = true;
@@ -1052,7 +993,6 @@ struct DockWindow::Impl {
         desktopLayer.SetRestBounds(DockSpan());
     }
     void BeginHideAnimation(bool restoreAfter) {
-        CancelTrayPress();
         pendingRestore = pendingRestore || restoreAfter;
         if (hiding) {
             if (!clock.Running()) Animate();
@@ -1218,7 +1158,6 @@ struct DockWindow::Impl {
         if (desktopLayer.Covered() == wasCovered) return;
         if (desktopLayer.Covered()) {
             // Fullscreen protection or smart auto-hide: release the glass too.
-            CancelTrayPress();
             hiding = false;
             pendingRestore = false;
             SnapDock(false);
@@ -1228,7 +1167,7 @@ struct DockWindow::Impl {
             material.Detach();
             lastMaterial = {};
         } else {
-            if (!apps.entering || !tray.entering || !status.entering) Carry(true);
+            if (!apps.entering || !status.entering) Carry(true);
             if (Paint()) desktopLayer.Place(false);  // The new glass surface joins the pair.
             if (!desktopLayer.Covered() && !suppressed && !reducedMotion && !window_layer::balancedIdle && desktopLayer.ShouldCover()) {
                 BeginHideAnimation(false);
@@ -1247,10 +1186,6 @@ struct DockWindow::Impl {
         reducedMotion = !animate;
         const bool horizontalPositionChanged = !(look.monitor == nextLook.monitor) || look.edge != nextLook.edge || look.positionMode != nextLook.positionMode ||
                                               look.positionOffset != nextLook.positionOffset;
-        if (TrayPinAt(pressed) && (horizontalPositionChanged || look.iconScale != nextLook.iconScale ||
-                                   look.bottomOffset != nextLook.bottomOffset || !SameTraySlots(next)))
-            CancelTrayPress();
-        const auto heldPin = TrayPinAt(pressed) ? pressed : None;
         // Keep where every surviving icon is on screen, then adopt the new items.
         std::map<std::string, float> screen;
         const float oldOrigin = AlongOrigin();
@@ -1282,8 +1217,7 @@ struct DockWindow::Impl {
         desktopLayer.SetSmartHide(look.topmost);
         const float previousPointerX = pointerX, previousPointerY = pointerY;
         const bool hadPointer = hovering && previousPointerX > -1e8f && previousPointerY > -1e8f;
-        pressed = heldPin;
-        hover = None;
+        pressed = hover = None;
         bloom = {};
         HidePreview();
         std::map<std::string, Motion> kept;
@@ -1293,7 +1227,7 @@ struct DockWindow::Impl {
             if (found != motion.end()) kept[key] = found->second;
             else {
                 Motion fresh;
-                fresh.scale.value = visible && !reducedMotion && !CompactItem(item.kind) ? .3f : 1.f;
+                fresh.scale.value = visible && !reducedMotion && !StatusZoneItem(item.kind) ? .3f : 1.f;
                 kept[key] = fresh;
             }
         }
@@ -1303,7 +1237,6 @@ struct DockWindow::Impl {
             // Let the session retry if a monitor/D2D transition temporarily
             // prevents the new surface from being prepared.
             visible = false;
-            CancelTrayPress();
             return false;
         }
         const float newOrigin = AlongOrigin();
@@ -1405,7 +1338,7 @@ struct DockWindow::Impl {
                 Anchor();
             }
             SyncRestBounds();
-            if (pointerKnown && !contextMenuOpen && dragged == None) hover = HoverAt(pointerX, pointerY);
+            if (pointerKnown && !contextMenuOpen && dragged == None) hover = HitAt(pointerX, pointerY);
         }
         if (themeChanged && previewIndex != None) RepaintPreviewChrome();
         if (startPulse && !reducedMotion) attentionPulseUntil = AnimationSeconds() + 2.4;
@@ -1434,14 +1367,11 @@ struct DockWindow::Impl {
         const float pointerRest = layoutX.size() == items.size() ? RestOf(unscaled - barLeft) : -1e9f;
         const bool feedback = dragged == None && gapSlot == None && dropCollection.empty() && !hiding;
         const bool onStatus = hover < items.size() && StatusZoneItem(items[hover].kind);
-        const bool onTray = TrayPinAt(hover) || TrayPinAt(pressed);
         // A press and release can land between two VBlanks. Give a quick tap
         // enough time for the spring to start without delaying its action.
         const auto pressIndex = pressed == None && now - bloom.start < .04 ? bloom.item : pressed;
         const bool downStatus = pressIndex < items.size() && StatusZoneItem(items[pressIndex].kind);
         const bool effectsOff = reducedMotion || window_layer::balancedIdle;
-        moving |= trayLift.Step(onTray && feedback && !effectsOff ? smooth::Lift : 0.f,
-                                dt, smooth::Follow, .01f, effectsOff);
         moving |= statusLift.Step(onStatus && feedback && !effectsOff ? smooth::Lift : 0.f,
                                   dt, smooth::Follow, .01f, effectsOff);
         moving |= statusPress.Step(downStatus && feedback && !effectsOff ? smooth::PressScale : 1.f,
@@ -1460,14 +1390,14 @@ struct DockWindow::Impl {
             auto& m = MotionOf(i);
             float target = 1;
             if (i == dragged) target = removing ? 0.f : DragScale;
-            else if (hovering && !onStatus && !onTray && dragged == None && gapSlot == None &&
-                     items[i].kind != dock::Kind::Separator && !CompactItem(items[i].kind))
+            else if (hovering && !onStatus && dragged == None && gapSlot == None &&
+                     items[i].kind != dock::Kind::Separator && !StatusZoneItem(items[i].kind))
                 target = Magnification(std::abs(pointerRest - (restX + restWidth / 2)), spacing);
             moving |= m.scale.Step(target, dt, MagnifyOmega, MagnifyZeta, .0005f, reducedMotion);
             moving |= m.offset.Step(0, dt, SlideOmega, SlideZeta, .05f, reducedMotion);
             const bool hot = feedback && Group(hover) == i;
             const bool down = feedback && i == pressIndex && !downStatus && !effectsOff;
-            const float lift = hot && !onStatus && !onTray && !effectsOff ? smooth::Lift : 0.f;
+            const float lift = hot && !onStatus && !effectsOff ? smooth::Lift : 0.f;
             if (i == dragged) moving |= m.lift.Step(DragLift, dt, SlideOmega, SlideZeta, .05f, reducedMotion);
             else moving |= m.lift.Step(lift, dt, smooth::Follow, .02f, effectsOff);
             moving |= m.press.Step(down ? smooth::PressScale : 1.f, dt, down ? smooth::Feedback : smooth::Bounce, .0005f, effectsOff);
@@ -1488,8 +1418,8 @@ struct DockWindow::Impl {
         Anchor();
         // A stationary pointer can still meet a different sprite as the wave
         // passes underneath it. Do not restart the preview dwell on each frame.
-        if (wasCarrying && pointerKnown && !hiding && !contextMenuOpen && dragged == None && !trayDragging) {
-            const auto hit = HoverAt(pointerX, pointerY);
+        if (wasCarrying && pointerKnown && !hiding && !contextMenuOpen && dragged == None) {
+            const auto hit = HitAt(pointerX, pointerY);
             if (hit != hover) {
                 hover = hit;
                 hovering = hit != None;
@@ -1600,9 +1530,6 @@ struct DockWindow::Impl {
             slice.bodyPxH = h;
             slice.bodyRadius = radius;
         }
-        // Keep a stretched frame free for the status glass when the short
-        // tray slice fits the canvas' small, immutable bitmap cache.
-        if (&slice == &acrylicCache.pins && iconCanvas->ImageBitmap(slice.bodyFrame, body, alpha, 0.f, false)) return;
         iconCanvas->ImageFrame(slice.bodyFrame, body, alpha, false);
         if (settings.opacity > 0 && &slice == &acrylicCache.application) {
             iconCanvas->StrokeRounded(body, radius, 0xffffff, .14f * alpha, 1.f);
@@ -1617,26 +1544,23 @@ struct DockWindow::Impl {
         if (!iconCanvas->Begin(Vertical() ? SurfaceDepth : overlayWidth, Vertical() ? overlayWidth : SurfaceDepth, dpi)) {
             visible = false; return false;
         }
-        // The HWND still spans the islands, preserving empty-area commands,
-        // summon edges and smart-hide. Only the actual lenses are visible.
+        // The HWND still spans both islands, preserving empty-area commands,
+        // summon edges and smart-hide. Only the two actual lenses are visible.
         const auto body = Physical({barLeft, Headroom, barWidth, BarHeight});
         const auto application = Physical(AppFrame(AppsRest()));
-        const auto pins = Physical(TrayFrame(TrayRest()));
         const auto zone = Physical(StatusFrame(StatusRest()));
         const bool hasApps = AppsRest().width > 0.f;
-        const bool hasTray = trayFirst != None;
         const bool hasStatus = statusFirst != None && !statusExpanded;
         if (!hiding && !desktopLayer.Covered() && !carrying)
             iconCanvas->Rounded(statusExpanded ? application : body, BarCornerRadius(), 0xffffff, 1.f / 255);
         if (look.acrylic) {
             if (hasApps) PaintCachedAcrylicBody(application, BarCornerRadius() * apps.scale, apps.opacity, acrylicCache.application);
-            if (hasTray) PaintCachedAcrylicBody(pins, std::min(pins.width, pins.height) * .5f, tray.opacity, acrylicCache.pins);
             if (hasStatus) PaintCachedAcrylicBody(zone, std::min(zone.width, zone.height) * .5f, status.opacity, acrylicCache.capsule);
         } else {
             acrylicCache.Reset();
             ForgetAcrylicWindow(icons);
         }
-        const float hideAlpha = hasApps ? apps.opacity : hasTray ? tray.opacity : status.opacity;
+        const float hideAlpha = hasApps ? apps.opacity : status.opacity;
         const BYTE layerAlpha = LayerAlpha();
         const auto barRect = ScreenRect(body);
         const POINT barOrigin{barRect.left, barRect.top};
@@ -1657,13 +1581,12 @@ struct DockWindow::Impl {
         std::size_t labelled = None;
         for (const auto i : order) {
             if (i == dragged) continue;
-            if (!CompactItem(items[i].kind) && apps.opacity > 0.f) DrawItem(i);
+            if (!StatusZoneItem(items[i].kind) && apps.opacity > 0.f) DrawItem(i);
             if (i == hover && (hasStatus || !StatusZoneItem(items[i].kind)) &&
-                dragged == None && !trayDragging && gapSlot == None && dropCollection.empty() &&
+                dragged == None && gapSlot == None && dropCollection.empty() &&
                 items[i].kind != dock::Kind::Separator) labelled = i;
         }
         if (hasStatus && status.opacity > 0.f) DrawStatusZone();
-        if (hasTray && tray.opacity > 0.f) DrawTrayPins();
         if (labelled != None && previewIndex == None && !hiding && (!carrying || hideAlpha >= .99f)) DrawLabel(labelled);
         if (dragged != None) PaintGhost();
         const unsigned surfaceWidth = iconCanvas->SurfaceWidth(), surfaceHeight = iconCanvas->SurfaceHeight();
@@ -1675,7 +1598,7 @@ struct DockWindow::Impl {
         }
         iconBitmap = {};
         iconBitmapStale = true;
-        if (!hasApps && !hasTray && !hasStatus) {
+        if (!hasApps && !hasStatus) {
             if (lastMaterial.size) ResetMaterial();
             return true;
         }
@@ -1692,23 +1615,22 @@ struct DockWindow::Impl {
         p.lightForeground = 1;
         // V7 lenses are relative to the bar HWND in unzoomed monitor DIPs.
         const float unit = static_cast<float>(dpi) / monitorDpi;
-        const auto lens = hasApps ? application : hasTray ? pins : zone;
-        p.cornerRadius = (hasApps ? BarCornerRadius() * apps.scale : std::min(lens.width, lens.height) * .5f) * unit;
-        if (hasTray || statusFirst != None || carrying || hiding) {
+        const auto lens = hasApps ? application : zone;
+        p.cornerRadius = (hasApps ? BarCornerRadius() * apps.scale : std::min(zone.width, zone.height) * .5f) * unit;
+        if (statusFirst != None || carrying || hiding) {
             p.lensOverride = 1;
             p.lensX = (lens.x - body.x) * unit;
             p.lensY = (lens.y - body.y) * unit;
             p.lensWidth = lens.width * unit;
             p.lensHeight = lens.height * unit;
         }
-        // Secondary lenses share the first one's shader opacity. Staggered
-        // fades are carried by each island's own tinted foreground.
-        const auto addLens = [&](WidgetRect panel) {
-            p.panels[p.panelCount++] = {(panel.x - lens.x) * unit, (panel.y - lens.y) * unit,
-                panel.width * unit, panel.height * unit, std::min(panel.width, panel.height) * .5f * unit};
-        };
-        if (hasApps && hasTray && hideAlpha == 1.f && tray.opacity == 1.f) addLens(pins);
-        if ((hasApps || hasTray) && hasStatus && hideAlpha == 1.f && status.opacity == 1.f) addLens(zone);
+        // The second lens shares the first one's shader opacity. During staggered
+        // fades the tinted foreground carries the capsule independently.
+        if (hasApps && hasStatus && apps.opacity == 1.f && status.opacity == 1.f) {
+            p.panelCount = 1;
+            p.panels[0] = {(zone.x - lens.x) * unit, (zone.y - lens.y) * unit,
+                           zone.width * unit, zone.height * unit, std::min(zone.width, zone.height) * .5f * unit};
+        }
         p.reducedMotion = reducedMotion;
         if (hideAlpha < .999f) {
             p.opacityEnabled = 1;
@@ -1724,7 +1646,7 @@ struct DockWindow::Impl {
             // this value would submit a material update on every hover frame.
             p.contactX = lastMaterial.contactX;
             p.contactY = lastMaterial.contactY;
-        } else if ((dragged != None || trayDragging || gapSlot != None || !dropCollection.empty()) && lastMaterial.size) {
+        } else if ((dragged != None || gapSlot != None || !dropCollection.empty()) && lastMaterial.size) {
             p.contactX = lastMaterial.contactX;
             p.contactY = lastMaterial.contactY;
         } else {
@@ -1784,67 +1706,21 @@ struct DockWindow::Impl {
                 spot->pixels[row * spot->width + col] = a * (trayStatus.lightTheme ? 0x01000000u : 0x01010101u);
             }
         }
-        // Leave the stretched frame slots to acrylic and the two compact
-        // islands. A bloom is already bounded to at most 128 px.
-        const bool withStatus = statusFirst != None && !statusExpanded;
-        if ((look.acrylic && (trayFirst != None || withStatus)) || (ports.statusImage && trayFirst != None && withStatus))
+        // Leave the three stretched frame slots to the two acrylic slices
+        // and the capsule. A bloom is already bounded to at most 128 px.
+        if (look.acrylic && statusFirst != None && !statusExpanded)
             iconCanvas->ImageBitmap(std::move(spot), box, 1.f, 0.f, false);
         else iconCanvas->ImageFrame(std::move(spot), box);
     }
-    void DrawIslandGlass(StatusGlass& glass, WidgetRect zone, float alpha) {
-        glass.Prepare(zone, dpi, trayStatus.lightTheme);
-        const auto bounds = DropTile(zone, StatusGlass::Reach);
-        if (!iconCanvas->ImageFrame(glass.image, bounds, alpha, false) &&
-            !iconCanvas->ImageBitmap(glass.image, bounds, alpha, 0.f, false)) {
+    void DrawStatusGlass(WidgetRect zone, float alpha) {
+        statusGlass.Prepare(zone, dpi, trayStatus.lightTheme);
+        if (!iconCanvas->ImageFrame(statusGlass.image, DropTile(zone, StatusGlass::Reach), alpha, false)) {
             const float radius = std::min(zone.width, zone.height) * .5f;
             if (trayStatus.lightTheme)
                 iconCanvas->VerticalGradient(zone, radius, 0xf6f5fa, .7644f * alpha, 0xebe8f3, .8244f * alpha);
             else iconCanvas->VerticalGradient(zone, radius, 0x111016, .62f * alpha, 0x0c0b11, .70f * alpha);
             iconCanvas->StrokeRounded(zone, radius, 0xffffff, alpha * (trayStatus.lightTheme ? .7f : .16f), 96.f / dpi);
         }
-    }
-    // Smooth bar.rs::tray and quick.rs::tray_icon. Paint every projected
-    // pin at 16 DIP in its 32 DIP spot. Application magnification, badges
-    // and reflections never change the pitch of this row.
-    void DrawTrayPins() {
-        const auto rest = TrayRest();
-        const auto zone = Physical(rest);
-        const auto frame = Physical(TrayFrame(rest));
-        if (tray.scale <= 0.f || frame.width <= 0.f || frame.height <= 0.f) return;
-        auto& canvas = *iconCanvas;
-        const auto c = Palette(trayStatus.lightTheme);
-        const float a = tray.opacity;
-        const float dx = frame.x / tray.scale - zone.x, dy = frame.y / tray.scale - zone.y;
-        canvas.Scale(tray.scale);
-        canvas.Offset(dx, dy);
-        DrawIslandGlass(trayGlass, zone, a);
-        for (const auto i : order) {
-            if (!TrayPinAt(i)) continue;
-            const auto slot = CompactSlot(i);
-            const auto plate = Physical(slot);
-            const auto& m = MotionOf(i);
-            if (m.highlight.value > 0.f) canvas.Rounded(plate, 11.f, c.ink, c.glow * a * m.highlight.value);
-            DrawBloom(i, plate, 11.f, a);
-            const bool source = trayDragging && i == pressed;
-            const float size = TrayPinSize * m.press.value;
-            auto image = CenteredBox(plate, size, size);
-            if (tray.scale == 1.f && m.press.value == 1.f) {
-                image.x = std::round(Px(image.x + dx)) * 96.f / dpi - dx;
-                image.y = std::round(Px(image.y + dy)) * 96.f / dpi - dy;
-            }
-            const float alpha = source ? a * .45f : a;
-            if (!canvas.ImageBitmap(Icon(items[i]), image, alpha, 0.f, !animating))
-                canvas.Symbol(L'\ue71d', image, size, c.ink, alpha * c.dim);
-            if (trayDragging && i == hover && TrayMoveTarget(i)) {
-                // With hidden pins between two visible pins the destination
-                // still means after the target going forward, before going back.
-                const bool after = items[pressed].orderIndex < items[i].orderIndex;
-                const float edge = slot.x + (after ? slot.width - 3.f : 1.f);
-                canvas.Rounded(Physical({edge, slot.y + 7.f, 2.f, slot.height - 14.f}), 1.f, c.accent, a);
-            }
-        }
-        canvas.Offset(0.f, 0.f);
-        canvas.Scale(1.f);
     }
     DockStatusLayout StatusContentLayout() const {
         DockStatusLayout result;
@@ -1945,7 +1821,7 @@ struct DockWindow::Impl {
         statusType.snap = std::abs(scale - 1.f) < .0001f;
         statusType.dx = dx;
         statusType.dy = dy;
-        DrawIslandGlass(statusGlass, zone, a);
+        DrawStatusGlass(zone, a);
 
         // Smooth's chunks have no rules between them. Each 32 DIP hot area
         // sits under its contents, including the single shared quick group.
@@ -1963,7 +1839,7 @@ struct DockWindow::Impl {
         for (const auto i : order) {
             const auto kind = items[i].kind;
             if (!StatusZoneItem(kind)) continue;
-            const auto box = Physical(CompactSlot(i));
+            const auto box = Physical(StatusSlot(i));
             if (!rendered || (kind == dock::Kind::Volume && trayStatus.volumeHudActive && trayStatus.audioAvailable))
                 DrawIndicator(i, box, c, a);
             if ((kind == dock::Kind::NotificationArea && trayStatus.trayHasAttention) ||
@@ -2073,7 +1949,7 @@ struct DockWindow::Impl {
         if (item.kind == dock::Kind::Separator) {
             const auto pos = std::find(order.begin(), order.end(), i);
             if (pos != order.end() && std::next(pos) != order.end() &&
-                CompactItem(items[*std::next(pos)].kind)) return;
+                StatusZoneItem(items[*std::next(pos)].kind)) return;
             const auto rule = Physical(AppFrame({barLeft + Visual(i) + .5f, Headroom + 28, 0.f, BarHeight - 56}));
             iconCanvas->Line(rule.x, rule.y, rule.x + rule.width, rule.y + rule.height, c.ink, .24f * alpha, 1.f);
             return;
@@ -2704,14 +2580,8 @@ struct DockWindow::Impl {
     // Animated hit test in icon-layer coordinates.
     std::size_t HitAt(float x, float y) {
         if (hiding || ExpandedAt(x, y)) return None;
-        // Test the three islands in reverse paint order during the wave.
-        if (trayFirst != None && tray.opacity > 0.f) {
-            for (const auto i : order) {
-                if (!TrayPinAt(i)) continue;
-                const auto slot = ItemRect(i);
-                if (x >= slot.x && x < slot.x + slot.width && y >= slot.y && y < slot.y + slot.height) return i;
-            }
-        }
+        // The capsule is painted over the app sprites during a wave. Its
+        // contiguous chunks must win while the two islands are crossing.
         if (!statusExpanded && statusFirst != None && status.opacity > 0.f) {
             for (const auto i : order) {
                 if (!StatusZoneItem(items[i].kind)) continue;
@@ -2722,7 +2592,7 @@ struct DockWindow::Impl {
         const auto barBox = AppFrame(AppsRest());
         if (apps.opacity <= 0.f || barBox.width <= 0.f) return None;
         for (const auto i : order) {
-            if (items[i].kind == dock::Kind::Separator || CompactItem(items[i].kind)) continue;
+            if (items[i].kind == dock::Kind::Separator || StatusZoneItem(items[i].kind)) continue;
             const auto slot = ItemRect(i);
             const float pad = Spacing() * .5f * apps.scale;
             const float top = carrying ? slot.y : std::min(slot.y, barBox.y);
@@ -2735,13 +2605,9 @@ struct DockWindow::Impl {
         const auto value = static_cast<float>((vertical != Vertical()) ? GET_Y_LPARAM(l) : GET_X_LPARAM(l)) * 96 / dpi;
         return vertical && (look.edge == dock::Edge::Top || look.edge == dock::Edge::Left) ? SurfaceDepth - value : value;
     }
-    std::size_t HoverAt(float x, float y) {
-        const auto hit = HitAt(x, y);
-        return TrayPinAt(pressed) && !TrayPinAt(hit) ? None : hit;
-    }
     void Pointer(float x, float y) {
         if (contextMenuOpen) return;
-        const auto hit = HoverAt(x, y);
+        const auto hit = HitAt(x, y);
         hovering = dragged != None || hit != None ||
                    (!hiding && !ExpandedAt(x, y) && y >= Headroom && y <= Headroom + BarHeight &&
                     x >= barLeft && x <= barLeft + barWidth);
@@ -2790,39 +2656,6 @@ struct DockWindow::Impl {
         } else {
             RefreshPointer();
         }
-    }
-    // Tray gestures use the captured button, never the app reorder, discard,
-    // shelf or collection paths. Keep the slots stationary while marking
-    // the destination so that reversing direction cannot chase a moving hit.
-    bool PastTrayThreshold(LPARAM position) const {
-        // The icon HWND can still be moving during an edge summon.
-        return std::abs(overlayOrigin.x + GET_X_LPARAM(position) - trayPressScreen.x) > Px(DragThreshold) ||
-               std::abs(overlayOrigin.y + GET_Y_LPARAM(position) - trayPressScreen.y) > Px(DragThreshold);
-    }
-    void CancelTrayPress(bool release = true) {
-        if (!TrayPinAt(pressed)) return;
-        pressed = None;
-        trayDragging = false;
-        bloom = {};
-        if (release && icons && GetCapture() == icons) ReleaseCapture();
-        if (visible) Animate();
-    }
-    void EndTrayPress(LPARAM position) {
-        const float x = Dip(position, false), y = Dip(position, true);
-        const auto from = pressed, hit = HitAt(x, y);
-        const bool moved = trayDragging || PastTrayThreshold(position);
-        // The destination is the target's original *full* index. Removing a
-        // preceding source already shifts the target left, so inserting at
-        // this index places it after that target without another adjustment.
-        const auto destination = moved && TrayMoveTarget(hit) ? items[hit].orderIndex : None;
-        trayDragging = false;
-        pressed = None;
-        if (moved) bloom = {};
-        if (GetCapture() == icons) ReleaseCapture();
-        Pointer(x, y);
-        // Either port can synchronously replace the projection.
-        if (destination != None) ports.moveTrayPin(from, destination);
-        else if (!moved && hit == from && ports.activate) ports.activate(from);
     }
     // Pinned insertion slot for a point in icon-layer DIPs, against the rest
     // layout centred where the bar is now. Animated positions are not used: they
@@ -3062,7 +2895,6 @@ struct DockWindow::Impl {
     }
     void Stop() {
         visible = false;
-        CancelTrayPress();
         contextMenuOpen = false;
         paintPending = false;
         trackingLeave = false;
@@ -3072,15 +2904,13 @@ struct DockWindow::Impl {
         baseOverlayOrigin = {};
         baseMonitor = {};
         SnapDock(true);
-        trayFirst = trayLast = statusFirst = quickFirst = quickLast = None;
+        statusFirst = quickFirst = quickLast = None;
         statusExpanded = false;
         statusType = {};
         statusArt = {};
         statusArtDirty = true;
-        trayGlass = {};
         statusGlass = {};
         metrics = {};
-        trayLift = {};
         statusLift = {};
         statusPress = {1, 0};
         bloom = {};
@@ -3273,7 +3103,6 @@ struct DockWindow::Impl {
             }
             break;
         case WM_CANCELMODE:
-            self->CancelTrayPress();
             self->trackingLeave = false;
             self->pointerKnown = false;
             self->animating = false;
@@ -3321,12 +3150,7 @@ struct DockWindow::Impl {
         }
         case WM_MOUSEMOVE: {
             const float x = self->Dip(l, false), y = self->Dip(l, true);
-            if (self->TrayPinAt(self->pressed)) {
-                if ((w & MK_LBUTTON) && !self->trayDragging && self->PastTrayThreshold(l)) {
-                    self->trayDragging = true;
-                    self->bloom = {};
-                }
-            } else if (self->pressed != None && Movable(self->items[self->pressed]) && (w & MK_LBUTTON)) {
+            if (self->pressed != None && Movable(self->items[self->pressed]) && (w & MK_LBUTTON)) {
                 const POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
                 if (self->dragged == None && (std::abs(point.x - self->pressPoint.x) > self->Px(DragThreshold) ||
                                               std::abs(point.y - self->pressPoint.y) > self->Px(DragThreshold))) {
@@ -3355,21 +3179,11 @@ struct DockWindow::Impl {
             self->pressed = hit;
             self->HidePreview();
             self->pressPoint = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
-            if (self->TrayPinAt(hit)) {
-                self->trayDragging = false;
-                self->trayPressScreen = {self->overlayOrigin.x + self->pressPoint.x,
-                                         self->overlayOrigin.y + self->pressPoint.y};
-                self->Pointer(self->Dip(l, false), self->Dip(l, true));
-            }
             self->PressAt(hit, self->pressPoint);
             if (hit != None) SetCapture(hwnd);
             return 0;
         }
         case WM_LBUTTONUP: {
-            if (self->TrayPinAt(self->pressed)) {
-                self->EndTrayPress(l);
-                return 0;
-            }
             const bool wasDragging = self->dragged != None;
             const auto pressed = self->pressed;
             self->pressed = None;
@@ -3429,18 +3243,15 @@ struct DockWindow::Impl {
             break;
         }
         case WM_CAPTURECHANGED:
-            self->CancelTrayPress(false);
             if (self->dragged != None && reinterpret_cast<HWND>(l) != hwnd) self->EndDrag(false);
             if (self->pressed != None) self->Animate();
             self->pressed = None;
             self->middlePressed = None;
             return 0;
         case WM_KEYDOWN:
-            if (w == VK_ESCAPE && self->TrayPinAt(self->pressed)) { self->CancelTrayPress(); return 0; }
             if (w == VK_ESCAPE && self->dragged != None) { ReleaseCapture(); return 0; }
             break;
         case WM_RBUTTONUP: {
-            if (self->TrayPinAt(self->pressed)) { self->CancelTrayPress(); return 0; }
             if (self->ExpandedAt(self->Dip(l, false), self->Dip(l, true))) return 0;
             self->HidePreview();
             POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
@@ -3566,8 +3377,7 @@ bool DockWindow::IsTemporarilySummoned() const { return impl_->desktopLayer.Summ
 bool DockWindow::IsAutoHidden() const { return impl_->desktopLayer.Covered() || impl_->hiding; }
 bool DockWindow::IsObscured() const { return impl_->desktopLayer.IsObscured() || impl_->hiding; }
 bool DockWindow::BusyInteracting() const {
-    return impl_->dragged != DockWindow::None || impl_->TrayPinAt(impl_->pressed) ||
-           impl_->previewIndex != DockWindow::None || impl_->contextMenuOpen;
+    return impl_->dragged != DockWindow::None || impl_->previewIndex != DockWindow::None || impl_->contextMenuOpen;
 }
 void DockWindow::SetContextMenuOpen(bool open) { impl_->SetContextMenuOpen(open); }
 bool DockWindow::OwnsInputWindow(HWND window) const {

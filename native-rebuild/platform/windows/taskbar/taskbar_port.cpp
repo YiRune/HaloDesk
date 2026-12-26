@@ -1,4 +1,5 @@
 #include "platform/windows/taskbar/taskbar_port.h"
+#include "platform/windows/taskbar/explorer_taskbar.h"
 #include "platform/windows/taskbar/taskbar_core_process.h"
 #include "platform/windows/taskbar/taskbar_frameworks.h"
 #include "platform/windows/taskbar/taskbar_visibility.h"
@@ -27,9 +28,7 @@ std::uint64_t Created(HANDLE process) {
     return (static_cast<std::uint64_t>(birth.dwHighDateTime) << 32) | birth.dwLowDateTime;
 }
 bool Identity(HWND window, taskbar::Appearance& out) {
-    wchar_t name[64]{};
-    if (!GetClassNameW(window, name, 64) ||
-        (wcscmp(name, L"Shell_TrayWnd") && wcscmp(name, L"Shell_SecondaryTrayWnd"))) return false;
+    if (!IsExplorerTaskbar(window)) return false;
     DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!process) return false;
@@ -93,7 +92,7 @@ std::filesystem::path TaskbarStatusDirectory(const std::filesystem::path& fallba
     // LocalAppData directory instead.
     HANDLE impersonation = nullptr;
     HWND shellWindow = GetShellWindow();
-    if (!shellWindow) shellWindow = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!shellWindow) shellWindow = FindExplorerTaskbar();
     if (shellWindow) {
         DWORD shellPid = 0;
         GetWindowThreadProcessId(shellWindow, &shellPid);
@@ -223,7 +222,7 @@ WindowsTaskbarPort::~WindowsTaskbarPort() = default;
 Error WindowsTaskbarPort::Acquire(bool transparency, taskbar::Mode& mode) { return impl_->Acquire(transparency, mode); }
 void WindowsTaskbarPort::Release() { impl_->Release(); }
 Error WindowsTaskbarPort::ReadAutoHide(bool& value) {
-    const auto window = FindWindowW(L"Shell_TrayWnd", nullptr);
+    const auto window = FindExplorerTaskbar();
     if (!window) return Error::ReadAutoHide;
     APPBARDATA data{}; data.cbSize = sizeof(data); data.hWnd = window;
     value = (SHAppBarMessage(ABM_GETSTATE, &data) & ABS_AUTOHIDE) != 0;
@@ -232,7 +231,7 @@ Error WindowsTaskbarPort::ReadAutoHide(bool& value) {
 Error WindowsTaskbarPort::SetAutoHide(bool value) {
     if (!impl_->paths.allowSystemEffects) return Error::SystemEffectsDisabled;
     if (!impl_->ownership) return Error::Busy;
-    const auto window = FindWindowW(L"Shell_TrayWnd", nullptr);
+    const auto window = FindExplorerTaskbar();
     if (!window) return Error::ApplyAutoHide;
     APPBARDATA data{}; data.cbSize = sizeof(data); data.hWnd = window;
     const auto current = SHAppBarMessage(ABM_GETSTATE, &data);
@@ -252,9 +251,7 @@ Error WindowsTaskbarPort::ReadVisibility(std::vector<taskbar::Visibility>& outpu
     struct State { std::vector<taskbar::Visibility> found; bool ok = true; } state;
     EnumWindows([](HWND window, LPARAM data) -> BOOL {
         auto& state = *reinterpret_cast<State*>(data);
-        wchar_t name[64]{};
-        if (!GetClassNameW(window, name, 64) ||
-            (wcscmp(name, L"Shell_TrayWnd") && wcscmp(name, L"Shell_SecondaryTrayWnd"))) return TRUE;
+        if (!IsExplorerTaskbar(window)) return TRUE;
         taskbar::Visibility original;
         // A recognized taskbar whose identity cannot be verified is a failure,
         // not a non-taskbar. Otherwise a denied secondary screen silently drops

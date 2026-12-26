@@ -19,9 +19,12 @@
 
 namespace lume::platform::windows::control_center {
 namespace {
-constexpr UINT Frame = WM_APP + 0x71a, Results = WM_APP + 0x71b;
+constexpr UINT Frame = WM_APP + 0x71a, Results = WM_APP + 0x71b, TrayChanged = WM_APP + 0x71c;
 constexpr wchar_t ClassName[] = L"HaloDesk.QuickPanel";
-constexpr UINT_PTR RefreshWifi = 0x287, Settle = 0x288;
+constexpr UINT_PTR RefreshWifi = 0x287, Settle = 0x288, TrayRefresh = 0x289, TrayScroll = 0x28a;
+constexpr UINT_PTR TrayMenu = 0x28b;
+enum class MenuStep : unsigned { KeepWaiting, TrackOwner, WaitForExit, Clear, Close, Restore };
+extern "C" MenuStep hd_tray_menu_step(HWND input, bool settled);
 constexpr float Margin = 6.f;
 using Cmd = Command;
 bool SameRect(const RECT& a, const RECT& b) { return EqualRect(&a, &b) != FALSE; }
@@ -75,9 +78,9 @@ public:
     void Begin() {
         std::lock_guard lock(mutex_);
         ++generation_;
-        // A later surface supersedes pending tray invocations. Preserve committed device changes.
+        // A later surface supersedes pending reads. Preserve committed device changes.
         jobs_.erase(std::remove_if(jobs_.begin(), jobs_.end(),
-            [](const Job& j) { return j.target.command == Cmd::Empty || j.target.command == Cmd::Tray; }), jobs_.end());
+            [](const Job& j) { return j.target.command == Cmd::Empty; }), jobs_.end());
         done_.clear();
     }
     void Queue(HWND hwnd, Target target, Query query) {
@@ -117,14 +120,24 @@ struct QuickPanel::Impl {
     double changedAt = 0, dismissed = -1;
     unsigned dpi = 96;
     RECT destination{};
-    bool sliding = false, rightPress = false;
+    bool sliding = false;
+    UINT releaseButton = WM_LBUTTONUP;
+    POINT pressedAt{};
     unsigned wirelessRequest = 0;
     std::optional<bool> darkOverride;
     Target keyFocus;
-    QuickPanel::TrayUpdate onTray;
+    TrayCatalog tray;
+    TrayDrag drag;
+    bool trayPending = false, trackingMenu = false, waitingForExit = false;
+    std::optional<UINT_PTR> deferredResults;
+    std::uint64_t lastClick = 0;
+    ULONGLONG clickedAt = 0;
+    float scrollStep = 0;
+    POINT dragPoint{};
     unsigned ownerDpi() const { return std::max(1u, anchor.dpi); }
 
     ~Impl() {
+        tray.Stop();
         Hide();
         backend.reset();
         surface.Detach();
@@ -165,11 +178,17 @@ struct QuickPanel::Impl {
     }
     void Hide() {
         const bool restore = visible;
+        drag.Finish(view.devices.tray, false);
+        scrollStep = 0;
         open = entering = sliding = visible = queued = false;
+        deferredResults.reset();
         if (backend) backend->Begin();
         if (hwnd) {
             KillTimer(hwnd, RefreshWifi);
             KillTimer(hwnd, Settle);
+            KillTimer(hwnd, TrayRefresh);
+            KillTimer(hwnd, TrayScroll);
+            EndTrayMenu();
             if (GetCapture() == hwnd) ReleaseCapture();
             for (HWND window : {visual, hwnd}) {
                 if (!window) continue;
@@ -181,11 +200,13 @@ struct QuickPanel::Impl {
         if (restore && anchor.expanded) anchor.expanded(false);
         anchor = {};
         view = {};
+        lastClick = 0;
         perform = {};
         keyFocus = {};
     }
     void Close(bool deactivated = false) {
         if (!open) return;
+        EndTrayMenu();
         if (deactivated) dismissed = AnimationSeconds();
         if (reduced) { Hide(); return; }
         open = entering = sliding = false;
@@ -201,7 +222,6 @@ struct QuickPanel::Impl {
         view.networkName = snapshot.network;
         view.quiet = snapshot.quiet;
         view.focus = snapshot.focus;
-        view.pins = snapshot.pins;
     }
     bool Layout() {
         MONITORINFO info{sizeof(info)};
@@ -249,25 +269,101 @@ struct QuickPanel::Impl {
         keyFocus = view.pressed = view.hovered = {};
         view.spots.clear();
     }
-    void QueueTrayRead() {
-        backend->Queue(hwnd, {}, [this] {
-            auto tray = ReadTrayItems();
-            return [this, items = std::move(tray)]() mutable {
-                if (onTray) onTray(items);
-                if (!open) return;
-                ResetInteraction();
-                view.devices.tray = std::move(items);
-                view.loading = false;
-                Resize();
-            };
-        });
+    bool ShowsTray() const {
+        return view.page == Page::Main || view.page == Page::Background || view.page == Page::Tray;
     }
-    void InvokeTray(TrayItem item, bool context) {
-        Hide();
-        backend->Queue(hwnd, {Cmd::Tray}, [item = std::move(item), context] {
-            InvokeTrayItem(item, context);
-            return std::function<void()>{};
-        });
+    void RefreshTray() {
+        if (!open || !ShowsTray() || GetCapture() == hwnd) return;
+        trayPending = false;
+        KillTimer(hwnd, TrayRefresh);
+        auto items = tray.Read(anchor.order);
+        const auto& previous = view.devices.tray;
+        if (!std::equal(previous.begin(), previous.end(), items.begin(), items.end(),
+                        [](const auto& a, const auto& b) { return a.SameIdentity(b); })) {
+            if (view.hovered.command == Cmd::Tray) view.hovered = {};
+            if (keyFocus.command == Cmd::Tray) keyFocus = {};
+        }
+        view.devices.tray = std::move(items);
+        Invalidate();
+    }
+    void EndTrayMenu() {
+        if (trackingMenu) KillTimer(hwnd, TrayMenu);
+        trackingMenu = waitingForExit = false;
+    }
+    void CheckTrayMenu(bool settled) {
+        if (!trackingMenu || !open) return;
+        const auto step = hd_tray_menu_step(hwnd, settled);
+        if (step == MenuStep::KeepWaiting) return;
+        if (step == MenuStep::TrackOwner) {
+            KillTimer(hwnd, TrayMenu);
+            waitingForExit = false;
+        } else if (step == MenuStep::WaitForExit) {
+            if (!waitingForExit) SetTimer(hwnd, TrayMenu, 120, nullptr);
+            waitingForExit = true;
+        } else {
+            EndTrayMenu();
+            if (step == MenuStep::Close) Close(true);
+            if (step == MenuStep::Restore) SetForegroundWindow(hwnd);
+        }
+    }
+    void ClickTray(std::size_t index, TrayClick click, POINT point) {
+        if (index >= view.devices.tray.size()) return;
+        const auto& item = view.devices.tray[index];
+        const auto now = GetTickCount64();
+        if (click == TrayClick::Left && lastClick == item.registration && now - clickedAt < GetDoubleClickTime())
+            click = TrayClick::Double;
+        lastClick = click == TrayClick::Left ? item.registration : 0;
+        clickedAt = now;
+        EndTrayMenu();
+        if (click == TrayClick::Right) {
+            trackingMenu = true;
+            SetTimer(hwnd, TrayMenu, 500, nullptr);
+        }
+        if (!tray.Invoke(item, click, point) && open) {
+            EndTrayMenu();
+            RefreshTray();
+        }
+    }
+    void DragTray(Target hit, POINT point, float y) {
+        dragPoint = point;
+        if (!drag.Started()) {
+            if (std::abs(point.x - pressedAt.x) < GetSystemMetricsForDpi(SM_CXDRAG, dpi) &&
+                std::abs(point.y - pressedAt.y) < GetSystemMetricsForDpi(SM_CYDRAG, dpi)) return;
+            lastClick = 0;
+            drag.Begin(view.devices.tray, view.pressed.index);
+            surface.Input(Feedback::Release);
+        }
+        if (hit.command == Cmd::Tray && drag.Preview(view.devices.tray, hit.index)) Invalidate();
+        const auto& body = view.body;
+        float step = 0;
+        if (view.page == Page::Tray && view.scrollLimit > 0) {
+            if (y <= body.y + 18) step = -14;
+            else if (y >= body.y + body.height - 18) step = 14;
+        }
+        if (step == scrollStep) return;
+        scrollStep = step;
+        if (step) SetTimer(hwnd, TrayScroll, 32, nullptr);
+        else KillTimer(hwnd, TrayScroll);
+    }
+    void DropTray(Target hit, float x, float y) {
+        bool saved = false;
+        // Retain the preview in the gutters between adjacent slots. Leave
+        // the original order intact when dropped outside the tray.
+        const bool inside = hit.command == Cmd::Tray || (hit.command == Cmd::Empty &&
+            std::any_of(view.spots.begin(), view.spots.end(), [x, y](const Spot& spot) {
+                const auto& r = spot.bounds;
+                return spot.target.command == Cmd::Tray && x >= r.x - 4 && x <= r.x + r.width + 4 &&
+                       y >= r.y - 4 && y <= r.y + r.height + 4;
+            }));
+        if (inside && anchor.saveOrder) {
+            if (hit.command == Cmd::Tray) drag.Preview(view.devices.tray, hit.index);
+            auto order = MergeTrayOrder(anchor.order, view.devices.tray);
+            saved = order == anchor.order || anchor.saveOrder(order);
+            if (saved) anchor.order = std::move(order);
+            else view.message = L"无法保存后台应用顺序";
+        }
+        drag.Finish(view.devices.tray, saved);
+        Invalidate();
     }
     void ReadSound() {
         backend->Queue(hwnd, {}, [this] {
@@ -326,6 +422,10 @@ struct QuickPanel::Impl {
         view.message.clear();
         view.reading = false;
         view.page = page;
+        if (ShowsTray()) {
+            view.devices.tray = tray.Read(anchor.order);
+            trayPending = false;
+        }
         view.scroll = 0;
         entering = !reduced;
         changedAt = AnimationSeconds();
@@ -334,9 +434,8 @@ struct QuickPanel::Impl {
         else if (page == Page::Sound) ReadSound();
         else if (page == Page::Power) ReadPower();
     }
-    void Fetch(bool includeTray = true) {
+    void Fetch() {
         const auto screen = monitor;
-        if (includeTray) QueueTrayRead();
         ReadPower();
         ReadSound();
         backend->Queue(hwnd, {}, [this] {
@@ -424,7 +523,7 @@ struct QuickPanel::Impl {
             if (view.page != page && anchor.background != next.background) {
                 anchor.background = next.background;
                 Navigate(page);
-                if (page == Page::Main) Fetch(false);
+                if (page == Page::Main) Fetch();
             } else Close();
             return true;
         }
@@ -443,6 +542,8 @@ struct QuickPanel::Impl {
         if (!ThemeRegistryValue(L"ColorPrevalence", 0)) view.theme.accent = 0x8d7df9;
         view.page = page;
         view.layout = anchor.layout;
+        view.devices.tray = tray.Read(anchor.order);
+        trayPending = false;
         SetStatus(snapshot);
         open = true;
         entering = !reduced;
@@ -458,8 +559,7 @@ struct QuickPanel::Impl {
         SetForegroundWindow(hwnd);
         if (!IsWindowVisible(hwnd) || !IsWindowVisible(visual)) { Hide(); return true; }
         if (!resume && anchor.expanded) anchor.expanded(true);
-        if (page == Page::Background) QueueTrayRead();
-        else Fetch();
+        if (page == Page::Main) Fetch();
         return true;
     }
     void Invalidate() {
@@ -516,28 +616,21 @@ struct QuickPanel::Impl {
         }
         Invalidate();
     }
-    void Invoke(Target t, bool context = false) {
+    void Invoke(Target t, TrayClick click = TrayClick::Left, std::optional<POINT> point = std::nullopt) {
         if (!open || t.IsSlider() || t.command == Cmd::Empty) return;
         const auto command = t.command;
         auto call = perform;
         const auto launch = [this](const wchar_t* uri) { Hide(); OpenPage(uri); };
         switch (command) {
         case Cmd::Tray: {
-            if (t.index >= view.devices.tray.size()) return;
-            InvokeTray(view.devices.tray[t.index], context);
-            return;
-        }
-        case Cmd::TrayPin: {
-            if (t.index >= view.devices.tray.size() || !anchor.pin) return;
-            const auto key = view.devices.tray[t.index].pinKey;
-            const bool pin = std::find(view.pins.begin(), view.pins.end(), key) == view.pins.end();
-            auto change = anchor.pin;
-            if (!key.empty() && change(key, pin) && open) {
-                const auto it = std::find(view.pins.begin(), view.pins.end(), key);
-                if (pin && it == view.pins.end()) view.pins.push_back(key);
-                if (!pin && it != view.pins.end()) view.pins.erase(it);
-                Invalidate();
+            if (!point) {
+                const auto* spot = view.Find(t);
+                if (!spot) return;
+                const auto& r = spot->bounds;
+                point = POINT{destination.left + std::lround((r.x + r.width * .5f) * dpi / 96.f),
+                              destination.top + std::lround((r.y + r.height * .5f) * dpi / 96.f)};
             }
+            ClickTray(t.index, click, *point);
             return;
         }
         case Cmd::Back: Navigate(anchor.background ? Page::Background : Page::Main); return;
@@ -608,6 +701,8 @@ struct QuickPanel::Impl {
         const Target hit = surface.Hit(x, y);
         keyFocus = {};
         if (message == WM_MOUSEMOVE) {
+            if (GetCapture() == hwnd && view.pressed.command == Cmd::Tray && releaseButton == WM_LBUTTONUP)
+                DragTray(hit, point, y);
             if (sliding) {
                 if (const auto* spot = view.Find(view.pressed)) Slider(view.pressed, spot->Percentage(x));
             }
@@ -618,8 +713,10 @@ struct QuickPanel::Impl {
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
             TrackMouseEvent(&track);
         } else if ((message == WM_LBUTTONDOWN && hit.command != Cmd::Empty) ||
-                   (message == WM_RBUTTONDOWN && hit.command == Cmd::Tray)) {
-            rightPress = message == WM_RBUTTONDOWN;
+                   ((message == WM_RBUTTONDOWN || message == WM_MBUTTONDOWN) && hit.command == Cmd::Tray)) {
+            if (GetCapture() == hwnd) return;
+            releaseButton = message == WM_RBUTTONDOWN ? WM_RBUTTONUP : message == WM_MBUTTONDOWN ? WM_MBUTTONUP : WM_LBUTTONUP;
+            pressedAt = point;
             SetCapture(hwnd);
             sliding = hit.IsSlider();
             view.pressed = view.hovered = hit;
@@ -628,13 +725,19 @@ struct QuickPanel::Impl {
             if (sliding) {
                 if (const auto* spot = view.Find(hit)) Slider(hit, spot->Percentage(x));
             }
-        } else if ((rightPress ? message == WM_RBUTTONUP : message == WM_LBUTTONUP) && GetCapture() == hwnd) {
-            const bool invoke = view.pressed == hit && !sliding;
+        } else if (message == releaseButton && GetCapture() == hwnd) {
+            const bool invoke = view.pressed == hit && !sliding && !drag.Started();
+            if (drag.Started()) DropTray(hit, x, y);
             ReleaseCapture();
-            if (invoke) Invoke(hit, message == WM_RBUTTONUP);
+            if (invoke) Invoke(hit, message == WM_RBUTTONUP ? TrayClick::Right :
+                                    message == WM_MBUTTONUP ? TrayClick::Middle : TrayClick::Left, point);
         }
     }
     void Key(WPARAM key) {
+        if (GetCapture() == hwnd) {
+            if (key == VK_ESCAPE) ReleaseCapture();
+            return;
+        }
         if (key == VK_ESCAPE || key == VK_BACK) {
             if (open && view.page != Page::Main && view.page != Page::Background) Navigate(anchor.background ? Page::Background : Page::Main);
             else if (key == VK_ESCAPE) Close();
@@ -647,6 +750,7 @@ struct QuickPanel::Impl {
         }
         if (!open || entering || view.spots.empty()) return;
         const auto* spot = view.Find(keyFocus);
+        if (spot && key == VK_APPS && keyFocus.command == Cmd::Tray) { Invoke(keyFocus, TrayClick::Right); return; }
         if (spot && (key == VK_RETURN || key == VK_SPACE)) { Invoke(keyFocus); return; }
         if (spot && spot->target.IsSlider() && (key == VK_LEFT || key == VK_RIGHT)) {
             Slider(keyFocus, spot->value + (key == VK_RIGHT ? 2 : -2));
@@ -667,20 +771,46 @@ struct QuickPanel::Impl {
         auto* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(window, GWLP_USERDATA));
         if (!self) return DefWindowProcW(window, msg, w, l);
         switch (msg) {
+        case TrayChanged:
+            self->trayPending = true;
+            if (self->open && self->ShowsTray()) SetTimer(window, TrayRefresh, 32, nullptr);
+            return 0;
         case Frame:
             if (!self->Paint()) self->Hide();
             return 0;
         case Results:
-            if (self->backend) self->backend->Dispatch(w);
+            // Initial device queries can change the height and hit map.
+            // Keep the layout stable until the pointer gesture has finished.
+            if (GetCapture() == window) self->deferredResults = w;
+            else if (self->backend) self->backend->Dispatch(w);
             return 0;
         case WM_TIMER:
+            if (w == TrayMenu) { self->CheckTrayMenu(true); return 0; }
+            if (w == TrayRefresh) {
+                KillTimer(window, TrayRefresh);
+                self->RefreshTray();
+                return 0;
+            }
+            if (w == TrayScroll) {
+                if (self->drag.Started() && GetCapture() == window && self->surface.Scroll(self->view, self->scrollStep)) {
+                    auto [x, y] = self->Local(self->dragPoint);
+                    const auto hit = self->surface.Hit(x, y);
+                    if (hit.command == Cmd::Tray && self->drag.Preview(self->view.devices.tray, hit.index))
+                        self->Invalidate();
+                } else {
+                    self->scrollStep = 0;
+                    KillTimer(window, TrayScroll);
+                }
+                return 0;
+            }
             if (w == Settle) { self->SettleMotion(); return 0; }
             if (w != RefreshWifi) break;
             KillTimer(window, RefreshWifi);
             if (self->open && self->view.page == Page::Wifi) self->ReadWireless();
             return 0;
         case WM_ACTIVATE:
-            if (LOWORD(w) == WA_INACTIVE) self->Close(true);
+            if (self->trackingMenu) self->CheckTrayMenu(false);
+            else if (LOWORD(w) == WA_INACTIVE) self->Close(true);
             return 0;
         case WM_CLOSE: case WM_CANCELMODE: case WM_DISPLAYCHANGE:
             self->Hide(); return 0;
@@ -691,6 +821,17 @@ struct QuickPanel::Impl {
             if (!w && self->open) self->Hide();
             break;
         case WM_CAPTURECHANGED:
+            KillTimer(window, TrayScroll);
+            if (self->deferredResults) {
+                if (self->open) PostMessageW(window, Results, *self->deferredResults, 0);
+                self->deferredResults.reset();
+            }
+            if (self->trayPending && self->open && self->ShowsTray()) SetTimer(window, TrayRefresh, 32, nullptr);
+            self->scrollStep = 0;
+            if (self->drag.Started()) {
+                self->drag.Finish(self->view.devices.tray, false);
+                self->Invalidate();
+            }
             self->view.pressed = {};
             self->sliding = false;
             self->surface.Input(Feedback::Release);
@@ -699,6 +840,7 @@ struct QuickPanel::Impl {
             self->view.hovered = {};
             self->surface.Input(Feedback::Hover);
             return 0;
+        case WM_MBUTTONDOWN: case WM_MBUTTONUP:
         case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_MOUSEMOVE: {
             POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
             ClientToScreen(window, &pt);
@@ -734,25 +876,20 @@ struct QuickPanel::Impl {
 };
 
 QuickPanel::QuickPanel() = default;
-void QuickPanel::SetTrayUpdate(TrayUpdate callback) {
+bool QuickPanel::StartTray() {
     if (!impl_) impl_ = std::make_unique<Impl>();
-    impl_->onTray = std::move(callback);
+    return impl_->Create() && impl_->tray.Start(impl_->hwnd, TrayChanged);
 }
 std::shared_ptr<const WidgetBitmap> QuickPanel::StatusImage(const DockSystemTrayStatus& status,
                                                           const DockStatusLayout& layout) {
-    if (!impl_ || !impl_->Create() || !impl_->surface.Attach(impl_->visual)) return {};
+    if (!impl_) impl_ = std::make_unique<Impl>();
+    if (!impl_->Create() || !impl_->surface.Attach(impl_->visual)) return {};
     PanelView idle;
     idle.status = status;
     idle.layout = layout;
     idle.networkName = status.network;
     idle.theme.dark = !status.lightTheme;
     return impl_->surface.StatusImage(idle);
-}
-void QuickPanel::RefreshTray() {
-    if (impl_ && impl_->Create()) impl_->QueueTrayRead();
-}
-void QuickPanel::ActivateTray(const TrayItem& item, bool context) {
-    if (impl_ && impl_->Create()) impl_->InvokeTray(item, context);
 }
 QuickPanel::~QuickPanel() = default;
 void QuickPanel::Stop() { impl_.reset(); }
@@ -768,6 +905,8 @@ bool QuickPanel::Toggle(PanelAnchor anchor, const DockSnapshot& snapshot, Action
 }
 void QuickPanel::Update(const DockSnapshot& snapshot) {
     if (!impl_ || !impl_->open) return;
+    impl_->CheckTrayMenu(false);
+    if (!impl_->open) return;
     if (window_layer::Suppressed(impl_->hwnd) ||
         (AnimationSeconds() - impl_->changedAt > .2 && (IsTrayOverflowOpen() || IsQuickSettingsOpen()))) {
         Hide();
@@ -784,7 +923,7 @@ void QuickPanel::Update(const DockSnapshot& snapshot) {
         old.batteryAc == next.batteryAc && old.batteryCharging == next.batteryCharging &&
         old.batteryPowerSaver == next.batteryPowerSaver && old.batteryLabel == next.batteryLabel &&
         impl_->view.networkName == snapshot.network &&
-        impl_->view.quiet == snapshot.quiet && impl_->view.focus == snapshot.focus && impl_->view.pins == snapshot.pins) return;
+        impl_->view.quiet == snapshot.quiet && impl_->view.focus == snapshot.focus) return;
     impl_->SetStatus(snapshot);
     impl_->Invalidate();
 }

@@ -113,7 +113,7 @@ impl Snapshot {
             let name = row.name.read();
             match row.kind {
                 0 => {
-                    let available = !row.pixels.is_null() && (1..=256).contains(&row.width) && (1..=256).contains(&row.height);
+                    let available = !row.pixels.is_null() && (1..=512).contains(&row.width) && (1..=512).contains(&row.height);
                     let image = available.then(|| {
                         let bytes = (row.width * row.height * 4) as usize;
                         // SAFETY: the host bounds-checks the pixel count before passing the pointer.
@@ -126,7 +126,7 @@ impl Snapshot {
                         }
                         Bitmap::new(row.width, row.height, data.to_vec())
                     });
-                    st.tray.push(Tray { tip: name, image, pinned: active, can_pin: secondary });
+                    st.tray.push(Tray { tip: name, image });
                 }
                 1 => st.net.networks.push(Network {
                     ssid: name, signal: row.value.clamp(0,100) as u32, secure: secondary, connected: active,

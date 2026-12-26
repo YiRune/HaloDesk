@@ -1,5 +1,6 @@
 #include "platform/windows/dynamic_island/notification_receiver.h"
 #include "platform/windows/diagnostics/runtime_log.h"
+#include "platform/windows/taskbar/explorer_taskbar.h"
 #include <windows.h>
 #include <appmodel.h>
 #include <shldisp.h>
@@ -389,7 +390,7 @@ bool InvokeTrayNotificationIconWithSession(TrayUiaSession& uia, std::string_view
     const auto started = GetTickCount64();
     if (!uia.EnsureReady()) return false;
 
-    const HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    const HWND tray = FindExplorerTaskbar();
     if (!tray) return false;
     DWORD trayPid = 0;
     GetWindowThreadProcessId(tray, &trayPid);

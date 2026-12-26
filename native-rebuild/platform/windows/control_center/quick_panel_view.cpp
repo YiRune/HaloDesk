@@ -70,7 +70,7 @@ void hd_panel_hit(const void*, float*, float*, Target*);
 
 bool HasPixels(const TrayItem& item) {
     const auto& image = item.image;
-    return image && image->width && image->height && image->width <= 256 && image->height <= 256 &&
+    return image && image->width && image->height && image->width <= 512 && image->height <= 512 &&
            image->pixels.size() == image->width * image->height;
 }
 
@@ -81,8 +81,7 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
     rows.reserve(d.tray.size() + d.wireless.networks.size() + d.paired.size() +
                  d.outputs.size() + d.mixer.size() + d.power.plans.size());
     for (const auto& item : d.tray) {
-        const bool pinned = std::find(v.pins.begin(), v.pins.end(), item.pinKey) != v.pins.end();
-        Row r{item.label, nullptr, 0, 0, RowKind::Tray, 0, pinned, !item.pinKey.empty()};
+        Row r{item.label, nullptr, 0, 0, RowKind::Tray, 0, 0, 0};
         const auto& image = item.image;
         if (HasPixels(item)) {
             r.pixels = image->pixels.data();

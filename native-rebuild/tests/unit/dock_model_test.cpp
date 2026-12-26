@@ -947,80 +947,80 @@ int main() {
         auto makeTrayKey = [](unsigned index) {
             constexpr char hex[] = "0123456789abcdef";
             std::string id = "tray:v1:";
-            id.append(30, '0');
+            id.append(29, '0');
+            id.push_back(hex[(index >> 8) & 0xf]);
             id.push_back(hex[(index >> 4) & 0xf]);
             id.push_back(hex[index & 0xf]);
             return id;
         };
-        const std::string t1 = makeTrayKey(1), t2 = makeTrayKey(2), t3 = makeTrayKey(3), t4 = makeTrayKey(4);
-        Preferences trayPins;
-        Check(Kind::TrayPin > Kind::Clock && !IsDockPin(Kind::TrayPin),
-              "Kind::TrayPin is appended last without changing projection classification");
-        Check(SetTrayPin(trayPins, t1, true) == Change::Changed &&
-              SetTrayPin(trayPins, t1, true) == Change::Unchanged &&
-              SetTrayPin(trayPins, t2, true) == Change::Changed &&
-              SetTrayPin(trayPins, t3, true) == Change::Changed &&
-              trayPins.trayPins == std::vector<std::string>{t1, t2, t3},
-              "SetTrayPin adds unique opaque keys in order");
-        Check(MoveTrayPin(trayPins, t1, 2) == Change::Changed &&
-              trayPins.trayPins == std::vector<std::string>{t2, t3, t1} &&
-              MoveTrayPin(trayPins, t1, 99) == Change::Unchanged &&
-              MoveTrayPin(trayPins, t2, 99) == Change::Changed &&
-              trayPins.trayPins == std::vector<std::string>{t3, t1, t2} &&
-              MoveTrayPin(trayPins, t2, 0) == Change::Changed &&
-              trayPins.trayPins == std::vector<std::string>{t2, t3, t1} &&
-              MoveTrayPin(trayPins, t3, 1) == Change::Unchanged &&
-              MoveTrayPin(trayPins, t4, 0) == Change::Invalid &&
-              MoveTrayPin(trayPins, "WeChat", 0) == Change::Invalid,
-              "MoveTrayPin reorders to post-removal index, clamps end, and rejects missing or invalid keys");
+        const std::string t1 = makeTrayKey(1), t2 = makeTrayKey(2), t3 = makeTrayKey(3);
+        Check(MaxTrayOrder == 512, "MaxTrayOrder is 512");
+        Preferences tray;
+        tray.enabled = true;
+        tray.iconScale = 90;
+        tray.pinned = {"C:\\Apps\\Keep.exe"};
+        tray.trayOrder = {t2, t3, t1};
         std::string encoded;
         Preferences reopened;
-        Check(Encode(trayPins, encoded) && encoded.find("\"trayPins\"") != std::string::npos &&
-              Decode(encoded, reopened, key) && reopened.trayPins == trayPins.trayPins,
-              "trayPins round-trips in saved order");
-        Check(SetTrayPin(trayPins, t2, false) == Change::Changed &&
-              SetTrayPin(trayPins, t2, false) == Change::Unchanged &&
-              trayPins.trayPins == std::vector<std::string>{t3, t1},
-              "SetTrayPin removes pinned keys while preserving order");
-        Preferences single;
-        Check(SetTrayPin(single, t1, true) == Change::Changed &&
-              MoveTrayPin(single, t1, 0) == Change::Unchanged &&
-              MoveTrayPin(single, t1, 99) == Change::Unchanged &&
-              SetTrayPin(single, t1, false) == Change::Changed &&
-              Encode(single, encoded) && encoded.find("\"trayPins\"") == std::string::npos &&
-              Decode(encoded, reopened, key) && reopened.trayPins.empty(),
-              "empty trayPins is omitted from encoded preferences");
+        Check(Valid(tray, key) && Encode(tray, encoded) &&
+              encoded.find("\"trayOrder\"") != std::string::npos &&
+              encoded.find("\"trayPins\"") == std::string::npos &&
+              Decode(encoded, reopened, key) && reopened.trayOrder == tray.trayOrder &&
+              reopened.enabled && reopened.iconScale == 90 && reopened.pinned == tray.pinned,
+              "trayOrder round-trips in saved order alongside normal preferences without writing trayPins");
+        Preferences emptyOrder;
+        Check(Encode(emptyOrder, encoded) &&
+              encoded.find("\"trayOrder\"") == std::string::npos &&
+              encoded.find("\"trayPins\"") == std::string::npos &&
+              Decode(encoded, reopened, key) && reopened.trayOrder.empty(),
+              "empty trayOrder omits both trayOrder and trayPins when encoded");
+        const std::string legacy = R"({"version":1,"enabled":true,"frosted":false,"iconScale":88,
+            "pinned":["C:\\Apps\\Legacy.exe"],"added":[],"trayPins":[")" + t3 + R"(",")" + t1 + R"("]})";
+        Check(Decode(legacy, reopened, key) &&
+              reopened.trayOrder == std::vector<std::string>{t3, t1} &&
+              reopened.enabled && reopened.iconScale == 88 &&
+              reopened.pinned == std::vector<std::string>{"C:\\Apps\\Legacy.exe"},
+              "legacy trayPins initializes trayOrder while preserving other preferences");
+        Check(Encode(reopened, encoded) &&
+              encoded.find("\"trayOrder\"") != std::string::npos &&
+              encoded.find("\"trayPins\"") == std::string::npos,
+              "re-encoding migrated legacy trayPins writes only trayOrder");
+        const std::string both = R"({"version":1,"enabled":false,"frosted":false,"pinned":[],"added":[],
+            "trayOrder":[")" + t1 + R"("],"trayPins":[")" + t2 + R"("]})";
+        Check(!Decode(both, reopened, key), "Decode rejects JSON containing both trayOrder and trayPins");
         Check(Decode(R"({"version":1,"enabled":false,"frosted":false,"pinned":[],"added":[]})", reopened, key) &&
-              reopened.trayPins.empty(), "legacy preferences without trayPins load empty");
+              reopened.trayOrder.empty(), "legacy preferences without trayOrder or trayPins load empty");
         for (const auto* badKey : {"", "WeChat", "C:\\Apps\\app.exe", "tray:v1:", "tray:v1:0123",
                                    "tray:v1:0000000000000000000000000000000A",
                                    "tray:v2:00000000000000000000000000000001"}) {
             Preferences rejected;
-            Check(SetTrayPin(rejected, badKey, true) == Change::Invalid && rejected.trayPins.empty(),
-                  "SetTrayPin rejects empty, plaintext, path, and malformed keys");
-            rejected.trayPins = {badKey};
+            rejected.trayOrder = {badKey};
             Check(!Valid(rejected, key) && !Encode(rejected, encoded),
-                  "Valid and Encode reject invalid trayPins entries");
+                  "Valid and Encode reject empty, plaintext, path, and malformed trayOrder entries");
         }
-        const std::string prefix = R"({"version":1,"enabled":false,"frosted":false,"pinned":[],"added":[],"trayPins":)";
+        const std::string prefix = R"({"version":1,"enabled":false,"frosted":false,"pinned":[],"added":[],"trayOrder":)";
         Check(!Decode(prefix + R"("bad"})", reopened, key) &&
               !Decode(prefix + R"([123]})", reopened, key) &&
               !Decode(prefix + R"(["WeChat"]})", reopened, key) &&
               !Decode(prefix + R"(["C:\\Apps\\app.exe"]})", reopened, key) &&
               !Decode(prefix + "[\"" + t1 + "\",\"" + t1 + "\"]}", reopened, key),
-              "Decode rejects non-array, non-string, plaintext, path, and duplicate trayPins");
+              "Decode rejects non-array, non-string, plaintext, path, and duplicate trayOrder");
         Preferences limit;
-        for (unsigned i = 0; i < MaxTrayPins; ++i)
-            Check(SetTrayPin(limit, makeTrayKey(i), true) == Change::Changed, "fill trayPins up to MaxTrayPins");
-        Check(SetTrayPin(limit, makeTrayKey(MaxTrayPins), true) == Change::Limit &&
-              limit.trayPins.size() == MaxTrayPins, "SetTrayPin enforces MaxTrayPins limit");
-        std::string tooMany = "[";
-        for (unsigned i = 0; i <= MaxTrayPins; ++i) {
-            if (i) tooMany += ',';
-            tooMany += '"' + makeTrayKey(i) + '"';
+        std::string exactMax = "[";
+        for (unsigned i = 0; i < MaxTrayOrder; ++i) {
+            const auto k = makeTrayKey(i);
+            limit.trayOrder.push_back(k);
+            if (i) exactMax += ',';
+            exactMax += '"' + k + '"';
         }
-        tooMany += ']';
-        Check(!Decode(prefix + tooMany + "}", reopened, key), "Decode rejects more than MaxTrayPins entries");
+        exactMax += ']';
+        Check(Valid(limit, key) && Encode(limit, encoded) &&
+              Decode(prefix + exactMax + "}", reopened, key) && reopened.trayOrder == limit.trayOrder,
+              "trayOrder accepts MaxTrayOrder (512) unique keys");
+        limit.trayOrder.push_back(makeTrayKey(MaxTrayOrder));
+        Check(!Valid(limit, key) && !Encode(limit, encoded), "Valid and Encode reject more than MaxTrayOrder entries");
+        const std::string tooMany = exactMax.substr(0, exactMax.size() - 1) + ",\"" + makeTrayKey(MaxTrayOrder) + "\"]";
+        Check(!Decode(prefix + tooMany + "}", reopened, key), "Decode rejects more than MaxTrayOrder entries");
     }
     if (failures) return 1;
     std::cout << "dock model passed\n";

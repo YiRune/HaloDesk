@@ -8,7 +8,6 @@ struct DockSnapshot {
     DockSystemTrayStatus status;
     std::wstring network;
     bool quiet = false, focus = false;
-    std::vector<std::string> pins;
 };
 struct PanelAnchor {
     RECT capsule{}, bar{};
@@ -17,16 +16,14 @@ struct PanelAnchor {
     bool background = false;
     DockStatusLayout layout{};
     std::function<void(bool)> expanded;
-    std::function<bool(const std::string&, bool)> pin;
+    TrayOrder order;
+    std::function<bool(const TrayOrder&)> saveOrder;
 };
 class QuickPanel {
 public:
     using Action = std::function<void(Command, int value)>;
-    using TrayUpdate = std::function<void(const std::vector<TrayItem>&)>;
-    void SetTrayUpdate(TrayUpdate callback);
+    bool StartTray();
     std::shared_ptr<const WidgetBitmap> StatusImage(const DockSystemTrayStatus&, const DockStatusLayout&);
-    void RefreshTray();
-    void ActivateTray(const TrayItem& item, bool context);
     QuickPanel();
     ~QuickPanel();
     bool Toggle(PanelAnchor, const DockSnapshot&, Action);

@@ -1,4 +1,5 @@
 #include "platform/windows/taskbar/taskbar_desktop_recovery.h"
+#include "platform/windows/taskbar/explorer_taskbar.h"
 #include "platform/windows/lume_window_ids.h"
 #include "platform/windows/shell_surface.h"
 #include "platform/windows/diagnostics/runtime_log.h"
@@ -17,17 +18,6 @@ bool Class(HWND window, const wchar_t* expected) {
 }
 DWORD Process(HWND window) {
     DWORD pid = 0; GetWindowThreadProcessId(window, &pid); return pid;
-}
-bool Explorer(DWORD pid) {
-    const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!process) return false;
-    wchar_t path[32768]{}, windows[MAX_PATH]{}; DWORD length = 32768;
-    const bool read = QueryFullProcessImageNameW(process, 0, path, &length) != FALSE;
-    CloseHandle(process);
-    const UINT count = GetWindowsDirectoryW(windows, MAX_PATH);
-    if (!read || !count || count >= MAX_PATH) return false;
-    const std::wstring expected = std::wstring(windows) + L"\\explorer.exe";
-    return _wcsicmp(path, expected.c_str()) == 0;
 }
 bool Uncloaked(HWND window) {
     DWORD cloak = 1;
@@ -61,11 +51,12 @@ bool AtMonitorEdge(const RECT& bar, const RECT& monitor) {
     return horizontal || vertical;
 }
 bool Tray(HWND window, DWORD shell) {
+    wchar_t name[64]{};
     return shell && Process(window) == shell && GetAncestor(window, GA_ROOT) == window &&
-        (Class(window, L"Shell_TrayWnd") || Class(window, L"Shell_SecondaryTrayWnd"));
+        GetClassNameW(window, name, 64) && explorer_taskbar::IsClass(name);
 }
 bool AutoHide(DWORD shell) {
-    const HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr);
+    const HWND primary = FindExplorerTaskbar();
     if (!Tray(primary, shell) || IsHungAppWindow(primary)) return true;
     APPBARDATA data{}; data.cbSize = sizeof(data); data.hWnd = primary;
     return (SHAppBarMessage(ABM_GETSTATE, &data) & ABS_AUTOHIDE) != 0;
@@ -124,7 +115,7 @@ HWND CurrentDesktop() {
     if (!foreground || (!Class(foreground, L"Progman") && !Class(foreground, L"WorkerW")) ||
         GetAncestor(foreground, GA_ROOT) != foreground || !IsWindowVisible(foreground) || IsIconic(foreground)) return nullptr;
     const DWORD shell = Process(GetShellWindow());
-    if (!shell || Process(foreground) != shell || !Explorer(shell) || !Uncloaked(foreground)) return nullptr;
+    if (!shell || Process(foreground) != shell || !explorer_taskbar::IsExplorerImage(shell) || !Uncloaked(foreground)) return nullptr;
     return foreground;
 }
 int Recovery::Tick(HWND settledDesktop, bool suppressed) {

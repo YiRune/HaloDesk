@@ -8,7 +8,7 @@ use std::rc::Rc;
 pub enum Command {
     Empty, Wifi, NetworkPage, Bluetooth, BluetoothPage, Mute, SoundPage, Power,
     Brightness, Volume, Mixer, Channel, Quiet, Focus, Screenshot, Night, Cast,
-    Accessibility, Picker, SessionMenu, Tray, TrayPin, Lock, Settings,
+    Accessibility, Picker, SessionMenu, Tray, Lock, Settings,
     Back, TrayPage, WifiSettings, BluetoothSettings, AudioSettings, PowerSettings,
     Privacy, Network, Output, Mode, Plan, ChannelMute, Appearance
 }
@@ -44,7 +44,7 @@ pub struct Sound {
     pub available: bool, pub volume: f32, pub muted: bool,
     pub device: usize, pub devices: Vec<Output>, pub sessions: Vec<Session>,
 }
-pub struct Tray { pub tip: String, pub pinned: bool, pub can_pin: bool, pub image: Option<Rc<Bitmap>> }
+pub struct Tray { pub tip: String, pub image: Option<Rc<Bitmap>> }
 pub enum IconRef { Tray(usize) }
 
 pub struct State {

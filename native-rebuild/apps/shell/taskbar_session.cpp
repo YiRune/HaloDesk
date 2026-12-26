@@ -1,4 +1,5 @@
 #include "apps/shell/taskbar_session.h"
+#include "platform/windows/taskbar/explorer_taskbar.h"
 #include "platform/windows/taskbar/taskbar_desktop_recovery.h"
 #include "platform/windows/diagnostics/runtime_log.h"
 #include "vendor/nlohmann/json.hpp"
@@ -224,13 +225,11 @@ struct TaskbarSession::Impl {
             recoveryOwner->ArmRecovery(eventTime, event); return;
         }
         if (object != OBJID_WINDOW || child != CHILDID_SELF || !target) return;
+        DWORD targetProcess = 0;
+        if (!GetWindowThreadProcessId(target, &targetProcess) || targetProcess != recoveryOwner->trayProcess) return;
         wchar_t name[64]{};
-        DWORD targetProcess = 0; GetWindowThreadProcessId(target, &targetProcess);
-        if (GetClassNameW(target, name, 64) &&
-            (!wcscmp(name, L"Shell_TrayWnd") || !wcscmp(name, L"Shell_SecondaryTrayWnd")))
-            recoveryOwner->ArmRecovery(eventTime, event);
-        else if (targetProcess == recoveryOwner->trayProcess &&
-            (!wcscmp(name, L"Progman") || !wcscmp(name, L"WorkerW")))
+        if (GetClassNameW(target, name, 64) && (platform::windows::explorer_taskbar::IsClass(name) ||
+            !wcscmp(name, L"Progman") || !wcscmp(name, L"WorkerW")))
             recoveryOwner->ArmRecovery(eventTime, event);
     }
     Notify notify;

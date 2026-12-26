@@ -2,6 +2,7 @@
 #include "platform/windows/organizer/dock_shell_menu.h"
 #include "platform/windows/organizer/shell_open.h"
 #include "platform/windows/shell_location.h"
+#include "platform/windows/taskbar/explorer_taskbar.h"
 #include "platform/windows/windows_settings.h"
 #include <windows.h>
 #include <appmodel.h>
@@ -497,9 +498,7 @@ void RestoreDesktopIconsOnCrash() {
 void RestoreTaskbarsOnCrash(const wchar_t* stateFilePath) {
     EnumWindows([](HWND window,LPARAM)->BOOL {
         constexpr wchar_t ownerMark[]=L"Lume.Taskbar.FullyHidden.v1";
-        wchar_t name[64]{};
-        if(!GetClassNameW(window,name,64)||
-           (wcscmp(name,L"Shell_TrayWnd")!=0&&wcscmp(name,L"Shell_SecondaryTrayWnd")!=0))return TRUE;
+        if(!lume::platform::windows::IsExplorerTaskbar(window))return TRUE;
         const auto style=GetWindowLongPtrW(window,GWL_EXSTYLE);
         const bool marked=GetPropW(window,ownerMark)!=nullptr;
         bool alphaZero=false;
@@ -555,7 +554,7 @@ void RestoreTaskbarsOnCrash(const wchar_t* stateFilePath) {
         return content.compare(valueStart,std::strlen(expected),expected)==0;
     };
     if(hasBool("ownsAutoHide","true")&&hasBool("originalAutoHide","false")) {
-        const HWND tray=FindWindowW(L"Shell_TrayWnd",nullptr);
+        const HWND tray=lume::platform::windows::FindExplorerTaskbar();
         if(tray) {
             APPBARDATA data{};data.cbSize=sizeof(data);data.hWnd=tray;
             const auto current=SHAppBarMessage(ABM_GETSTATE,&data);

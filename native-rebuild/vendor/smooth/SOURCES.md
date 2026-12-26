@@ -33,7 +33,10 @@ Copyright (c) 2026 Smooth contributors. HaloDesk 于 2026-12-26 接入以下 Rus
 | `views.rs` | Smooth `54532c4`，`GPL-3.0-only`（2026-12-26） | `Surface` 路由（原地更新/内容切换/整页切换）。 |
 | `lib.rs` | HaloDesk 桥接源码（未标注上游文件头） | 单一 UI 线程合成目标与 C ABI 导出，异常转 `HRESULT`。 |
 | `snapshot.rs` | HaloDesk 桥接源码（未标注上游文件头） | 单次同步调用有效的 UTF-16 与预乘 BGRA 快照解码。 |
-| `state.rs` | HaloDesk 桥接源码（未标注上游文件头） | 静态库内部自有视图数据与 `Command` 枚举（含 `TrayPin`）。 |
+| `state.rs` | HaloDesk 桥接源码（未标注上游文件头） | 静态库内部自有视图数据与 `Command` 枚举。 |
+| `tray.rs`、`tray_host.rs` | Smooth `54532c4`，`crates/platform/src/tray.rs`，`GPL-3.0-only`（2026-12-26） | 托盘消息解析、增删改、GUID 身份、版本化点击回调、兼容转发和接收窗口。改用独立线程生命周期、合并通知和每次注册独有的令牌。 |
+| `tray_image.rs` | Smooth `54532c4`，`crates/platform/src/image.rs`，`GPL-3.0-only`（2026-12-26） | 从应用传入的 HICON 提取预乘像素，兼容掩码与单色图标。 |
+| `tray_menu.rs` | Smooth `54532c4`，`crates/core/src/tray_menu.rs`，`GPL-3.0-only` | 原文件及测试原样移入。右键菜单焦点转换由 `tray_host.rs` 与 `quick_panel.cpp` 按上游 `shell/src/app.rs` 衔接。 |
 
 ## 3. C++ 实现与改动出处
 
@@ -50,7 +53,7 @@ Copyright (c) 2026 Smooth contributors. HaloDesk 于 2026-12-26 接入以下 Rus
 | `platform/windows/control_center/panel_picker.{h,cpp}` | `crates/shell/src/{pick,acts,input}.rs` | `GPL-3.0-only`；用户显式点击后启动屏幕取色器。 |
 | `platform/windows/control_center/panel_session_menu.{h,cpp}` | `crates/shell/src/views/menu.rs`（`Menu::Power`）、`acts.rs`、`crates/platform/src/util.rs` | `GPL-3.0-only`；电源会话菜单。 |
 | `platform/windows/control_center/panel_shortcut.{h,cpp}` | `crates/platform/src/keys.rs` | `GPL-3.0-only`；Win+A 快捷键状态机。 |
-| `platform/windows/control_center/panel_devices.{h,cpp}`、`tray_catalog.{h,cpp}`、`system_controls.{h,cpp}` | 无 Smooth 移植声明 | HaloDesk 自身 Windows 接口封装（`tray_catalog` 经 UI Automation 访问公开托盘项）。 |
+| `platform/windows/control_center/panel_devices.{h,cpp}`、`tray_catalog.{h,cpp}`、`system_controls.{h,cpp}` | HaloDesk 自身接口封装 | `tray_catalog` 将 Rust 托盘快照转换为界面数据，管理拖放预览与匿名顺序键。 |
 | `platform/windows/dock/dock_spring.h` | `crates/shell/src/{overlay,surface}.rs`、`crates/compose/src/{play,glass}.rs`（并复用 `smooth_motion.h`） | `GPL-3.0-only`；保留 Dock/启动台共用的逐帧弹簧接口。 |
 | `platform/windows/dock/dock_window.cpp`（L46 起） | `crates/shell/src/views/{bar,widgets}.rs`、`crates/shell/src/{overlay,surface,ui,render}.rs`、`crates/shapes/src/color.rs`、`crates/compose/src/{painter,play,glass}.rs` | `GPL-3.0-only`；在 Dock DIP 坐标下适配状态区、变换与绘制。 |
 | `platform/windows/dock/launchpad_window.cpp` | `crates/shell/src/{layout,overlay,surface,input,ui}.rs`、`views/{start,bar,mod}.rs` | `GPL-3.0-only`；适配到 Win32/D2D 保留玻璃时间轴、原生 EDIT、分页网格与四边 Dock。 |

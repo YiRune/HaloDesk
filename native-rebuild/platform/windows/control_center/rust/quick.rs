@@ -211,15 +211,13 @@ fn main(ui: &mut Ui, mut a: Rect) {
 fn tray_grid(ui: &mut Ui, a: &mut Rect) {
         let c = ui.c;
         let mut heading = a.cut_top(28.0).inset(4.0, 0.0);
-        let label = "固定图标";
+        let label = "调整顺序";
         let width = ui.p.measure(label, 13.0, 600) + 40.0;
-        ui.button(heading.cut_right(width), Some(g::PIN), label, Command::TrayPage.at(0));
+        ui.button(heading.cut_right(width), Some(g::REORDER), label, Command::TrayPage.at(0));
         ui.text("后台应用", heading, 12.5, 600, c.dim);
         if ui.st.tray.is_empty() {
             ui.center("暂无后台应用", a.cut_top(42.0), 13.0, 400, c.dim);
         }
-        // Explorer can expose a live item without reliable artwork. Keep its
-        // position and use Smooth's letter fallback in both entry points.
         for start in (0..ui.st.tray.len()).step_by(TRAY_COLS) {
             let row = start..(start + TRAY_COLS).min(ui.st.tray.len());
             for (i, r) in row.zip(a.cut_top(42.0).columns(TRAY_COLS, 0.0)) {
@@ -361,14 +359,10 @@ pub fn body(ui: &mut Ui, q: Quick) {
                 let r = a.cut_top(46.0).inset(0.0, 2.0);
                 let label = tray_label(st, i);
                 ui.p.fill(r, 13.0, c.card);
-                let mut left = r;
-                if st.tray[i].can_pin {
-                    let switch = left.cut_right(64.0);
-                    ui.toggle(switch, 12.0, 13.0, st.tray[i].pinned, &label, Command::TrayPin.at(i));
-                }
-                let target = ui.spot(left, &label, 13.0, Command::Tray.at(i));
+                let target = ui.spot(r, &label, 13.0, Command::Tray.at(i));
                 target.alt = Command::Tray.at(i);
-                let mut row = left.inset(12.0, 0.0);
+                let mut row = r.inset(12.0, 0.0);
+                ui.p.icon(g::REORDER, row.cut_right(22.0), 14.0, c.dim);
                 ui.picture(&IconRef::Tray(i), row.cut_left(22.0).center(16.0, 16.0));
                 row.cut_left(10.0);
                 ui.text(&label, row, 13.0, 500, c.text);

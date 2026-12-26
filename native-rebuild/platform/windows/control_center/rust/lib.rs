@@ -5,6 +5,10 @@ mod quick;
 mod snapshot;
 mod state;
 mod surface;
+mod tray;
+mod tray_host;
+mod tray_image;
+mod tray_menu;
 mod ui;
 mod views;
 

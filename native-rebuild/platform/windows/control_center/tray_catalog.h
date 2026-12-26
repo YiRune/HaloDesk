@@ -1,26 +1,51 @@
 #pragma once
 #include "platform/windows/widget_ui/widget_canvas.h"
 #include <windows.h>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace lume::platform::windows::control_center {
-// Only the UIA identity is actionable. Tooltips can change at any time,
-// and artwork can be absent or ambiguous. Neither is persisted.
+// A token identifies one live registration. Only orderKey survives a restart.
 struct TrayItem {
-    HWND host = nullptr;
-    DWORD explorer = 0;
-    std::vector<int> id;
+    std::uint64_t registration = 0;
     std::wstring label;
     std::shared_ptr<const WidgetBitmap> image;
-    std::string pinKey;
-
+    std::string orderKey;
     bool SameIdentity(const TrayItem& other) const noexcept {
-        return host && explorer && !id.empty() &&
-               host == other.host && explorer == other.explorer && id == other.id;
+        return registration != 0 && registration == other.registration;
     }
 };
-std::vector<TrayItem> ReadTrayItems();
-bool InvokeTrayItem(const TrayItem& item, bool contextMenu);
+enum class TrayClick : unsigned { Left, Right, Double, Middle };
+using TrayOrder = std::vector<std::string>;
+
+// Persist a drop once. Applications that are not running keep their slots.
+TrayOrder MergeTrayOrder(const TrayOrder& previous, const std::vector<TrayItem>& visible);
+// A drag changes only the preview until a valid drop. Capture loss and
+// cancellation restore the original order without re-reading the shell.
+class TrayDrag {
+public:
+    bool Started() const { return !original_.empty(); }
+    void Begin(const std::vector<TrayItem>& items, std::size_t index);
+    bool Preview(std::vector<TrayItem>& items, std::size_t index);
+    void Finish(std::vector<TrayItem>& items, bool commit);
+private:
+    std::vector<TrayItem> original_;
+    std::size_t current_ = 0;
+};
+
+class TrayCatalog final {
+public:
+    TrayCatalog() = default;
+    ~TrayCatalog() { Stop(); }
+    TrayCatalog(const TrayCatalog&) = delete;
+    TrayCatalog& operator=(const TrayCatalog&) = delete;
+    bool Start(HWND target, UINT message);
+    void Stop();
+    std::vector<TrayItem> Read(const TrayOrder& order) const;
+    bool Invoke(const TrayItem& item, TrayClick click, POINT screen) const;
+private:
+    void* host_ = nullptr;
+};
 }  // namespace lume::platform::windows::control_center

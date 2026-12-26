@@ -1,4 +1,5 @@
 #include "platform/windows/taskbar/taskbar_watch.h"
+#include "platform/windows/taskbar/explorer_taskbar.h"
 #include <wtsapi32.h>
 #include <cwchar>
 
@@ -35,7 +36,7 @@ void TaskbarWatch::ReleaseStartMenuHooks() {
 }
 void TaskbarWatch::RefreshExplorerHooks() {
     DWORD pid = 0;
-    if (const HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
+    if (const HWND tray = FindExplorerTaskbar()) {
         GetWindowThreadProcessId(tray, &pid);
     }
     if (!pid) {
@@ -158,9 +159,7 @@ void CALLBACK TaskbarWatch::EventProc(HWINEVENTHOOK, DWORD event, HWND window, L
     if (event == EVENT_OBJECT_STATECHANGE && target == GetForegroundWindow()) {
         changed(); return;
     }
-    wchar_t name[64]{};
-    if (GetClassNameW(target, name, 64) &&
-        (!wcscmp(name, L"Shell_TrayWnd") || !wcscmp(name, L"Shell_SecondaryTrayWnd"))) {
+    if (IsExplorerTaskbar(target)) {
         if (event == EVENT_OBJECT_SHOW) current_->change_ = Change::Environment;
         else changed();
     }

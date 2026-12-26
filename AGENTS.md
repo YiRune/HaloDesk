@@ -33,7 +33,7 @@ This file is the shared handbook for all coding agents (OpenAI Codex / ChatGPT, 
    - Every **feature** release MUST update `WHATS_NEW_VERSION` and list **only** that release's new features / experience upgrades (**omit bug fixes**). It displays once on the first Settings open after updating.
    - Pure **bug-fix** patch releases (like `v2.1.2`) keep `WHATS_NEW_VERSION` unchanged.
 5. **Product Scope — Do NOT Re-add Rejected Features**:
-   - While Dock is enabled, its status capsule and `Win+A` open the localized Smooth control center. Keep a direct Dock entry to Background Apps and the IME controls in the capsule. Leave Explorer and other modules independent.
+   - While Dock is enabled, its status capsule and `Win+A` open the localized Smooth control center. Keep a direct Dock entry to Background Apps and the IME controls in the capsule. Reorder tray icons inside the panel only. Keep the real taskbar independent. The Smooth tray host shares the `Shell_TrayWnd` class, so use `FindExplorerTaskbar()` to locate the real Explorer bar.
    - Launchpad indexes **Desktop + user-added items/folders ONLY** (NO Start Menu indexing).
    - **Do NOT add**: native screenshot/annotation/pin tool, Dynamic Island clipboard history, Dynamic Island file stash, Dock single-window wheel minimize/restore, wireless mouse battery appended to Dock battery tooltip, or `interfaceScale` zoom slider.
    - **Do NOT proactively modify** (pending user decision):
