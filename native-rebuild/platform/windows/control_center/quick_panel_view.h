@@ -81,7 +81,7 @@ struct PanelView {
     PanelMenu menu;
     bool HasPopup() const { return menu.Open() || !category.empty(); }
     bool synced = false;
-    float PanelWidth() const { return page == Page::Start ? 640.f : page == Page::Clock ? 456.f : page == Page::Background ? BackgroundWidth : Width; }
+    float PanelWidth() const;
     DockSystemTrayStatus status;
     DockStatusLayout layout;
     bool quiet = false, focus = false, mixer = false, reading = false;
@@ -118,8 +118,6 @@ struct PanelView {
     Target hovered, pressed;
     std::wstring message;
     static constexpr float Width = 384.f;
-    static constexpr float BackgroundWidth = 352.f;
-    static constexpr std::size_t Columns = 8;
     float Height() const;
     std::vector<Spot> spots;
     const Spot* Find(Target target) const;

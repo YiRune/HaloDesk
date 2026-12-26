@@ -352,6 +352,12 @@ pub extern "C" fn hd_panel_grow(start: f32, span: f32, target: f32, space: f32, 
     layout::grow(&[item], (), target, hold, space, 8.0, 8.0)[0].x
 }
 
+// Keep the Win32 anchor, hit-testing and compositor on the same page dimensions.
+#[no_mangle]
+pub extern "C" fn hd_panel_width(page: u32) -> f32 {
+    catch_unwind(AssertUnwindSafe(|| quick::size(&quick::Counts::default(), context_size(), Snapshot::quick(page)).0)).unwrap_or(0.)
+}
+
 #[no_mangle]
 pub extern "C" fn hd_panel_height(n: &quick::Counts) -> f32 {
     catch_unwind(AssertUnwindSafe(|| quick::size(n, context_size(), Snapshot::quick(n.page)).1)).unwrap_or(0.)

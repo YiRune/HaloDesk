@@ -5,9 +5,9 @@ use smooth_shapes::{rect, Rect};
 use super::bar::{battery_glyph, net_glyph, percent, volume_glyph};
 use crate::state::*;
 use crate::ui::*;
-use crate::tray_grid::{tray_slot, TRAY_COLS, TRAY_ICON_SIZE};
+use crate::tray_grid::{tray_slot, TRAY_COLS, TRAY_CONTENT_W, TRAY_ICON_SIZE, TRAY_ROW_H};
 const W: f32 = 384.0;
-pub(super) const BACKGROUND_W: f32 = 352.0;
+pub(super) const BACKGROUND_W: f32 = PAD * 2.0 + TRAY_CONTENT_W;
 const PAD: f32 = 16.0;
 
 pub(super) fn tray_label_for(item: &Tray) -> String {
@@ -37,6 +37,7 @@ fn brightness(st: &State, ctx: Ctx) -> Option<&Screen> {
 
 // A size query needs counts only. Do not marshal text or copy artwork to measure the panel.
 #[repr(C)]
+#[derive(Default)]
 pub struct Counts {
     pub page: u32, pub tray: u32, pub outputs: u32, pub sessions: u32,
     pub plans: u32, pub brightness: u32, pub battery: u32, pub mode: u32,
@@ -50,7 +51,7 @@ pub fn size(n: &Counts, ctx: Ctx, q: Quick) -> (f32, f32) {
             let sliders = 2.0; // Reserve the display row before the worker reports brightness.
             PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + 152.0 + 36.0
         }
-        Quick::Background => return (BACKGROUND_W, (PAD * 2.0 + 36.0 + (n.tray as usize).max(1).div_ceil(TRAY_COLS) as f32 * 42.0).min(ctx.h - 24.0)),
+        Quick::Background => return (BACKGROUND_W, (PAD * 2.0 + 36.0 + (n.tray as usize).max(1).div_ceil(TRAY_COLS) as f32 * TRAY_ROW_H).min(ctx.h - 24.0)),
         Quick::Wifi | Quick::Bluetooth | Quick::Access | Quick::Project | Quick::Vpn => 440.0,
         Quick::Sound => (PAD * 2.0 + 48.0 + 46.0 + 28.0 + n.outputs as f32 * 44.0 + 44.0 + n.sessions.max(1) as f32 * 56.).min(620.0),
         Quick::Power => PAD * 2.0 + 48.0 + if n.battery != 0 { 76.0 } else { 0.0 } + if n.mode != 0 { 28.0 + 40.0 + 12.0 } else { 0.0 } + 28.0 + n.plans as f32 * 42.0 + 44.0,
@@ -72,7 +73,7 @@ pub fn draw(ui: &mut Ui, q: Quick) {
             if ui.st.tray.is_empty() {
                 ui.center("暂无后台应用", a, 13.0, 400, ui.c.dim);
             } else {
-                ui.out.body = Some((a, ui.st.tray.len().div_ceil(TRAY_COLS) as f32 * 42.0));
+                ui.out.body = Some((a, ui.st.tray.len().div_ceil(TRAY_COLS) as f32 * TRAY_ROW_H));
             }
         }
         Quick::Wifi => wifi(ui, a),

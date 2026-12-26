@@ -18,7 +18,8 @@ use windows::core::{h, Result};
 use windows::UI::Composition::{ContainerVisual, Visual};
 use windows_numerics::{Vector2, Vector3};
 
-pub const TRAY_COLS: usize = 8;
+pub const TRAY_COLS: usize = 6;
+pub const TRAY_CONTENT_W: f32 = TRAY_COLS as f32 * 40.0;
 pub const TRAY_ROW_H: f32 = 42.0;
 pub const TRAY_CELL_SIZE: f32 = 38.0;
 pub const TRAY_ICON_SIZE: f32 = 16.0;
@@ -491,28 +492,24 @@ mod tests {
     use smooth_compose::Bitmap;
 
     #[test]
-    fn tray_slot_matches_eight_column_grid_across_rows() {
-        let area_w = 320.0; // BACKGROUND_W (352) - 2 * 16
-        let col_w = area_w / 8.0;
-        let s0 = tray_slot(area_w, 0);
-        let s1 = tray_slot(area_w, 1);
-        assert_eq!(s0.x, (col_w - 38.0) * 0.5);
-        assert_eq!(s0.y, (42.0 - 38.0) * 0.5);
-        assert_eq!((s0.w, s0.h), (38.0, 38.0));
-        assert!(s0.x >= 0.0 && s0.right() <= s1.x);
-
-        let s7 = tray_slot(area_w, 7);
-        let s8 = tray_slot(area_w, 8);
-        assert!((s7.x - (7.0 * col_w + (col_w - 38.0) * 0.5)).abs() < 1e-4);
-        assert!(s7.right() <= area_w);
-        assert_eq!(s7.y, s0.y);
-        assert_eq!(s8.x, s0.x);
-        assert_eq!(s8.y, s0.y + 42.0);
+    fn compact_grid_preserves_the_hit_area_and_wraps_after_six() {
+        let area_w = crate::quick::BACKGROUND_W - 2.0 * 16.0;
+        assert_eq!(area_w, 240.0);
+        let first = tray_slot(area_w, 0);
+        assert_eq!((first.x, first.y, first.w, first.h), (1.0, 2.0, 38.0, 38.0));
+        for i in 1..6 {
+            let slot = tray_slot(area_w, i);
+            assert_eq!(slot.y, first.y);
+            assert_eq!(slot.x - tray_slot(area_w, i - 1).right(), 2.0);
+            assert!(slot.right() <= area_w);
+        }
+        let next = tray_slot(area_w, 6);
+        assert_eq!((next.x, next.y), (first.x, first.y + TRAY_ROW_H));
     }
 
     #[test]
     fn drag_tracker_rejects_zero_id_and_tracks_lifecycle() {
-        let slot = tray_slot(352.0, 0);
+        let slot = tray_slot(TRAY_CONTENT_W, 0);
         let mut t = DragTracker::default();
         assert!(!t.begin(0, slot, (slot.cx(), slot.cy())));
         assert_eq!(t.phase(), DragPhase::Idle);
@@ -541,7 +538,7 @@ mod tests {
 
     #[test]
     fn reduced_motion_skips_release_animation() {
-        let slot = tray_slot(352.0, 2);
+        let slot = tray_slot(TRAY_CONTENT_W, 2);
         let mut t = DragTracker::default();
         assert!(t.begin(7, slot, (slot.cx(), slot.cy())));
         assert!(t.request_release());
@@ -553,8 +550,8 @@ mod tests {
     #[test]
     fn regrab_during_release_switches_identity_cleanly() {
         let mut t = DragTracker::default();
-        let s0 = tray_slot(352.0, 0);
-        let s9 = tray_slot(352.0, 9);
+        let s0 = tray_slot(TRAY_CONTENT_W, 0);
+        let s9 = tray_slot(TRAY_CONTENT_W, 9);
         let now = Instant::now();
         assert!(t.begin(1, s0, (s0.cx(), s0.cy())));
         assert!(t.request_release());
@@ -578,7 +575,7 @@ mod tests {
 
     #[test]
     fn slot_pixel_in_page_accounts_for_area_scroll_and_scale() {
-        let area = rect(16.0, 52.0, 352.0, 120.0);
+        let area = rect(16.0, 52.0, TRAY_CONTENT_W, 120.0);
         let slot = tray_slot(area.w, 8);
         let (x, y) = slot_pixel_in_page(area, 42.0, slot, 1.5);
         assert_eq!(x, (16.0 * 1.5_f32).round() + (slot.x * 1.5_f32).round());

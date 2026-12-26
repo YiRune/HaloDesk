@@ -387,7 +387,7 @@ void TestTrayDragMotion(SmoothSurface& surface, PanelView view) {
 void TestTrayTip(SmoothSurface& surface, PanelView view) {
     view.page = Page::Background;
     view.scroll = 0;
-    Check(view.PanelWidth() == PanelView::BackgroundWidth && PanelView::BackgroundWidth < PanelView::Width,
+    Check(view.PanelWidth() == 272.f,
           "background panel width is narrowed");
     WidgetRect bounds{};
     for (const unsigned dpi : {96u, 144u, 192u}) {
@@ -397,6 +397,11 @@ void TestTrayTip(SmoothSurface& surface, PanelView view) {
         const auto* s0 = view.Find({Command::Tray, 0});
         const auto* s1 = view.Find({Command::Tray, 1});
         Check(s0 && s1 && s0->place != 0 && s1->place != 0, "tray tip slots");
+        const auto* last = view.Find({Command::Tray, 5});
+        const auto* next = view.Find({Command::Tray, 6});
+        Check(last && next && last->bounds.y == s0->bounds.y && next->bounds.y > last->bounds.y &&
+              next->bounds.x == s0->bounds.x && s0->bounds.width == 38.f,
+              "six columns preserve tray hit areas at every DPI");
         const auto p1 = s1->place;
         const auto s1Bounds = s1->bounds;
         const Spot* prev = nullptr;

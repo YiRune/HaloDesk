@@ -67,6 +67,7 @@ extern "C" {
 HRESULT hd_panel_create(HWND, void**);
 void hd_panel_destroy(void*);
 HRESULT hd_panel_reset(void*);
+float hd_panel_width(unsigned page);
 float hd_panel_height(const Counts*);
 HRESULT hd_status_image(const void*, const Snapshot*, unsigned, unsigned, std::uint32_t*);
 HRESULT hd_panel_present(void*, const Snapshot*, const PanelGeometry*, unsigned, Hits*);
@@ -341,6 +342,7 @@ bool PanelView::ChangeTiles(int direction) {
     tilePage = next;
     return true;
 }
+float PanelView::PanelWidth() const { return hd_panel_width(static_cast<unsigned>(page)); }
 float PanelView::Height() const {
     const auto& d = devices;
     const Counts n{static_cast<unsigned>(page),
