@@ -42,6 +42,7 @@ add_library(lume-control-center STATIC
   platform/windows/control_center/panel_shortcut.cpp
   platform/windows/control_center/panel_session_menu.cpp
   platform/windows/control_center/tray_catalog.cpp
+  platform/windows/control_center/tray_explorer.cpp
   platform/windows/control_center/system_controls.cpp)
 target_include_directories(lume-control-center PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(lume-control-center PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)

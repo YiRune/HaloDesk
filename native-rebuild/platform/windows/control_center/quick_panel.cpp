@@ -25,6 +25,7 @@ constexpr UINT Frame = WM_APP + 0x71a, Results = WM_APP + 0x71b, TrayChanged = W
 constexpr auto ClassName = lume::window_ids::QuickPanelClass;
 constexpr UINT_PTR RefreshWifi = 0x287, Settle = 0x288, TrayRefresh = 0x289, TrayScroll = 0x28a;
 constexpr UINT_PTR TrayMenu = 0x28b, TrayTip = 0x28c;
+constexpr UINT_PTR TrayInventory = 0x28d;
 constexpr UINT TrayTipDelayMs = 150, TrayTipSwitchMs = 65;
 constexpr UINT_PTR TileHover = 0x29e;
 enum class MenuStep : unsigned { KeepWaiting, TrackOwner, WaitForExit, Clear, Close, Restore };
@@ -161,6 +162,7 @@ struct QuickPanel::Impl {
             KillTimer(hwnd, RefreshWifi);
             KillTimer(hwnd, Settle);
             KillTimer(hwnd, TrayRefresh);
+            KillTimer(hwnd, TrayInventory);
             KillTimer(hwnd, TrayScroll);
             CancelTip();
             StopTileHover();
@@ -305,6 +307,19 @@ struct QuickPanel::Impl {
     }
     bool ShowsTray() const {
         return view.page == Page::Background;
+    }
+    void EnterTray() {
+        KillTimer(hwnd, TrayInventory);
+        if (!ShowsTray()) {
+            view.devices.tray.clear();
+            return;
+        }
+        tray.RefreshExplorer();
+        view.devices.tray = tray.Read(anchor.order);
+        trayPending = false;
+        // Only while the page is open. Some programs never send the proxy
+        // a registration, even when Explorer receives updates and deletions.
+        SetTimer(hwnd, TrayInventory, 2500, nullptr);
     }
     void RefreshTray() {
         if (!open || !ShowsTray() || GetCapture() == hwnd) return;
@@ -591,10 +606,7 @@ struct QuickPanel::Impl {
         view.menu = {};
         if (page == Page::Main) view.RestoreTiles(anchor.quickTileOrder);
         view.category.clear();
-        if (ShowsTray()) {
-            view.devices.tray = tray.Read(anchor.order);
-            trayPending = false;
-        } else view.devices.tray.clear();
+        EnterTray();
         view.scroll = 0;
         entering = !reduced;
         changedAt = AnimationSeconds();
@@ -983,7 +995,7 @@ struct QuickPanel::Impl {
         view.page = page;
         view.RestoreTiles(anchor.quickTileOrder);
         view.layout = anchor.layout;
-        if (ShowsTray()) view.devices.tray = tray.Read(anchor.order);
+        EnterTray();
         trayPending = false;
         SetStatus(snapshot);
         RefreshClock(snapshot, true);
@@ -1525,6 +1537,11 @@ struct QuickPanel::Impl {
                         SetTimer(window, Settle, self->reduced ? 1 : 260, nullptr);
                     }
                 }
+                return 0;
+            }
+            if (w == TrayInventory) {
+                if (!self->open || !self->ShowsTray()) KillTimer(window, TrayInventory);
+                else if (!self->trackingMenu && GetCapture() != window) self->tray.RefreshExplorer();
                 return 0;
             }
             if (w == TrayRefresh) {

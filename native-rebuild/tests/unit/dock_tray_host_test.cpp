@@ -1,6 +1,7 @@
 // Isolated private-desktop test for TrayCatalog and Shell_NotifyIconW hosting.
 // Never starts a tray host on the user's real desktop or touches real Explorer.
 #include "platform/windows/control_center/quick_panel.h"
+#include "platform/windows/control_center/tray_explorer.h"
 #include "platform/windows/taskbar/explorer_taskbar.h"
 
 #include <windows.h>
@@ -309,7 +310,68 @@ void TestPanelOrder(NOTIFYICONDATAW first, NOTIFYICONDATAW second, WindowInbox& 
     panel.Stop();
 }
 
+namespace native = lume::platform::windows::control_center::explorer_tray;
+
+void TestInventory() {
+    native::Inventory list(4);
+    for (int i = 0; i < 4; ++i) list[static_cast<std::size_t>(i)].id = {i};
+    list[0].item.label = L"Duplicate";
+    list[1].item.label = L"Duplicate";
+    list[2].item.label = L"Status\nUpdated";
+    list[3].item.label = L"Extra";
+    native::Prepare(list, {});
+    std::vector<TrayItem> items{{11, L"Duplicate", {}, "one"}, {12, L"Status\r\nOld", {}, "two"}};
+    native::Merge(items, list);
+    Check(items.size() == 4 && items[0].registration == 11 && items[1].registration == 12,
+          "one registration consumes only one matching live node");
+    Check(items.size() == 4 && items[2].orderKey != list[0].item.orderKey &&
+          (items[3].registration & native::TokenFlag), "extra entries keep distinct identities");
+    auto next = list;
+    next[2].item.label = L"Status\nNew";
+    next[3].id = {17};
+    native::Prepare(next, list);
+    Check(next[2].item.SameIdentity(list[2].item) && !next[3].item.SameIdentity(list[3].item),
+          "refreshed tooltip keeps its token and recycled target gets a new token");
+    std::vector<TrayItem> restored;
+    for (const auto& entry : next) restored.push_back(entry.item);
+    native::Merge(restored, next);
+    Check(restored.size() == next.size(), "restored direct registrations suppress all duplicates");
+}
+
+// Explicit read-only check on the user's desktop. No host, broadcast, calls
+// to Invoke, icon updates, input or application names in the output.
+int InspectExplorer() {
+    if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 2;
+    native::Inventory rows;
+    const bool ok = native::Read(rows);
+    CoUninitialize();
+    if (!ok || rows.empty()) return 3;
+    native::Prepare(rows, {});
+    std::size_t artwork = 0, pairs = 0;
+    std::cout << "Artwork slots (one-based)";
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i].item.image) {
+            ++artwork;
+            std::cout << " " << i + 1;
+        }
+        if (rows.size() > 48 && i != 0) continue;
+        for (std::size_t j = i + 1; j < rows.size(); ++j) {
+            std::vector<TrayItem> direct;
+            for (std::size_t k = 0; k < rows.size(); ++k) {
+                if (k != i && k != j)
+                    direct.push_back({k + 1, rows[k].item.label, {}, "direct" + std::to_string(k)});
+            }
+            native::Merge(direct, rows);
+            Check(direct.size() == rows.size(), "every pair of missed notifications is restored");
+            ++pairs;
+        }
+    }
+    std::cout << "\nExplorer live=" << rows.size() << " PNG=" << artwork << " missing-pairs=" << pairs << "\n";
+    return gFailures ? 1 : 0;
+}
+
 int RunChildScenario() {
+    TestInventory();
     if (!OnPrivateDesktop()) {
         std::cerr << "FAIL: refusing to run tray host test outside an inactive private desktop\n";
         return 2;
@@ -569,6 +631,7 @@ int RunChildScenario() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--inspect-explorer") return InspectExplorer();
     if (argc >= 2 && std::string_view(argv[1]) == "--isolated-child") {
         return RunChildScenario();
     }

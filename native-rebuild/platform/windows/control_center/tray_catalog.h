@@ -43,9 +43,11 @@ public:
     TrayCatalog& operator=(const TrayCatalog&) = delete;
     bool Start(HWND target, UINT message);
     void Stop();
+    void RefreshExplorer() const;
     std::vector<TrayItem> Read(const TrayOrder& order) const;
     bool Invoke(const TrayItem& item, TrayClick click, POINT screen) const;
 private:
-    void* host_ = nullptr;
+    struct Host;
+    std::shared_ptr<Host> host_;
 };
 }  // namespace lume::platform::windows::control_center

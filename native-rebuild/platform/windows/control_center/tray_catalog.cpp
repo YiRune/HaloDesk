@@ -1,5 +1,12 @@
 // Windows / Smooth tray ABI. Neither the UI nor the preferences hold HWNDs or callback messages.
 #include "platform/windows/control_center/tray_catalog.h"
+#include "platform/windows/control_center/tray_explorer.h"
+#include "platform/windows/taskbar/explorer_taskbar.h"
+#include <atomic>
+#include <cwctype>
+#include <mutex>
+#include <objbase.h>
+#include <thread>
 #include "core/dock/dock_model.h"
 #include <algorithm>
 #include <cstring>
@@ -113,25 +120,217 @@ struct Snapshot {
 };
 }  // namespace
 
+// Preserve normal Smooth registrations, including native mouse callbacks,
+// whenever available. The high bit reserves a disjoint range for UIA actions.
+namespace explorer_tray {
+namespace {
+std::wstring Title(std::wstring_view text) {
+    text = text.substr(0, text.find_first_of(L"\r\n"));
+    while (!text.empty() && iswspace(text.back())) text.remove_suffix(1);
+    return LowerText(text);
+}
+}
+void Prepare(Inventory& current, const Inventory& previous) {
+    static std::atomic<std::uint64_t> next{1};
+    std::unordered_map<std::string, unsigned> occurrences;
+    for (auto& entry : current) {
+        auto& item = entry.item;
+        const auto old = std::find_if(previous.begin(), previous.end(),
+            [&](const auto& row) { return entry.SameTarget(row); });
+        const bool same = old != previous.end() &&
+            (old->source.empty() || entry.source.empty() || old->source == entry.source);
+        item.registration = same ? old->item.registration : TokenFlag | next.fetch_add(1);
+        const auto key = entry.source.empty() ? L"explorer|" + Title(item.label) : entry.source;
+        item.orderKey = OrderKey(key);
+        const auto ordinal = occurrences[item.orderKey]++;
+        if (ordinal) item.orderKey = OrderKey(key + L"|" + std::to_wstring(ordinal));
+        if (same && !item.image && item.label == old->item.label) item.image = old->item.image;
+    }
+}
+
+void Merge(std::vector<TrayItem>& registrations, const Inventory& inventory) {
+    if (inventory.empty()) return;
+    // Match one-to-one in decreasing order of confidence. Identical labels
+    // may belong to distinct windows. Never consume two for one registration.
+    std::vector<bool> matched(registrations.size()), present(inventory.size());
+    const auto match = [&](auto key) {
+        std::unordered_map<std::string, std::vector<std::size_t>> available;
+        for (std::size_t i = 0; i < registrations.size(); ++i) {
+            if (!matched[i]) available[key(registrations[i])].push_back(i);
+        }
+        for (std::size_t i = 0; i < inventory.size(); ++i) {
+            if (present[i]) continue;
+            auto id = key(inventory[i].item);
+            if (id.empty()) continue;
+            const auto found = available.find(id);
+            if (found == available.end() || found->second.empty()) continue;
+            matched[found->second.back()] = true;
+            found->second.pop_back();
+            present[i] = true;
+        }
+    };
+    match([](const auto& row) { return row.orderKey; });
+    match([](const auto& row) { return OrderKey(LowerText(row.label)); });
+    match([](const auto& row) { return OrderKey(Title(row.label)); });
+    for (std::size_t i = 0; i < inventory.size(); ++i) {
+        if (!present[i]) registrations.push_back(inventory[i].item);
+    }
+}
+}  // namespace explorer_tray
+
+namespace {
+struct Apartment {
+    HRESULT result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    ~Apartment() { if (SUCCEEDED(result)) CoUninitialize(); }
+};
+// A blocked provider must never stall the panel or the WM_COPYDATA relay.
+// Only value snapshots cross threads. Stop revokes callbacks before teardown.
+struct InventoryState {
+    std::mutex mutex;
+    HWND target = nullptr;
+    UINT message = 0;
+    bool reading = false, invoking = false;
+    ULONGLONG checked = 0;
+    explorer_tray::Inventory rows;
+};
+
+void Refresh(const std::shared_ptr<InventoryState>& state) {
+    if (!state || !FindExplorerTaskbar()) return;
+    {
+        std::lock_guard lock(state->mutex);
+        if (!state->target || state->reading ||
+            (state->checked && GetTickCount64() - state->checked < 750)) return;
+        state->reading = true;
+    }
+    try {
+        std::thread([state] {
+            Apartment apartment;
+            explorer_tray::Inventory rows;
+            try {
+                const bool valid = SUCCEEDED(apartment.result) && explorer_tray::Read(rows);
+                std::lock_guard lock(state->mutex);
+                if (state->target && valid) {
+                    explorer_tray::Prepare(rows, state->rows);
+                    auto same = [](const auto& a, const auto& b) {
+                        const auto& left = a.item.image;
+                        const auto& right = b.item.image;
+                        return a.item.SameIdentity(b.item) && a.item.label == b.item.label &&
+                            a.item.orderKey == b.item.orderKey &&
+                            (left == right || (left && right && left->width == right->width &&
+                             left->height == right->height && left->pixels == right->pixels));
+                    };
+                    if (!std::equal(rows.begin(), rows.end(), state->rows.begin(), state->rows.end(), same)) {
+                        state->rows = std::move(rows);
+                        PostMessageW(state->target, state->message, 0, 0);
+                    }
+                }
+            } catch (...) { /* Keep the last complete snapshot on provider failure. */ }
+            std::lock_guard lock(state->mutex);
+            state->checked = GetTickCount64();
+            state->reading = false;
+        }).detach();
+    } catch (...) {
+        std::lock_guard lock(state->mutex);
+        state->reading = false;
+    }
+}
+
+bool InvokeExplorer(const std::shared_ptr<InventoryState>& state, std::uint64_t token, TrayClick click) {
+    if (!state || click == TrayClick::Middle) return false;
+    std::lock_guard lock(state->mutex);
+    const auto found = std::find_if(state->rows.begin(), state->rows.end(),
+        [token](const auto& entry) { return entry.item.registration == token; });
+    if (!state->target || found == state->rows.end()) return false;
+    // InvokePattern already performs the default action on the first click.
+    if (click == TrayClick::Double) return true;
+    if (state->invoking) return false;
+    state->invoking = true;
+    try {
+        std::thread([state, entry = *found, context = click == TrayClick::Right] {
+            Apartment apartment;
+            bool ok = false;
+            try {
+                {
+                    std::lock_guard guard(state->mutex);
+                    if (!state->target) return;
+                }
+                ok = SUCCEEDED(apartment.result) && explorer_tray::Invoke(entry, context);
+            } catch (...) {}
+            std::lock_guard guard(state->mutex);
+            state->invoking = false;
+            if (state->target && !ok) {
+                state->checked = 0;
+                PostMessageW(state->target, state->message, 0, 0);
+            }
+        }).detach();
+        return true;
+    } catch (...) {
+        state->invoking = false;
+        return false;
+    }
+}
+
+}  // namespace
+
+struct TrayCatalog::Host : InventoryState {
+    void* smooth = nullptr;
+};
+
 bool TrayCatalog::Start(HWND target, UINT message) {
-    if (!host_ && target && message) host_ = hd_tray_start(target, message);
+    if (!host_ && target && message) {
+        auto host = std::make_shared<Host>();
+        host->smooth = hd_tray_start(target, message);
+        if (!host->smooth) return false;
+        host->target = target;
+        host->message = message;
+        host_ = std::move(host);
+        RefreshExplorer();
+    }
     return host_ != nullptr;
 }
 
 void TrayCatalog::Stop() {
-    if (host_) hd_tray_stop(host_);
-    host_ = nullptr;
+    auto host = std::move(host_);
+    if (!host) return;
+    {
+        std::lock_guard lock(host->mutex);
+        host->target = nullptr;
+        host->rows.clear();
+    }
+    hd_tray_stop(host->smooth);
+}
+
+void TrayCatalog::RefreshExplorer() const {
+    if (!host_) return;
+    DWORD shell = 0;
+    if (const HWND desktop = GetShellWindow()) GetWindowThreadProcessId(desktop, &shell);
+    {
+        std::lock_guard lock(host_->mutex);
+        if (!host_->rows.empty() && host_->rows.front().explorer != shell) {
+            host_->rows.clear();
+            host_->checked = 0;
+            PostMessageW(host_->target, host_->message, 0, 0);
+        }
+    }
+    if (shell) Refresh(host_);
 }
 
 bool TrayCatalog::Invoke(const TrayItem& item, TrayClick click, POINT screen) const {
-    return host_ && item.registration && hd_tray_invoke(host_, item.registration, click, screen.x, screen.y);
+    if (!host_ || !item.registration) return false;
+    if (item.registration & explorer_tray::TokenFlag)
+        return InvokeExplorer(host_, item.registration, click);
+    return hd_tray_invoke(host_->smooth, item.registration, click, screen.x, screen.y);
 }
 
 std::vector<TrayItem> TrayCatalog::Read(const TrayOrder& order) const {
     if (!host_) return {};
     Snapshot snapshot(!order.empty());
-    hd_tray_read(host_, &snapshot, Snapshot::Visit);
+    hd_tray_read(host_->smooth, &snapshot, Snapshot::Visit);
     auto& items = snapshot.items;
+    {
+        std::lock_guard lock(host_->mutex);
+        explorer_tray::Merge(items, host_->rows);
+    }
     if (order.empty()) return std::move(items);
     std::unordered_map<std::string, std::size_t> ranks;
     for (std::size_t i = 0; i < order.size(); ++i) ranks.emplace(order[i], i);
