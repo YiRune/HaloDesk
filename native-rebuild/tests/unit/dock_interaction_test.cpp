@@ -3,6 +3,7 @@
 #include "platform/windows/widget_ui/LumeWidgetMenu.h"
 #include <windowsx.h>
 #include <objbase.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -129,8 +130,95 @@ void ExportPreview(const WidgetBitmap& bitmap) {
         std::fwrite(pixels.data(), sizeof(pixels[0]), pixels.size(), stream) == pixels.size();
     Check(std::fclose(stream) == 0 && saved, "save rendered Dock preview");
 }
+void StatusIsland() {
+    using lume::dock::Edge;
+    const std::vector<Item> items{{Kind::Pinned, "fixture.exe"}, {Kind::Separator},
+        {Kind::NotificationArea}, {Kind::Network}, {Kind::Volume}, {Kind::Battery},
+        {Kind::ImeIndicator}, {Kind::Clock}};
+    const auto clockSlot = DockWindow::Slot(items, 7);
+    Check(DockWindow::Hit(items, clockSlot.x + 2, 50) == 7 &&
+          DockWindow::Hit(items, clockSlot.x + 2, 8) == DockWindow::None, "the clock only occupies its capsule chunk");
+    DockSystemTrayStatus state;
+    state.time = L"21:09";
+    state.date = L"周六 26";
+    state.input = L"中";
+    state.imeBadge = L"微";
+    state.trayHasAttention = state.audioAvailable = state.networkEthernet = state.networkConnected = true;
+    state.batteryAvailable = state.batteryAc = true;
+    state.batteryPercent = 100;
+    std::size_t action = DockWindow::None, context = DockWindow::None, wheel = DockWindow::None;
+    DockWindowPorts ports;
+    ports.systemTray = [&] { return state; };
+    ports.activate = [&](std::size_t i) { action = i; };
+    ports.context = [&](std::size_t i, POINT) { context = i; };
+    ports.wheel = [&](std::size_t i, int) { wheel = i; };
+    DockWindow dock(GetModuleHandleW(nullptr), ports);
+    DockAppearance look;
+    look.transparent = true;
+    BOOL animate = TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
+    for (auto edge : {Edge::Bottom, Edge::Left, Edge::Right, Edge::Top}) {
+        look.edge = edge;
+        state.lightTheme = edge == Edge::Left || edge == Edge::Top;
+        state.capsLock = state.lightTheme;
+        Check(dock.Show(items, look), "show split Dock and populated status island");
+        SendMessageW(dock.Handle(), WM_MOUSELEAVE, 0, 0);
+        Pump(750);
+        const RECT zone = dock.StatusBounds(), bar = dock.ScreenBounds();
+        Check(!IsRectEmpty(&zone) && !dock.Animating(), "status island settles without a red-dot animation loop");
+        const bool vertical = lume::dock::Vertical(edge);
+        const auto span = [vertical](RECT r) { return vertical ? r.bottom - r.top : r.right - r.left; };
+        const auto app = dock.IconBounds(0);
+        Check(vertical ? zone.top > app.bottom : zone.left > app.right, "app glass and status capsule are separate");
+        if (!vertical)
+            Check(std::abs((zone.bottom - zone.top) - MulDiv(bar.bottom - bar.top, 40, 100)) <= 2,
+                  "horizontal status island uses Smooth's 40 DIP height");
+        const auto& bitmap = dock.IconLayerBitmap();
+        Check(std::any_of(bitmap.pixels.begin(), bitmap.pixels.end(), [](std::uint32_t color) {
+            return (color >> 24) > 190 && ((color >> 16) & 255) > 195 && (color & 255) < 110;
+        }), "tray attention retains a visible red dot in both themes");
+        for (std::size_t i = 2; i < items.size(); ++i) {
+            const RECT chunk = dock.IconBounds(i);
+            RECT inside{};
+            Check(IntersectRect(&inside, &chunk, &zone) && EqualRect(&inside, &chunk),
+                  "each clickable status chunk belongs to its screen-space anchor");
+            const auto hit = At(dock, i);
+            SendMessageW(dock.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, hit);
+            SendMessageW(dock.Handle(), WM_LBUTTONUP, 0, hit);
+            Check(action == i, "status actions retain distinct item indices");
+        }
+        const auto ime = At(dock, 6);
+        SendMessageW(dock.Handle(), WM_RBUTTONUP, 0, ime);
+        Check(context == 6, "IME right click reaches the IME menu");
+        const auto audio = At(dock, 4);
+        POINT pt{GET_X_LPARAM(audio), GET_Y_LPARAM(audio)};
+        ClientToScreen(dock.Handle(), &pt);
+        SendMessageW(dock.Handle(), WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), MAKELPARAM(pt.x, pt.y));
+        Check(wheel == 4, "audio wheel remains specific to its portion of the quick group");
+        if (edge == Edge::Bottom) {
+            SendMessageW(dock.Handle(), WM_MOUSEMOVE, 0, audio);
+            Pump(700);
+            const auto raised = dock.StatusBounds();
+            if (animate) Check(raised.top < zone.top, "hover lifts the entire capsule inward");
+            SendMessageW(dock.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, At(dock, 4));
+            Pump(200);
+            const auto held = dock.StatusBounds();
+            if (animate) Check(std::abs(span(held) - MulDiv(span(raised), 955, 1000)) <= 2,
+                               "status press scales about the shared capsule centre");
+            SendMessageW(dock.Handle(), WM_LBUTTONUP, 0, At(dock, 4));
+            Pump(800);
+            const auto released = dock.StatusBounds();
+            Check(action == 4 && EqualRect(&raised, &released) && !dock.Animating(),
+                  "press, release and bloom return to a stationary hovered capsule");
+        }
+    }
+    dock.Stop();
+    const RECT gone = dock.StatusBounds();
+    Check(IsRectEmpty(&gone), "stopping drops the status anchor");
+}
 void Scenario(bool visual) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (!visual) StatusIsland();
     WNDCLASSW wc{}; wc.lpfnWndProc = FixtureProcedure; wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = L"LumeDockInteractionFixture"; wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
     RegisterClassW(&wc);
@@ -236,7 +324,7 @@ void Scenario(bool visual) {
     for (int y = scale(18); y <= scale(54); ++y) {
         Check(alpha(firstCenter, y) >= 230 && alpha(secondCenter, y) >= 230,
             "a continuous card surface joins each caption and thumbnail");
-        Check(alpha(gap, y) == 0, "the space between the two cards stays transparent");
+        Check(alpha(gap, y) >= 230, "a single tinted panel joins the window cards");
     }
     Check(alpha(0, 0) < 32 && alpha(width - 1, 0) < 32, "outer card corners stay rounded");
     Check(alpha(firstCenter, scale(72)) >= 230 && alpha(secondCenter, scale(72)) >= 230,
@@ -287,7 +375,7 @@ void Scenario(bool visual) {
     SendMessageW(popup, WM_LBUTTONUP, 0, card(1));
     Check(selected == h2, "second card selects the second HWND");
     Hover(dock, 5);
-    SendMessageW(dock.Handle(), WM_MOUSELEAVE, 0, 0); Pump(450);
+    SendMessageW(dock.Handle(), WM_MOUSELEAVE, 0, 0); Pump(550);
     Check(!IsWindowVisible(popup), "leaving the Dock and gallery dismisses it");
 
     SendMessageW(dock.Handle(), WM_MOUSELEAVE, 0, 0); Pump(600);

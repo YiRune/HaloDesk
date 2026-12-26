@@ -14,6 +14,7 @@
 | **TranslucentTB 2026.2**（[TranslucentTB/TranslucentTB](https://github.com/TranslucentTB/TranslucentTB)） | GPL-3.0 | `native-rebuild/vendor/taskbar-runtime/2026.1/` | Windows 11 透明任务栏核心（独立进程）。基于上游提交 `d4636e439865df0a1a1419db408e055740ce5c74` 与 2026.1 便携版资源，补丁与许可详见同目录 `NOTICE.md`、`LICENSE.md` |
 | **Folia Major**（[chthollyphile/folia-major](https://github.com/chthollyphile/folia-major) v0.7.28） | AGPL-3.0 | `native-rebuild/platform/windows/music_online_provider.cpp`、`platform/windows/music_providers/` | 仅保留用于灵动岛外置歌词查询的在线音乐协议适配层；原可视化器与 Node 音乐运行库已全部移除。来源记录见 `music_providers/FOLIA-PLAYBACK-SOURCES.md` |
 | **组件右键菜单、颜色选择器与位置编辑器** | GPL（见目录 `LICENSE`） | `native-rebuild/platform/windows/widget_ui/` | 原生 Win32 控件与菜单基础组件，来源与改动记录见同目录 `SOURCES.md`、`LICENSE` |
+| **Smooth**（[fursonek/smooth](https://github.com/fursonek/smooth)） | GPL-3.0-only、MIT | [来源与许可](native-rebuild/vendor/smooth/SOURCES.md) | 基于提交 `54532c4` 移植状态区、快捷面板与动效，适配 HaloDesk 的原生窗口、设备接口和设置页 |
 
 ---
 

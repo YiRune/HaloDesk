@@ -325,7 +325,7 @@ function fileBasename(fullPath) {
   return parts[parts.length - 1] || fullPath;
 }
 
-export function mountApplicationSettings(host, { bridge, theme = null, onBack = () => {}, onLanguage = () => {} } = {}) {
+export function mountApplicationSettings(host, { bridge, theme = null, changePage = update => update(), onBack = () => {}, onLanguage = () => {} } = {}) {
   const doc = host.ownerDocument;
   const root = doc.createElement("div");
   root.className = "application-settings";
@@ -348,8 +348,8 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
     <div class="application-settings__switch-row" data-autostart-standard>
     <label class="application-settings__switch-label" for="lume-autostart-switch"><span class="application-settings__label" data-settings-text="autostartLabel"></span></label>
     <div class="application-settings__autostart-actions">
-    <input id="lume-autostart-switch" type="checkbox" role="switch" data-setting="autostart">
     <button type="button" class="application-settings__path-button application-settings__priority-button" data-settings-action="enableHighPriorityStartup" data-settings-text="enableHighPriority" hidden></button>
+    <input id="lume-autostart-switch" type="checkbox" role="switch" data-setting="autostart">
     </div></div>
     <div class="application-settings__switch-row" data-autostart-high-priority hidden>
     <span class="application-settings__label" data-settings-text="autostartHighPriorityLabel"></span>
@@ -767,7 +767,8 @@ export function mountApplicationSettings(host, { bridge, theme = null, onBack = 
       return;
     }
     if (button.dataset.settingsSection) {
-      render(button.dataset.settingsSection);
+      const nextSection = button.dataset.settingsSection;
+      if (nextSection !== section) changePage(() => render(nextSection));
       return;
     }
     if (button.dataset.hotkeyCapture && !button.disabled && button.getAttribute("aria-disabled") !== "true") {

@@ -2058,8 +2058,14 @@ void Scenario(){
             "all-screen selection clears any physical monitor binding");
         const auto windows=IslandWindows();Check(windows.size()==2,"all-screen mode can be restored after reset");
         const auto other=*std::find_if(windows.begin(),windows.end(),[&](HWND hwnd){return hwnd!=restored.Handle();});
-        SendMessageW(other,WM_CLOSE,0,0);
-        Check(!restored.Running()&&IslandWindows().empty(),"closing an island on another screen closes the component once");
+        const auto savedConfig=screenFiles.values;
+        SendMessageW(other,WM_CLOSE,0,0);Pump(80);
+        Check(restored.Running()&&State(restored)["enabled"]==true&&screenFiles.values==savedConfig&&
+              IslandWindows().size()==2,
+              "external WM_CLOSE on another screen preserves enabled state, config bytes and both windows");
+        restored.HandlePage(PageCommand::IslandDisable);Pump(80);
+        Check(!restored.Running()&&State(restored)["enabled"]==false&&IslandWindows().empty(),
+              "explicit disable closes islands on both screens");
     }
     {
         using namespace platform::windows;

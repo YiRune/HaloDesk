@@ -563,7 +563,7 @@ int main() {
               grouped.pinned == std::vector<std::string>{a} && FindCollection(grouped, "dock1")->paths == std::vector<std::string>{b},
               "member moves back to Dock without losing its original path");
         Check(RenameCollection(grouped, "dock1", "Renamed") == Change::Changed &&
-              DockItemsFor(grouped, grouped.pinned, {}, key)[2].name == "Renamed", "Dock label follows shared collection title");
+              DockItemsFor(grouped, grouped.pinned, {}, key)[3].name == "Renamed", "Dock label follows shared collection title");
         std::string saved;
         Preferences reopened;
         Check(Encode(grouped, saved) && Decode(saved, reopened, key) && reopened.dockCollections == grouped.dockCollections &&
@@ -598,13 +598,295 @@ int main() {
         Item lume{Kind::Lume}, pinnedItem{Kind::Pinned}, runningItem{Kind::Running}, separator{Kind::Separator},
             launchpad{Kind::Launchpad}, collection{Kind::Collection}, windowItem{Kind::Window};
         Check(Movable(lume) && Movable(pinnedItem) && Movable(runningItem) && !Movable(separator) && !Movable(launchpad) &&
-              !Movable(collection) && !Movable(windowItem), "movable kinds");
+              Movable(collection) && !Movable(windowItem), "movable kinds");
         Check(Removable(lume) && Removable(pinnedItem) && Removable(runningItem) && !Removable(separator) &&
               !Removable(launchpad) && !Removable(collection) && !Removable(windowItem), "removable kinds");
         pinnedItem.path = "C:\\A.exe"; windowItem.path = "C:\\A.exe"; windowItem.window = 42;
         Item other = windowItem; other.window = 43;
         Check(MotionKey(pinnedItem) == "2|C:\\A.exe" && MotionKey(windowItem) == "6|C:\\A.exe#42" &&
               MotionKey(windowItem) != MotionKey(other), "motion keys");
+    }
+    {
+        auto cleanPrefs = []() {
+            Preferences value;
+            value.launchpadEnabled = false;
+            value.showStartMenu = false;
+            value.controlCenter = false;
+            value.showNotificationArea = false;
+            value.showStatusNetwork = false;
+            value.showStatusVolume = false;
+            value.showStatusBattery = false;
+            value.showImeIndicator = false;
+            value.showClock = false;
+            value.showRunning = false;
+            return value;
+        };
+        auto visibleKeys = [&](const Preferences& value) {
+            std::vector<std::string> keys;
+            for (const auto& item : DockItemsFor(value, value.pinned, {}, key)) {
+                if (item.kind == Kind::Lume) keys.emplace_back("lume");
+                else if (item.kind == Kind::Collection || item.kind == Kind::Pinned) keys.push_back(item.path);
+            }
+            return keys;
+        };
+        const std::string a = "C:\\SortTest\\a.exe", b = "C:\\SortTest\\b.exe",
+                          c = "C:\\SortTest\\c.exe", d = "C:\\SortTest\\d.exe",
+                          m1 = "C:\\SortTest\\m1.exe", m2 = "C:\\SortTest\\m2.exe",
+                          lumeExe = "C:\\SortTest\\Lume.exe";
+        const std::string k1 = CollectionKey("g1"), k2 = CollectionKey("g2");
+
+        // Interleaving collections with pinned apps and Lume.
+        Preferences p = cleanPrefs();
+        p.pinned = {a, b, c};
+        p.lumeVisible = true;
+        p.lumePosition = 1;
+        Check(CreateCollection(p, "g1", "One") == Change::Changed &&
+              AddToCollection(p, "g1", {m1}, key) == Change::Changed &&
+              CreateCollection(p, "g2", "Two") == Change::Changed &&
+              AddToCollection(p, "g2", {m2}, key) == Change::Changed, "create collections for ordering tests");
+        Check(PinCollection(p, "g1", key, 3) == Change::Changed &&
+              visibleKeys(p) == std::vector<std::string>{a, "lume", b, k1, c} &&
+              p.dockCollectionSlots == std::vector<std::size_t>{3}, "PinCollection inserts g1 between pinned items");
+        Check(PinCollection(p, "g2", key, 1) == Change::Changed &&
+              visibleKeys(p) == std::vector<std::string>{a, k2, "lume", b, k1, c} &&
+              p.dockCollections == std::vector<std::string>{"g2", "g1"} &&
+              p.dockCollectionSlots == std::vector<std::size_t>{1, 3}, "PinCollection interleaves g2 before Lume");
+        const auto interleaved = DockItemsFor(p, p.pinned, {}, key);
+        Check(interleaved.size() == 6 && interleaved[0].orderIndex == 0 && interleaved[1].orderIndex == 0 &&
+              interleaved[2].orderIndex == 1 && interleaved[3].orderIndex == 1 &&
+              interleaved[4].orderIndex == 1 && interleaved[5].orderIndex == 2,
+              "interleaved Dock items retain independent orderIndex values");
+
+        // MoveDockItem across Lume, pinned items, and collections; clamping at end.
+        Check(MoveDockItem(p, Item{Kind::Lume}, 4, key) == Change::Changed &&
+              visibleKeys(p) == std::vector<std::string>{a, k2, b, k1, "lume", c} &&
+              p.lumePosition == 2 && p.dockCollectionSlots == std::vector<std::size_t>{1, 2},
+              "MoveDockItem moves Lume across collections and pinned apps");
+        Check(MoveDockItem(p, Item{Kind::Pinned, a}, 99, key) == Change::Changed &&
+              visibleKeys(p) == std::vector<std::string>{k2, b, k1, "lume", c, a} &&
+              p.dockCollectionSlots == std::vector<std::size_t>{0, 1},
+              "MoveDockItem clamps pinned move to end and shifts collection slots");
+        Check(MoveDockItem(p, Item{Kind::Collection, k1}, 0, key) == Change::Changed &&
+              visibleKeys(p) == std::vector<std::string>{k1, k2, b, "lume", c, a} &&
+              p.dockCollections == std::vector<std::string>{"g1", "g2"} && p.dockCollectionSlots.empty(),
+              "moving all collections to leading edge clears dockCollectionSlots");
+
+        // Serialization round-trip: non-empty slots preserved, empty slots omitted.
+        std::string encoded;
+        Preferences reloaded;
+        Check(Encode(p, encoded) && encoded.find("\"dockCollectionSlots\"") == std::string::npos &&
+              Decode(encoded, reloaded, key) && reloaded.dockCollectionSlots.empty() &&
+              reloaded.dockCollections == p.dockCollections,
+              "leading collections omit dockCollectionSlots when encoded");
+
+        // MovePinned, PinAt, Unpin preserve interleaved collection positions.
+        p = cleanPrefs();
+        p.pinned = {a, b, c};
+        p.lumeVisible = true;
+        p.lumePosition = 1;
+        CreateCollection(p, "g1", "One");
+        AddToCollection(p, "g1", {m1}, key);
+        CreateCollection(p, "g2", "Two");
+        AddToCollection(p, "g2", {m2}, key);
+        p.dockCollections = {"g2", "g1"};
+        p.dockCollectionSlots = {1, 3};
+        Check(Encode(p, encoded) && encoded.find("\"dockCollectionSlots\"") != std::string::npos &&
+              Decode(encoded, reloaded, key) && reloaded.dockCollections == p.dockCollections &&
+              reloaded.dockCollectionSlots == p.dockCollectionSlots &&
+              reloaded.lumePosition == p.lumePosition && reloaded.lumeVisible == p.lumeVisible &&
+              visibleKeys(reloaded) == visibleKeys(p),
+              "interleaved collection slots and Lume position round-trip");
+        Check(MovePinned(p, 0, 2) == Change::Changed &&
+              visibleKeys(p) == std::vector<std::string>{k2, "lume", b, k1, c, a},
+              "MovePinned preserves collection positions");
+        Check(PinAt(p, d, 0, key) == Change::Changed &&
+              visibleKeys(p) == std::vector<std::string>{k2, d, "lume", b, k1, c, a} &&
+              p.dockCollectionSlots == std::vector<std::size_t>{0, 3},
+              "PinAt shifts collection slots after insertion");
+        Check(Unpin(p, b, key) == Change::Changed &&
+              visibleKeys(p) == std::vector<std::string>{k2, d, "lume", k1, c, a} &&
+              p.dockCollectionSlots == std::vector<std::size_t>{0, 2},
+              "Unpin shifts collection slots after removal");
+
+        // Hidden Lume keeps its side of each collection; explicit move unhides it.
+        Preferences hidden = cleanPrefs();
+        hidden.pinned = {a, b};
+        hidden.lumePosition = 1;
+        hidden.lumeVisible = false;
+        CreateCollection(hidden, "g1", "One");
+        CreateCollection(hidden, "g2", "Two");
+        hidden.dockCollections = {"g1", "g2"};
+        hidden.dockCollectionSlots = {1, 2};
+        Check(visibleKeys(hidden) == std::vector<std::string>{a, k1, k2, b},
+              "hidden Lume skips its visible slot while keeping collections ordered");
+        Check(MoveDockItem(hidden, Item{Kind::Collection, k1}, 3, key) == Change::Changed &&
+              !hidden.lumeVisible && visibleKeys(hidden) == std::vector<std::string>{a, k2, b, k1},
+              "moving a collection past hidden Lume keeps Lume hidden");
+        hidden.lumeVisible = true;
+        Check(visibleKeys(hidden) == std::vector<std::string>{a, "lume", k2, b, k1},
+              "restoring Lume visibility keeps collections on their saved side");
+        hidden.lumeVisible = false;
+        Check(MoveDockItem(hidden, Item{Kind::Lume}, 1, key) == Change::Changed &&
+              hidden.lumeVisible && visibleKeys(hidden) == std::vector<std::string>{a, "lume", k2, b, k1},
+              "moving hidden Lume explicitly makes it visible again");
+
+        // DropDockPaths deduplicates paths, respects collection slots, and unhides Lume.
+        Preferences drop = cleanPrefs();
+        drop.pinned = {a, b};
+        drop.lumePosition = 1;
+        drop.lumeVisible = false;
+        CreateCollection(drop, "g1", "One");
+        drop.dockCollections = {"g1"};
+        drop.dockCollectionSlots = {1};
+        Check(DropDockPaths(drop, {b, Lower(b), lumeExe}, 1, key, lumeExe) == Change::Changed &&
+              drop.lumeVisible && visibleKeys(drop) == std::vector<std::string>{a, b, "lume", k1},
+              "DropDockPaths deduplicates paths, respects collection slots, and unhides Lume");
+
+        // Repeated moves of the same collection and invalid MoveDockItem inputs.
+        Preferences repeat = cleanPrefs();
+        repeat.pinned = {a, b};
+        repeat.lumePosition = 1;
+        CreateCollection(repeat, "g1", "One");
+        CreateCollection(repeat, "g2", "Two");
+        repeat.dockCollections = {"g1", "g2"};
+        repeat.dockCollectionSlots = {1, 2};
+        Check(MoveDockItem(repeat, Item{Kind::Collection, k1}, 1, key) == Change::Unchanged,
+              "moving a collection to its current slot is unchanged");
+        Check(MoveDockItem(repeat, Item{Kind::Collection, k1}, 4, key) == Change::Changed &&
+              visibleKeys(repeat) == std::vector<std::string>{a, "lume", k2, b, k1} &&
+              MoveDockItem(repeat, Item{Kind::Collection, k1}, 4, key) == Change::Unchanged &&
+              MoveDockItem(repeat, Item{Kind::Collection, k1}, 0, key) == Change::Changed &&
+              visibleKeys(repeat) == std::vector<std::string>{k1, a, "lume", k2, b} &&
+              MoveDockItem(repeat, Item{Kind::Collection, k1}, 2, key) == Change::Changed &&
+              visibleKeys(repeat) == std::vector<std::string>{a, "lume", k1, k2, b} &&
+              MoveDockItem(repeat, Item{Kind::Collection, k1}, 1, key) == Change::Changed &&
+              visibleKeys(repeat) == std::vector<std::string>{a, k1, "lume", k2, b} &&
+              Valid(repeat, key),
+              "repeated collection moves remain valid and converge cleanly");
+        Check(PinCollection(repeat, "g1", key, 1) == Change::Unchanged &&
+              PinCollection(repeat, "g1", key) == Change::Unchanged &&
+              PinCollection(repeat, "g1", key, 4) == Change::Changed &&
+              visibleKeys(repeat) == std::vector<std::string>{a, "lume", k2, k1, b} &&
+              PinCollection(repeat, "g1", key, 0) == Change::Changed &&
+              visibleKeys(repeat) == std::vector<std::string>{k1, a, "lume", k2, b},
+              "repeated PinCollection uses pre-drop slot for already bound collections");
+        const auto snapshot = visibleKeys(repeat);
+        Check(MoveDockItem(repeat, Item{Kind::Running, a}, 0, key) == Change::Invalid &&
+              MoveDockItem(repeat, Item{Kind::Separator}, 0, key) == Change::Invalid &&
+              MoveDockItem(repeat, Item{Kind::Launchpad}, 0, key) == Change::Invalid &&
+              MoveDockItem(repeat, Item{Kind::Collection, k1}, 0, TextKey{}) == Change::Invalid &&
+              MoveDockItem(repeat, Item{Kind::Collection, "g1"}, 0, key) == Change::Invalid &&
+              MoveDockItem(repeat, Item{Kind::Collection, CollectionKey("missing")}, 0, key) == Change::Invalid &&
+              MoveDockItem(repeat, Item{Kind::Pinned, d}, 0, key) == Change::Invalid &&
+              visibleKeys(repeat) == snapshot,
+              "invalid MoveDockItem inputs fail without mutating order");
+
+        // Invalid dockCollectionSlots and lumePosition rejected by Valid/Decode.
+        const std::string baseCols = R"({"version":1,"enabled":true,"frosted":false,"pinned":["C:\\SortTest\\a.exe"],"added":[],"lumePosition":0,)"
+            R"("collections":[{"id":"g1","title":"One","paths":[]},{"id":"g2","title":"Two","paths":[]}],)"
+            R"("dockCollections":["g1","g2"],"dockCollectionSlots":)";
+        for (const auto* badSlots : {"[2,1]", "[1]", "[0,3]", "[-1,0]", R"(["0",0])", "[0,34]"})
+            Check(!Decode(baseCols + badSlots + "}", reloaded, key), "invalid dockCollectionSlots rejected");
+        std::string tooManySlots = "[";
+        for (std::size_t i = 0; i <= MaxCollections; ++i) {
+            if (i) tooManySlots += ',';
+            tooManySlots += '0';
+        }
+        tooManySlots += ']';
+        Check(!Decode(baseCols + tooManySlots + "}", reloaded, key), "oversized dockCollectionSlots rejected");
+        Check(!Decode(R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[],"lumePosition":-1})", reloaded, key) &&
+              !Decode(R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[],"lumePosition":33})", reloaded, key),
+              "out-of-range lumePosition rejected");
+        Preferences badValid = p;
+        badValid.dockCollectionSlots = {2, 1};
+        Check(!Valid(badValid, key), "unsorted dockCollectionSlots fails Valid");
+        badValid.dockCollectionSlots = {1};
+        Check(!Valid(badValid, key), "mismatched dockCollectionSlots length fails Valid");
+        badValid.dockCollectionSlots = {0, badValid.pinned.size() + 2};
+        Check(!Valid(badValid, key), "out-of-range dockCollectionSlots fails Valid");
+
+        // Legacy configs without dockCollectionSlots (and without dockCollections).
+        const std::string legacySlots = R"({"version":1,"enabled":true,"frosted":false,
+            "pinned":["C:\\SortTest\\a.exe","C:\\SortTest\\b.exe"],"added":["C:\\SortTest\\m1.exe"],
+            "lumeVisible":true,"lumePosition":1,
+            "collections":[{"id":"g1","title":"One","paths":["C:\\SortTest\\m1.exe"]},
+                           {"id":"g2","title":"Two","paths":["C:\\SortTest\\m2.exe"]}],
+            "dockCollections":["g1","g2"]})";
+        Preferences old;
+        Check(Decode(legacySlots, old, key) && old.dockCollectionSlots.empty() &&
+              old.dockCollections == std::vector<std::string>{"g1", "g2"} &&
+              visibleKeys(old) == std::vector<std::string>{k1, k2, a, "lume", b},
+              "legacy config without dockCollectionSlots places collections at leading edge");
+        Check(MoveDockItem(old, Item{Kind::Collection, k2}, 3, key) == Change::Changed &&
+              visibleKeys(old) == std::vector<std::string>{k1, a, "lume", k2, b} &&
+              old.dockCollectionSlots == std::vector<std::size_t>{0, 2} &&
+              Encode(old, encoded) && Decode(encoded, reloaded, key) &&
+              reloaded.dockCollectionSlots == std::vector<std::size_t>{0, 2} &&
+              visibleKeys(reloaded) == std::vector<std::string>{k1, a, "lume", k2, b},
+              "moving a collection in legacy config persists dockCollectionSlots cleanly");
+        Preferences noCollections;
+        Check(Decode(R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[]})", noCollections, key) &&
+              noCollections.dockCollections.empty() && noCollections.dockCollectionSlots.empty(),
+              "legacy config without dockCollections or slots loads empty");
+
+        // Unpinning or deleting a collection never drops its files.
+        Check(UnpinCollection(old, "g1") == Change::Changed &&
+              old.dockCollections == std::vector<std::string>{"g2"} &&
+              old.dockCollectionSlots == std::vector<std::size_t>{2} &&
+              visibleKeys(old) == std::vector<std::string>{a, "lume", k2, b} &&
+              FindCollection(old, "g1") != nullptr &&
+              FindCollection(old, "g1")->paths == std::vector<std::string>{m1} &&
+              std::find(old.added.begin(), old.added.end(), m1) != old.added.end() &&
+              !LaunchpadItems({}, old.added, {}, key, key, old.collections).empty(),
+              "UnpinCollection keeps collection definition and member files intact");
+        Check(UnpinCollection(old, "g1") == Change::Unchanged, "unpinning twice is unchanged");
+        Preferences oldEmptySlots;
+        Check(Decode(legacySlots, oldEmptySlots, key) && UnpinCollection(oldEmptySlots, "g1") == Change::Changed &&
+              oldEmptySlots.dockCollections == std::vector<std::string>{"g2"} &&
+              oldEmptySlots.dockCollectionSlots.empty() && FindCollection(oldEmptySlots, "g1") != nullptr,
+              "UnpinCollection supports legacy config with empty dockCollectionSlots");
+        Preferences corrupt = oldEmptySlots;
+        corrupt.dockCollectionSlots = {99};
+        Check(UnpinCollection(corrupt, "g2") == Change::Invalid &&
+              corrupt.dockCollections == std::vector<std::string>{"g2"},
+              "UnpinCollection rejects corrupt slots without dropping binding");
+        Check(ArrangeCollection(old, "g1", {}, key) == Change::Invalid &&
+              FindCollection(old, "g1")->paths == std::vector<std::string>{m1},
+              "ArrangeCollection rejects incomplete membership without losing files");
+
+        Preferences del = cleanPrefs();
+        del.pinned = {a, b};
+        del.lumePosition = 1;
+        del.lumeVisible = false;
+        CreateCollection(del, "g1", "One");
+        Check(AddToCollection(del, "g1", {m1, lumeExe, a}, key) == Change::Changed,
+              "populate collection before delete-restore test");
+        del.dockCollections = {"g1"};
+        del.dockCollectionSlots = {1};
+        Check(DeleteCollection(del, "g1", key, lumeExe) == Change::Changed &&
+              del.collections.empty() && del.dockCollections.empty() && del.dockCollectionSlots.empty() &&
+              del.lumeVisible && visibleKeys(del) == std::vector<std::string>{a, m1, "lume", b} &&
+              std::find(del.added.begin(), del.added.end(), m1) != del.added.end() &&
+              std::find(del.added.begin(), del.added.end(), lumeExe) != del.added.end() &&
+              std::find(del.added.begin(), del.added.end(), a) != del.added.end() &&
+              LaunchpadItems({}, del.added, {}, key, key, del.collections).size() == 3,
+              "DeleteCollection restores members and hidden Lume in place without deleting files");
+
+        Preferences full = cleanPrefs();
+        for (std::size_t i = 0; i < MaxPinned; ++i)
+            full.pinned.push_back("C:\\SortTest\\p" + std::to_string(i) + ".exe");
+        CreateCollection(full, "g1", "One");
+        Check(AddToCollection(full, "g1", {m1, m2}, key) == Change::Changed,
+              "populate collection before full-Dock delete test");
+        full.dockCollections = {"g1"};
+        full.dockCollectionSlots = {2};
+        Check(DeleteCollection(full, "g1", key) == Change::Changed &&
+              full.collections.empty() && full.dockCollections.empty() && full.dockCollectionSlots.empty() &&
+              full.pinned.size() == MaxPinned &&
+              std::find(full.added.begin(), full.added.end(), m1) != full.added.end() &&
+              std::find(full.added.begin(), full.added.end(), m2) != full.added.end() &&
+              LaunchpadItems({}, full.added, {}, key, key, full.collections).size() == 2,
+              "DeleteCollection on a full Dock keeps overflow members in launchpad");
     }
     {
         const Preferences defaults;

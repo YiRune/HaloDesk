@@ -4,7 +4,45 @@
 @property --progress { syntax: '<percentage>'; inherits: true; initial-value: 0%; }
 @property --p { syntax: '<percentage>'; inherits: true; initial-value: 50%; }
 [data-lume-motion-group] { isolation: isolate; }
-:root { --lume-switch-duration: 360ms; --lume-switch-easing: cubic-bezier(.34,1.56,.64,1); }
+:root {
+  --lume-switch-duration: 360ms;
+  --lume-switch-easing: cubic-bezier(.34,1.56,.64,1);
+  --hd-spring-easing: cubic-bezier(.16,1,.3,1);
+  --hd-rebound-easing: cubic-bezier(.34,1.45,.64,1);
+}
+/* View Transition for changePage(): only the scrolling body transitions so chrome,
+   focus and portalled menus stay live (matches interaction-motion.js). */
+:root:has(#app.hd-changing-page) { view-transition-name: none; }
+:root:has(#app.hd-changing-page)::view-transition { pointer-events: none; }
+:root:has(#app.hd-changing-page:not(.fullscreen))::view-transition { clip-path: inset(0 round 18px); }
+#app.hd-changing-page :is(.hd-content, .settings-body, .application-settings__panel:not([hidden])) {
+  view-transition-name: hd-page-body;
+}
+::view-transition-group(hd-page-body) {
+  animation-duration: 180ms;
+  animation-timing-function: var(--hd-spring-easing);
+}
+::view-transition-old(hd-page-body) {
+  animation: hdPageBodyOut 80ms var(--hd-spring-easing) both;
+}
+::view-transition-new(hd-page-body) {
+  animation: hdPageBodyIn 180ms var(--hd-spring-easing) both;
+}
+@keyframes hdPageBodyOut {
+  from { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+  to { opacity: 0; transform: translate3d(0, -4px, 0) scale(.992); }
+}
+@keyframes hdPageBodyIn {
+  from { opacity: 0; transform: translate3d(0, 8px, 0) scale(.994); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+.hd-nav [data-lume-motion-indicator] {
+  border-radius: var(--hd-radius-sm, 10px);
+}
+.hd-nav [data-lume-motion-selected] {
+  border-color: transparent !important;
+  background: transparent !important;
+}
 [data-lume-motion-static] { position: relative; }
 [data-lume-motion-indicator] { position: absolute; left: 0; top: 0; z-index: 0; display: block; box-sizing: border-box; pointer-events: none; }
 [data-lume-motion-item] { position: relative; z-index: 1; }
@@ -41,4 +79,9 @@
   }
   [data-lume-motion-group] [data-lume-motion-item] { transition: none !important; }
   .island-compact-picker__chip,.MusicProviderTabs button { transition: none !important; }
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
 }

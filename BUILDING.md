@@ -11,11 +11,14 @@ HaloDesk 仅支持在 **Windows 10 / 11 x64** 环境下构建，最终产物为�
 | Windows SDK | 10.0.26100.0 | 需包含 C++/WinRT 头文件（`cppwinrt/winrt/Windows.Graphics.Capture.h`），用于编译液态玻璃材质库 `LumeGlass.dll` |
 | CMake | 3.25 或更高 | 配置与驱动构建 |
 | Ninja | 1.11 或更高 | 配合 CMake Preset 编译（VS Build Tools 自带） |
+| Rust | rustc 1.90+，`x86_64-pc-windows-msvc` | 将控制中心布局编译为单个 `.obj`，无需 Cargo，部署时无需安装 Rust |
 | PowerShell | PowerShell 7（`pwsh`） | 执行打包脚本 `build-installer.ps1` 与材质构建 |
 | Inno Setup | 6.x | 仅打包安装程序时需要（可选） |
 | Node.js | 20.x / 24.x | 仅运行 `native-rebuild/ui/tests/` 界面单测时需要（可选） |
 
 ### 首次配置依赖说明
+控制中心由 [QuickPanelRust.cmake](native-rebuild/cmake/QuickPanelRust.cmake) 配置。可用 `-DLUME_RUSTC=C:/path/to/rustc.exe` 指定包含目标标准库的工具链。否则先检查工作区缓存，再检查系统 rustc。两处都没有可用工具链时，从 `static.rust-lang.org` 下载固定版本 1.90.0 的编译器和目标标准库，核对 SHA-256 后解压到当前工作区的 `build-artifacts/dependencies/rust-1.90.0/`。离线构建时请提前准备工具链。
+
 首次运行 CMake 配置时，会自动从 `nuget.org` 下载固定版本的 **Microsoft.Web.WebView2 SDK 1.0.2903.40**（校验 SHA-256），缓存在 `build-artifacts/dependencies/`。若网络受限，可手动下载：
 
 `https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.2903.40/microsoft.web.webview2.1.0.2903.40.nupkg`
@@ -44,6 +47,19 @@ cmake --build build-artifacts/native-rebuild/release --target LumeShell LumeIcon
 直接运行 `build-artifacts/native-rebuild/release/HaloDesk.exe` 即可启动测试。
 
 ## 3. 运行测试
+
+### 日常回归
+
+在工作区根目录使用 PowerShell 7.2 或更高版本。默认使用已有 Release 构建。需要干净构建时，在 VS 2022 x64 开发环境里加 `-Build`。
+
+```powershell
+pwsh -NoProfile -File .\native-rebuild\tools\test-quiet.ps1
+pwsh -NoProfile -File .\native-rebuild\tools\test-quiet.ps1 -Suite All
+```
+
+`All` 包含已审核的离屏、私有桌面、通知接收和无头浏览器用例。单模块可选 `Dock`、`Island`、`UI` 或 `Motion`。加 `-List` 只列出用例。每次的原始日志和 `summary.json` 存在 `build-artifacts/quiet-tests/`。只有显式使用 `-Suite Pointer` 才会运行使用真实鼠标的两项测试。
+
+DOM 用例使用 `build-artifacts/ui-test-deps/node_modules/jsdom/lib/api.js` 或环境变量 `LUME_JSDOM_PATH`，缺少依赖时会提示跳过。浏览器用例使用无头 Edge 和 Playwright。通过 `LUME_PLAYWRIGHT_DIR` 指定 Playwright 包目录，未设置时使用用户目录下的 `.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright`。共用浏览器测试框架的用例也支持 `LUME_BROWSER_EXECUTABLE`。旧登录、壁纸配额两项浏览器场景仍依赖已撤下的协议，脚本会报告跳过。
 
 ### C++ 单元测试
 先编译测试目标，再用 `ctest` 或直接运行单个可执行文件：

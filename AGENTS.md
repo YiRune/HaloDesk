@@ -55,7 +55,8 @@ This file is the shared handbook for all coding agents (OpenAI Codex / ChatGPT, 
   ```
   - **UI Integrity Rule**: After editing *any* file under `native-rebuild/ui/`, you MUST rebuild `LumeShell` so `generated/ui_integrity_manifest.h` is regenerated with updated SHA-256 hashes (otherwise runtime UI integrity check fails).
 - **Tests**:
-  - C++ tests (build test targets then run `ctest --test-dir build-artifacts/native-rebuild/release --output-on-failure -j 1`; run `lume-island-notification-receiver-test` 3x to verify stability).
+  - For routine verification use `pwsh -NoProfile -File .\native-rebuild\tools\test-quiet.ps1` from the workspace root. Add `-Suite All` for the reviewed private-desktop and headless motion cases. Use `-List` to see the selected tests. Keep the user's mouse, keyboard and foreground window undisturbed.
+  - The full C++ suite includes live pointer and focus tests. Reserve it for an explicitly requested interactive test run. After building test targets run `ctest --test-dir build-artifacts/native-rebuild/release --output-on-failure -j 1`. Run `lume-island-notification-receiver-test` 3x to verify stability.
   - Frontend UI tests: run `node --test tests/` inside `native-rebuild/ui/`.
 - **Avoid Concurrent Builds in Orca**: If running multiple Orca worktrees in parallel, do **not** run C++ builds simultaneously against the same `build-artifacts/native-rebuild/release` directory (file lock conflicts).
 

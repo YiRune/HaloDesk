@@ -1,12 +1,12 @@
 # HaloDesk 新功能开发交接
 
-更新于 2026-12-26。四轮清理已收尾，神灯已移除，桌面组件拖动和收纳组折叠修复已在本机部署。下一步由用户指定新功能。其余测试问题暂缓，若新功能涉及相关模块，可用下表区分历史失败与新增回归。
+更新于 2026-12-26。四轮清理已收尾。当前开发分支正在集成 Smooth 控制中心、Dock 收藏排序和动效。新功能只在工作区构建和验证，未部署到安装目录。下文保留重构阶段的历史基线。
 
 ## 新会话从哪里开始
 
 1. 先读仓库根目录的 [AGENTS.md](../AGENTS.md)，再读本文。构建环境见 [BUILDING.md](../BUILDING.md)。
 2. 主工作区为 `scylla`，新功能分支为 `YiRune/feature-next`。本地 `YiRune/chore-tech-debt-audit` 保留重构代码和交接文档。代码提交为 `ad1c064`，其父提交 `c9c4888` 是交接时的 `main`。新功能请从包含 `ad1c064` 的分支开始。
-3. 交接时 `saithe`、`albacore`、`periwinkle` 仍在各自的旧分支上，均停留在 `4bb50fe`。需要并行开发时，每个工作区从同一新基线各建独立分支，先核对本地改动。旧工作区的候选整文件可能覆盖已修复的代码。只让一个会话负责主工作区的编译、桌面测试和集成。
+3. 新功能以 `cd1a026` 为起点。`saithe`、`albacore`、`periwinkle` 分别使用 `YiRune/feature-next-<工作区名>`，调色板与 Rust 构建模块来自 `YiRune/smooth-palette`。这些工作区的改动已按文件整合到主控，继续开发前先核对实际 Git 状态，避免用旧文件覆盖集成修正。只让一个会话负责主工作区的编译、桌面测试和集成。
 
 在当前工作区根目录运行以下只读检查。最后一条命令返回 0 表示当前分支已包含重构代码。
 
@@ -17,7 +17,14 @@ git log -2 --oneline
 git merge-base --is-ancestor ad1c064 HEAD
 ```
 
-## 代码变动和后续维护
+## Smooth 移植进度
+
+- [来源与许可](../native-rebuild/vendor/smooth/SOURCES.md)记录了上游提交和本地修改。`platform/windows/control_center/rust/quick.rs` 负责主页、托盘、无线网络、蓝牙、声音与电源的布局。Rust 只传递定长数值结构。修改布局协议时同步检查 `quick_panel_view.cpp` 中的枚举、尺寸断言和多 DPI 测试。
+- `quick_panel.cpp` 管理窗口与异步读写，`tray_catalog.cpp` 按 Explorer 公开的身份调用托盘项。没有可靠图标时使用首字符，无法调用时可返回原生托盘。网络、音量和电池从状态胶囊展开合并面板。保留原生 Win+A、`^` 和输入法目标窗口追踪。首次配对与新网络凭据交给 Windows。
+- Dock 的应用、收藏和 HaloDesk 图标共享排序。旧配置继续可读。灵动岛与 Dock 的过渡使用 `core/ui/smooth_motion.h`，窗口静止后停止请求动画帧。
+- 验证时区分模拟数据的离屏绘制和真实设备写入。混合 DPI 跨屏切换、全屏游戏和第三方托盘菜单仍需实机验收。不要为了验收修改用户的无线连接、电源计划或默认音频设备。
+
+## 重构阶段的代码变动和后续维护
 
 以下路径均相对于 [native-rebuild](../native-rebuild/)。
 
@@ -59,6 +66,15 @@ git merge-base --is-ancestor ad1c064 HEAD
 测试失败数不能直接换算为用户可见缺陷数。真实混合 DPI 多屏、长时间 GDI 占用、全屏游戏和托盘菜单切换仍缺少完整人工验收。
 
 ## 构建和复测
+
+日常验证请在工作区根目录运行 [静默测试脚本](../native-rebuild/tools/test-quiet.ps1)。默认使用本工作区已有的 Release 构建，执行模型、离屏绘制和 Node 测试。加 `-Suite All` 可同时检查非活动桌面窗口、通知接收连续三轮及无头浏览器动效。局部回归可选 `Dock`、`Island`、`UI` 或 `Motion`。每组结束会更新 `build-artifacts/quiet-tests/<时间戳>-<进程号>/summary.json`。用 `-List` 可以先查看清单。需要重新配置并全量清理构建时，在 VS 2022 x64 开发环境中加 `-Build`。
+
+```powershell
+pwsh -NoProfile -File .\native-rebuild\tools\test-quiet.ps1
+pwsh -NoProfile -File .\native-rebuild\tools\test-quiet.ps1 -Suite All
+```
+
+`-Suite Pointer` 会运行真实 Dock 和 WebView2 鼠标用例，已从 `All` 排除。以下全量 CTest 和真实拖动测试也会移动系统鼠标或改变焦点。只在用户明确安排交互测试时运行。新增静默用例前须检查程序入口、实际参数、子进程及后台钩子，仅凭 `isolated` 标签无法判断是否会向系统发送输入。
 
 使用带 VS 2022 x64 开发环境的 PowerShell 7，在工作区根目录运行。各工作区使用各自的构建目录。修改头文件后按手册清理两处受影响的对象文件，或给构建命令加 `--clean-first`。修改 `ui/` 后必须重建 `LumeShell` 以刷新完整性清单。
 

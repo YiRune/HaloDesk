@@ -179,6 +179,7 @@ const titlebar = mountTitlebar(
 const applicationSettings = mountApplicationSettings(content, {
   bridge,
   theme,
+  changePage: interactionMotion.changePage,
   onBack: () => dispatch({ type: "back" }),
   onLanguage: (language) => {
     setLanguage(language);
@@ -225,7 +226,10 @@ function dispatch(event) {
   if (event.type === "host" && event.message.type === "window") {
     app.classList.toggle("fullscreen", state.fullscreen);
     titlebar.update(state.fullscreen);
-  } else if (state !== previousState) render();
+  } else if (state !== previousState) {
+    if (event.type === "navigate" || event.type === "back") interactionMotion.changePage(render);
+    else render();
+  }
 }
 function render() {
   interactionMotion.capture();
@@ -261,11 +265,12 @@ function render() {
         : unavailableTitle === "此功能" ? t("此功能", "This feature") : unavailableTitle);
     }
   }
-  const viewChanged = initialized && (state.view !== lastRenderedView || (state.view === "desktopBeauty" && workspaceTab !== lastRenderedTab));
+  const activeTab = state.view === "desktopBeauty" ? workspaceTab : tab;
+  const viewChanged = initialized && (state.view !== lastRenderedView || activeTab !== lastRenderedTab);
   lastRenderedView = state.view;
-  lastRenderedTab = state.view === "desktopBeauty" ? workspaceTab : tab;
-  if (viewChanged && !window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) {
-    const target = state.view === "applicationSettings" ? app.querySelector(".application-settings") : content.firstElementChild;
+  lastRenderedTab = activeTab;
+  if (viewChanged && !app.classList.contains("hd-changing-page") && !window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) {
+    const target = content.querySelector(".hd-content, .settings-body, .application-settings__panel:not([hidden])") || content.firstElementChild;
     if (target) {
       target.classList.remove("hd-view-enter");
       void target.offsetWidth;
@@ -311,11 +316,11 @@ content.addEventListener("click", (event) => {
   if (button.dataset.workspace) {
     workspaceTab = button.dataset.workspace === "beauty" ? "beauty" : "overview";
     tab = "settings";
-    if (state.view === "desktopBeauty") render();
+    if (state.view === "desktopBeauty") interactionMotion.changePage(render);
     else dispatch({ type: "navigate", view: "desktopBeauty" });
   } else if (button.dataset.widgetFilter) {
     widgetFilter = button.dataset.widgetFilter === "enabled" ? "enabled" : "all";
-    render();
+    interactionMotion.changePage(render);
   } else if (button.dataset.action === "toggle-settings-info") {
     const panel = content.querySelector("[data-settings-info]");
     if (panel) {
@@ -405,7 +410,7 @@ content.addEventListener("click", (event) => {
     button.hidden = true;
   } else if (button.dataset.tab) {
     tab = button.dataset.tab;
-    render();
+    interactionMotion.changePage(render);
     if (state.view === 'dynamicIsland' && tab === 'notifications') sendIslandNotificationCommand({ version: 1, scope: 'island-notifications', action: 'snapshot' });
   }
 });

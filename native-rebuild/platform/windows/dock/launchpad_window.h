@@ -50,7 +50,7 @@ struct LaunchpadPorts {
 // Escape or when another program activates.
 class LaunchpadWindow final {
 public:
-    static constexpr float CornerRadius = 32, PreferredWidth = 900, PreferredHeight = 540;
+    static constexpr float CornerRadius = 28, PreferredWidth = 900, PreferredHeight = 540;
     struct Layout {
         float width = 0, height = 0;
         int columns = 7, rows = 3;

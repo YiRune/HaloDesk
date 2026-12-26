@@ -2,6 +2,7 @@
 // level, magnification, drag reordering, paging, search filtering, open/close
 // animation and ports. No program is started.
 #include "platform/windows/dock/dock_window.h"
+#include "platform/windows/dock/dock_spring.h"
 #include "support/persistent_window.h"
 #include "platform/windows/dock/launchpad_window.h"
 #include "platform/windows/widget_ui/desktop_level.h"
@@ -17,6 +18,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <shlobj.h>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <wrl/client.h>
@@ -26,6 +28,7 @@ using lume::dock::Item;
 using lume::dock::Kind;
 namespace {
 int failures = 0;
+bool isolated = false;
 HWND FixtureWindow(const wchar_t* className) {
     struct Search { const wchar_t* name; HWND found; } search{className, nullptr};
     EnumThreadWindows(GetCurrentThreadId(), [](HWND window, LPARAM parameter) -> BOOL {
@@ -39,12 +42,54 @@ HWND FixtureWindow(const wchar_t* className) {
     return search.found;
 }
 void Check(bool ok, const char* text) { if (!ok) { std::cerr << "FAIL: " << text << '\n'; ++failures; } }
+void SmoothMotion() {
+    using namespace lume::smooth;
+    dock_motion::Carrier local, distant;
+    local.Snap(false);
+    distant.Snap(false);
+    const float first = local.Carry(1., true, -12.f, 0.f, 0.f, 600.f);
+    const float last = distant.Carry(1., true, 80.f, 600.f, 0.f, 600.f);
+    Check(first == 0.f && std::abs(last - .075f) < .0001f, "motion starts at the pointer");
+    local.Sample(1.04);
+    distant.Sample(1.04);
+    Check(local.opacity > .5f && local.y < distant.y && distant.opacity == 0.f && distant.y == 76.f,
+          "the far island holds its hidden transform through its delay");
+    Check(!local.Sample(2.) && !distant.Sample(2.) && local.scale == 1.f && distant.opacity == 1.f,
+          "arrival settles to exact rest without idle frames");
+    Check(local.Carry(2., false, -12.f, 0.f, 0.f, 600.f) > 0.f &&
+          distant.Carry(2., false, 80.f, 600.f, 0.f, 600.f) == 0.f, "the furthest island retreats first");
+    distant.Sample(2.05);
+    const auto before = distant.down.At(2.05);
+    const float opacity = distant.opacity;
+    distant.Carry(2.05, true, 80.f, 600.f, 0.f, 600.f);
+    const auto after = distant.down.At(2.05);
+    Check(before.value == after.value && before.velocity == after.velocity && distant.opacity == opacity,
+          "reversing a retreat preserves position, opacity and velocity");
+    Check(!distant.Sample(3.) && distant.y == 0.f, "reversed wave stops");
+    DockSpring press{1.f, 0.f};
+    for (int n = 0; n < 96; ++n) press.Step(PressScale, 1.f / 240.f, Feedback, .0005f, false);
+    Check(press.value == PressScale && press.velocity == 0.f, "critical press reaches .955 at 240 Hz");
+    bool bounced = false;
+    for (int n = 0; n < 240; ++n) {
+        press.Step(1.f, 1.f / 240.f, Bounce, .0005f, false);
+        bounced |= press.value > 1.f;
+    }
+    Check(bounced && press.value == 1.f && press.velocity == 0.f, "release overshoots then stops");
+    Check(!press.Step(0.f, .01f, Sink, .0005f, true) && press.value == 0.f, "reduced motion snaps");
+}
 void Pump(DWORD milliseconds = 0) {
     const auto end = GetTickCount64() + milliseconds;
+    // Private gestures use synchronous SendMessageW. Only service the
+    // fixture's posts, timers, paint and sent messages, excluding device input.
+    constexpr UINT fixtureMessages = (QS_POSTMESSAGE | QS_TIMER | QS_PAINT | QS_SENDMESSAGE) << 16;
+    const UINT flags = PM_REMOVE | (isolated ? fixtureMessages : 0u);
     do {
         MSG m{};
         // Synthetic pointer input: drop the leave notice the real cursor triggers.
-        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+        // On a private desktop the queue-status mask can suppress generation
+        // of low-priority WM_TIMER. Request timers explicitly, never QS_INPUT.
+        while (PeekMessageW(&m, nullptr, 0, 0, flags) ||
+               (isolated && PeekMessageW(&m, nullptr, WM_TIMER, WM_TIMER, PM_REMOVE))) {
             if (m.message == WM_MOUSELEAVE) continue;
             TranslateMessage(&m);
             DispatchMessageW(&m);
@@ -174,18 +219,41 @@ int OrganizerDragScenario() {
     std::cout << "organizer to Dock target and ordinary-icon pin route passed\n";
     return 0;
 }
-int IsolatedOrganizerDrag() {
-    const auto name = L"LumeOrganizerDockDrag-" + std::to_wstring(GetCurrentProcessId());
-    HDESK desktop = CreateDesktopW(name.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr);
-    Check(desktop != nullptr, "create private organizer-to-Dock test desktop");
-    if (!desktop) return 1;
+constexpr wchar_t PrivateDesktopPrefix[] = L"LumeDockWindow-";
+bool OnPrivateDesktop() {
+    // Validate the actual thread desktop before OLE, the window fixtures or any
+    // input path. An inherited desktop handle can override STARTUPINFO.lpDesktop.
+    STARTUPINFOW startup{};
+    GetStartupInfoW(&startup);
+    const auto desktop = GetThreadDesktop(GetCurrentThreadId());
+    wchar_t name[256]{};
+    BOOL input = TRUE;
+    DWORD bytes = 0;
+    return desktop && startup.lpDesktop &&
+        GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), &bytes) &&
+        std::wstring_view(name).find(PrivateDesktopPrefix) == 0 &&
+        std::wstring(L"WinSta0\\") + name == startup.lpDesktop &&
+        GetUserObjectInformationW(desktop, UOI_IO, &input, sizeof(input), &bytes) && !input;
+}
+int RunIsolated(std::string_view scenario) {
     wchar_t executable[32768]{};
-    Check(GetModuleFileNameW(nullptr, executable, 32768) != 0, "find drag fixture executable");
-    std::wstring command = std::wstring(L"\"") + executable + L"\" --organizer-drag-scenario";
+    const DWORD length = GetModuleFileNameW(nullptr, executable, 32768);
+    Check(length > 0 && length < 32768, "find Dock fixture executable");
+    if (failures) return 1;
+    const auto name = PrivateDesktopPrefix + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                      std::to_wstring(GetTickCount64());
+    constexpr DWORD access = DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_ENUMERATE;
+    HDESK desktop = CreateDesktopW(name.c_str(), nullptr, nullptr, 0, access, nullptr);
+    Check(desktop != nullptr, "create private Dock test desktop");
+    if (!desktop) return 1;
+    std::wstring command = std::wstring(L"\"") + executable + L"\" --isolated-child";
+    if (!scenario.empty()) {
+        command += L' ';
+        command.append(scenario.begin(), scenario.end());
+    }
     std::wstring location = std::wstring(L"WinSta0\\") + name;
     STARTUPINFOW startup{}; startup.cb = sizeof(startup); startup.lpDesktop = location.data();
     startup.dwFlags = STARTF_USESTDHANDLES;
-    startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
     startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
     startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
     PROCESS_INFORMATION child{};
@@ -194,25 +262,39 @@ int IsolatedOrganizerDrag() {
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     const bool bounded = job && SetInformationJobObject(job, JobObjectExtendedLimitInformation,
                                                        &limits, sizeof(limits));
-    Check(bounded, "bound the private drag fixture process");
+    Check(bounded, "bound the private Dock fixture process");
     const bool started = bounded && CreateProcessW(executable, command.data(), nullptr, nullptr, TRUE,
         CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child);
-    Check(started, "start organizer drag on its private desktop");
+    Check(started, "start Dock scenario on its private desktop");
     DWORD code = 1;
     if (started) {
         const bool assigned = AssignProcessToJobObject(job, child.hProcess) != FALSE;
-        Check(assigned, "assign organizer drag fixture lifetime");
-        if (assigned) {
-            ResumeThread(child.hThread);
-            const bool finished = WaitForSingleObject(child.hProcess, 15000) == WAIT_OBJECT_0;
-            Check(finished, "private organizer drag fixture completes in time");
-            if (finished) GetExitCodeProcess(child.hProcess, &code);
+        Check(assigned, "assign Dock fixture lifetime");
+        if (!assigned) {
+            TerminateProcess(child.hProcess, 1);  // still suspended and outside the job
+        } else if (ResumeThread(child.hThread) == static_cast<DWORD>(-1)) {
+            Check(false, "resume private Dock fixture");
+        } else {
+            const DWORD timeout = scenario.empty() ? 90000 : 15000;
+            const bool finished = WaitForSingleObject(child.hProcess, timeout) == WAIT_OBJECT_0;
+            Check(finished, "private Dock fixture completes in time");
+            if (finished) Check(GetExitCodeProcess(child.hProcess, &code) != FALSE, "read private Dock test result");
         }
         CloseHandle(child.hThread); CloseHandle(child.hProcess);
     }
     if (job) CloseHandle(job);
     CloseDesktop(desktop);
     return failures ? 1 : static_cast<int>(code);
+}
+bool MoveOnPrivatePanel(HWND panel, POINT screen) {
+    // Only address a window owned by this fixture. Hit testing uses screen
+    // coordinates, whereas WM_MOUSEMOVE is relative to the panel client.
+    if (!panel || GetWindowThreadProcessId(panel, nullptr) != GetCurrentThreadId() ||
+        WindowFromPoint(screen) != panel ||
+        SendMessageW(panel, WM_NCHITTEST, 0, MAKELPARAM(screen.x, screen.y)) != HTCLIENT ||
+        !ScreenToClient(panel, &screen)) return false;
+    SendMessageW(panel, WM_MOUSEMOVE, 0, MAKELPARAM(screen.x, screen.y));
+    return true;
 }
 void SystemItemDrops() {
     const std::string binPath = "C:/Lume/bin.lnk";
@@ -309,9 +391,31 @@ void SystemItemDrops() {
 }
 }  // namespace
 int main(int argc, char** argv) {
-    if (argc == 2 && std::string_view(argv[1]) == "--organizer-drag-only") return IsolatedOrganizerDrag();
-    if (argc == 2 && std::string_view(argv[1]) == "--organizer-drag-scenario") return OrganizerDragScenario();
-    const bool hoverOnly = argc == 2 && std::string_view(argv[1]) == "--hover-only";
+    // --isolated can be combined with any one of the existing scenario filters.
+    // Never let an extra or malformed isolation argument select the live path.
+    bool spawn = false;
+    std::string_view scenario;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--isolated" && !spawn && !isolated) spawn = true;
+        else if (arg == "--isolated-child" && !spawn && !isolated) isolated = true;
+        else if (scenario.empty() && (arg == "--hover-only" || arg == "--system-items-only" ||
+                 arg == "--organizer-drag-only" || arg == "--organizer-drag-scenario")) scenario = arg;
+        else {
+            std::cerr << "Invalid Dock test arguments\n";
+            return 1;
+        }
+    }
+    if (spawn || (!isolated && scenario == "--organizer-drag-only")) return RunIsolated(scenario);
+    if (isolated) {
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+        if (!OnPrivateDesktop()) {
+            std::cerr << "FAIL: expected a private, non-input Dock test desktop\n";
+            return 1;
+        }
+    }
+    if (scenario == "--organizer-drag-only" || scenario == "--organizer-drag-scenario") return OrganizerDragScenario();
+    const bool hoverOnly = scenario == "--hover-only";
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     {   // The Recycle Bin shortcut accepts dropped files; other shortcuts do not.
@@ -321,7 +425,7 @@ int main(int argc, char** argv) {
         Check(bin&&pc&&dock_sources::IsRecycleBin(*bin)&&!dock_sources::IsRecycleBin(*pc)&&!dock_sources::IsRecycleBin("C:\\Windows\\notepad.exe"),"recycle bin shortcut recognised");
         if(bin)Check(dock_sources::Recycle(nullptr,{*bin}).empty(),"the recycle bin never recycles itself");
     }
-    if (argc == 2 && std::string_view(argv[1]) == "--system-items-only") {
+    if (scenario == "--system-items-only") {
         SystemItemDrops();
         CoUninitialize();
         return failures ? 1 : 0;
@@ -331,6 +435,7 @@ int main(int argc, char** argv) {
                                   {Kind::Pinned, "C:\\Apps\\c.exe", "C", false, 2}, {Kind::Separator, {}, {}, false},
                                   {Kind::Running, "C:\\Apps\\d.exe", "D", true}};
     // Pure layout.
+    SmoothMotion();
     Check(std::abs(DockWindow::Width(items) - (2 * DockWindow::Padding + 6 * DockWindow::IconSize + 1 + 6 * DockWindow::Gap)) < .01f,
           "width covers icons, separator and gaps");
     const auto third = DockWindow::Slot(items, 2);
@@ -343,9 +448,9 @@ int main(int argc, char** argv) {
           DockWindow::Magnification(3 * (DockWindow::IconSize + DockWindow::Gap)) == 1.f,
           "magnification reaches two neighbours on each side and none beyond");
     const auto lastPinned = DockWindow::Slot(items, 4);
-    Check(DockWindow::DropSlot(items, third.x) == 0 && DockWindow::DropSlot(items, lastPinned.x + lastPinned.width) == 3 &&
-          DockWindow::DropSlot(items, lastPinned.x + lastPinned.width, 2) == 2 && DockWindow::DropSlot(items, 0) == 0,
-          "drop slot counts the other pinned items left of the point");
+    Check(DockWindow::DropSlot(items, third.x) == 1 && DockWindow::DropSlot(items, lastPinned.x + lastPinned.width) == 4 &&
+          DockWindow::DropSlot(items, lastPinned.x + lastPinned.width, 2) == 3 && DockWindow::DropSlot(items, 0) == 0,
+          "drop slots count the visible manager and other fixed items left of the point");
 
     std::size_t activated = DockWindow::None, context = 99;
     std::tuple<std::size_t, std::size_t, std::size_t> moved{99, 99, 99};
@@ -356,7 +461,14 @@ int main(int argc, char** argv) {
                                                     moved = {index, pinnedSlot, lumePosition};
                                                 }, {}});
     Check(dock.Show(items, false), "dock shows");
-    Check(lume::test::SurvivesExternalClose(dock.Handle()), "Alt+F4 and external WM_CLOSE keep the widget open");
+    // The SC_CLOSE handler can foreground Explorer. Never target a shell
+    // outside the fixture if the station exposes one on the private desktop.
+    if (isolated && GetShellWindow()) {
+        SendMessageW(dock.Handle(), WM_CLOSE, 0, 0);
+        Check(IsWindow(dock.Handle()) != FALSE, "external WM_CLOSE keeps the isolated widget open");
+    } else {
+        Check(lume::test::SurvivesExternalClose(dock.Handle()), "Alt+F4 and external WM_CLOSE keep the widget open");
+    }
     MONITORINFO monitor{};
     monitor.cbSize = sizeof(monitor);
     GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &monitor);
@@ -368,7 +480,7 @@ int main(int argc, char** argv) {
     Check(!(GetWindowLongPtrW(dock.Handle(), GWL_EXSTYLE) & WS_EX_TOPMOST), "dock is not topmost");
     Check(desktop_level::IsDesktopWidget(dock.Handle()) && desktop_level::IsDesktopWidget(dock.BarHandle()),
           "both dock layers join the desktop widget layer");
-    // This test runs on the live desktop, where a maximized window hides the Dock.
+    // In the live scenario a maximized window can hide the Dock.
     const auto pairOrdered = [&] {
         if (!IsWindowVisible(dock.Handle())) return !IsWindowVisible(dock.BarHandle());
         HWND below = GetWindow(dock.Handle(), GW_HWNDNEXT);
@@ -391,7 +503,8 @@ int main(int argc, char** argv) {
     SendMessageW(dock.BarHandle(), WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&implicit));
     Check((implicit.flags & SWP_NOZORDER) != 0, "glass bar rejects implicit z-order changes");
     // Hover magnifies the icon under the pointer more than its neighbours.
-    SendMessageW(dock.Handle(), WM_MOUSEMOVE, 0, DockAt(dock, third.x + third.width / 2, 40));
+    if (isolated) Pump(750);  // sample the actual icon after the entrance wave
+    SendMessageW(dock.Handle(), WM_MOUSEMOVE, 0, isolated ? IconAt(dock, 2) : DockAt(dock, third.x + third.width / 2, 40));
     Pump(500);
     Check(dock.ScaleOf(2) > 1.3f && dock.ScaleOf(2) > dock.ScaleOf(3) && dock.ScaleOf(3) > dock.ScaleOf(5) - .01f,
           "hover magnifies the pointed icon most");
@@ -621,12 +734,15 @@ int main(int argc, char** argv) {
         DockWindowPorts trayPorts;
         trayPorts.activate = [&](std::size_t index) { trayActivated = index; };
         DockWindow trayDock(GetModuleHandleW(nullptr), trayPorts);
-        Check(trayDock.Show(trayItems, false), "control center Dock shows");Pump(500);
+        Check(trayDock.Show(trayItems, false), "control center Dock shows");Pump(750);
         const RECT tray = trayDock.IconBounds(3);
         RECT layer{};GetWindowRect(trayDock.Handle(), &layer);
-        const int trayDpi = static_cast<int>(GetDpiForWindow(trayDock.Handle()));
-        Check(std::abs((tray.right - tray.left) - MulDiv(static_cast<int>(DockWindow::SystemTrayWidth), trayDpi, 96)) <= 2 &&
-              std::abs((tray.bottom - tray.top) - MulDiv(static_cast<int>(DockWindow::IconSize), trayDpi, 96)) <= 2,
+        const auto trayBar = trayDock.ScreenBounds();
+        const auto scaled = [&](float dip) {
+            return MulDiv(static_cast<int>(dip), trayBar.bottom - trayBar.top, static_cast<int>(DockWindow::BarHeight));
+        };
+        Check(std::abs((tray.right - tray.left) - scaled(DockWindow::SystemTrayWidth)) <= 2 &&
+              std::abs((tray.bottom - tray.top) - scaled(DockWindow::StatusHeight - 2 * DockWindow::StatusInset)) <= 2,
               "the control center uses the Status Zone slot dimensions");
         const LPARAM tile = MAKELPARAM((tray.left + tray.right) / 2 - layer.left, (tray.top + tray.bottom) / 2 - layer.top);
         SendMessageW(trayDock.Handle(), WM_MOUSEMOVE, 0, tile);Pump(300);
@@ -697,18 +813,27 @@ int main(int argc, char** argv) {
         DockWindowPorts thumbPorts;
         DockWindow thumbs(GetModuleHandleW(nullptr), thumbPorts);
         DockAppearance thumbLook;thumbLook.frosted = true;
-        if (std::getenv("LUME_DOCK_HOLD_MS")) thumbLook.bottomOffset = 160;  // above another dock, for screenshots
+        const auto* hold = isolated ? nullptr : std::getenv("LUME_DOCK_HOLD_MS");
+        if (hold) thumbLook.bottomOffset = 160;  // above another dock, for screenshots
         Check(thumbs.Show(withWindow, thumbLook), "dock with a window shows");Pump(700);
         Check(thumbs.HasThumbnail(3), "the minimized window is drawn as a live DWM thumbnail");
         // Optional visual check: keep it on screen for a screenshot.
-        if (const char* hold = std::getenv("LUME_DOCK_HOLD_MS")) Pump(static_cast<DWORD>(std::atoi(hold)));
+        if (hold) Pump(static_cast<DWORD>(std::atoi(hold)));
         {   // Resting the pointer on it shows a larger live preview above the Dock.
-            SendMessageW(thumbs.Handle(), WM_MOUSEMOVE, 0, IconAt(thumbs, 3));Pump(700);
-            HWND preview = FixtureWindow(L"LumeNativeDockPreview");
+            SendMessageW(thumbs.Handle(), WM_MOUSEMOVE, 0, IconAt(thumbs, 3));
+            HWND preview = nullptr;
+            const auto deadline = GetTickCount64() + 1400;
+            do {
+                Pump(20);
+                preview = FixtureWindow(L"LumeNativeDockPreview");
+            } while ((!preview || !IsWindowVisible(preview) || thumbs.Animating()) && GetTickCount64() < deadline);
             RECT previewRect{}, barRect{};
             if (preview) GetWindowRect(preview, &previewRect);
             GetWindowRect(thumbs.BarHandle(), &barRect);
-            Check(preview && IsWindowVisible(preview) && previewRect.bottom <= barRect.top, "hovering a minimized window previews it above the Dock");
+            const bool opened = preview && IsWindowVisible(preview) && previewRect.bottom <= barRect.top;
+            if (!opened) std::cerr << "Preview visible=" << IsWindowVisible(preview)
+                                  << " bottom=" << previewRect.bottom << " bar=" << barRect.top << '\n';
+            Check(opened, "hovering a minimized window previews it above the Dock");
             SendMessageW(thumbs.Handle(), WM_MOUSEMOVE, 0, IconAt(thumbs, 1));Pump(300);
             Check(!preview || !IsWindowVisible(preview), "the preview hides when the pointer moves on");
             // Passing over it quickly and leaving the Dock never leaves a preview behind.
@@ -787,11 +912,22 @@ int main(int argc, char** argv) {
     const double searchAt = ((opening.bottom - opening.top) - openH * grow) / 2 + searchTop * dpi / 96.0 * grow;
     Check(!animate || (searchAt >= 0 && searchAt < opening.bottom - opening.top),
           "the glass crop never crosses the search panel");
-    {
+    if (isolated) {
+        const POINT blank{open.left + MulDiv(70, dpi, 96), open.bottom - MulDiv(30, dpi, 96)};
+        const int before = launchpad.Page();
+        const bool hit = MoveOnPrivatePanel(launchpad.Handle(), blank);
+        Check(hit, "the opened launchpad takes the pointer over blank glass");
+        if (hit) SendMessageW(launchpad.Handle(), WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA),
+                              MAKELPARAM(blank.x, blank.y));
+        Pump(150);
+        const int after = launchpad.Page();
+        Check(after == before + 1, "the opened launchpad takes the wheel over its panel");
+        launchpad.Turn(before - after);
+        launchpad.Settle();
+    } else {
         // While the glass presents the panel, the window itself must still take
         // the pointer (wheel paging, clicks, drags), not pass it to the desktop.
-        // A real wheel turn through the OS input path over the panel's middle.
-        const POINT middle{(open.left + open.right) / 2, (open.top + open.bottom) / 2};
+        // Live acceptance alone exercises the OS input path over blank glass.
         POINT restore{};
         GetCursorPos(&restore);
         SetCursorPos(open.left + MulDiv(70, dpi, 96), open.bottom - MulDiv(30, dpi, 96));
@@ -865,9 +1001,13 @@ int main(int argc, char** argv) {
           "removing launchpad glass preserves the panel geometry");
     const POINT blankPanel{transparentBounds.left + MulDiv(5, dpi, 96),
                            transparentBounds.top + (transparentBounds.bottom - transparentBounds.top) / 2};
-    SetCursorPos(blankPanel.x, blankPanel.y); Pump(40);
-    Check(WindowFromPoint(blankPanel) == launchpad.Handle(),
-          "transparent launchpad body keeps its input surface");
+    if (isolated) {
+        Check(MoveOnPrivatePanel(launchpad.Handle(), blankPanel), "transparent launchpad body keeps its input surface");
+    } else {
+        SetCursorPos(blankPanel.x, blankPanel.y); Pump(40);
+        Check(WindowFromPoint(blankPanel) == launchpad.Handle(),
+              "transparent launchpad body keeps its input surface");
+    }
     const int noMaterialPage = launchpad.Page();
     launchpad.Turn(1);
     Check(launchpad.Page() == noMaterialPage + 1,

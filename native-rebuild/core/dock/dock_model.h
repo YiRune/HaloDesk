@@ -2,6 +2,7 @@
 #include "core/organizer/organizer_model.h"
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -98,7 +99,10 @@ struct Preferences {
     std::vector<std::string> order;   // Launchpad arrangement; unlisted items follow by name.
     std::vector<std::string> removed; // Desktop paths the user removed from the launchpad.
     std::vector<Collection> collections;  // launchpad folders; their paths are hidden from the flat grid
-    std::vector<std::string> dockCollections;  // collection ids, immediately after the launchpad
+    std::vector<std::string> dockCollections;  // collection ids in display order
+    // For each id, the number of apps + Lume before it, counting Lume even
+    // while hidden. Empty means all zero (the original v1 leading groups).
+    std::vector<std::size_t> dockCollectionSlots;
 };
 using TextKey = organizer::TextKey;
 bool Valid(const Preferences&, const TextKey& pathKey);
@@ -162,6 +166,9 @@ int PageCount(std::size_t items);
 std::vector<Entry> PageItems(const std::vector<Entry>&, int page);
 
 enum class Kind { Launchpad, Lume, Pinned, Running, Separator, Collection, Window, SystemTray, StartMenu, NotificationArea, Network, Volume, Battery, ImeIndicator, Clock };
+constexpr bool IsDockPin(Kind kind) {
+    return kind == Kind::Pinned || kind == Kind::Collection || kind == Kind::Lume;
+}
 enum class ProgressState { None, Normal, Paused, Error };
 struct TitleProgress {
     float value = -1.f;  // -1 = none, 0..1 = determinate
@@ -209,7 +216,7 @@ struct Item {
     float progress = -1.f;
     ProgressState progressState = ProgressState::None;
 };
-// Items the user can drag to a new place, and drag off the Dock to remove.
+// Items the user can drag to a new place, and those that can be dragged off.
 bool Movable(const Item&);
 bool Removable(const Item&);
 // Stable identity of an item across rebuilds, for its animation state.
@@ -245,18 +252,26 @@ Change RemoveFromLaunchpad(Preferences&, std::string_view path, const std::vecto
 Change MovePinned(Preferences&, std::size_t from, std::size_t to);
 // Pins at `index` (clamped), or moves an already pinned path there.
 Change PinAt(Preferences&, std::string_view path, std::size_t index, const TextKey& pathKey);
+// Visible fixed section only (apps, collections and visible Lume). Internal
+// moves exclude the dragged icon. Outside drops count all icons at the gap.
+Change MoveDockItem(Preferences&, const Item&, std::size_t slot, const TextKey& pathKey);
+Change DropDockPaths(Preferences&, const std::vector<std::string>& paths, std::size_t slot,
+                     const TextKey& pathKey, std::string_view lumePath = {});
 Change Arrange(Preferences&, std::vector<std::string> order, const TextKey& pathKey);
 Change CreateCollection(Preferences&, std::string id, std::string title);
 Change RenameCollection(Preferences&, std::string_view id, std::string_view title);
 // Removes only the collection; its paths stay alive in `added` and become
 // visible in the flat launchpad again.
-Change DeleteCollection(Preferences&, std::string_view id);
+Change DeleteCollection(Preferences&, std::string_view id, const TextKey& pathKey = {},
+                        std::string_view lumePath = {});
 Change AddToCollection(Preferences&, std::string_view id, const std::vector<std::string>& paths, const TextKey& pathKey);
 Change RemoveFromCollection(Preferences&, std::string_view id, std::string_view path, const TextKey& pathKey);
 Change ArrangeCollection(Preferences&, std::string_view id, std::vector<std::string> paths, const TextKey& pathKey);
-Change PinCollection(Preferences&, std::string_view id, const TextKey& pathKey);
+Change PinCollection(Preferences&, std::string_view id, const TextKey& pathKey,
+                     std::optional<std::size_t> slot = std::nullopt);
+Change UnpinCollection(Preferences&, std::string_view id);
 // Transactional moves: failure leaves both the group and pinned list intact.
 Change MoveToDockCollection(Preferences&, std::string_view id, const std::vector<std::string>& paths, const TextKey& pathKey);
 Change MoveFromDockCollection(Preferences&, std::string_view id, std::string_view path,
-                              std::size_t slot, const TextKey& pathKey);
+                              std::size_t slot, const TextKey& pathKey, std::string_view lumePath = {});
 }  // namespace lume::dock

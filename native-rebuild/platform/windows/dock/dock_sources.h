@@ -81,6 +81,7 @@ struct LiveNetworkStatus {
 };
 LiveAudioStatus ReadLiveAudio();
 std::optional<LiveAudioStatus> AdjustLiveVolume(int deltaPercent);
+std::optional<LiveAudioStatus> SetLiveVolume(int percent);
 std::optional<LiveAudioStatus> ToggleLiveMute();
 void ResetLiveAudioCache();
 LiveBatteryStatus ReadLiveBattery();

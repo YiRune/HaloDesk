@@ -173,6 +173,11 @@ void ApplyDuringOpening(IslandWindow& subject, IslandWindow& reference, Inputs& 
     reference.Settle();
     Compare(subject, reference, "natural final frame matches latest todo/weather state and hover pixels");
     ClickLatest(subject, inputs);
+    // A click now starts its own local light and rebound. Let it finish
+    // without Settle() before checking an unrelated idle content update.
+    const auto pressFrames = FinishNaturally(subject.Handle(), reference.Handle());
+    if (animations) Check(pressFrames > 0, "click schedules visual feedback");
+    Compare(subject, reference, "press and local glow return to the resting pixels");
 }
 void Scenario(IslandShape shape, bool animations) {
     Inputs inputs;

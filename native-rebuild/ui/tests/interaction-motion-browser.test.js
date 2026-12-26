@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {createBrowserHarness} from './component-settings-browser.mjs';
+import {createBrowserHarness,dismissReleaseGuide} from './component-settings-browser.mjs';
 
 function installHost({language}){
   const listeners=new Set();let pending=null,revision=1;
@@ -40,13 +40,18 @@ function installHost({language}){
 async function sampleSlide(page,group,action,screenshot){
   const result=await page.evaluate(async({group,action})=>{
     const previous=document.querySelector(group),old=previous.querySelector('[data-lume-motion-indicator]').getBoundingClientRect();
-    document.querySelector(action).click();await new Promise(requestAnimationFrame);
+    document.querySelector(action).click();
+    // The new DOM is installed in the View Transition update callback.
+    for(let i=0;i<30;i++){
+      await new Promise(requestAnimationFrame);
+      if(document.querySelector(group)?.querySelector('[data-lume-motion-indicator]')?.getAnimations().length)break;
+    }
     const current=document.querySelector(group),indicator=current.querySelector('[data-lume-motion-indicator]');
     const animation=indicator.getAnimations()[0];if(!animation)throw new Error('Selection did not animate');
     animation.pause();const duration=animation.effect.getTiming().duration;
     const box=()=>{const r=indicator.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height};};
-    animation.currentTime=0;const start=box();animation.currentTime=duration/2;const middle=box();
-    animation.currentTime=duration;const end=box();animation.currentTime=duration/2;
+    animation.currentTime=0;const start=box();animation.currentTime=duration/4;const middle=box();
+    animation.currentTime=duration;const end=box();animation.currentTime=duration/4;
     return {old:{x:old.x,y:old.y},start,middle,end,replaced:previous!==current,duration};
   },{group,action});
   if(screenshot)await page.locator(group).screenshot({path:screenshot});
@@ -65,23 +70,21 @@ test('real entry: navigation, confirmed segments and anchored menus',{
       const errors=[];page.on('pageerror',error=>errors.push(error.message));
       try{
         await page.addInitScript(installHost,{language});await page.goto(harness.origin);
-        await page.locator('.HomeModuleTabs[data-lume-motion-group]').waitFor();
-        const navigation=page.locator('.HomeModuleTabs');
-        assert.match(await navigation.evaluate(el=>getComputedStyle(el).backdropFilter),/blur\(/,'home blends the wallpaper');
-        const main=await sampleSlide(page,'.HomeModuleTabs','[data-view="desktopBeauty"]',path.join(harness.output,`${width}-${language}-main-mid.png`));
-        assert.ok(main.replaced&&between(main.middle.x,main.start.x,main.end.x),'top-level highlight survives actual page reconstruction');
-        assert.equal(await navigation.evaluate(el=>getComputedStyle(el).backdropFilter),'none','the catalog slide has no backdrop sampling');
+        page.setDefaultTimeout(5000);
+        await dismissReleaseGuide(page);
+        await page.locator('.hd-nav[data-lume-motion-group]').waitFor();
+        const main=await sampleSlide(page,'.hd-nav','[data-workspace="beauty"]',path.join(harness.output,`${width}-${language}-main-mid.png`));
+        assert.ok(main.replaced&&between(main.middle.y,main.start.y,main.end.y),'workspace highlight survives actual page reconstruction');
         const report={width,language,main};harness.report.viewports.push(report);
-        await page.locator('[data-view="wallpaperOfficial"]').click();
-        await page.locator('[data-wallpaper-select-trigger="wallpaper-kind"]').click();
-        assert.ok(await page.locator('.wallpaper-select-menu').evaluate(element=>element.getAnimations().length>0),'wallpaper filters use the anchored entrance');
-        await page.locator('.wallpaper-select-menu').evaluate(element=>element.getAnimations().forEach(animation=>animation.finish()));
-        await page.screenshot({path:path.join(harness.output,`${width}-${language}-wallpaper-dropdown.png`)});
-        await page.locator('[data-view="desktopBeauty"]').click();
-        await page.locator('[data-open="dynamicIsland"]').click();
+        const card=page.locator('[data-open="dynamicIsland"]');
+        await card.hover();
+        await page.mouse.down();
+        const press=await card.evaluate(el=>[el.style.getPropertyValue('--hd-press-x'),getComputedStyle(el,'::after').backgroundImage]);
+        await page.mouse.up();
+        assert.ok(press[0].endsWith('%')&&press[1].includes('radial-gradient'),'card glow follows the pointer');
         await page.locator('.settings-side-nav__links[data-lume-motion-group]').waitFor();
         const sidebar=await sampleSlide(page,'.settings-side-nav__links','[data-tab="settings"]',path.join(harness.output,`${width}-${language}-sidebar-mid.png`));
-        assert.ok(sidebar.replaced&&between(sidebar.middle.y,sidebar.start.y,sidebar.end.y),'sidebar highlight slides vertically across the real page switch');
+        assert.ok(sidebar.replaced&&between(sidebar.middle.x,sidebar.start.x,sidebar.end.x),'component highlight slides across the tab strip');
         await page.locator('[data-tab="home"]').click();
         await page.locator('[aria-labelledby="island-material-label"][data-lume-motion-group]').waitFor();
         await page.evaluate(()=>document.querySelector('[data-island-preference="material"][data-value="frosted-glass"]').click());
@@ -93,11 +96,13 @@ test('real entry: navigation, confirmed segments and anchored menus',{
           const indicator=document.querySelector('[aria-labelledby="island-material-label"] [data-lume-motion-indicator]');
           const animation=indicator.getAnimations()[0];if(!animation)throw new Error('Confirmed segment did not animate');
           animation.pause();const duration=animation.effect.getTiming().duration;
-          animation.currentTime=0;const start=indicator.getBoundingClientRect().x;
-          animation.currentTime=duration/2;const middle=indicator.getBoundingClientRect().x;
-          animation.currentTime=duration;const end=indicator.getBoundingClientRect().x;animation.finish();return {start,middle,end};
+          const point=()=>{const {x,y}=indicator.getBoundingClientRect();return {x,y};};
+          animation.currentTime=0;const start=point();
+          animation.currentTime=duration/4;const middle=point();
+          animation.currentTime=duration;const end=point();animation.finish();return {start,middle,end};
         });
-        assert.ok(between(material.middle,material.start,material.end));
+        assert.ok(['x','y'].some(k=>between(material.middle[k],material.start[k],material.end[k])),
+          'confirmed material selection follows the grid '+JSON.stringify(material));
         await page.evaluate(()=>document.querySelector('[data-island-preference="material"][data-value="none"]').click());
         await page.evaluate(()=>window.motionHost.reply(true));
         assert.equal(await page.locator('[data-island-preference="material"][data-value="frosted-glass"]').getAttribute('aria-pressed'),'true');
@@ -128,10 +133,12 @@ test('real entry: navigation, confirmed segments and anchored menus',{
         assert.ok(bounds.x<1&&bounds.y<1&&bounds.width<1);
         await page.screenshot({path:path.join(harness.output,`${width}-${language}-settings.png`)});
         report.sidebar=sidebar;report.material=material;report.opening=opening;report.passed=true;
-        await page.locator('[data-titlebar-settings]').click();
-        await page.locator('.application-settings__nav[data-lume-motion-group]').waitFor();
-        const application=await sampleSlide(page,'.application-settings__nav','[data-settings-section="about"]');
-        assert.ok(between(application.middle.y,application.start.y,application.end.y),'application settings categories use the vertical slide');
+        await page.locator('[data-action="back"]').first().click();
+        await page.locator('[data-action="open-app-settings"]').click();
+        const appNav='.application-settings .settings-side-nav__links';
+        await page.locator(appNav+'[data-lume-motion-group]').waitFor();
+        const application=await sampleSlide(page,appNav,'[data-settings-section="about"]');
+        assert.ok(between(application.middle.x,application.start.x,application.end.x),'application settings categories use the sliding tab strip');
         report.application=application;
         assert.deepEqual(errors,[]);
       }finally{await page.close();}
@@ -142,11 +149,16 @@ test('real entry: navigation, confirmed segments and anchored menus',{
 test('shared motion adapters: wrapped items, rapid reversal, upward menus, reduced motion and disposal',{
   skip:process.env.LUME_UI_BROWSER_TESTS!=='1',timeout:45000,
 },async()=>{
-  const harness=await createBrowserHarness(fileURLToPath(new URL('../../../build-artifacts/interaction-motion-adapters-20261104',import.meta.url)));
+  const harness=await createBrowserHarness(process.env.LUME_MOTION_BROWSER_OUTPUT?
+    path.join(process.env.LUME_MOTION_BROWSER_OUTPUT,'adapters'):fileURLToPath(new URL('../../../build-artifacts/interaction-motion-adapters-20261104',import.meta.url)));
   const page=await harness.browser.newPage({viewport:{width:900,height:700},reducedMotion:'no-preference'});
   try{
     await page.route(harness.origin+'/motion-fixture',route=>route.fulfill({contentType:'text/html',body:`<!doctype html><meta charset="utf-8">
-      <link rel="stylesheet" href="/app.css"><link rel="stylesheet" href="/dynamic-island.css"><link rel="stylesheet" href="/application-settings.css"><link rel="stylesheet" href="/music.css"><link rel="stylesheet" href="/interaction-motion.css">
+      <link rel="stylesheet" href="/app.css"><link rel="stylesheet" href="/dynamic-island.css"><link rel="stylesheet" href="/application-settings.css"><link rel="stylesheet" href="/interaction-motion.css"><link rel="stylesheet" href="/halodesk-ui.css">
+      <style>
+        .MusicAudioQualityMenu { position:absolute; bottom:100%; width:160px }
+        .MusicVisualizerMenu { position:absolute; left:100%; top:50%; transform:translateY(-50%) }
+      </style>
       <main id="fixture" style="position:relative;width:100%;height:100%;padding:30px">
       <div class="island-appearance__segments" aria-labelledby="fixture-label" style="width:170px;flex-wrap:wrap"><button data-value="one" aria-pressed="true">One</button><button data-value="two" aria-pressed="false">Two</button><button data-value="three" aria-pressed="false" style="flex-basis:100%">Three</button></div>
       <div class="MusicAudioQualityPicker" style="position:absolute;bottom:35px;left:60px;width:120px"><button aria-expanded="false">Quality</button><div class="MusicAudioQualityMenu" role="menu" hidden><button>Standard</button><button>Lossless</button></div></div>
@@ -155,7 +167,9 @@ test('shared motion adapters: wrapped items, rapid reversal, upward menus, reduc
       <nav class="application-settings__nav" style="width:200px;padding:0;margin:20px"><button data-settings-section="general" class="active">General</button><button data-settings-section="about">About</button></nav>
       <div class="MusicSidebar" style="position:relative;width:190px;height:100px"><nav class="MusicNav"><button class="MusicNavItem is-active" data-music-nav="one">One</button><button class="MusicNavItem" data-music-nav="two">Two</button></nav></div>
       <div class="MusicRailTabs" style="width:220px"><button aria-selected="true">Queue</button><button aria-selected="false">Playlists</button></div>
-      <div class="MusicPlaylistTabs" style="width:220px"><button data-music-playlist-group="owned" aria-pressed="true">Created</button><span>|</span><button data-music-playlist-group="saved" aria-pressed="false">Saved</button></div></main>
+      <div class="MusicPlaylistTabs" style="width:220px"><button data-music-playlist-group="owned" aria-pressed="true">Created</button><span>|</span><button data-music-playlist-group="saved" aria-pressed="false">Saved</button></div>
+      <div class="application-settings" style="display:block;height:auto"><aside class="application-settings__nav settings-side-nav"><nav class="settings-side-nav__links"><button data-settings-section="general" class="active">General</button><button data-settings-section="about">About</button></nav></aside></div>
+      <button type="button" class="hd-back-chip" aria-label="Back">B</button></main>
       <script type="module">import {mountInteractionMotion} from '/interaction-motion.js';window.motion=mountInteractionMotion(document.querySelector('#fixture'));</script>`}));
     await page.goto(harness.origin+'/motion-fixture');
     await page.waitForFunction(()=>!!window.motion);
@@ -186,10 +200,28 @@ test('shared motion adapters: wrapped items, rapid reversal, upward menus, reduc
       await new Promise(requestAnimationFrame);
     });
     assert.equal(await page.locator('.island-appearance__segments [data-lume-motion-indicator]').count(),1,'changing screen/button inventories restores exactly one indicator');
+    assert.equal(await page.locator('.application-settings [data-lume-motion-indicator]').count(),1,'nested application settings navigation keeps a single indicator');
+    const backChip=page.locator('.hd-back-chip');
+    const pressAfterPointer=await backChip.evaluate(button=>{
+      const r=button.getBoundingClientRect();
+      button.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0,clientX:r.left+2,clientY:r.top+2}));
+      const origin={x:button.style.getPropertyValue('--hd-press-x'),y:button.style.getPropertyValue('--hd-press-y')};
+      button.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,button:0,clientX:r.left+2,clientY:r.top+2}));
+      button.focus();
+      return origin;
+    });
+    assert.ok(pressAfterPointer.x&&pressAfterPointer.y,'pointerdown records local press glow origin');
+    await page.keyboard.press('Enter');
+    const pressAfterKey=await backChip.evaluate(button=>({
+      x:button.style.getPropertyValue('--hd-press-x'),
+      y:button.style.getPropertyValue('--hd-press-y'),
+    }));
+    assert.deepEqual(pressAfterKey,{x:'',y:''},'keyboard activation clears stale pointer glow origin so glow centers');
     const switchMotion=await page.locator('.switch').evaluate(async control=>{
       const thumb=control.querySelector('span'),before=Number.parseFloat(getComputedStyle(thumb).left);
       control.classList.add('checked');control.setAttribute('aria-checked','true');await new Promise(requestAnimationFrame);
-      const animation=thumb.getAnimations()[0];if(!animation)throw new Error('Switch thumb did not transition');
+      const animation=thumb.getAnimations().find(item=>item.transitionProperty==='left');
+      if(!animation)throw new Error('Switch thumb did not transition');
       animation.pause();animation.currentTime=90;const middle=Number.parseFloat(getComputedStyle(thumb).left);
       animation.finish();return {before,middle,end:Number.parseFloat(getComputedStyle(thumb).left)};
     });
@@ -214,6 +246,7 @@ test('shared motion adapters: wrapped items, rapid reversal, upward menus, reduc
     assert.ok(await page.locator('[data-lume-motion-indicator]').evaluateAll(elements=>elements.every(element=>element.getAnimations().length===0)));
     assert.equal(await page.locator('[data-lume-motion-closing]').count(),0);
     assert.equal(await page.locator('.switch span').evaluate(element=>getComputedStyle(element).transitionDuration),'0s');
+    assert.equal(await page.locator('.hd-back-chip').evaluate(element=>getComputedStyle(element).transitionDuration),'0s','reduced motion disables .hd-back-chip transitions');
     await page.evaluate(()=>window.motion.dispose());
     assert.equal(await page.locator('[data-lume-motion-indicator],[data-lume-motion-group],[data-lume-motion-menu]').count(),0,'disposal releases decorations and animations');
   }finally{await page.close();await harness.close();}

@@ -1110,7 +1110,7 @@ button:focus-visible {
   border-radius: 50%;
   background: var(--hd-switch-thumb);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
-  transition: left 260ms cubic-bezier(0.34, 1.45, 0.64, 1), background-color 180ms ease;
+  transition: left var(--lume-switch-duration, 360ms) var(--lume-switch-easing, ease-out), background-color 180ms ease;
 }
 .switch.checked,
 .switch[aria-checked="true"],
@@ -2862,4 +2862,245 @@ button:focus-visible {
 }
 .hd-whats-new__cta:hover {
   filter: brightness(1.08);
+}
+
+/* ==========================================================================
+   Smooth Interaction Motion, Local Press Glow & Soft Rounded Elevation
+   Matches interaction-motion.js (.hd-changing-page, .hd-nav, followSelection)
+   and preserves dual-theme contrast and prefers-reduced-motion compliance.
+   ========================================================================== */
+:root,
+:root[data-ui-theme="halodesk-dark"],
+:root[data-ui-theme="dark-violet"] {
+  --hd-soft-border: rgba(255, 255, 255, 0.06);
+  --hd-soft-divider: rgba(255, 255, 255, 0.055);
+  --hd-surface-sheen: rgba(255, 255, 255, 0.055);
+  --hd-press-glow: color-mix(in srgb, var(--hd-accent) 26%, rgba(255, 255, 255, 0.14));
+  --hd-modal-backdrop: rgba(8, 12, 20, 0.42);
+  --hd-modal-surface: color-mix(in srgb, var(--hd-surface) 92%, transparent);
+  --hd-soft-radius-panel: 22px;
+  --hd-soft-radius-modal: 26px;
+  --hd-soft-radius-popup: 16px;
+  --hd-soft-radius-control: 12px;
+}
+
+:root[data-ui-theme="halodesk-light"],
+:root[data-ui-theme="light-blue"] {
+  --hd-soft-border: rgba(15, 23, 42, 0.065);
+  --hd-soft-divider: rgba(15, 23, 42, 0.055);
+  --hd-surface-sheen: rgba(255, 255, 255, 0.78);
+  --hd-press-glow: color-mix(in srgb, var(--hd-accent) 20%, rgba(255, 255, 255, 0.6));
+  --hd-modal-backdrop: rgba(15, 23, 42, 0.22);
+  --hd-modal-surface: color-mix(in srgb, var(--hd-surface) 94%, transparent);
+}
+
+/* Workspace navigation sliding indicator parity with interaction-motion.js */
+.hd-nav [data-lume-motion-indicator] {
+  background: var(--hd-accent-soft) !important;
+  border: 1px solid color-mix(in srgb, var(--hd-accent) 24%, transparent);
+  border-radius: var(--hd-soft-radius-control) !important;
+  box-shadow: inset 0 1px 0 var(--hd-surface-sheen) !important;
+}
+.hd-nav__item {
+  border-radius: var(--hd-soft-radius-control);
+}
+.hd-nav__item[data-lume-motion-selected] {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+.hd-nav__item.is-active::before,
+.hd-nav__item[aria-current="page"]::before {
+  transition: opacity 160ms var(--hd-spring-easing, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+/* Large rounded corners & light hairline separation for settings surfaces */
+.hd-sidebar {
+  border-right-color: var(--hd-soft-border);
+}
+:is(.settings--sidebar, .application-settings) .settings-side-nav {
+  border-bottom-color: var(--hd-soft-border);
+}
+.settings-side-nav__links {
+  border-color: var(--hd-soft-border);
+  border-radius: 14px;
+  box-shadow: inset 0 1px 0 var(--hd-surface-sheen);
+}
+.settings-side-nav__links button {
+  border-radius: 10px;
+}
+:is(.settings-side-nav__links, .application-settings__nav) [data-lume-motion-indicator] {
+  border-radius: 10px !important;
+  box-shadow: inset 0 1px 0 var(--hd-surface-sheen) !important;
+}
+.settings--sidebar:not(.settings--island) .settings-body {
+  --row-line: var(--hd-soft-divider);
+  --panel-radius: var(--hd-soft-radius-panel);
+}
+.settings--sidebar:not(.settings--island) .settings-body > .setting-row {
+  border-color: var(--hd-soft-border);
+  background:
+    linear-gradient(var(--hd-soft-divider), var(--hd-soft-divider)) var(--row-pad) 0 / calc(100% - 2 * var(--row-pad)) 1px no-repeat,
+    var(--hd-surface);
+}
+.settings--sidebar:not(.settings--island) .settings-body > .setting-row:not(.setting-row + .setting-row),
+.settings--sidebar:not(.settings--island) .settings-body > .setting-row[hidden]:not(.setting-row + .setting-row) + .setting-row {
+  background: var(--hd-surface);
+  box-shadow: inset 0 1px 0 var(--hd-surface-sheen);
+}
+.settings--sidebar:not(.settings--island) .settings-group__body,
+.settings--sidebar .settings-details,
+.glass-settings__panel,
+.settings--island .settings-body .island-settings__card,
+.island-notifications .in-card,
+.application-settings__field,
+.application-settings__brand,
+.application-settings__copyright,
+.application-settings__diagnostics-intro,
+.hd-status-strip,
+.hd-card,
+.hd-banner-link {
+  border-color: var(--hd-soft-border);
+  border-radius: var(--hd-soft-radius-panel);
+  box-shadow: inset 0 1px 0 var(--hd-surface-sheen), var(--hd-shadow-sm);
+}
+.settings--sidebar:not(.settings--island) .settings-body .settings-group .setting-row + .setting-row,
+.island-notifications .in-row-shell + .in-row-shell,
+.island-notifications .in-connection {
+  border-top-color: var(--hd-soft-divider);
+}
+.hd-hotkey-row,
+.hd-game-row,
+.hd-whats-new__item {
+  border-color: var(--hd-soft-border);
+  border-radius: 16px;
+}
+.settings--sidebar .settings-body .setting-select-trigger,
+.settings--sidebar .settings-body .settings-choice__trigger,
+.wallpaper-select-trigger,
+.application-settings select,
+.application-settings .settings-choice__trigger,
+.application-settings__path,
+.application-settings__path-button,
+.hd-theme-option,
+.hd-update-card__btn,
+.hd-hotkey-btn,
+.hd-hotkey-mini {
+  border-color: var(--hd-line);
+  border-radius: var(--hd-soft-radius-control);
+}
+
+/* Anchored popups & dropdown menus */
+.settings--sidebar .settings-body .setting-select-options,
+.settings-choice-popup,
+.wallpaper-select-menu {
+  border-color: var(--hd-soft-border);
+  border-radius: var(--hd-soft-radius-popup);
+  box-shadow: inset 0 1px 0 var(--hd-surface-sheen), var(--hd-shadow-lg);
+}
+.settings--sidebar .settings-body .setting-select-options button,
+.settings-choice__option,
+.wallpaper-select-option {
+  border-radius: 10px;
+}
+
+/* Modals: generous rounded corners, soft translucency & light dividers */
+.lume-modal {
+  border-color: var(--hd-soft-border);
+  border-radius: var(--hd-soft-radius-modal);
+  background: var(--hd-modal-surface);
+  box-shadow: inset 0 1px 0 var(--hd-surface-sheen), var(--hd-shadow-lg);
+  backdrop-filter: blur(24px) saturate(1.18);
+  -webkit-backdrop-filter: blur(24px) saturate(1.18);
+}
+.lume-modal::backdrop {
+  background: var(--hd-modal-backdrop);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+.hd-whats-new-backdrop {
+  background: var(--hd-modal-backdrop);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+.hd-whats-new {
+  border-color: var(--hd-soft-border);
+  border-radius: var(--hd-soft-radius-modal);
+  background: var(--hd-modal-surface);
+  box-shadow: inset 0 1px 0 var(--hd-surface-sheen), var(--hd-shadow-lg);
+  backdrop-filter: blur(24px) saturate(1.18);
+  -webkit-backdrop-filter: blur(24px) saturate(1.18);
+  animation: hdModalPop 220ms var(--hd-spring-easing) both;
+}
+.hd-whats-new__header {
+  border-bottom-color: var(--hd-soft-divider);
+}
+.hd-whats-new__footer {
+  border-top-color: var(--hd-soft-divider);
+}
+.hd-whats-new__close,
+.hd-whats-new__cta {
+  border-radius: var(--hd-soft-radius-control);
+}
+.tb-sheet__panel {
+  border-color: var(--hd-soft-border);
+  border-radius: var(--hd-soft-radius-panel);
+  box-shadow: inset 0 1px 0 var(--hd-surface-sheen), var(--hd-shadow-lg);
+}
+@keyframes hdModalPop {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+/* Keep the hit rectangle and the existing hover transform independent.
+   Do not clip the selected navigation marker or reuse switch pseudo-elements. */
+@media (prefers-reduced-motion: no-preference) {
+  :is(.hd-nav__item, .hd-card__open, .hd-banner-link, .hd-back-chip, .hd-info-pill,
+      .hd-link-btn, .hd-pill, .hd-theme-option, .hd-update-card__btn, .hd-hotkey-btn,
+      .hd-hotkey-mini, .hd-game-row__remove, .hd-about-whats-new-btn, .hd-whats-new__cta,
+      .hd-whats-new__close, .settings-side-nav__links button, .settings--sidebar .settings-reset-button,
+      .application-settings__path-button, .application-settings__update-actions button,
+      .application-settings__diagnostics-actions button, .glass-settings__tabs button,
+      .island-appearance__segments button, .setting-select-trigger, .settings-choice__trigger,
+      .wallpaper-select-trigger, .setting-select-options button, .settings-choice__option,
+      .settings-choice__actions button, .wallpaper-select-option, .db-refresh-btn, .db-chip-btn,
+      .clock-position-button, .lume-modal__button, .lume-modal__close):not(:disabled, [aria-disabled="true"]) {
+    position: relative;
+    transition: background-color 160ms, border-color 180ms, box-shadow 180ms, color 140ms,
+                opacity 160ms, transform 180ms, scale 260ms var(--hd-rebound-easing);
+    &::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      pointer-events: none;
+      background: radial-gradient(circle 76px at var(--hd-press-x, 50%) var(--hd-press-y, 50%),
+                  var(--hd-press-glow), transparent);
+      opacity: 0;
+      transition: opacity 360ms ease-out;
+    }
+    &:active {
+      scale: .955;
+      transition-duration: 70ms;
+      transition-timing-function: ease-out;
+    }
+    &:active::after { opacity: 1; transition-duration: 45ms; }
+    &.hd-card__open:active { scale: .985; }
+  }
+}
+@media (max-width: 820px) {
+  :root { --hd-soft-radius-panel: 18px; --hd-soft-radius-modal: 22px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .hd-whats-new, .hd-nav__item::before { animation: none !important; transition: none !important; }
+  .hd-back-chip, .hd-link-btn, .hd-banner-link, .hd-card__arrow, .hd-info-pill,
+  .hd-update-card__btn, .hd-update-progress__bar, .hd-hotkey-btn, .hd-about-whats-new-btn {
+    transition: none !important;
+  }
 }

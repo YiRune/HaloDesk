@@ -1,34 +1,92 @@
 #pragma once
+#include "core/ui/smooth_motion.h"
 #include <windows.h>
 #include <cmath>
 
 namespace lume::platform::windows {
-// Under-damped spring (closed form, as the organizer motion uses). Changing the
-// target keeps the velocity, so drags and hovers can retarget on any frame.
+// Keep the frame-integrated interface shared with Launchpad. Smooth's closed
+// form also handles critical damping (feedback and sink) and preserves velocity.
 struct DockSpring {
     float value = 0, velocity = 0;
-    // Returns true while still moving.
-    // zeta must stay below 1 (the closed form is the under-damped solution).
-    bool Step(float target, float dt, float omega, float zeta, float epsilon, bool reducedMotion) {
-        if (reducedMotion || dt <= 0) {
-            const bool moved = value != target;
-            if (reducedMotion) { value = target; velocity = 0; }
-            return moved && !reducedMotion;
-        }
-        const float decay = zeta * omega, frequency = omega * std::sqrt(1 - zeta * zeta);
-        const float displacement = value - target;
-        const float attenuation = std::exp(-decay * dt), cosine = std::cos(frequency * dt), sine = std::sin(frequency * dt);
-        const float v = velocity;
-        value = target + attenuation * (displacement * cosine + (v + decay * displacement) * sine / frequency);
-        velocity = attenuation * (v * cosine - (decay * v + omega * omega * displacement) * sine / frequency);
-        if (std::abs(value - target) <= epsilon && std::abs(velocity) <= epsilon * omega) {
+    bool Step(float target, float dt, smooth::Spring spring, float epsilon, bool reducedMotion) {
+        if (value == target && velocity == 0) return false;
+        const auto next = spring.At(value, velocity, target, dt);
+        if (reducedMotion || (std::abs(next.value - target) <= epsilon && std::abs(next.velocity) <= epsilon * spring.omega)) {
             value = target;
             velocity = 0;
             return false;
         }
+        value = next.value;
+        velocity = next.velocity;
         return true;
     }
+    bool Step(float target, float dt, float omega, float zeta, float epsilon, bool reducedMotion) {
+        return Step(target, dt, {omega, zeta}, epsilon, reducedMotion);
+    }
 };
+
+// Ported 2026-12-26 from Smooth 54532c4, crates/shell/src/{overlay,surface}.rs
+// and crates/compose/src/{play,glass}.rs. Smooth contributors, GPL-3.0-only.
+namespace dock_motion {
+// Dock is also built in the C++17 configuration.
+constexpr float Mix(float a, float b, float t) { return t == 1.f ? b : a + (b - a) * t; }
+// Composition cubic-bezier(.16,1,.3,1) used by fade and zoom.
+inline float Ease(float t) {
+    if (t <= 0.f || t >= 1.f) return std::clamp(t, 0.f, 1.f);
+    float u = t;
+    for (int i = 0; i < 5; ++i)
+        u -= (((.58f * u - .06f) * u + .48f) * u - t) / ((1.74f * u - .12f) * u + .48f);
+    const float left = 1.f - u;
+    return 1.f - left * left * left;
+}
+struct Carrier {
+    float x = 0, y = 0, scale = 1, opacity = 1;
+    smooth::Animated along, down, zoom{1.f};
+    double start = 0;
+    float from = 1;
+    bool entering = true;
+
+    void Snap(bool show) {
+        along.Set(x = 0);
+        down.Set(y = 0);
+        zoom.Set(scale = 1);
+        start = 0;
+        entering = show;
+        from = opacity = show ? 1.f : 0.f;
+    }
+    // Distances are measured to each island's nearest edge, in Dock DIPs.
+    float Carry(double now, bool show, float pull, float distance, float first, float last) {
+        const float nearFactor = std::max(0.f, 1.f - distance / 600.f);
+        const auto spring = show ? smooth::Emerge(nearFactor) : smooth::Sink;
+        const bool stowed = opacity == 0.f;
+        const bool resting = along.Settled(now) && down.Settled(now) && zoom.Settled(now);
+        const float delay = show ? (stowed ? smooth::Wave(distance - first) : 0.f)
+                                 : (resting ? smooth::Wave((last - distance) * .4f) : 0.f);
+        if (show && stowed) {
+            along.Set(pull);
+            down.Set(76.f);
+            zoom.Set(.66f - .36f * nearFactor);
+        }
+        start = now + delay;
+        from = opacity;
+        entering = show;
+        along.Go(start, show ? 0.f : pull * .6f, spring);
+        down.Go(start, show ? 0.f : 76.f, spring);
+        zoom.Go(start, show ? 1.f : .72f, spring);
+        Sample(now);
+        return delay;
+    }
+    bool Sample(double now) {
+        x = along.Value(now);
+        y = down.Value(now);
+        scale = zoom.Value(now);
+        const float elapsed = static_cast<float>(now - start);
+        const float duration = entering ? smooth::ContentOut : smooth::Popover;
+        opacity = Mix(from, entering ? 1.f : 0.f, Ease(elapsed / duration));
+        return elapsed < duration || (entering && (!along.Settled(now) || !down.Settled(now) || !zoom.Settled(now)));
+    }
+};
+}  // namespace dock_motion
 // Animation time in seconds from the high-resolution counter. GetTickCount64
 // advances in ~15.6 ms steps, which made fast displays alternate between
 // frozen and jumping frames.

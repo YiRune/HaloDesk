@@ -1245,6 +1245,17 @@ LiveAudioStatus ReadLiveAudio() {
     return out;
 }
 
+std::optional<LiveAudioStatus> SetLiveVolume(int percent) {
+    percent = std::clamp(percent, 0, 100);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const auto endpoint = DefaultAudioEndpoint(attempt > 0);
+        if (!endpoint) return std::nullopt;
+        if (SUCCEEDED(endpoint->SetMasterVolumeLevelScalar(static_cast<float>(percent) / 100.f, nullptr)) &&
+            SUCCEEDED(endpoint->SetMute(percent == 0, nullptr))) return LiveAudioStatus{true, percent == 0, percent};
+        ResetThreadAudioCache();
+    }
+    return std::nullopt;
+}
 std::optional<LiveAudioStatus> AdjustLiveVolume(int deltaPercent) {
     for (int attempt = 0; attempt < 2; ++attempt) {
         const auto endpoint = DefaultAudioEndpoint(attempt > 0);

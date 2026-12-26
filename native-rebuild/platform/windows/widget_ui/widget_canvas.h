@@ -28,6 +28,8 @@ public:
               float alpha=1,bool semibold=false,WidgetTextAlign align=WidgetTextAlign::Left);
     void Text(const std::wstring&,WidgetRect,float size,std::uint32_t rgb,
               float alpha,WidgetTextWeight,WidgetTextAlign align=WidgetTextAlign::Left);
+    void Symbol(wchar_t glyph, WidgetRect, float size, std::uint32_t rgb, float alpha = 1.f);
+    void SetTextShadow(bool enabled);
     // An explicit print face for paper-style widgets; ordinary UI text keeps
     // the existing font policy and format/measurement caches.
     void SerifText(const std::wstring&,WidgetRect,float size,std::uint32_t rgb,
@@ -56,6 +58,8 @@ public:
     // the scoped group; no extra raster surface is created.
     void Scale(float value);
     void Rounded(WidgetRect,float radius,std::uint32_t rgb,float alpha=1);
+    void VerticalGradient(WidgetRect,float radius,std::uint32_t top,float topAlpha,
+                          std::uint32_t bottom,float bottomAlpha);
     void StrokeRounded(WidgetRect,float radius,std::uint32_t rgb,float alpha=1,float thickness=1);
     void DashedRounded(WidgetRect,float radius,std::uint32_t rgb,float alpha=1,float thickness=1);
     // The ellipse inscribed in the rect.

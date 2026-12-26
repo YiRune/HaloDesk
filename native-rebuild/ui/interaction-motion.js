@@ -1,9 +1,12 @@
+// Smooth contributors, GPL-3.0-only. Adapted 2026-12-26 from Smooth 54532c4,
+// crates/shell/src/{surface,views/settings,views/menu}.rs, crates/compose/src/{glass,play}.rs.
 // Presentation only: confirmed selection and menu visibility remain owned by
 // the existing controllers. No commands, polling or persistent animation loop.
 const groups=[
+  {selector:'.hd-nav',items:'.hd-nav__item',selected:'[aria-current="page"]',name:'workspace-navigation',fill:'var(--hd-accent-soft)'},
   {selector:'.HomeModuleTabs',items:'.module-tab',selected:'.active',name:'main-navigation',paint:'.HomeModuleHighlight',duration:240},
   {selector:'.settings-side-nav__links',items:'button[data-tab]',selected:'[aria-selected="true"]',name:'component-navigation',fill:'var(--hd-accent-soft, rgba(56,189,248,.13))',duration:230},
-  {selector:'.application-settings__nav',items:'button[data-settings-section]',selected:'.active',name:'application-navigation',fill:'var(--hd-accent-soft, rgba(56,189,248,.13))',duration:230},
+  {selector:'.application-settings__nav:not(:has(.settings-side-nav__links)), .application-settings .settings-side-nav__links',items:'button[data-settings-section]',selected:'.active',name:'application-navigation',fill:'var(--hd-accent-soft, rgba(56,189,248,.13))',duration:230},
   {selector:'.island-appearance__segments',items:'button',selected:'[aria-pressed="true"]',name:'island-segment',fill:'var(--hd-accent, #38bdf8)',duration:210},
   {selector:'.MusicSidebar',items:'.MusicNavItem',selected:'.is-active',name:'music-navigation',duration:230},
   {selector:'.MusicPanelTabs',items:'button',selected:'[aria-pressed="true"]',name:'music-panel',duration:200},
@@ -13,9 +16,29 @@ const groups=[
 const groupSelector=groups.map(group=>group.selector).join(',');
 const menuSelector='.setting-select-options,.wallpaper-select-menu,.settings-choice-popup,.cc-menu,.lume-titlebar__account-menu,'+
   '.wallpaper-detail-target-menu,.MusicVisualizerMenu,.MusicBackgroundSourceMenu,.MusicAudioQualityMenu,.MusicVolumePopover';
-const selectionKeys=['view','tab','settingsSection','value','islandShape','islandScreen','islandExpansion',
+const selectionKeys=['workspace','view','tab','settingsSection','value','islandShape','islandScreen','islandExpansion',
   'musicNav','musicPanelTab','musicRailTab','musicPlaylistGroup'];
-const easing='cubic-bezier(.2,.8,.2,1)';
+const easing='cubic-bezier(.16,1,.3,1)';
+const popover=140,contentOut=80;
+// Smooth's Follow spring. Sample for Web Animations, carrying the last
+// derivative through a reversal even if a render replaced the navigation.
+const dimensions=['x','y','width','height'];
+export function followSelection(from,to,velocity={},duration=340) {
+  const omega=22,decay=.82*omega,wd=Math.sqrt(omega*omega-decay*decay);
+  function at(ms){
+    if(ms>=duration)return {box:to,velocity:{}};
+    const t=ms/1000,s=Math.sin(wd*t),c=Math.cos(wd*t),e=Math.exp(-decay*t);
+    const box={},speed={};
+    for(const key of dimensions){
+      const dx=from[key]-to[key],b=((velocity[key]||0)+decay*dx)/wd;
+      const x=e*(dx*c+b*s);
+      box[key]=to[key]+x;speed[key]=-decay*x+e*wd*(b*c-dx*s);
+    }
+    return {box,velocity:speed};
+  }
+  const count=Math.ceil(duration*120/1000);
+  return {at,duration,frames:Array.from({length:count+1},(_,i)=>scaledFrame(at(duration*i/count).box,to))};
+}
 const identity=(item,index)=>selectionKeys.map(key=>item.dataset[key]).find(value=>value!==undefined)??(item.id||String(index));
 const visible=element=>element.isConnected&&element.getBoundingClientRect().width>0&&element.getBoundingClientRect().height>0;
 function relativeBox(element,group,line=false){
@@ -27,15 +50,49 @@ function relativeBox(element,group,line=false){
 }
 const staticStyle=box=>({transform:`translate3d(${box.x}px,${box.y}px,0)`,width:`${box.width}px`,height:`${box.height}px`});
 const scaledFrame=(from,to)=>({transform:`translate3d(${from.x}px,${from.y}px,0) scale(${from.width/Math.max(to.width,1)},${from.height/Math.max(to.height,1)})`});
-const settledFrame=to=>({transform:`translate3d(${to.x}px,${to.y}px,0) scale(1,1)`});
 const distance=(a,b)=>Math.abs(a.x-b.x)+Math.abs(a.y-b.y)+Math.abs(a.width-b.width)+Math.abs(a.height-b.height);
 
 export function mountInteractionMotion(root){
   const document=root.ownerDocument,window=document.defaultView;
   const reduced=window.matchMedia('(prefers-reduced-motion: reduce)');
-  let disposed=false,queued=false,initial=true,resizeRaf=0;
+  let disposed=false,queued=false,initial=true,resizeRaf=0,transition=null;
   const states=new Map(),menus=new Map();
   const canAnimate=()=>!reduced.matches&&typeof root.animate==='function'&&!document.hidden;
+  function pressOrigin(event){
+    const key=event.type==='keydown';
+    if(key ? event.key!=='Enter'&&event.key!==' ' : event.button!==0||!canAnimate())return;
+    const button=event.target.closest?.('button:not(:disabled),[role="button"]');
+    if(!button||button.getAttribute('aria-disabled')==='true'||
+       (!root.contains(button)&&!button.closest('.settings-choice-popup,.lume-modal,.hd-whats-new')))return;
+    if(key){
+      button.style.removeProperty('--hd-press-x');
+      button.style.removeProperty('--hd-press-y');
+      return;
+    }
+    const rect=button.getBoundingClientRect();
+    if(!rect.width||!rect.height)return;
+    button.style.setProperty('--hd-press-x',100*(event.clientX-rect.left)/rect.width+'%');
+    button.style.setProperty('--hd-press-y',100*(event.clientY-rect.top)/rect.height+'%');
+  }
+  // Only the scrolling body is captured. Chrome, focus, and portalled menus
+  // stay live. Host messages continue to render synchronously.
+  function changePage(update){
+    transition?.skipTransition();
+    if(!canAnimate()||!document.startViewTransition||root.classList.contains('suspended')){
+      update();return;
+    }
+    root.classList.add('hd-changing-page');
+    const next=document.startViewTransition(update);
+    // Overlapping navigations can skip the snapshot. The update still runs.
+    next.ready.catch(()=>{});
+    transition=next;
+    const finish=()=>{
+      if(transition!==next)return;
+      transition=null;
+      root.classList.remove('hd-changing-page');
+    };
+    next.finished.then(finish,finish);
+  }
   function cancel(state){state.animation?.cancel();state.animation=null;}
   function animate(state,element,keyframes,options,finished=()=>{}){
     const animation=element.animate(keyframes,{fill:'both',...options});state.animation=animation;
@@ -64,6 +121,8 @@ export function mountInteractionMotion(root){
       live.add(key);
       const selectedId=identity(selected,items.indexOf(selected)),next=relativeBox(selected,group,spec.line);
       let state=states.get(key),from=state?.box,changed=!!state&&state.selected!==selectedId;
+      const ongoing=state?.animation&&state.flight?.at(Number(state.animation.currentTime));
+      if(ongoing)from=ongoing.box;
       if(state?.group===group&&state.animation)from=relativeBox(state.indicator,group);
       if(state?.group!==group||!state.indicator.isConnected){
         if(state)releaseGroup(state);
@@ -84,8 +143,10 @@ export function mountInteractionMotion(root){
       if(!changed&&state.animation&&motion)return;
       cancel(state);Object.assign(state.indicator.style,staticStyle(next));
       state.selected=selectedId;state.box=next;
-      if(motion&&changed&&from&&distance(from,next)>.3&&canAnimate())
-        animate(state,state.indicator,[scaledFrame(from,next),settledFrame(next)],{duration:spec.duration,easing},()=>{state.box=next;});
+      if(motion&&(changed||ongoing)&&from&&distance(from,next)>.3&&canAnimate()){
+        state.flight=followSelection(from,next,ongoing?.velocity);
+        animate(state,state.indicator,state.flight.frames,{duration:state.flight.duration,easing:'linear'},()=>{state.box=next;});
+      }
     });
     for(const [key,state] of states)if(!live.has(key)){releaseGroup(state);states.delete(key);}
   }
@@ -128,21 +189,21 @@ export function mountInteractionMotion(root){
       state.open=open;
       if(open){
         const reversing=menu.hasAttribute('data-lume-motion-closing'),current=window.getComputedStyle(menu);
-        const from=reversing?{opacity:current.opacity,translate:current.translate,clipPath:current.clipPath}:null;
+        const from=reversing?{opacity:current.opacity,translate:current.translate,clipPath:current.clipPath,scale:current.scale}:null;
         cancel(state);restoreMenu(state);
         const style=window.getComputedStyle(menu);state.display=style.display;
         state.entrance=entrance(menu);menu.style.transformOrigin=state.entrance.origin;
         menu.setAttribute('data-lume-motion-menu','');
-        if(motion&&canAnimate())animate(state,menu,[from||{opacity:0,translate:state.entrance.translate,clipPath:state.entrance.clip},
-          {opacity:1,translate:'0 0',clipPath:'inset(0 0 0 0)'}],{duration:240,easing});
+        if(motion&&canAnimate())animate(state,menu,[from||{opacity:0,translate:state.entrance.translate,clipPath:state.entrance.clip,scale:'.95'},
+          {opacity:1,translate:'0 0',clipPath:'inset(0 0 0 0)',scale:'1'}],{duration:popover,easing});
       }else if(menu.hidden&&motion&&canAnimate()&&state.entrance){
         // Preserve only the closing pixels. Business visibility is already
         // hidden; inert and aria-hidden keep the outgoing menu non-interactive.
         menu.style.setProperty('--lume-menu-display',state.display);menu.setAttribute('data-lume-motion-closing','');
         menu.inert=true;menu.setAttribute('aria-hidden','true');
-        const current=window.getComputedStyle(menu),from={opacity:current.opacity,translate:current.translate,clipPath:current.clipPath};
+        const current=window.getComputedStyle(menu),from={opacity:current.opacity,translate:current.translate,clipPath:current.clipPath,scale:current.scale};
         cancel(state);
-        animate(state,menu,[from,{opacity:0,translate:state.entrance.translate,clipPath:state.entrance.clip}],{duration:120,easing},()=>{
+        animate(state,menu,[from,{opacity:0,translate:state.entrance.translate,clipPath:state.entrance.clip,scale:'.95'}],{duration:contentOut,easing},()=>{
           restoreMenu(state);if(state.removeAfterClose){menus.delete(menu);menu.remove();}
         });
       }else {cancel(state);restoreMenu(state);}
@@ -172,6 +233,8 @@ export function mountInteractionMotion(root){
     event.preventDefault();state.removeAfterClose=true;menu.hidden=true;schedule();
   };
   document.addEventListener('lume-menu-close',closePortal);
+  document.addEventListener('pointerdown',pressOrigin,true);
+  document.addEventListener('keydown',pressOrigin,true);
   const resize=()=>{
     if(disposed||resizeRaf)return;
     if(typeof window.requestAnimationFrame==='function'){
@@ -179,7 +242,7 @@ export function mountInteractionMotion(root){
     }else sync(false);
   };
   const preference=()=>{
-    if(reduced.matches){for(const state of states.values())cancel(state);for(const state of menus.values()){
+    if(reduced.matches){transition?.skipTransition();for(const state of states.values())cancel(state);for(const state of menus.values()){
       cancel(state);restoreMenu(state);if(state.removeAfterClose)state.menu.remove();
     }}
     sync(false);
@@ -188,11 +251,14 @@ export function mountInteractionMotion(root){
   window.addEventListener('resize',resize);reduced.addEventListener('change',preference);
   document.fonts?.addEventListener('loadingdone',resize);
   sync(false);
-  return {capture,sync,dispose(){
+  return {capture,sync,changePage,dispose(){
     if(disposed)return;disposed=true;
+    transition?.skipTransition();transition=null;root.classList.remove('hd-changing-page');
     if(resizeRaf&&typeof window.cancelAnimationFrame==='function'){window.cancelAnimationFrame(resizeRaf);resizeRaf=0;}
     observer.disconnect();portalObserver.disconnect();
     document.removeEventListener('lume-menu-close',closePortal);
+    document.removeEventListener('pointerdown',pressOrigin,true);
+    document.removeEventListener('keydown',pressOrigin,true);
     root.removeEventListener('click',capture,true);root.removeEventListener('keydown',capture,true);
     window.removeEventListener('resize',resize);reduced.removeEventListener('change',preference);
     document.fonts?.removeEventListener('loadingdone',resize);

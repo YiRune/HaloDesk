@@ -47,9 +47,12 @@ struct WidgetCanvas::State {
     Com<ID2D1RenderTarget> target;
     Com<ID2D1DeviceContext> context;
     Com<ID2D1SolidColorBrush> brush;
+    Com<ID2D1LinearGradientBrush> gradient;
+    std::tuple<std::uint32_t,float,std::uint32_t,float> gradientStops{};
+    bool textShadow = true;
     Com<ID2D1StrokeStyle> dashedStroke;
     Com<IDWriteRenderingParams> serifRendering;
-    using Key=std::tuple<float,WidgetTextWeight,WidgetTextAlign,bool,bool>;
+    using Key=std::tuple<float,WidgetTextWeight,WidgetTextAlign,bool,bool,bool>;
     using MetricKey=std::tuple<std::wstring,float,WidgetTextWeight,WidgetTextAlign,bool>;
     std::map<Key,std::unique_ptr<Com<IDWriteTextFormat>>> formats;
     std::map<MetricKey,float> metrics;
@@ -64,9 +67,9 @@ struct WidgetCanvas::State {
         float width=0,height=0,size=0;
         WidgetTextWeight weight=WidgetTextWeight::Normal;
         WidgetTextAlign align=WidgetTextAlign::Left;
-        bool chinese=false;
+        bool chinese=false, symbol=false;
         bool operator==(const SingleLineKey& o)const{
-            return weight==o.weight&&align==o.align&&chinese==o.chinese&&
+            return weight==o.weight&&align==o.align&&chinese==o.chinese&&symbol==o.symbol&&
                 width==o.width&&height==o.height&&size==o.size&&text==o.text;
         }
     };
@@ -88,6 +91,7 @@ struct WidgetCanvas::State {
             h=mix(h,static_cast<std::size_t>(k.weight));
             h=mix(h,static_cast<std::size_t>(k.align));
             h=mix(h,k.chinese?1u:0u);
+            h=mix(h,k.symbol?1u:0u);
             return h;
         }
     };
@@ -126,15 +130,15 @@ struct WidgetCanvas::State {
     std::uint64_t generation=0;
     ~State(){if(drawing){while(clips){target->PopAxisAlignedClip();--clips;}target->EndDraw();}}
     void Color(std::uint32_t rgb,float alpha){brush->SetColor(D2D1::ColorF(rgb,std::clamp(alpha,0.f,1.f)));}
-    IDWriteTextFormat* Format(float size,WidgetTextWeight weight,WidgetTextAlign align,std::wstring_view text,bool serif=false){
+    IDWriteTextFormat* Format(float size,WidgetTextWeight weight,WidgetTextAlign align,std::wstring_view text,bool serif=false,bool symbol=false){
         const bool chinese=ui_font::IsChinese(text);
-        const Key key{size,weight,align,chinese,serif};
+        const Key key{size,weight,align,chinese,serif,symbol};
         auto found=formats.find(key);
         if(found==formats.end()){
             if(formats.size()>=48)formats.clear();
             auto format=std::make_unique<Com<IDWriteTextFormat>>();
             // Lining figures keep every day/count digit on the same baseline.
-            const auto face=serif?(chinese?L"SimSun":L"Times New Roman"):ui_font::Family(text);
+            const auto face=symbol?L"Segoe MDL2 Assets":serif?(chinese?L"SimSun":L"Times New Roman"):ui_font::Family(text);
             if(FAILED(factories->write->CreateTextFormat(face,nullptr,static_cast<DWRITE_FONT_WEIGHT>(weight),
                 DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,size,L"zh-CN",format->Put())))return nullptr;
             (*format)->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -166,16 +170,16 @@ struct WidgetCanvas::State {
         return wrappedLayouts.emplace(key,std::move(value)).first->second.get();
     }
     const SingleLineEntry* SingleLine(const std::wstring& text,float maxWidth,float maxHeight,float size,
-                                      WidgetTextWeight weight,WidgetTextAlign align){
+                                      WidgetTextWeight weight,WidgetTextAlign align,bool symbol=false){
         const bool chinese=ui_font::IsChinese(text);
         SingleLineKey key{text,maxWidth==0.f?0.f:maxWidth,maxHeight==0.f?0.f:maxHeight,
-                          size==0.f?0.f:size,weight,align,chinese};
+                          size==0.f?0.f:size,weight,align,chinese,symbol};
         if(const auto found=singleLineIndex.find(key);found!=singleLineIndex.end()){
             if(found->second!=singleLineLru.begin())
                 singleLineLru.splice(singleLineLru.begin(),singleLineLru,found->second);
             return &(*found->second);
         }
-        const auto format=Format(size,weight,align,text);if(!format)return nullptr;
+        const auto format=Format(size,weight,align,text,false,symbol);if(!format)return nullptr;
         Com<IDWriteTextLayout> layout;
         if(FAILED(factories->write->CreateTextLayout(text.data(),static_cast<UINT32>(text.size()),
                 format,maxWidth,maxHeight,layout.Put())))return nullptr;
@@ -235,6 +239,7 @@ bool WidgetCanvas::Begin(float width,float height,unsigned dpi){
     if(!s.factories){s.factories=AcquireFactories();if(!s.factories)return false;}
     const auto w=static_cast<unsigned>(pixelWidth),h=static_cast<unsigned>(pixelHeight);
     if(!s.target.value||s.width!=w||s.height!=h||s.dpi!=dpi){
+        s.gradient.Reset();
         s.images.clear();s.preparedImages.clear();s.frameImages.clear();s.brush.Reset();s.context.Reset();s.target.Reset();s.bitmap.Reset();
         auto properties=D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED),static_cast<float>(dpi),static_cast<float>(dpi));
@@ -261,6 +266,7 @@ bool WidgetCanvas::Begin(float width,float height,unsigned dpi){
     s.clearWidth=s.width;s.clearHeight=s.height;
     for(auto& [ptr,image]:s.preparedImages){(void)ptr;image.used=false;}
     for(auto& image:s.frameImages)image.used=false;
+    s.textShadow=true;
     s.target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);s.drawing=true;
     return true;
 }
@@ -320,6 +326,16 @@ bool WidgetCanvas::FinishInto(void* dstBgra,unsigned dstStrideBytes,unsigned liv
 }
 unsigned WidgetCanvas::SurfaceWidth() const{return state_->width;}
 unsigned WidgetCanvas::SurfaceHeight() const{return state_->height;}
+void WidgetCanvas::Symbol(wchar_t glyph, WidgetRect r, float size, std::uint32_t rgb, float alpha) {
+    auto& s = *state_;
+    if (!s.drawing || !glyph || !(size > 0 && r.width > 0 && r.height > 0)) return;
+    const auto* entry = s.SingleLine(std::wstring(1, glyph), r.width, r.height, size,
+                                     WidgetTextWeight::Normal, WidgetTextAlign::Center, true);
+    if (!entry) return;
+    s.Color(rgb, alpha);
+    s.target->DrawTextLayout(D2D1::Point2F(r.x, r.y), entry->layout.value, s.brush.value, D2D1_DRAW_TEXT_OPTIONS_NONE);
+}
+void WidgetCanvas::SetTextShadow(bool enabled){state_->textShadow=enabled;}
 void WidgetCanvas::Text(const std::wstring& text,WidgetRect r,float size,std::uint32_t rgb,float alpha,bool semibold,WidgetTextAlign align){
     Text(text,r,size,rgb,alpha,semibold?WidgetTextWeight::Semibold:WidgetTextWeight::Normal,align);
 }
@@ -331,22 +347,14 @@ void WidgetCanvas::Text(const std::wstring& text,WidgetRect r,float size,std::ui
     const auto* entry=s.SingleLine(text,r.width,r.height,size,weight,align);
     if(!entry)return;
     // Reuse one cached IDWriteTextLayout for both drop-shadow and foreground passes.
-    if(entry->needsClip){
-        auto shadow=r;shadow.y+=1.f;
-        s.target->PushAxisAlignedClip(Rect(shadow),D2D1_ANTIALIAS_MODE_ALIASED);
-        s.Color(0,.12f*alpha);
-        s.target->DrawTextLayout(D2D1::Point2F(r.x,r.y+1.f),entry->layout.value,s.brush.value,D2D1_DRAW_TEXT_OPTIONS_NONE);
-        s.target->PopAxisAlignedClip();
-        s.target->PushAxisAlignedClip(Rect(r),D2D1_ANTIALIAS_MODE_ALIASED);
-        s.Color(rgb,alpha);
-        s.target->DrawTextLayout(D2D1::Point2F(r.x,r.y),entry->layout.value,s.brush.value,D2D1_DRAW_TEXT_OPTIONS_NONE);
-        s.target->PopAxisAlignedClip();
-    }else{
-        s.Color(0,.12f*alpha);
-        s.target->DrawTextLayout(D2D1::Point2F(r.x,r.y+1.f),entry->layout.value,s.brush.value,D2D1_DRAW_TEXT_OPTIONS_NONE);
-        s.Color(rgb,alpha);
-        s.target->DrawTextLayout(D2D1::Point2F(r.x,r.y),entry->layout.value,s.brush.value,D2D1_DRAW_TEXT_OPTIONS_NONE);
-    }
+    const auto draw=[&](WidgetRect box, std::uint32_t color, float opacity){
+        if(entry->needsClip)s.target->PushAxisAlignedClip(Rect(box),D2D1_ANTIALIAS_MODE_ALIASED);
+        s.Color(color,opacity);
+        s.target->DrawTextLayout(D2D1::Point2F(box.x,box.y),entry->layout.value,s.brush.value,D2D1_DRAW_TEXT_OPTIONS_NONE);
+        if(entry->needsClip)s.target->PopAxisAlignedClip();
+    };
+    if(s.textShadow){auto shadow=r;shadow.y+=1.f;draw(shadow,0,.12f*alpha);}
+    draw(r,rgb,alpha);
 }
 void WidgetCanvas::SerifText(const std::wstring& text,WidgetRect r,float size,std::uint32_t rgb,float alpha,WidgetTextWeight weight,WidgetTextAlign align){
     auto& s=*state_;if(!s.drawing||text.empty()||r.width<=0||r.height<=0||!std::isfinite(size)||size<=0)return;
@@ -444,6 +452,26 @@ void WidgetCanvas::PopClip(){
 void WidgetCanvas::Rounded(WidgetRect r,float radius,std::uint32_t rgb,float alpha){
     auto& s=*state_;if(!s.drawing||r.width<=0||r.height<=0)return;
     s.Color(rgb,alpha);s.target->FillRoundedRectangle(D2D1::RoundedRect(Rect(r),radius,radius),s.brush.value);
+}
+void WidgetCanvas::VerticalGradient(WidgetRect r, float radius, std::uint32_t top, float topAlpha,
+                                    std::uint32_t bottom, float bottomAlpha){
+    auto& s=*state_;
+    if(!s.drawing||r.width<=0||r.height<=0)return;
+    const auto start=D2D1::Point2F(r.x,r.y), end=D2D1::Point2F(r.x,r.y+r.height);
+    const auto key=std::make_tuple(top,topAlpha,bottom,bottomAlpha);
+    if(!s.gradient.value||key!=s.gradientStops){
+        const D2D1_GRADIENT_STOP colors[]{{0.f,D2D1::ColorF(top,topAlpha)},{1.f,D2D1::ColorF(bottom,bottomAlpha)}};
+        Com<ID2D1GradientStopCollection> stops;
+        if(FAILED(s.target->CreateGradientStopCollection(colors,2,stops.Put()))||
+           FAILED(s.target->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(start,end),stops.value,s.gradient.Put()))){
+            Rounded(r,radius,top,topAlpha);return;
+        }
+        s.gradientStops=key;
+    }else{
+        s.gradient->SetStartPoint(start);
+        s.gradient->SetEndPoint(end);
+    }
+    s.target->FillRoundedRectangle(D2D1::RoundedRect(Rect(r),radius,radius),s.gradient.value);
 }
 void WidgetCanvas::StrokeRounded(WidgetRect r,float radius,std::uint32_t rgb,float alpha,float thickness){
     auto& s=*state_;if(!s.drawing||r.width<=0||r.height<=0||thickness<=0)return;

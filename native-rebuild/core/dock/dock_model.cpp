@@ -142,6 +142,54 @@ std::vector<std::string>::iterator FindPath(std::vector<std::string>& paths, std
     const auto key = pathKey(path);
     return std::find_if(paths.begin(), paths.end(), [&](const auto& item) { return pathKey(item) == key; });
 }
+
+bool ValidDockSlots(const Preferences& value) {
+    const auto& slots = value.dockCollectionSlots;
+    return slots.empty() || (slots.size() == value.dockCollections.size() &&
+           std::is_sorted(slots.begin(), slots.end()) && slots.back() <= value.pinned.size() + 1);
+}
+std::size_t CollectionSlot(const Preferences& value, std::size_t index, bool includeLume) {
+    const auto gap = index < value.dockCollectionSlots.size() ? value.dockCollectionSlots[index] : 0;
+    return index + gap - (!includeLume && gap > static_cast<std::size_t>(value.lumePosition) ? 1u : 0u);
+}
+
+// Only materialize the mixed order while editing. Empty stands for the
+// manager, collection:<id> for a collection. Neither can be a local path.
+// Keeping a hidden manager in this row preserves its side of each group.
+using DockRow = std::vector<std::string>;
+DockRow FixedOrder(const Preferences& value) {
+    auto row = value.pinned;
+    row.emplace(row.begin() + value.lumePosition);
+    for (std::size_t i = 0; i < value.dockCollections.size(); ++i)
+        row.insert(row.begin() + static_cast<std::ptrdiff_t>(CollectionSlot(value, i, true)),
+                   CollectionKey(value.dockCollections[i]));
+    return row;
+}
+std::size_t RowGap(const DockRow& row, std::size_t slot, bool lumeVisible) {
+    slot = std::min(slot, row.size());
+    const auto end = row.begin() + static_cast<std::ptrdiff_t>(slot);
+    if (!lumeVisible && std::find(row.begin(), end, std::string{}) != end)
+        slot = std::min(slot + 1, row.size());
+    return slot;
+}
+void StoreOrder(Preferences& value, DockRow row) {
+    value.pinned.clear();
+    value.dockCollections.clear();
+    value.dockCollectionSlots.clear();
+    std::size_t gap = 0;
+    for (auto& key : row) {
+        if (IsCollectionKey(key)) {
+            value.dockCollections.push_back(key.substr(11));
+            value.dockCollectionSlots.push_back(gap);
+            continue;
+        }
+        if (key.empty()) value.lumePosition = static_cast<int>(value.pinned.size());
+        else value.pinned.push_back(std::move(key));
+        ++gap;
+    }
+    if (!value.dockCollectionSlots.empty() && value.dockCollectionSlots.back() == 0)
+        value.dockCollectionSlots.clear();
+}
 }  // namespace
 
 bool ValidPosition(int value) { return value >= MinPosition && value <= MaxPosition; }
@@ -173,7 +221,7 @@ static bool ValidScreen(const Preferences& value) {
 }
 bool Valid(const Preferences& value, const TextKey& pathKey) {
     std::set<std::string> dockIds;
-    if (value.dockCollections.size() > MaxCollections) return false;
+    if (value.dockCollections.size() > MaxCollections || !ValidDockSlots(value)) return false;
     for (const auto& id : value.dockCollections)
         if (!FindCollection(value, id) || !dockIds.insert(id).second) return false;
     return ValidScreen(value) && value.iconScale >= MinIconScale && value.iconScale <= MaxIconScale &&
@@ -192,7 +240,7 @@ bool Valid(const Preferences& value, const TextKey& pathKey) {
 }
 
 bool Encode(const Preferences& value, std::string& output) {
-    if (!ValidScreen(value)) return false;
+    if (!ValidScreen(value) || !ValidDockSlots(value)) return false;
     try {
         Json collections = Json::array();
         for (const auto& collection : value.collections)
@@ -211,6 +259,7 @@ bool Encode(const Preferences& value, std::string& output) {
                          {"lumeVisible", value.lumeVisible}, {"lumePosition", value.lumePosition},
                          {"pinned", value.pinned}, {"added", value.added}, {"order", value.order},
                          {"collections", collections}, {"dockCollections", value.dockCollections}};
+        if (!value.dockCollectionSlots.empty()) text["dockCollectionSlots"] = value.dockCollectionSlots;
         // A missing mode is the original shortcut behavior and keeps older
         // clients able to read preferences that still use that behavior.
         if (value.summonMode != SummonMode::Shortcut) {
@@ -246,6 +295,7 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
         std::size_t optional = ordered ? 1 : 0;
         optional += hasCollections ? 1 : 0;
         optional += json.contains("dockCollections") ? 1 : 0;
+        optional += json.contains("dockCollectionSlots") ? 1 : 0;
         optional += json.contains("removed") ? 1 : 0;
         optional += json.contains("launchpadMaximized") ? 1 : 0;
         optional += json.contains("showStartMenu") ? 1 : 0;
@@ -385,8 +435,16 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
             value.lumeVisible = json.at("lumeVisible").get<bool>();
         }
         if (json.contains("lumePosition")) {
-            if (!json.at("lumePosition").is_number_integer()) return false;
+            if (!json.at("lumePosition").is_number_integer() || json.at("lumePosition") < 0 ||
+                json.at("lumePosition") > MaxPinned) return false;
             value.lumePosition = json.at("lumePosition").get<int>();
+        }
+        if (const auto slots = json.find("dockCollectionSlots"); slots != json.end()) {
+            if (!slots->is_array() || slots->size() > MaxCollections) return false;
+            for (const auto& gap : *slots) {
+                if (!gap.is_number_integer() || gap < 0 || gap > MaxPinned + 1) return false;
+                value.dockCollectionSlots.push_back(gap.get<std::size_t>());
+            }
         }
         if (!ReadPaths(json.at("pinned"), value.pinned) || !ReadPaths(json.at("added"), value.added) ||
             (json.contains("dockCollections") && !ReadPaths(json.at("dockCollections"), value.dockCollections)) ||
@@ -620,20 +678,19 @@ std::vector<Item> DockItemsFor(const Preferences& prefs, const std::vector<std::
             item.progressState = found->progressState;
         }
     }
-    std::vector<Item> groups;
-    for (const auto& id : prefs.dockCollections) {
+    for (std::size_t index = 0; index < prefs.dockCollections.size(); ++index) {
+        const auto& id = prefs.dockCollections[index];
         const auto* collection = FindCollection(prefs, id);
         if (!collection) continue;
-        Item item{Kind::Collection, CollectionKey(id), collection->title};
+        Item item{Kind::Collection, CollectionKey(id), collection->title, false, index};
         const auto members = CollectionItems(*collection, pathKey);
         for (std::size_t i = 0; i < std::min<std::size_t>(4, members.size()); ++i)
             item.previewPaths.push_back(members[i].path);
-        groups.push_back(std::move(item));
+        const auto slot = std::min(items.size(), 1 + CollectionSlot(prefs, index, prefs.lumeVisible));
+        items.insert(items.begin() + static_cast<std::ptrdiff_t>(slot), std::move(item));
     }
     auto afterLaunchpad = prefs.launchpadEnabled ? items.begin() + 1 : items.erase(items.begin());
-    if (prefs.showStartMenu)
-        afterLaunchpad = items.insert(afterLaunchpad, {Kind::StartMenu, {}, "开始菜单"}) + 1;
-    items.insert(afterLaunchpad, groups.begin(), groups.end());
+    if (prefs.showStartMenu) items.insert(afterLaunchpad, {Kind::StartMenu, {}, "开始菜单"});
     const bool hasQuickCluster = prefs.showStatusNetwork || prefs.showStatusVolume || prefs.showStatusBattery;
     const bool hasRightSystem = prefs.showNotificationArea || hasQuickCluster ||
                                 prefs.showImeIndicator || prefs.showClock;
@@ -774,6 +831,8 @@ Change Unpin(Preferences& value, std::string_view path, const TextKey& pathKey) 
     if (found == value.pinned.end()) return Change::Unchanged;
     const auto index = static_cast<std::size_t>(found - value.pinned.begin());
     value.pinned.erase(found);
+    const auto gap = index + (index >= static_cast<std::size_t>(value.lumePosition) ? 1u : 0u);
+    for (auto& slot : value.dockCollectionSlots) if (slot > gap) --slot;
     if (index < static_cast<std::size_t>(value.lumePosition))
         --value.lumePosition;
     value.lumePosition = std::min(value.lumePosition, static_cast<int>(value.pinned.size()));
@@ -810,15 +869,11 @@ Change Add(Preferences& value, const std::vector<std::string>& paths, const Text
 Change MovePinned(Preferences& value, std::size_t from, std::size_t to) {
     if (from >= value.pinned.size() || to >= value.pinned.size()) return Change::Invalid;
     if (from == to) return Change::Unchanged;
-    const auto lume = static_cast<std::size_t>(std::max(0, value.lumePosition));
-    auto moving = value.pinned[from];
-    value.pinned.erase(value.pinned.begin() + static_cast<std::ptrdiff_t>(from));
-    value.pinned.insert(value.pinned.begin() + static_cast<std::ptrdiff_t>(to), std::move(moving));
-    if (from < lume && to >= lume)
-        value.lumePosition = static_cast<int>(lume - 1);
-    else if (from >= lume && to < lume)
-        value.lumePosition = static_cast<int>(lume + 1);
-    value.lumePosition = std::min(value.lumePosition, static_cast<int>(value.pinned.size()));
+    auto row = FixedOrder(value);
+    const auto slot = std::find(row.begin(), row.end(), value.pinned[to]) - row.begin();
+    row.erase(std::find(row.begin(), row.end(), value.pinned[from]));
+    row.insert(row.begin() + slot, value.pinned[from]);
+    StoreOrder(value, std::move(row));
     return Change::Changed;
 }
 
@@ -833,8 +888,74 @@ Change PinAt(Preferences& value, std::string_view path, std::size_t index, const
     if (value.pinned.size() >= MaxPinned) return Change::Limit;
     const auto insertion = std::min(index, value.pinned.size());
     value.pinned.insert(value.pinned.begin() + static_cast<std::ptrdiff_t>(insertion), *normalized);
+    const auto gap = insertion + (insertion > static_cast<std::size_t>(value.lumePosition) ? 1u : 0u);
+    for (auto& slot : value.dockCollectionSlots) if (slot > gap) ++slot;
     if (insertion <= static_cast<std::size_t>(std::max(0, value.lumePosition)))
         ++value.lumePosition;
+    return Change::Changed;
+}
+
+Change MoveDockItem(Preferences& value, const Item& item, std::size_t slot, const TextKey& pathKey) {
+    if (!IsDockPin(item.kind) || !pathKey || !ValidDockSlots(value) ||
+        !ValidLumePosition(value.lumePosition, value.pinned.size())) return Change::Invalid;
+    auto row = FixedOrder(value);
+    auto key = item.path;
+    if (item.kind == Kind::Lume) key.clear();
+    else if (item.kind == Kind::Collection) {
+        if (!IsCollectionKey(key)) return Change::Invalid;
+    } else {
+        const auto pin = FindPath(value.pinned, key, pathKey);
+        if (pin == value.pinned.end()) return Change::Invalid;
+        key = *pin;
+    }
+    const auto found = std::find(row.begin(), row.end(), key);
+    if (found == row.end()) return Change::Invalid;
+    const auto old = static_cast<std::size_t>(found - row.begin());
+    row.erase(found);
+    const auto gap = RowGap(row, slot, value.lumeVisible);
+    if (gap == old && (item.kind != Kind::Lume || value.lumeVisible)) return Change::Unchanged;
+    row.insert(row.begin() + static_cast<std::ptrdiff_t>(gap), std::move(key));
+    if (item.kind == Kind::Lume) value.lumeVisible = true;
+    StoreOrder(value, std::move(row));
+    return Change::Changed;
+}
+
+Change DropDockPaths(Preferences& value, const std::vector<std::string>& paths, std::size_t slot,
+                     const TextKey& pathKey, std::string_view lumePath) {
+    if (!pathKey || !ValidDockSlots(value) || !ValidLumePosition(value.lumePosition, value.pinned.size()))
+        return Change::Invalid;
+    auto row = FixedOrder(value);
+    auto gap = RowGap(row, slot, value.lumeVisible);
+    auto count = value.pinned.size();
+    bool showLume = value.lumeVisible;
+    std::set<std::string> seen;
+    DockRow batch;
+    for (const auto& path : paths) {
+        auto normalized = organizer::NormalizeLocalPath(path);
+        if (!normalized) return Change::Invalid;
+        const auto key = pathKey(*normalized);
+        if (key.empty()) return Change::Invalid;
+        if (!seen.insert(key).second) continue;
+        const bool manager = !lumePath.empty() && pathKey(lumePath) == key;
+        if (manager) showLume = true;
+        const auto found = std::find_if(row.begin(), row.end(), [&](const auto& entry) {
+            return manager ? entry.empty() : !entry.empty() && !IsCollectionKey(entry) && pathKey(entry) == key;
+        });
+        if (found != row.end()) {
+            // Outside drops target a gap in the original snapshot. Remove
+            // existing pins from that snapshot before inserting the batch.
+            if (static_cast<std::size_t>(found - row.begin()) < gap) --gap;
+            batch.push_back(std::move(*found));
+            row.erase(found);
+        } else {
+            if (++count > MaxPinned) return Change::Limit;
+            batch.push_back(std::move(*normalized));
+        }
+    }
+    row.insert(row.begin() + static_cast<std::ptrdiff_t>(gap), batch.begin(), batch.end());
+    if (showLume == value.lumeVisible && row == FixedOrder(value)) return Change::Unchanged;
+    value.lumeVisible = showLume;
+    StoreOrder(value, std::move(row));
     return Change::Changed;
 }
 
@@ -864,19 +985,49 @@ Change RenameCollection(Preferences& value, std::string_view id, std::string_vie
     return Change::Changed;
 }
 
-Change DeleteCollection(Preferences& value, std::string_view id) {
-    const auto found = std::find_if(value.collections.begin(), value.collections.end(),
+Change UnpinCollection(Preferences& value, std::string_view id) {
+    const auto found = std::find(value.dockCollections.begin(), value.dockCollections.end(), id);
+    if (found == value.dockCollections.end()) return Change::Unchanged;
+    if (!ValidDockSlots(value)) return Change::Invalid;
+    if (!value.dockCollectionSlots.empty())
+        value.dockCollectionSlots.erase(value.dockCollectionSlots.begin() + (found - value.dockCollections.begin()));
+    value.dockCollections.erase(found);
+    return Change::Changed;
+}
+
+Change DeleteCollection(Preferences& value, std::string_view id, const TextKey& pathKey, std::string_view lumePath) {
+    auto next = value;
+    const auto found = std::find_if(next.collections.begin(), next.collections.end(),
                                     [&](const auto& collection) { return collection.id == id; });
-    if (found == value.collections.end()) return Change::Unchanged;
-    for (const auto& path : found->paths) {
-        if (std::none_of(value.added.begin(), value.added.end(), [&](const auto& item) { return item == path; })) {
-            if (value.added.size() >= MaxAdded) return Change::Limit;
-            value.added.push_back(path);
+    if (found == next.collections.end()) return Change::Unchanged;
+    const TextKey key = pathKey ? pathKey : TextKey([](std::string_view path) { return std::string(path); });
+    const auto added = Add(next, found->paths, key);
+    if (added == Change::Limit || added == Change::Invalid) return added;
+    const auto bound = std::find(next.dockCollections.begin(), next.dockCollections.end(), id);
+    if (bound != next.dockCollections.end()) {
+        const auto index = static_cast<std::size_t>(bound - next.dockCollections.begin());
+        const auto slot = CollectionSlot(next, index, next.lumeVisible);
+        if (UnpinCollection(next, id) != Change::Changed) return Change::Invalid;
+        // Restore pins in place. Overflow and all other members are already
+        // safe in the flat launchpad, including paths from older v1 files.
+        if (pathKey) {
+            std::vector<std::string> restore;
+            auto available = MaxPinned - next.pinned.size();
+            for (const auto& path : found->paths) {
+                if (!lumePath.empty() && key(path) == key(lumePath)) {
+                    if (!next.lumeVisible) restore.push_back(path);
+                } else if (available && !IsPinned(next, path, key)) {
+                    restore.push_back(path);
+                    --available;
+                }
+            }
+            const auto dropped = DropDockPaths(next, restore, slot, key, lumePath);
+            if (dropped == Change::Limit || dropped == Change::Invalid) return dropped;
         }
     }
-    value.order.erase(std::remove(value.order.begin(), value.order.end(), CollectionKey(id)), value.order.end());
-    value.dockCollections.erase(std::remove(value.dockCollections.begin(), value.dockCollections.end(), id), value.dockCollections.end());
-    value.collections.erase(found);
+    next.order.erase(std::remove(next.order.begin(), next.order.end(), CollectionKey(id)), next.order.end());
+    next.collections.erase(found);
+    value = std::move(next);
     return Change::Changed;
 }
 
@@ -886,6 +1037,7 @@ Change AddToCollection(Preferences& value, std::string_view id, const std::vecto
                                     [&](const auto& collection) { return collection.id == id; });
     if (found == value.collections.end() || !pathKey) return Change::Invalid;
     auto added = value.added;
+    auto members = found->paths;
     std::set<std::string> present;
     for (const auto& path : found->paths) present.insert(pathKey(path));
     bool changed = false;
@@ -899,12 +1051,13 @@ Change AddToCollection(Preferences& value, std::string_view id, const std::vecto
             changed = true;
         }
         if (!present.insert(key).second) continue;
-        if (found->paths.size() >= MaxAdded) return Change::Limit;
-        found->paths.push_back(*normalized);
+        if (members.size() >= MaxAdded) return Change::Limit;
+        members.push_back(*normalized);
         changed = true;
     }
     if (!changed) return Change::Unchanged;
     value.added = std::move(added);
+    found->paths = std::move(members);
     // A path may only live in one collection; remove it from the others.
     for (auto& collection : value.collections) {
         if (collection.id == id) continue;
@@ -943,7 +1096,10 @@ Change ArrangeCollection(Preferences& value, std::string_view id, std::vector<st
         const auto normalized = organizer::NormalizeLocalPath(path);
         if (!normalized || *normalized != path || !keys.insert(pathKey(path)).second) return Change::Invalid;
     }
-    if (paths.size() > MaxAdded) return Change::Invalid;
+    // A stale/filtered view can only reorder the complete membership.
+    if (paths.size() != found->paths.size() || paths.size() > MaxAdded ||
+        std::any_of(found->paths.begin(), found->paths.end(),
+                    [&](const auto& path) { return keys.find(pathKey(path)) == keys.end(); })) return Change::Invalid;
     if (found->paths == paths) return Change::Unchanged;
     found->paths = std::move(paths);
     return Change::Changed;
@@ -980,15 +1136,24 @@ Change RemoveFromLaunchpad(Preferences& value, std::string_view path, const std:
     value = std::move(next);
     return Change::Changed;
 }
-Change PinCollection(Preferences& value, std::string_view id, const TextKey& pathKey) {
+Change PinCollection(Preferences& value, std::string_view id, const TextKey& pathKey, std::optional<std::size_t> slot) {
     const auto* collection = FindCollection(value, id);
     if (!collection || !pathKey) return Change::Invalid;
-    if (std::find(value.dockCollections.begin(), value.dockCollections.end(), id) != value.dockCollections.end())
-        return Change::Unchanged;
+    const Item item{Kind::Collection, CollectionKey(id)};
+    const auto bound = std::find(value.dockCollections.begin(), value.dockCollections.end(), id);
+    if (bound != value.dockCollections.end()) {
+        if (!slot) return Change::Unchanged;
+        const auto index = static_cast<std::size_t>(bound - value.dockCollections.begin());
+        if (CollectionSlot(value, index, value.lumeVisible) < *slot) --*slot;
+        return MoveDockItem(value, item, *slot, pathKey);
+    }
     if (value.dockCollections.size() >= MaxCollections) return Change::Limit;
     const auto paths = collection->paths;
     auto next = value;
     next.dockCollections.insert(next.dockCollections.begin(), std::string(id));
+    if (!next.dockCollectionSlots.empty()) next.dockCollectionSlots.insert(next.dockCollectionSlots.begin(), 0);
+    // The gap belongs to the pre-drop row, before any member pins disappear.
+    if (slot && MoveDockItem(next, item, *slot, pathKey) == Change::Invalid) return Change::Invalid;
     const auto moved = MoveToDockCollection(next, id, paths, pathKey);
     if (moved == Change::Invalid || moved == Change::Limit) return moved;
     value = std::move(next);
@@ -1006,21 +1171,21 @@ Change MoveToDockCollection(Preferences& value, std::string_view id, const std::
     return Change::Changed;
 }
 Change MoveFromDockCollection(Preferences& value, std::string_view id, std::string_view path,
-                               std::size_t slot, const TextKey& pathKey) {
+                               std::size_t slot, const TextKey& pathKey, std::string_view lumePath) {
     const auto* collection = FindCollection(value, id);
     if (!collection || !pathKey || std::none_of(collection->paths.begin(), collection->paths.end(),
         [&](const auto& member) { return pathKey(member) == pathKey(path); })) return Change::Invalid;
     auto next = value;
-    const auto pinned = PinAt(next, path, slot, pathKey);
+    const auto pinned = DropDockPaths(next, {std::string(path)}, slot, pathKey, lumePath);
     if (pinned == Change::Invalid || pinned == Change::Limit) return pinned;
     if (RemoveFromCollection(next, id, path, pathKey) != Change::Changed) return Change::Invalid;
     value = std::move(next);
     return Change::Changed;
 }
 bool Movable(const Item& item) {
-    return item.kind == Kind::StartMenu || item.kind == Kind::Lume || item.kind == Kind::Pinned || item.kind == Kind::Running;
+    return item.kind == Kind::StartMenu || IsDockPin(item.kind) || item.kind == Kind::Running;
 }
-bool Removable(const Item& item) { return Movable(item); }
+bool Removable(const Item& item) { return item.kind != Kind::Collection && Movable(item); }
 std::string MotionKey(const Item& item) {
     return std::to_string(static_cast<int>(item.kind)) + "|" + item.path +
            (item.kind == Kind::Window && item.window ? "#" + std::to_string(item.window) : std::string{});

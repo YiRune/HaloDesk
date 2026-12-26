@@ -311,7 +311,12 @@ void Scenario(){
     Check(pad.Show({},true),"launchpad reopens with retained surfaces");
     Check(pad.SearchHandle()==retainedEdit&&GetWindowTextLengthW(retainedEdit)==0,
           "reopening reuses EDIT without stale collection rename text");
-    Pump(80);SaveFrame(pad,L"opening-motion.bmp");
+    // Cold glass can spend 120 ms holding the initial capsule. Drag only
+    // when the first row is inside the actual client, before the rebound ends.
+    const auto revealDeadline=GetTickCount64()+1500;
+    while(pad.Presence()<.90f&&GetTickCount64()<revealDeadline)Pump(4);
+    Check(pad.Presence()>=.90f,"first row becomes available during opening");
+    SaveFrame(pad,L"opening-motion.bmp");
     Drag(pad,LaunchpadWindow::Cell(layout,1),LaunchpadWindow::Cell(layout,2),false);
     Pump(850);
     Check(pad.Presence()>.99&&pad.SearchHandle()==retainedEdit&&!IsWindowVisible(retainedEdit)&&GetCapture()==pad.Handle(),

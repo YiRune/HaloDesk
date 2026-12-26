@@ -2,6 +2,7 @@
 #include <iptypes.h>
 #include "apps/shell/dock_session.h"
 #include "platform/windows/control_center/system_controls.h"
+#include "platform/windows/control_center/quick_panel.h"
 #include "platform/windows/diagnostics/runtime_log.h"
 #include "platform/windows/dock/dock_sources.h"
 #include "platform/windows/dock/dock_summon_edge.h"
@@ -62,6 +63,7 @@ constexpr UINT_PTR SmartHideTimer = 0x7ba;
 constexpr UINT_PTR StatusTimer = 0x7bb;
 constexpr UINT_PTR NotificationFollowupTimer = 0x7bc;
 constexpr UINT_PTR VolumeHudTimer = 0x7bd;
+constexpr UINT_PTR PanelSwitchTimer = 0x7be;
 constexpr UINT EdgeSummonDwellMs = 75;
 constexpr UINT SmartHidePollMs = 160;
 constexpr UINT StatusPollMs = 300;
@@ -197,7 +199,7 @@ DockSystemTrayStatus ReadLiveTrayStatus(HWND targetForeground, const dock_source
     const wchar_t* shortDay = now.wDayOfWeek < 7 ? shortDays[now.wDayOfWeek] : L"";
     const wchar_t* weekday = now.wDayOfWeek < 7 ? weekdays[now.wDayOfWeek] : L"";
     wchar_t dateBuf[32]{};
-    swprintf_s(dateBuf, L"%d/%d %s", now.wMonth, now.wDay, shortDay);
+    swprintf_s(dateBuf, L"%s %d", shortDay, now.wDay);
     wchar_t tipBuf[96]{};
     swprintf_s(tipBuf, L"%04d/%d/%d %s", now.wYear, now.wMonth, now.wDay, weekday);
     status.time = timeBuf;
@@ -274,6 +276,7 @@ bool OwnIgnoredForeground(HWND hwnd) {
            wcscmp(cls, lume::window_ids::DockBarClass) == 0 ||
            wcscmp(cls, lume::window_ids::WidgetMenuClass) == 0 ||
            wcscmp(cls, lume::window_ids::TrayClass) == 0 ||
+           wcscmp(cls, L"HaloDesk.QuickPanel") == 0 ||
            wcscmp(cls, L"ControlCenterWindow") == 0 ||
            wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
            wcscmp(cls, L"NotifyIconOverflowWindow") == 0;
@@ -398,6 +401,8 @@ struct DockSession::Impl {
         bool wakeRunning = false;
         bool pendingMuteToggle = false;
         int pendingVolumeDelta = 0;
+        int desiredVolume = -1;
+        bool HasAudioCommand() const { return pendingMuteToggle || pendingVolumeDelta != 0 || desiredVolume >= 0; }
         bool wantAudio = true;
         bool wantBattery = true;
         bool wantNetwork = true;
@@ -456,17 +461,17 @@ struct DockSession::Impl {
                     bool wantAudio = true, wantBattery = true, wantNetwork = true, wantIme = true;
                     bool forceWake = false, forceIme = false, forceRunning = false;
                     bool doMuteToggle = false;
-                    int volumeDelta = 0;
+                    int volumeDelta = 0, desiredVolume = -1;
                     HWND target = nullptr, fgHwnd = nullptr;
                     {
                         std::unique_lock lock(state->mutex);
                         if (state->stop) break;
-                        const bool hasCommand = state->pendingMuteToggle || state->pendingVolumeDelta != 0 ||
+                        const bool hasCommand = state->HasAudioCommand() ||
                                                 state->wakeIme || state->wakeRunning;
                         if (state->paused && !hasCommand) {
                             state->cv.wait(lock, [&] {
-                                return state->stop || !state->paused || state->pendingMuteToggle ||
-                                       state->pendingVolumeDelta != 0 || state->wakeIme || state->wakeRunning;
+                                return state->stop || !state->paused || state->HasAudioCommand() ||
+                                       state->wakeIme || state->wakeRunning;
                             });
                             if (state->stop) break;
                             forceWake = !state->paused;
@@ -474,10 +479,10 @@ struct DockSession::Impl {
                             const auto waitMs = state->wantIme ? std::chrono::milliseconds(300) : std::chrono::milliseconds(1000);
                             state->cv.wait_for(lock, waitMs, [&] {
                                 return state->stop || state->paused || state->wakeNow || state->wakeIme ||
-                                       state->wakeRunning || state->pendingMuteToggle || state->pendingVolumeDelta != 0;
+                                       state->wakeRunning || state->HasAudioCommand();
                             });
                             if (state->stop) break;
-                            if (state->paused && !state->pendingMuteToggle && state->pendingVolumeDelta == 0 &&
+                            if (state->paused && !state->HasAudioCommand() &&
                                 !state->wakeIme && !state->wakeRunning) continue;
                         }
                         forceWake |= std::exchange(state->wakeNow, false);
@@ -485,6 +490,7 @@ struct DockSession::Impl {
                         forceRunning = std::exchange(state->wakeRunning, false);
                         doMuteToggle = std::exchange(state->pendingMuteToggle, false);
                         volumeDelta = std::exchange(state->pendingVolumeDelta, 0);
+                        desiredVolume = std::exchange(state->desiredVolume, -1);
                         wantAudio = state->wantAudio;
                         wantBattery = state->wantBattery;
                         wantNetwork = state->wantNetwork;
@@ -502,7 +508,13 @@ struct DockSession::Impl {
                     // thread never calls MMDeviceEnumerator/IAudioEndpointVolume synchronously.
                     dock_sources::LiveAudioStatus nextAudio;
                     bool doAudio = false;
-                    if (volumeDelta != 0) {
+                    if (desiredVolume >= 0) {
+                        if (const auto updated = dock_sources::SetLiveVolume(desiredVolume + volumeDelta)) {
+                            nextAudio = *updated;
+                            doAudio = true;
+                            lastAudio = now;
+                        }
+                    } else if (volumeDelta != 0) {
                         if (const auto updated = dock_sources::AdjustLiveVolume(volumeDelta)) {
                             nextAudio = *updated;
                             doAudio = true;
@@ -646,9 +658,10 @@ struct DockSession::Impl {
         {
             std::lock_guard lock(telemetryState->mutex);
             telemetryState->paused = gameIdle;
-            telemetryState->wantAudio = prefs.showStatusVolume;
-            telemetryState->wantBattery = prefs.showStatusBattery;
-            telemetryState->wantNetwork = prefs.showStatusNetwork;
+            const bool panel = panelTelemetry = quickPanel.Visible();
+            telemetryState->wantAudio = prefs.showStatusVolume || panel;
+            telemetryState->wantBattery = prefs.showStatusBattery || panel;
+            telemetryState->wantNetwork = prefs.showStatusNetwork || panel;
             telemetryState->wantIme = prefs.showImeIndicator;
             telemetryState->foregroundHwnd = lastExternalForeground;
             if (wake) telemetryState->wakeNow = true;
@@ -755,6 +768,10 @@ struct DockSession::Impl {
     std::optional<NowPlaying> playing;
     ULONGLONG playingCheckedAt = 0;
     DockSystemTrayStatus trayStatus;
+    control_center::QuickPanel quickPanel;
+    struct PendingPanel { std::size_t slot; dock::Kind kind; ULONGLONG deadline; };
+    std::optional<PendingPanel> pendingPanel;
+    bool panelTelemetry = false;
     unsigned iconPixels = 0;
     OrganizerIconCache& icons = SharedOrganizerIconCache();
     enum class Artwork { Launchpad, ControlCenter, SystemTray, Count };
@@ -777,7 +794,7 @@ struct DockSession::Impl {
         };
         ports.drop = [this](const std::vector<std::string>& paths, std::size_t slot) { return DropPaths(paths, slot); };
         ports.collect = [this](const std::string& path, const std::string& key) {
-            if (!dock::IsCollectionKey(key)) return false;
+            if (!dock::IsCollectionKey(key) || !OnDock(key.substr(11)) || !dock::IsPinned(prefs, path, pathKey)) return false;
             return DropIntoCollection({path}, key.substr(11));
         };
         ports.dropCollection = [this](const std::vector<std::string>& paths, const std::string& key) {
@@ -860,6 +877,8 @@ struct DockSession::Impl {
         return result;
     }
     void StopDocks() {
+        CancelPanelSwitch();
+        quickPanel.Hide();
         EndSummon();
         for (auto& window : docks) window->Stop();
         projected.clear();
@@ -908,7 +927,18 @@ struct DockSession::Impl {
               [this](std::vector<std::string> order) { ArrangeLaunchpad(std::move(order)); },
               [this](POINT screen) { return DragHover(screen); },
               [this](const dock::Entry& entry, POINT screen) {
+                  if (!collectionId.empty()) return DropMember(entry, screen, collectionId);
                   if (!DragHover(screen)) return false;
+                  if (entry.collection) {
+                      const auto gap = ActiveDock().DragSlot();
+                      ActiveDock().DragLeave();
+                      if (gap == DockWindow::None) return false;
+                      auto next = prefs;
+                      if (dock::PinCollection(next, entry.collectionId, pathKey, gap) != dock::Change::Changed) return false;
+                      const bool saved = Apply(std::move(next));
+                      Changed(saved);
+                      return saved;
+                  }
                   const bool accepted = ActiveDock().DropPathsAt({entry.path}, screen);
                   ActiveDock().DragLeave();
                   return accepted;
@@ -1102,7 +1132,7 @@ struct DockSession::Impl {
                 ActiveDock().DragLeave();
                 return accepted;
             }
-            return DropFromPopup(entry, point);
+            return DropMember(entry, point, popupId);
         };
         p.leaveOutside = [this] { ActiveDock().DragLeave(); };
         return p;
@@ -1146,29 +1176,27 @@ struct DockSession::Impl {
         } else if (command == DeleteCollectionCommand) DeleteCollection(id);
     }
     void PopupMenu(POINT point) { const auto id = popupId; CollectionMenu(id, collectionPopup.Handle(), point); }
-    bool DropFromPopup(const dock::Entry& entry, POINT point) {
+    bool DropMember(const dock::Entry& entry, POINT point, const std::string& id) {
         if (!DragHover(point)) { ActiveDock().DragLeave(); return false; }
         const auto target = ActiveDock().CollectionTarget();
         const auto slot = ActiveDock().DragSlot();
-        if (!target.empty() && RecycleBinItem(target)) {
+        if (!target.empty() && !dock::IsCollectionKey(target)) {
             const bool accepted = ActiveDock().DropPathsAt({entry.path}, point);
             ActiveDock().DragLeave();
             return accepted;
         }
         ActiveDock().DragLeave();
-        if (dock::IsCollectionKey(target)) return DropIntoCollection({entry.path}, target.substr(11));
+        if (dock::IsCollectionKey(target))
+            return target != dock::CollectionKey(id) && DropIntoCollection({entry.path}, target.substr(11));
         if (slot == DockWindow::None) return false;
         auto next = prefs;
-        const bool isLume = !lumePath.empty() && pathKey(entry.path) == pathKey(lumePath);
-        const auto change = isLume
-            ? dock::RemoveFromCollection(next, popupId, entry.path, pathKey)
-            : dock::MoveFromDockCollection(next, popupId, entry.path, slot, pathKey);
-        if (change != dock::Change::Changed) { error = "limit"; Changed(false); return false; }
-        if (isLume) {
-            next.lumeVisible = true;
-            next.lumePosition = static_cast<int>(std::min(slot, next.pinned.size()));
-        }
-        const bool ok = Apply(std::move(next)); Changed(ok); return ok;
+        const auto change = dock::MoveFromDockCollection(next, id, entry.path, slot, pathKey, lumePath);
+        if (change == dock::Change::Limit) { error = "limit"; Changed(false); return false; }
+        if (change != dock::Change::Changed) return false;
+        const bool ok = Apply(std::move(next));
+        Changed(ok);
+        if (ok) launchpad.Refresh();
+        return ok;
     }
     void PopupEntryMenu(const dock::Entry& entry, POINT point) {
         const auto path = entry.path;
@@ -1179,7 +1207,7 @@ struct DockSession::Impl {
         if (command == Reveal) { collectionPopup.Hide(); RevealPath(path); return; }
         if (command != Pin && command != RemoveFromCollectionCommand) return;
         auto next = prefs;
-        if (dock::MoveFromDockCollection(next, id, path, 0, pathKey) == dock::Change::Changed) Update(next);
+        if (dock::MoveFromDockCollection(next, id, path, 0, pathKey, lumePath) == dock::Change::Changed) Update(next);
     }
     ~Impl() { Shutdown(); }
     // Preferences: backup-protected atomic replacement, as the radial menu does.
@@ -1586,8 +1614,9 @@ struct DockSession::Impl {
         }
         items = std::move(next);
         if (moved) {
+            CancelPanelSwitch();
             EndSummon();
-            control_center::CloseNativeQuickSettings(); collectionPopup.Hide(); launchpad.Hide();
+            quickPanel.Hide(); control_center::CloseNativeQuickSettings(); collectionPopup.Hide(); launchpad.Hide();
             activeSlot = 0;
         }
         while (docks.size() < desired.size()) docks.push_back(std::make_unique<DockWindow>(instance, Ports(docks.size())));
@@ -1612,6 +1641,7 @@ struct DockSession::Impl {
         return ready && helper && !stopped && !summonCapturing && prefs.enabled && prefs.topmost;
     }
     bool WantsEdgeSummon() const {
+        if (options.verification) return false;
         return WantsSmartEdgeReveal() ||
             (ready && helper && !stopped && !gameIdle && !summonCapturing && prefs.enabled && prefs.summonEnabled &&
              prefs.summonMode == dock::SummonMode::Edge);
@@ -1621,7 +1651,7 @@ struct DockSession::Impl {
         const bool taskbarHidden = options.taskbarFullyHidden && options.taskbarFullyHidden();
         lastSyncedTaskbarHidden = taskbarHidden;
         std::optional<POINT> cursor;
-        if (resetEdge) {
+        if (resetEdge && !options.verification) {
             POINT pt{};
             if (GetCursorPos(&pt)) cursor = pt;
         }
@@ -1642,6 +1672,10 @@ struct DockSession::Impl {
         if (cancelPending) mouseState->cancelPending = true;
     }
     bool EnsureSummonMouseHook() {
+        if (options.verification) {
+            ReleaseSummonMouseHook();
+            return true;
+        }
         SyncMouseHookState();
         if (mouseThread.joinable()) {
             if (mouseHookOk.load()) return true;
@@ -1784,7 +1818,7 @@ struct DockSession::Impl {
             else SyncMouseHookState();
         }
         if (!helper || !ready || !prefs.enabled || !prefs.summonEnabled || !code || summonCapturing ||
-            prefs.summonMode != dock::SummonMode::Shortcut) return;
+            prefs.summonMode != dock::SummonMode::Shortcut || options.verification) return;
         const unsigned encoded = code / 256;
         UINT modifiers = MOD_NOREPEAT;
         if (encoded & 1) modifiers |= MOD_ALT;
@@ -1827,7 +1861,7 @@ struct DockSession::Impl {
             return;
         }
         if (docks[summonedSlot]->BusyInteracting() || pendingMenu.has_value() || launchpad.Visible() ||
-            collectionPopup.Visible() ||
+            collectionPopup.Visible() || quickPanel.Visible() ||
             control_center::IsQuickSettingsOpen() ||
             control_center::IsTrayOverflowOpen() ||
             openingNotificationArea.load() ||
@@ -1866,7 +1900,8 @@ struct DockSession::Impl {
     }
     void BeginShortcutSummon() {
         if (stopped || summonCapturing || !prefs.enabled || !prefs.summonEnabled ||
-            prefs.summonMode != dock::SummonMode::Shortcut || !prefs.summonShortcutCode || !summonHotkeyRegistered) return;
+            prefs.summonMode != dock::SummonMode::Shortcut || !prefs.summonShortcutCode ||
+            (!summonHotkeyRegistered && !options.verification)) return;
         if (summoned) {
             if (summonedSlot < docks.size() && docks[summonedSlot]->IsTemporarilySummoned()) {
                 EndSummon();
@@ -1875,7 +1910,7 @@ struct DockSession::Impl {
             EndSummon();
         }
         POINT cursor{};
-        if (GetCursorPos(&cursor)) for (std::size_t slot = 0; slot < projected.size(); ++slot)
+        if (!options.verification && GetCursorPos(&cursor)) for (std::size_t slot = 0; slot < projected.size(); ++slot)
             if (PtInRect(&projected[slot].bounds, cursor)) { activeSlot = slot; break; }
         if (gameIdle) Refresh(true);
         RaiseDock(activeSlot, true);
@@ -1912,7 +1947,7 @@ struct DockSession::Impl {
         RaiseDock(slot, false, WantsSmartEdgeReveal());
     }
     bool HitSummonedDock(POINT point) const {
-        if (pendingMenu.has_value()) return true;
+        if (pendingMenu.has_value() || quickPanel.Contains(point)) return true;
         // The icon window includes transparent room for enlarged icons. Use
         // the actual hit so a click through this area dismisses the Dock.
         const HWND hit = GetAncestor(WindowFromPoint(point), GA_ROOT);
@@ -2055,6 +2090,7 @@ struct DockSession::Impl {
                 : L" · 点击管理网络"));
         for (std::size_t slot = 0; slot < projected.size(); ++slot)
             docks[slot]->SetTrayStatus(trayStatus);
+        if (quickPanel.Visible()) quickPanel.Update(PanelSnapshot());
         if (autoCleared && helper) SetTimer(helper, SettleTimer, 15, nullptr);
     }
     bool ClearVisibleAttention() {
@@ -2412,6 +2448,10 @@ struct DockSession::Impl {
             self->PullTelemetrySnapshot();
             return 0;
         }
+        if (self && message == WM_TIMER && w == PanelSwitchTimer) {
+            self->FinishPanelSwitch();
+            return 0;
+        }
         if (self && message == WM_TIMER && w == NotificationFollowupTimer) {
             self->systemNotifications.Wake();
             if (self->notificationFollowups > 0) --self->notificationFollowups;
@@ -2426,6 +2466,7 @@ struct DockSession::Impl {
         }
         if (self && message == WM_TIMER && w == StatusTimer) {
             self->UpdateTrayStatus();
+            if (self->panelTelemetry != self->quickPanel.Visible()) self->SyncTelemetryOptions();
             SetTimer(hwnd, StatusTimer, StatusPollMs, nullptr);
             return 0;
         }
@@ -2488,6 +2529,7 @@ struct DockSession::Impl {
             volumeHudActive = false;
             notificationFollowups = 0;
             systemNotifications.SetPaused(true);
+            quickPanel.Hide();
             SyncTelemetryOptions(false);
             launchpad.Hide();
             collectionPopup.Hide();
@@ -2552,6 +2594,8 @@ struct DockSession::Impl {
         applying = true;
         const auto previous = prefs;
         if (next.edge != prefs.edge) {
+            CancelPanelSwitch();
+            quickPanel.Hide();
             collectionPopup.Hide();
             launchpad.Hide();
             control_center::CloseNativeQuickSettings();
@@ -2629,7 +2673,9 @@ struct DockSession::Impl {
         UpdateLaunchpadHotkey();
     }
     bool ToggleLaunchpad() {
+        CancelPanelSwitch();
         if (!prefs.launchpadEnabled || !ActiveDock().Visible()) return false;
+        quickPanel.Hide();
         collectionPopup.Hide();
         if (launchpad.Visible()) { launchpad.Hide(); return true; }
         SyncTelemetryOptions(true);
@@ -2667,10 +2713,11 @@ struct DockSession::Impl {
         }
     }
     void OpenNotificationArea(std::size_t index) {
+        quickPanel.Hide();
         launchpad.Hide();
         control_center::CloseNativeQuickSettings();
         ClearAllTrayAttention();
-        const auto icon = ActiveDock().IconBounds(index);
+        const auto icon = index == DockWindow::None ? ActiveDock().StatusBounds() : ActiveDock().IconBounds(index);
         if (IsRectEmpty(&icon)) return;
         const auto bounds = ActiveDock().ScreenBounds();
         const int gap = MulDiv(6, GetDpiForWindow(ActiveDock().Handle()), 96);
@@ -2770,10 +2817,71 @@ struct DockSession::Impl {
             if (helper) SetTimer(helper, StatusTimer, 120, nullptr);
         }
     }
+    control_center::DockSnapshot PanelSnapshot() const {
+        return {trayStatus, liveNetwork.label, doNotDisturb, keepAwake};
+    }
+    void PanelAction(control_center::Command command, int value) {
+        if (stopped || !ready || gameIdle || activeSlot >= projected.size()) return;
+        using Cmd = control_center::Command;
+        if (command == Cmd::Volume) {
+            if (!liveAudio.available || !telemetryState) return;
+            value = std::clamp(value, 0, 100);
+            {
+                std::lock_guard lock(telemetryState->mutex);
+                telemetryState->desiredVolume = value;
+                telemetryState->pendingVolumeDelta = 0;
+                telemetryState->pendingMuteToggle = false;
+            }
+            telemetryState->cv.notify_one();
+            liveAudio = {true, value == 0, value};
+            UpdateTrayStatus();
+        } else if (command == Cmd::Mute) {
+            if (!liveAudio.available) return;
+            liveAudio.muted = !liveAudio.muted;
+            QueueAudioCommand(true, 0);
+            UpdateTrayStatus();
+        } else if (command == Cmd::Quiet) ToggleDoNotDisturb();
+        else if (command == Cmd::StayAwake) ToggleKeepAwake();
+        else if (command == Cmd::Settings) { if (openSettings) openSettings(); }
+        else if (command == Cmd::Keyboard) {
+            const auto ime = std::find_if(items.begin(), items.end(), [](const auto& i) { return i.kind == dock::Kind::ImeIndicator; });
+            if (ime == items.end()) dock_sources::SendWinChord(VK_SPACE);
+            else {
+                POINT pt{};
+                GetCursorPos(&pt);
+                OpenImeMenu(static_cast<std::size_t>(ime - items.begin()), pt);
+            }
+        } else if (command == Cmd::Overflow) {
+            const auto tray = std::find_if(items.begin(), items.end(), [](const auto& i) { return i.kind == dock::Kind::NotificationArea; });
+            OpenNotificationArea(tray == items.end() ? DockWindow::None : static_cast<std::size_t>(tray - items.begin()));
+        }
+    }
+    void CancelPanelSwitch() {
+        if (pendingPanel && helper) KillTimer(helper, PanelSwitchTimer);
+        pendingPanel.reset();
+    }
+    void FinishPanelSwitch() {
+        if (!pendingPanel) return;
+        const auto next = *pendingPanel;
+        if (stopped || !ready || gameIdle || next.slot >= projected.size() || GetTickCount64() >= next.deadline) {
+            CancelPanelSwitch();
+            return;
+        }
+        if (togglingQuickSettings.load() || openingNotificationArea.load()) return;
+        CancelPanelSwitch();
+        // Resolve by kind because Dock items can move while Explorer opens a flyout.
+        const auto it = std::find_if(items.begin(), items.end(), [&](const auto& i) { return i.kind == next.kind; });
+        if (it == items.end() || !docks[next.slot]->Visible()) return;
+        activeSlot = next.slot;
+        Activate(static_cast<std::size_t>(it - items.begin()));
+    }
     void Activate(std::size_t index) {
+        CancelPanelSwitch();
         if (index >= items.size()) return;
         const auto item = items[index];
         if (item.attention) ClearAttentionForItem(item);
+        if (item.kind != dock::Kind::Network && item.kind != dock::Kind::Volume &&
+            item.kind != dock::Kind::Battery && item.kind != dock::Kind::SystemTray) quickPanel.Hide();
         if (item.kind != dock::Kind::Collection) collectionPopup.Hide();
         switch (item.kind) {
         case dock::Kind::Collection: ShowCollection(item.path.substr(11)); return;
@@ -2784,8 +2892,7 @@ struct DockSession::Impl {
         case dock::Kind::SystemTray: {
             launchpad.Hide();
             if (options.verification) return;
-            // Anchor Windows native Quick Settings directly over the unified
-            // [Wi-Fi + Volume + Battery] cluster (or fallback ControlCenter icon).
+            // Native Win+A remains available from the panel and on presentation failure.
             RECT anchor = ActiveDock().IconBounds(index);
             if (item.kind == dock::Kind::Network || item.kind == dock::Kind::Volume || item.kind == dock::Kind::Battery) {
                 for (std::size_t n = 0; n < items.size(); ++n) {
@@ -2808,17 +2915,34 @@ struct DockSession::Impl {
             case dock::Edge::Right:
                 anchor.left = bounds.left; anchor.right = bounds.right; placement = Placement::Left; break;
             }
-            if (options.suppressTaskbarForStartMenu) options.suppressTaskbarForStartMenu();
-            if (togglingQuickSettings.exchange(true)) return;
-            try {
-                std::thread([anchor, placement] {
-                    try { control_center::ToggleNativeQuickSettings(anchor, placement); }
-                    catch (...) { diag::Log("native-quick-settings", "Toggle request failed"); }
-                    togglingQuickSettings = false;
-                }).detach();
-            } catch (...) {
-                togglingQuickSettings = false;
+            const auto native = [this, anchor, placement] {
+                if (options.suppressTaskbarForStartMenu) options.suppressTaskbarForStartMenu();
+                if (togglingQuickSettings.exchange(true)) return;
+                try {
+                    std::thread([anchor, placement] {
+                        try { control_center::ToggleNativeQuickSettings(anchor, placement); }
+                        catch (...) { diag::Log("native-quick-settings", "Toggle request failed"); }
+                        togglingQuickSettings = false;
+                    }).detach();
+                } catch (...) { togglingQuickSettings = false; }
+            };
+            if (togglingQuickSettings.load() || openingNotificationArea.load()) {
+                if (helper && SetTimer(helper, PanelSwitchTimer, 16, nullptr))
+                    pendingPanel = PendingPanel{activeSlot, item.kind, GetTickCount64() + 1000};
+                return;
             }
+            control_center::CloseNativeQuickSettings();
+            const control_center::PanelAnchor origin{ActiveDock().StatusBounds(), bounds, prefs.edge,
+                                                     GetDpiForWindow(ActiveDock().Handle())};
+            const auto slot = activeSlot;
+            const bool handled = quickPanel.Toggle(origin, PanelSnapshot(), [this, native, slot](control_center::Command c, int value) {
+                if (stopped || !ready || slot >= projected.size()) return;
+                activeSlot = slot;
+                if (c == control_center::Command::WindowsPanel) native();
+                else PanelAction(c, value);
+            });
+            if (!handled) native();
+            else SyncTelemetryOptions(true);
             return;
         }
         case dock::Kind::Launchpad: ToggleLaunchpad(); return;
@@ -3294,6 +3418,7 @@ struct DockSession::Impl {
         ExecuteStartQuickCommand(command);
     }
     void DockMenu(std::size_t index, POINT point) {
+        CancelPanelSwitch();
         if (stopped || !ready) return;
         // The modal menu pumps timers/settings updates, which may replace items.
         // Keep the clicked item's value alive until its command is handled.
@@ -3595,8 +3720,7 @@ struct DockSession::Impl {
             if (command == 44) { auto next = prefs; if (dock::PinCollection(next, entry.collectionId, pathKey) == dock::Change::Changed) Update(next); }
             else if (command == 45) {
                 auto next = prefs;
-                next.dockCollections.erase(std::remove(next.dockCollections.begin(), next.dockCollections.end(), entry.collectionId), next.dockCollections.end());
-                Update(next);
+                if (dock::UnpinCollection(next, entry.collectionId) == dock::Change::Changed) Update(next);
             }
             if (command == RenameCollectionCommand) {
                 launchpad.BeginRename(entry.collectionId, entry.name);
@@ -3666,19 +3790,9 @@ struct DockSession::Impl {
     }
     void DeleteCollection(const std::string& id) {
         auto next = prefs;
-        const auto* existing = dock::FindCollection(prefs, id);
-        const auto members = existing ? existing->paths : std::vector<std::string>{};
-        const bool wasDock = OnDock(id);
-        const auto change = dock::DeleteCollection(next, id);
+        const auto change = dock::DeleteCollection(next, id, pathKey, lumePath);
         if (change == dock::Change::Limit) { error = "limit"; Changed(false); return; }
         if (change != dock::Change::Changed) return;
-        if (wasDock) {
-            std::size_t slot = 0;
-            for (const auto& path : members) {
-                if (dock::PinAt(next, path, slot, pathKey) == dock::Change::Limit) break;
-                ++slot;
-            }
-        }
         if (!Apply(std::move(next))) { Changed(false); return; }
         Changed(true);
         if (collectionId == id) {
@@ -3755,67 +3869,42 @@ struct DockSession::Impl {
         UpdateIcons();
         return true;
     }
-    // A Lume, pinned, or running Dock icon dropped into the primary sequence.
-    // DockWindow has already resolved both persisted slots from that preview.
+    // The two preview indices count pins and groups. Convert to the same
+    // visible gap used by outside drops, including Lume when it precedes us.
     void Place(std::size_t index, std::size_t pinnedSlot, std::size_t lumePosition) {
-        if (index >= items.size()) return;
+        if (index >= items.size()) { Refresh(true); return; }
+        const auto& item = items[index];
+        const auto slot = item.kind == dock::Kind::Lume ? lumePosition :
+            pinnedSlot + (lumePosition != DockWindow::None && lumePosition <= pinnedSlot ? 1u : 0u);
+        if (slot == DockWindow::None) { Refresh(true); return; }
         auto next = prefs;
-        if (items[index].kind == dock::Kind::Lume) {
-            if (lumePosition == DockWindow::None) { Refresh(true); return; }
-            next.lumePosition = static_cast<int>(std::min(lumePosition, next.pinned.size()));
-            if (next.lumePosition != prefs.lumePosition) Update(next);
-            else Refresh(true);
-            return;
-        }
-        if (items[index].kind != dock::Kind::Pinned && items[index].kind != dock::Kind::Running) {
-            Refresh(true);
-            return;
-        }
-        if (IsLumePath(items[index].path)) {
-            next.lumeVisible = true;
-            next.lumePosition = static_cast<int>(std::min(pinnedSlot, next.pinned.size()));
-            if (!prefs.lumeVisible || next.lumePosition != prefs.lumePosition) Update(next);
-            else Refresh(true);
-            return;
-        }
-        auto path = items[index].path;
-        if (items[index].kind == dock::Kind::Running) {
-            const auto program = pathKey(path);
-            const auto existing = std::find_if(items.begin(), items.end(), [&](const auto& item) {
-                return item.kind == dock::Kind::Pinned && (pathKey(item.path) == program ||
-                    (!item.target.empty() && pathKey(item.target) == program) ||
-                    (!item.runningProgram.empty() && pathKey(item.runningProgram) == program));
+        dock::Change change;
+        if (item.kind == dock::Kind::Running) {
+            const auto program = pathKey(item.path);
+            const auto existing = std::find_if(items.begin(), items.end(), [&](const auto& pin) {
+                return pin.kind == dock::Kind::Pinned && (pathKey(pin.path) == program ||
+                    (!pin.target.empty() && pathKey(pin.target) == program) ||
+                    (!pin.runningProgram.empty() && pathKey(pin.runningProgram) == program));
             });
-            if (existing != items.end()) {
-                path = existing->path;
-                if (existing->orderIndex < pinnedSlot) --pinnedSlot;
-                if (lumePosition != DockWindow::None && existing->orderIndex < static_cast<std::size_t>(prefs.lumePosition)) --lumePosition;
-            }
+            const auto path = PinPath(existing != items.end() ? existing->path : item.path);
+            if (!path) { Refresh(true); return; }
+            change = dock::DropDockPaths(next, {*path}, slot, pathKey, lumePath);
+        } else {
+            change = dock::MoveDockItem(next, item, slot, pathKey);
         }
-        const auto pinnedPath = PinPath(path);
-        if (!pinnedPath) { Refresh(true); return; }
-        const auto change = dock::PinAt(next, *pinnedPath, pinnedSlot, pathKey);
-        if (change == dock::Change::Limit) { error = "limit"; Changed(false); Refresh(true); return; }
-        if (change == dock::Change::Invalid) { Refresh(true); return; }
-        if (prefs.lumeVisible && lumePosition != DockWindow::None)
-            next.lumePosition = static_cast<int>(std::min(lumePosition, next.pinned.size()));
-        if (change == dock::Change::Changed || next.lumePosition != prefs.lumePosition)
-            Update(next);
-        else
-            Refresh(true);
+        if (change == dock::Change::Limit) { error = "limit"; Changed(false); }
+        if (change != dock::Change::Changed) { Refresh(true); return; }
+        const bool saved = Apply(std::move(next));
+        if (!saved) Refresh(true);
+        Changed(saved);
     }
-    // Files or folders dragged in from outside.
     bool DropPaths(const std::vector<std::string>& paths, std::size_t slot) {
         auto next = prefs;
-        bool changed = false;
-        std::size_t offset = 0;
-        for (std::size_t i = 0; i < paths.size(); ++i) {
-            if (RecycleBinItem(paths[i])) continue;
-            const auto change = dock::PinAt(next, paths[i], slot + offset, pathKey);
-            if (change == dock::Change::Limit) { error = "limit"; Changed(false); break; }
-            if (change == dock::Change::Changed) { changed = true; ++offset; }
-        }
-        if (!changed) { Refresh(true); return false; }
+        std::vector<std::string> pins;
+        for (const auto& path : paths) if (!RecycleBinItem(path)) pins.push_back(path);
+        const auto change = dock::DropDockPaths(next, pins, slot, pathKey, lumePath);
+        if (change == dock::Change::Limit) { error = "limit"; Changed(false); return false; }
+        if (change != dock::Change::Changed) return false;
         const bool saved = Apply(std::move(next));
         Changed(saved);
         return saved;
@@ -3982,6 +4071,7 @@ struct DockSession::Impl {
             keepAwake = false;
             SetThreadExecutionState(ES_CONTINUOUS);
         }
+        quickPanel.Stop();
         control_center::ShutdownNativeControls();
         CancelRestore();
         ready = false;

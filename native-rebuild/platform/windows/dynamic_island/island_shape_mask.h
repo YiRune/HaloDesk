@@ -15,13 +15,13 @@ namespace lume::platform::windows {
 class IslandShapeMask final {
 public:
     bool Apply(std::uint32_t* pixels, unsigned bitmapWidth, unsigned bitmapHeight,
-               float width, float height, float radius, float mix, float scale) {
+               float width, float height, float radius, float mix, float scale, bool clipCapsule = false) {
         const std::size_t count = static_cast<std::size_t>(bitmapWidth) * bitmapHeight;
         if (!pixels || !bitmapWidth || !bitmapHeight || count > MaxPixels ||
             !std::isfinite(width) || !std::isfinite(height) || !std::isfinite(radius) ||
             !std::isfinite(mix) || !std::isfinite(scale) || width <= 0 || height <= 0 ||
             width > 8192 || height > 8192 || radius < 0 || scale <= 0) return false;
-        const Key next{bitmapWidth, bitmapHeight, width, height, radius, mix, scale};
+        const Key next{bitmapWidth, bitmapHeight, width, height, radius, mix, scale, clipCapsule};
         if (!valid_ || !(key_ == next)) Build(next);
         for (const auto& entry : entries_) {
             auto& pixel = pixels[entry.index];
@@ -35,10 +35,10 @@ public:
         return true;
     }
     bool Apply(WidgetBitmap& bitmap, float width, float height, float radius,
-               float mix, float scale) {
+               float mix, float scale, bool clipCapsule = false) {
         const std::size_t count = static_cast<std::size_t>(bitmap.width) * bitmap.height;
         if (!bitmap.width || !bitmap.height || count > MaxPixels || bitmap.pixels.size() != count) return false;
-        return Apply(bitmap.pixels.data(), bitmap.width, bitmap.height, width, height, radius, mix, scale);
+        return Apply(bitmap.pixels.data(), bitmap.width, bitmap.height, width, height, radius, mix, scale, clipCapsule);
     }
 
     void Reset() {
@@ -55,10 +55,11 @@ private:
     struct Key {
         unsigned bitmapWidth, bitmapHeight;
         float width, height, radius, mix, scale;
+        bool clipCapsule;
         bool operator==(const Key& other) const {
             return bitmapWidth == other.bitmapWidth && bitmapHeight == other.bitmapHeight &&
                 width == other.width && height == other.height && radius == other.radius &&
-                mix == other.mix && scale == other.scale;
+                mix == other.mix && scale == other.scale && clipCapsule == other.clipCapsule;
         }
     };
     Key key_{};
@@ -71,8 +72,8 @@ private:
         key_ = key;
         valid_ = true;
         ++generation_;
-        // FinishShape bypasses masking entirely for the capsule endpoint.
-        if (key.mix <= 0) return;
+        // A pinned page can extend past the moving shell during a transition.
+        if (key.mix <= 0 && !key.clipCapsule) return;
         const float mix = std::clamp(key.mix, 0.f, 1.f);
         const unsigned liveWidth = std::min(key.bitmapWidth, static_cast<unsigned>(std::ceil(key.width)));
         const unsigned liveHeight = std::min(key.bitmapHeight, static_cast<unsigned>(std::ceil(key.height)));

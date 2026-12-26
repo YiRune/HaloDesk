@@ -70,10 +70,10 @@ struct DockWindowPorts {
     // index is npos for the empty background.
     std::function<void(std::size_t index, POINT screen)> context;
     // items[index] dropped at a primary Dock insertion slot. `pinnedSlot`
-    // is the resulting slot in the persisted pinned list; `lumePosition`
-    // is the resulting position of the Lume item, or None when it is hidden.
+    // and `lumePosition` both count apps and collections before their
+    // respective icons in the preview. A hidden Lume has position None.
     std::function<void(std::size_t index, std::size_t pinnedSlot, std::size_t lumePosition)> place;
-    // Files or folders dragged in from outside, inserted at pinned slot `slot`.
+    // Outside insertion gaps count apps, collections and visible Lume.
     std::function<bool(const std::vector<std::string>& paths, std::size_t slot)> drop;
     std::function<bool(const std::string& path, const std::string& collectionKey)> collect;
     std::function<bool(const std::vector<std::string>& paths, const std::string& collectionKey)> dropCollection;
@@ -109,9 +109,10 @@ public:
     // (BarHeight = IconSize + 2 * IconBottom) and Padding on each side.
     static constexpr float BarHeight = 100, Headroom = 72, IconSize = 58, Gap = 10, Padding = 24,
                            CornerRadius = 34, BottomMargin = 10, IconBottom = 21, MaxScale = 1.5f,
-                           ExtraWidth = 200, SystemTrayWidth = 34, NotificationWidth = 32,
-                           NetworkWidth = 30, VolumeWidth = 34, BatteryWidth = 56,
-                           ImeWidth = 66, ClockWidth = 88, StatusGap = 4, StatusZoneLeadGap = 14;
+                           ExtraWidth = 200, SystemTrayWidth = 34, NotificationWidth = 28,
+                           NetworkWidth = 29, VolumeWidth = 25, BatteryWidth = 66,
+                           ImeWidth = 50, ClockWidth = 110, StatusGap = 0, StatusZoneLeadGap = 12,
+                           StatusHeight = 40, StatusPadding = 6, StatusInset = 4;
     // Magnification reaches two icons on each side and none beyond.
     static constexpr float Reach = 2.8f;
     static constexpr std::size_t None = static_cast<std::size_t>(-1);
@@ -142,14 +143,15 @@ public:
     // Explorer can hide/recreate its desktop band while the Dock is running.
     bool LayersVisible() const;
     void RefreshDesktopLayer();
-    RECT ScreenBounds() const; // the glass bar
+    RECT ScreenBounds() const; // full Dock span, stable while moving over the edge
+    RECT StatusBounds() const; // animated status capsule in physical screen pixels, empty if absent
     WidgetMaterialState MaterialState() const;
     // Width of the bar at rest.
     static float Width(const std::vector<dock::Item>&, float spacing = Gap);
     // Magnification for an icon whose resting centre is `distance` DIPs from the pointer
     // (compact: 1 beyond Reach icon slots).
     static float Magnification(float distance, float spacing = Gap);
-    // Pinned insertion slot (0..pinned count, excluding items[skip]) for a centre x in rest layout.
+    // Fixed section gap (apps, collections and visible Lume, excluding items[skip]) for a rest centre x.
     static std::size_t DropSlot(const std::vector<dock::Item>&, float x, std::size_t skip = None, float spacing = Gap);
     // Item under x in the rest layout (bar-relative DIPs).
     static std::size_t Hit(const std::vector<dock::Item>&, float x, float y);
@@ -158,7 +160,7 @@ public:
     // at the slot under the screen point and returns true while over the bar.
     bool DragHover(POINT screen);
     void DragLeave();
-    // The pinned slot of the open gap, or None when no gap is open.
+    // The fixed section slot of the open gap, or None when no gap is open.
     std::size_t DragSlot() const;
     std::string CollectionTarget() const;
     bool DropPathsAt(const std::vector<std::string>& paths, POINT screen);

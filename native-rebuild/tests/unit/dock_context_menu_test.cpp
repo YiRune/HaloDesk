@@ -645,6 +645,9 @@ void ShellMenuScenario() {
     };
     DockSession session(module, std::move(options), {}, {}, [&] { ++settings; }, {}, &files);
     Check(session.Restore() && session.Running(), "restore Dock with Shell menu service");
+    // The first wave transforms the icons independently of the HWND width.
+    // These synthetic clicks use resting slots, including the narrow gaps.
+    Pump(700);
     const auto items = lume::dock::DockItemsFor(prefs, prefs.pinned, {}, dock_sources::PathKey);
     Check(items.front().kind == Kind::Launchpad && items.back().kind == Kind::Clock,
           "fixture contains built-in Dock controls");
@@ -725,19 +728,20 @@ void Scenario() {
         unsigned settings = 0;
         lume::shell::DockSessionOptions options{"dock.json", true};
         std::vector<int> startEvents;
-        options.sendStartInput = [&](UINT count, INPUT* input, int) {
+        const auto recordStartInput = [&](UINT count, INPUT* input, int) {
             for (UINT i = 0; i < count; ++i) {
                 const int key = input[i].ki.wVk;
                 startEvents.push_back(input[i].ki.dwFlags & KEYEVENTF_KEYUP ? -key : key);
             }
             return count;
         };
+        options.sendStartInput = recordStartInput;
         DockSession session(GetModuleHandleW(nullptr), std::move(options), {}, {}, [&] { ++settings; }, [] { return false; }, &files);
         Check(session.Restore() && session.Running(), "restore real Dock session");
         const HWND helper = FindWindowExW(HWND_MESSAGE, nullptr, L"LumeDockSession", nullptr);
         Check(helper && GetWindowThreadProcessId(helper, nullptr) == GetCurrentThreadId() &&
-              nlohmann::json::parse(session.State()).value("summonHotkeyRegistered", false),
-              "find the session helper with the registered summon hotkey");
+              !nlohmann::json::parse(session.State()).value("summonHotkeyRegistered", true),
+              "find the session helper without registering a real system summon hotkey");
         const HWND icons = session.Handle(), bar = Find(lume::window_ids::DockBarClass);
         Check(icons && bar, "find both Dock layers for the summon test");
         const auto topmost = [](HWND window) { return (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0; };
@@ -765,9 +769,9 @@ void Scenario() {
         summon();
         Check(!topmost(icons) && !topmost(bar), "a stale hotkey message cannot raise Dock in edge mode");
         const auto shortcutState = changeSummonMode(PageCommand::DockSummonShortcutMode);
-        Check(shortcutState.value("summonMode", "") == "shortcut" && shortcutState.value("summonHotkeyRegistered", false) &&
+        Check(shortcutState.value("summonMode", "") == "shortcut" && !shortcutState.value("summonHotkeyRegistered", true) &&
               session.Snapshot().summonShortcutCode == prefs.summonShortcutCode,
-              "switching back to shortcut mode re-registers the same custom shortcut");
+              "switching back to shortcut mode preserves the custom shortcut without registering a live hotkey in verification mode");
         summon();
         Check(topmost(icons) && topmost(bar), "the restored shortcut raises Dock again");
         summon();
@@ -888,7 +892,9 @@ void Scenario() {
         session.HandlePage(lume::ui::ParsePageCommand(L"v1|dock|reflectionTransparency|50"));
         session.HandlePage(PageCommand::DockReflectionOff);
         session.Shutdown();
-        DockSession restarted(GetModuleHandleW(nullptr), {"dock.json", true}, {}, {}, {}, [] { return false; }, &files);
+        lume::shell::DockSessionOptions restartedOptions{"dock.json", true};
+        restartedOptions.sendStartInput = recordStartInput;
+        DockSession restarted(GetModuleHandleW(nullptr), std::move(restartedOptions), {}, {}, {}, [] { return false; }, &files);
         Check(restarted.Snapshot().launchpadScale == 83 && restarted.Snapshot().launchpadIconScale == 57 &&
               restarted.Snapshot().iconScale == 73 && !restarted.Snapshot().reflection &&
               restarted.Snapshot().reflectionRatio == 80 && restarted.Snapshot().reflectionTransparency == 50,
@@ -926,6 +932,7 @@ void Scenario() {
         DockSession session(GetModuleHandleW(nullptr), {"self.json", true}, {}, [&] { ++activations; }, {},
                             [&] { return managerOpen; }, &files);
         Check(session.Restore(), "restore Dock with hidden Lume pin");
+        Pump(700);  // let the initial icon wave reach the rest-layout coordinates below
         wchar_t module[32768]{};
         GetModuleFileNameW(nullptr, module, 32768);
         const auto path = lume::platform::windows::OrganizerUtf8(module);

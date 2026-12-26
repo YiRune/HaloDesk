@@ -50,6 +50,8 @@ function installHost({defaults,theme}) {
 
 async function sampleSwitch(page,selector,name,output) {
   const control=page.locator(selector);
+  await page.locator('#app.hd-changing-page').waitFor({state:'detached'});
+  await control.scrollIntoViewIfNeeded();
   await control.evaluate(control=>{
     const target=control.matches('input')?control:control.querySelector('span');
     const position=()=>{
@@ -71,7 +73,7 @@ async function sampleSwitch(page,selector,name,output) {
   await control.click();
   const sample=await page.evaluate(()=>window.switchSample);
   const [start,middle,bounce,end]=sample.samples.map(item=>item.x),direction=Math.sign(end-start);
-  assert.ok(Math.abs(start-sample.before)<1,`${name}: motion begins at the old position`);
+  assert.ok(Math.abs(start-sample.before)<1,`${name}: motion begins at the old position ${JSON.stringify(sample)}`);
   assert.ok(direction*(middle-start)>1&&direction*(middle-end)<0,`${name}: intermediate slide is visible`);
   assert.ok(direction*(bounce-end)>.25,`${name}: thumb overshoots then settles`);
   assert.ok(sample.duration>=300,`${name}: the spring is visible`);
@@ -116,7 +118,7 @@ async function sampleMenu(page,triggerSelector,menuSelector,name,output) {
 test('actual management pages animate every switch family and both dropdown implementations',{
   skip:process.env.LUME_UI_BROWSER_TESTS!=='1',timeout:90000,
 },async()=>{
-  const output=fileURLToPath(new URL('../../../build-artifacts/switch-dropdown-motion-20261127',import.meta.url));
+  const output=process.env.LUME_SWITCH_BROWSER_OUTPUT||fileURLToPath(new URL('../../../build-artifacts/switch-dropdown-motion-20261127',import.meta.url));
   const harness=await createBrowserHarness(output),report=[];
   try {
     for(const theme of ['dark-violet','light-blue']) {
@@ -134,7 +136,7 @@ test('actual management pages animate every switch family and both dropdown impl
         record.component=await sampleSwitch(page,'[data-action="dock-reflection"]',theme+'-component',output);
         record.componentOff=await sampleSwitch(page,'[data-action="dock-reflection"]',theme+'-component-off',output);
         await page.evaluate(()=>motionRegression.navigate('applicationSettings'));
-        await page.locator('[data-settings-section="general"]').click();
+        await page.locator('button[data-settings-section="general"]').click();
         record.application=await sampleSwitch(page,'[data-setting="autostart"]',theme+'-application',output);
         record.applicationOff=await sampleSwitch(page,'[data-setting="autostart"]',theme+'-application-off',output);
         record.choice=await sampleMenu(page,'[data-setting="language"] + [data-settings-choice-trigger]','.settings-choice-popup',theme+'-choice',output);
