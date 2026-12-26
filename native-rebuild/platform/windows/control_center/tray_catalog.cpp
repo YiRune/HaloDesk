@@ -108,7 +108,8 @@ struct Snapshot {
             auto key = OrderKey(source);
             const auto ordinal = self.occurrences[key]++;
             if (ordinal) key = OrderKey(source + L"|" + std::to_wstring(ordinal));
-            auto label = row.tip.Read();
+            const auto raw = row.tip.Read();
+            std::wstring label(explorer_tray::TrimLabel(raw));
             if (self.migrating) self.Legacy(row, label);
             if (label.empty()) {
                 const auto path = row.path.Read();
@@ -125,9 +126,8 @@ struct Snapshot {
 namespace explorer_tray {
 namespace {
 std::wstring Title(std::wstring_view text) {
-    text = text.substr(0, text.find_first_of(L"\r\n"));
-    while (!text.empty() && iswspace(text.back())) text.remove_suffix(1);
-    return LowerText(text);
+    text = TrimLabel(text);
+    return LowerText(TrimLabel(text.substr(0, text.find_first_of(L"\r\n"))));
 }
 }
 void Prepare(Inventory& current, const Inventory& previous) {
@@ -135,24 +135,50 @@ void Prepare(Inventory& current, const Inventory& previous) {
     std::unordered_map<std::string, unsigned> occurrences;
     for (auto& entry : current) {
         auto& item = entry.item;
+        const auto trimmed = TrimLabel(item.label);
+        // Explorer can prefix the application caption with a space when
+        // there is no tooltip. Preserve that evidence before trimming it.
+        entry.inferredName = entry.inferredName || trimmed.data() != item.label.data();
+        item.label = std::wstring(trimmed);
         const auto old = std::find_if(previous.begin(), previous.end(),
             [&](const auto& row) { return entry.SameTarget(row); });
-        const bool same = old != previous.end() &&
-            (old->source.empty() || entry.source.empty() || old->source == entry.source);
+        const bool same = old != previous.end() && (
+            (!old->source.empty() && !entry.source.empty()) ? old->source == entry.source :
+            Title(item.label) == Title(old->item.label));
+        if (same) {
+            entry.directImage = old->directImage;
+            entry.directToken = old->directToken;
+            if (!item.image) item.image = old->item.image;
+        }
         item.registration = same ? old->item.registration : TokenFlag | next.fetch_add(1);
         const auto key = entry.source.empty() ? L"explorer|" + Title(item.label) : entry.source;
         item.orderKey = OrderKey(key);
         const auto ordinal = occurrences[item.orderKey]++;
         if (ordinal) item.orderKey = OrderKey(key + L"|" + std::to_wstring(ordinal));
-        if (same && !item.image && item.label == old->item.label) item.image = old->item.image;
     }
 }
 
-void Merge(std::vector<TrayItem>& registrations, const Inventory& inventory) {
+void Merge(std::vector<TrayItem>& registrations, Inventory& inventory) {
     if (inventory.empty()) return;
     // Match one-to-one in decreasing order of confidence. Identical labels
     // may belong to distinct windows. Never consume two for one registration.
     std::vector<bool> matched(registrations.size()), present(inventory.size());
+    const auto bind = [&](std::size_t i, std::size_t index) {
+        matched[index] = present[i] = true;
+        const auto& direct = registrations[index];
+        inventory[i].directToken = direct.registration;
+        if (direct.image) inventory[i].directImage = direct.image;
+    };
+    // A tooltip can change independently on the two sides of a refresh.
+    // A still-live pair has a stronger identity than the displayed text.
+    std::unordered_map<std::uint64_t, std::size_t> byToken;
+    for (std::size_t i = 0; i < registrations.size(); ++i)
+        byToken.emplace(registrations[i].registration, i);
+    for (std::size_t i = 0; i < inventory.size(); ++i) {
+        if (!inventory[i].directToken) continue;
+        const auto it = byToken.find(inventory[i].directToken);
+        if (it != byToken.end() && !matched[it->second]) bind(i, it->second);
+    }
     const auto match = [&](auto key) {
         std::unordered_map<std::string, std::vector<std::size_t>> available;
         for (std::size_t i = 0; i < registrations.size(); ++i) {
@@ -164,16 +190,25 @@ void Merge(std::vector<TrayItem>& registrations, const Inventory& inventory) {
             if (id.empty()) continue;
             const auto found = available.find(id);
             if (found == available.end() || found->second.empty()) continue;
-            matched[found->second.back()] = true;
+            bind(i, found->second.back());
             found->second.pop_back();
-            present[i] = true;
         }
     };
     match([](const auto& row) { return row.orderKey; });
-    match([](const auto& row) { return OrderKey(LowerText(row.label)); });
+    match([](const auto& row) { return OrderKey(LowerText(TrimLabel(row.label))); });
     match([](const auto& row) { return OrderKey(Title(row.label)); });
+    // Explorer can synthesize a friendly name while the original message
+    // only supplied an executable. A text-only node then cannot prove that
+    // another icon exists. Keep the actionable original and wait for evidence.
+    const bool ambiguous = std::find(matched.begin(), matched.end(), false) != matched.end();
+
     for (std::size_t i = 0; i < inventory.size(); ++i) {
-        if (!present[i]) registrations.push_back(inventory[i].item);
+        if (present[i]) continue;
+        const auto& entry = inventory[i];
+        auto item = entry.item;
+        if (entry.directImage) item.image = entry.directImage;
+        if (!item.image && (item.label.empty() || (ambiguous && entry.inferredName && entry.source.empty()))) continue;
+        registrations.push_back(std::move(item));
     }
 }
 }  // namespace explorer_tray

@@ -336,6 +336,58 @@ void TestInventory() {
     for (const auto& entry : next) restored.push_back(entry.item);
     native::Merge(restored, next);
     Check(restored.size() == next.size(), "restored direct registrations suppress all duplicates");
+
+    using lume::platform::windows::WidgetBitmap;
+    auto pixels = std::make_shared<WidgetBitmap>();
+    pixels->width = pixels->height = 1;
+    pixels->pixels = {0xff3d7df0};
+    native::Inventory labels(4);
+    for (std::size_t i = 0; i < labels.size(); ++i) labels[i].id = {static_cast<int>(30 + i)};
+    labels[0].item.label = L" \tAlpha ";
+    labels[1].item.label = L"\u3000Beta\r\nnew state";
+    labels[2].item.label = L"Extra";
+    labels[3].item.label = L"Dynamic";
+    labels[2].item.image = pixels;
+    auto copy = std::make_shared<WidgetBitmap>(*pixels);
+    Check(native::MatchArtwork(labels[3], pixels, L"app:variant1:1") &&
+          native::MatchArtwork(labels[3], copy, L"app:variant2:1") &&
+          labels[3].item.image && labels[3].source.empty(), "same pixels survive ambiguous installation keys");
+    auto conflict = labels[3];
+    auto other = std::make_shared<WidgetBitmap>(*pixels);
+    other->pixels[0] = 0xff790000;
+    Check(!native::MatchArtwork(conflict, other, L"app:unrelated:1") && !conflict.item.image,
+          "different pixels do not pick an arbitrary installation");
+    native::Prepare(labels, {});
+    std::vector<TrayItem> primary{{31, L"Alpha", pixels, "one"}, {32, L"Beta\nold state", pixels, "two"}};
+    native::Merge(primary, labels);
+    Check(primary.size() == 4 && primary[0].registration == 31 && primary[1].registration == 32 &&
+          primary[2].label == L"Extra" && primary[3].image && labels[0].directToken == 31 &&
+          labels[1].directToken == 32, "normalize outer whitespace and preserve the original action");
+    auto cold = labels;
+    for (auto& e : cold) { e.directToken = 0; e.directImage.reset(); }
+    std::vector<TrayItem> fallback{{41, L"first.exe", pixels, "one"}, {42, L"second.exe", pixels, "two"}};
+    native::Merge(fallback, cold);
+    Check(fallback.size() == 4 && fallback[2].image && fallback[3].image,
+          "unmatched native aliases do not add duplicate blank tiles beside path-only registrations");
+    native::Inventory distinct(1);
+    distinct[0].item.label = L"Another live icon";
+    native::Prepare(distinct, {});
+    std::vector<TrayItem> separate{{51, L"sender.exe", pixels, "unrelated"}};
+    native::Merge(separate, distinct);
+    Check(separate.size() == 2 && separate.back().SameIdentity(distinct[0].item),
+          "unrelated live captions survive even while a path-only sender is unmatched");
+    auto refreshed = cold;
+    refreshed[3].item.label = L"Dynamic\nstatus changed";
+    refreshed[3].item.image.reset();
+    native::Prepare(refreshed, labels);
+    std::vector<TrayItem> delayed{{31, L"A new tooltip", pixels, "one"}};
+    native::Merge(delayed, refreshed);
+    Check(delayed.size() == 4 && delayed[1].image && delayed[3].image &&
+          refreshed[3].item.SameIdentity(labels[3].item), "same node retains pixels when a direct event or artwork is late");
+    auto replaced = cold;
+    replaced[0].id = {425};
+    native::Prepare(replaced, labels);
+    Check(!replaced[0].directImage && !replaced[0].directToken, "a new runtime ID never inherits a dead registration");
 }
 
 // Explicit read-only check on the user's desktop. No host, broadcast, calls
@@ -346,8 +398,10 @@ int InspectExplorer() {
     const bool ok = native::Read(rows);
     CoUninitialize();
     if (!ok || rows.empty()) return 3;
+    std::vector<bool> padded;
+    for (const auto& row : rows) padded.push_back(native::TrimLabel(row.item.label) != row.item.label);
     native::Prepare(rows, {});
-    std::size_t artwork = 0, pairs = 0;
+    std::size_t artwork = 0, pairs = 0, aliases = 0;
     std::cout << "Artwork slots (one-based)";
     for (std::size_t i = 0; i < rows.size(); ++i) {
         if (rows[i].item.image) {
@@ -361,12 +415,30 @@ int InspectExplorer() {
                 if (k != i && k != j)
                     direct.push_back({k + 1, rows[k].item.label, {}, "direct" + std::to_string(k)});
             }
-            native::Merge(direct, rows);
+            auto snapshot = rows;
+            native::Merge(direct, snapshot);
             Check(direct.size() == rows.size(), "every pair of missed notifications is restored");
             ++pairs;
+            // Use the actual snapshot where possible and model senders that
+            // provide a bitmap and executable but no matching tooltip.
+            if (!rows[i].item.image || !rows[j].item.image) continue;
+            auto mixed = rows;
+            direct.clear();
+            for (std::size_t k = 0; k < rows.size(); ++k) {
+                if (k == i || k == j) continue;
+                const auto caption = padded[k] && !rows[k].item.image ?
+                    std::to_wstring(k) + L".exe" : rows[k].item.label;
+                direct.push_back({k + 1, caption, rows[i].item.image, "direct" + std::to_string(k)});
+            }
+            native::Merge(direct, mixed);
+            Check(direct.size() == rows.size() && direct[direct.size() - 2].SameIdentity(rows[i].item) &&
+                  direct.back().SameIdentity(rows[j].item) && direct[direct.size() - 2].image && direct.back().image,
+                  "padded aliases never displace the missing artwork or introduce blank tiles");
+            ++aliases;
         }
     }
-    std::cout << "\nExplorer live=" << rows.size() << " PNG=" << artwork << " missing-pairs=" << pairs << "\n";
+    std::cout << "\nExplorer live=" << rows.size() << " PNG=" << artwork << " missing-pairs=" << pairs
+              << " artwork-pairs-with-aliases=" << aliases << "\n";
     return gFailures ? 1 : 0;
 }
 

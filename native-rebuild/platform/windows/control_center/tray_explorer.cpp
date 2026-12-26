@@ -13,6 +13,15 @@
 #include <utility>
 
 namespace lume::platform::windows::control_center::explorer_tray {
+std::wstring_view TrimLabel(std::wstring_view text) {
+    const auto space = [](wchar_t c) {
+        return std::iswspace(c) || c == 0xa0 || c == 0x3000 || c == 0x200b || c == 0xfeff;
+    };
+    while (!text.empty() && space(text.front())) text.remove_prefix(1);
+    while (!text.empty() && space(text.back())) text.remove_suffix(1);
+    return text;
+}
+
 namespace {
 using Microsoft::WRL::ComPtr;
 struct Key {
@@ -34,14 +43,9 @@ std::wstring LowerText(std::wstring_view text) {
     if (!out.empty()) CharLowerBuffW(out.data(), static_cast<DWORD>(out.size()));
     return out;
 }
-std::wstring_view Trim(std::wstring_view text) {
-    while (!text.empty() && std::iswspace(text.front())) text.remove_prefix(1);
-    while (!text.empty() && std::iswspace(text.back())) text.remove_suffix(1);
-    return text;
-}
-
 std::wstring Line(std::wstring_view text) {
-    return std::wstring(Trim(text.substr(0, text.find_first_of(L"\r\n"))));
+    text = TrimLabel(text);
+    return std::wstring(TrimLabel(text.substr(0, text.find_first_of(L"\r\n"))));
 }
 std::wstring ReadString(HKEY root, const wchar_t* key, const wchar_t* property) {
     wchar_t text[1024]{};
@@ -123,14 +127,7 @@ void Artwork(Inventory& live) {
                                           nullptr, &uid, &size) == ERROR_SUCCESS) {
             source = L"app:" + stem + L":" + std::to_wstring(uid);
         }
-        if (!entry.item.image) {
-            entry.item.image = std::move(image);
-            entry.source = std::move(source);
-        } else if (source != entry.source || !SameImage(entry.item.image, image)) {
-            conflict[pos] = true;
-            entry.item.image.reset();
-            entry.source.clear();
-        }
+        conflict[pos] = !MatchArtwork(entry, std::move(image), std::move(source));
     }
 }
 
@@ -216,7 +213,7 @@ struct ExplorerIcons {
                 FAILED(node->get_CurrentProcessId(&process))) continue;
             if (static_cast<DWORD>(process) != pid) continue;
             auto id = RuntimeId(node.Get());
-            if (!id.empty() && !visit(Entry{host, pid, std::move(id), {}, {}}, node.Get())) return false;
+            if (!id.empty() && !visit(Entry{host, pid, std::move(id), {}, {}, {}}, node.Get())) return false;
         }
         return IsTrayHost(host, pid);
     }
@@ -231,6 +228,21 @@ std::wstring CachedText(IUIAutomationElement* node, bool help) {
 }
 }  // namespace
 
+bool MatchArtwork(Entry& entry, Image image, std::wstring source) {
+    if (!entry.item.image) {
+        entry.item.image = std::move(image);
+        entry.source = std::move(source);
+        return true;
+    }
+    // Different installations may publish the same artwork. If only the
+    // source is ambiguous, keep the agreed pixels without claiming an owner.
+    if (entry.source != source) entry.source.clear();
+    if (SameImage(entry.item.image, image)) return true;
+    entry.item.image.reset();
+    entry.source.clear();
+    return false;
+}
+
 bool Read(Inventory& out) {
     const HWND taskbar = FindExplorerTaskbar();
     const DWORD pid = Owner(taskbar);
@@ -240,7 +252,10 @@ bool Read(Inventory& out) {
     const auto collect = [&](Entry entry, IUIAutomationElement* node) {
         for (const auto& old : live) if (old.SameTarget(entry)) return true;
         entry.item.label = CachedText(node, false);
-        if (Trim(entry.item.label).empty()) entry.item.label = CachedText(node, true);
+        if (TrimLabel(entry.item.label).empty()) {
+            entry.item.label = CachedText(node, true);
+            entry.inferredName = true;
+        }
         live.push_back(std::move(entry));
         return true;
     };
