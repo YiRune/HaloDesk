@@ -1024,7 +1024,7 @@ struct DockWindow::Impl {
                 // start time would jump ahead on its previous trajectory.
                 const double start = m.away.Settled(now) ? now + delay + stagger : now;
                 m.away.Go(start, show ? 0.f : 1.f,
-                          show ? smooth::WithBounce(smooth::Emerge(1.f - distance / 400.f), look.bounce) : smooth::Sink);
+                          show ? smooth::WithBounce(smooth::Emerge(1.f - distance / 400.f), look.bounce) : smooth::Retreat);
                 m.departure = m.away.Value(now);
             }
         } else apps.Snap(show);

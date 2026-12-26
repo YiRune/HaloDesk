@@ -68,6 +68,26 @@ void SmoothMotion() {
     Check(before.value == after.value && before.velocity == after.velocity && distant.opacity == opacity,
           "reversing a retreat preserves position, opacity and velocity");
     Check(!distant.Sample(3.) && distant.y == 0.f, "reversed wave stops");
+    for (const int hz : {60, 120, 240}) {
+        dock_motion::Carrier retiring;
+        retiring.Snap(true);
+        retiring.Carry(4., false, 0.f, 0.f, 0.f, 0.f);
+        float opacityBefore = 1.f, previousY = 0.f;
+        for (int frame = 1; frame <= hz / 4; ++frame) {
+            const double elapsed = static_cast<double>(frame) / hz;
+            const bool moving = retiring.Sample(4. + elapsed);
+            Check(retiring.opacity <= opacityBefore && retiring.y >= previousY, "Dock retreat never rebounds");
+            if (frame == hz / 10)
+                Check(moving && retiring.opacity > .5f && retiring.y > 20.f && retiring.y < 50.f,
+                      "Dock remains visible in flight after 100 ms without delaying movement");
+            if (elapsed >= .14 && elapsed < .20)
+                Check(moving && retiring.opacity > 0.f, "Dock fade outlasts the standard popup fade");
+            if (elapsed >= .23)
+                Check(!moving && retiring.opacity == 0.f, "Dock retreat stops without an idle tail");
+            previousY = retiring.y;
+            opacityBefore = retiring.opacity;
+        }
+    }
     DockSpring press{1.f, 0.f};
     for (int n = 0; n < 96; ++n) press.Step(PressScale, 1.f / 240.f, Feedback, .0005f, false);
     Check(press.value == PressScale && press.velocity == 0.f, "critical press reaches .955 at 240 Hz");
