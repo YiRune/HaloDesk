@@ -1,14 +1,21 @@
 // Smooth contributors, GPL-3.0-only. Adapted from 54532c4, shell/src/views/menu.rs
 // and layout::at. Keep the entire menu inside the panel's rounded input window.
 use crate::{state::*, surface::Cx, ui::{g, Ui}};
-use smooth_shapes::{color::Palette, rect, Rect};
+use smooth_shapes::{color::{Color, Palette}, rect, Rect};
 
 // Glass::over already blurs the tinted panel underneath. Applying the full
 // outer tint twice crushes the backdrop, especially over a dark Start page.
 pub fn stacked_palette(mut p: Palette) -> Palette {
-    let gain = if p.dark { 0.60 } else { 0.72 };
-    p.tint.0.a *= gain;
-    p.tint.1.a *= gain;
+    let (top, bottom) = p.tint;
+    // Lift the menu off the parent with reflected light, without repeating
+    // the parent's opaque gradient or compromising text and icon contrast.
+    if p.dark {
+        p.tint.0 = top.mix(p.accent, 0.10).mix(Color::WHITE, 0.28).alpha(top.a * 0.50);
+        p.tint.1 = bottom.mix(Color::WHITE, 0.085).alpha(bottom.a * 0.55);
+    } else {
+        p.tint.0 = top.mix(Color::WHITE, 0.42).alpha(top.a * 0.65);
+        p.tint.1 = bottom.alpha(bottom.a * 0.66);
+    }
     p
 }
 
@@ -22,10 +29,10 @@ fn items(st: &State, menu: Menu) -> Vec<Item> {
         Menu::Power => vec![
             Some((g::LOCK, "锁定", Command::SessionLock.at(0))),
             Some(('\u{E708}', "睡眠", Command::SessionSleep.at(0))),
-            Some(('\u{F3B1}', "注销…", Command::SessionSignOut.at(0))),
+            Some(('\u{F3B1}', "注销", Command::SessionSignOut.at(0))),
             None,
-            Some(('\u{E777}', "重启…", Command::SessionRestart.at(0))),
-            Some((g::POWER, "关机…", Command::SessionShutDown.at(0))),
+            Some(('\u{E777}', "重启", Command::SessionRestart.at(0))),
+            Some((g::POWER, "关机", Command::SessionShutDown.at(0))),
         ],
         Menu::App(slot) => {
             let (glyph, label) = if st.start.tiles[slot].pinned {
@@ -44,10 +51,16 @@ fn items(st: &State, menu: Menu) -> Vec<Item> {
 
 pub fn bounds(cx: &Cx, menu: Menu, panel: Rect, x: f32, y: f32) -> Rect {
     let rows = items(cx.st, menu);
+    let minimum = if menu == Menu::Power { 64. } else { 120. };
     let w = rows.iter().flatten().map(|(_, label, _)| cx.gfx.shared.measure(label, 13., 400, None).0)
-        .fold(120., f32::max).min(320.).ceil() + 68.;
+        .fold(minimum, f32::max).min(320.).ceil() + 68.;
     let h = rows.iter().map(|row| if row.is_some() { ROW } else { GAP }).sum::<f32>() + 14.;
-    at(panel, x, y, w, h)
+    if menu == Menu::Power {
+        // Align to the trailing edge of the opener, with a small air gap.
+        at(panel, x + 18. - w, y - 5., w, h)
+    } else {
+        at(panel, x, y, w, h)
+    }
 }
 
 fn at(panel: Rect, x: f32, y: f32, w: f32, h: f32) -> Rect {
@@ -88,6 +101,7 @@ mod tests {
             let panel = Palette::new(dark, smooth_shapes::color::rgb(0x589af0), 0.62);
             let menu = stacked_palette(panel);
             assert!(menu.tint.0.a < menu.tint.1.a && menu.tint.1.a < panel.tint.0.a);
+            assert!(menu.tint.0.luminance() > panel.tint.0.luminance());
             assert_eq!(Palette { tint: panel.tint, ..menu }, panel);
         }
     }

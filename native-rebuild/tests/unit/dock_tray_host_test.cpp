@@ -217,6 +217,14 @@ void TestPanelOrder(NOTIFYICONDATAW first, NOTIFYICONDATAW second, WindowInbox& 
     Check(Shell_NotifyIconW(NIM_ADD, &first) && Shell_NotifyIconW(NIM_ADD, &second), "populate panel");
     PanelAnchor anchor;
     anchor.background = true;
+    anchor.statusOwner = first.hWnd;
+    unsigned returns = 0;
+    anchor.expanded = [&](bool expanded) {
+        if (!expanded) {
+            Check(!panel.Visible(), "capsule returns only after the panel has left the screen");
+            ++returns;
+        }
+    };
     anchor.capsule = RECT{400, 440, 616, 480};
     anchor.dpi = GetDpiForSystem();
     TrayOrder saved;
@@ -276,7 +284,12 @@ void TestPanelOrder(NOTIFYICONDATAW first, NOTIFYICONDATAW second, WindowInbox& 
     Pump(80);
     Check(saves == 1 && saved == TrayOrder{secondKey, firstKey} && app.callbacks.empty(),
           "save rollback restores order and dropping in the gutter commits the preview once");
-    panel.Hide();
+    Check(!panel.DismissToStatus(nullptr) && !panel.DismissToStatus(input) && panel.Visible(),
+          "unrelated Dock owners cannot close a status panel");
+    Check(panel.DismissToStatus(anchor.statusOwner), "outside click starts status return");
+    SendMessageW(input, WM_ACTIVATE, WA_INACTIVE, 0);
+    Check(PumpUntil(1400, [&] { return returns == 1; }) && !panel.Visible() &&
+          !panel.DismissToStatus(anchor.statusOwner), "click before deactivation returns one capsule");
     anchor.order = saved;
     Check(panel.Toggle(anchor, {}, {}), "open saved order");
     Pump(600);
@@ -287,6 +300,10 @@ void TestPanelOrder(NOTIFYICONDATAW first, NOTIFYICONDATAW second, WindowInbox& 
             if (ev.lParam == WM_LBUTTONUP) return ev.wParam == second.uID;
         return false;
     }), "first slot after reopening invokes second app");
+    SendMessageW(input, WM_ACTIVATE, WA_INACTIVE, 0);
+    if (panel.Visible()) Check(panel.DismissToStatus(anchor.statusOwner), "join an ongoing status return");
+    Check(PumpUntil(1400, [&] { return returns == 2; }) && !panel.Visible(),
+          "deactivation before outside click returns one capsule");
     Shell_NotifyIconW(NIM_DELETE, &first);
     Shell_NotifyIconW(NIM_DELETE, &second);
     panel.Stop();

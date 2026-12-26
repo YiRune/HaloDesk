@@ -24,6 +24,7 @@ struct PanelAnchor {
     std::function<bool(const Pins&, const Pins&)> savePins;
     DockStatusLayout layout{};
     std::function<void(bool)> expanded;
+    HWND statusOwner = nullptr; // identity only, never a Win32 parent
     TrayOrder order;
     std::function<bool(const TrayOrder&)> saveOrder;
     // DockSession owns the watcher and outlives this panel.
@@ -49,6 +50,7 @@ public:
     void Update(const DockSnapshot&);
     bool Visible() const;
     bool Contains(POINT) const;
+    bool DismissToStatus(HWND owner);
     void Hide();
     void Stop();
 private:

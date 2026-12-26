@@ -1006,16 +1006,19 @@ struct DockWindow::Impl {
         const auto pull = [x](WidgetRect r) { return std::clamp((x - MidX(r)) * .24f, -150.f, 150.f); };
         const bool both = a.width > 0.f && s.width > 0.f;
         const float first = both ? std::min(distanceTo(a), distanceTo(s)) : distanceTo(a.width > 0.f ? a : s);
-        if (s.width > 0.f) status.Carry(now, show, pull(s), distanceTo(s), first, look.bounce);
+        const float last = both ? std::max(distanceTo(a), distanceTo(s)) : first;
+        if (s.width > 0.f) status.Carry(now, show, pull(s), distanceTo(s), first, last);
         else status.Snap(show);
         if (a.width > 0.f) {
             const bool fresh = show && apps.opacity == 0.f;
-            const float delay = apps.Carry(now, show, pull(a), distanceTo(a), first, look.bounce);
+            const float delay = apps.Carry(now, show, pull(a), distanceTo(a), first, last);
+            const float farthest = std::max(x - a.x, a.x + a.width - x);
             for (const auto i : order) {
                 if (StatusZoneItem(items[i].kind) || items[i].kind == dock::Kind::Separator) continue;
                 auto& m = MotionOf(i);
                 const float distance = std::abs(barLeft + Visual(i) + SlotWidth(i, m.scale.value) * .5f - x);
-                const float stagger = fresh ? smooth::Wave(distance * 2.2f) : 0.f;
+                const float stagger = show ? (fresh ? smooth::Wave(distance * 2.2f) : 0.f)
+                                           : smooth::Wave((farthest - distance) * .4f);
                 if (fresh) m.away.Set(1.f);
                 // Interrupt a moving sprite immediately. Sampling a future
                 // start time would jump ahead on its previous trajectory.
@@ -1705,9 +1708,9 @@ struct DockWindow::Impl {
             p.lensWidth = lens.width * unit;
             p.lensHeight = lens.height * unit;
         }
-        // Keep the second glass lens through the shared fade. Only an
-        // asymmetric arrival or reversal needs the separate tinted foreground.
-        if (hasApps && hasStatus && apps.opacity == status.opacity) {
+        // The second lens shares the first one's shader opacity. During staggered
+        // fades the tinted foreground carries the capsule independently.
+        if (hasApps && hasStatus && apps.opacity == 1.f && status.opacity == 1.f) {
             p.panelCount = 1;
             p.panels[0] = {(zone.x - lens.x) * unit, (zone.y - lens.y) * unit,
                            zone.width * unit, zone.height * unit, std::min(zone.width, zone.height) * .5f * unit};

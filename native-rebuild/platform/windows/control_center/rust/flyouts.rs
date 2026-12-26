@@ -11,6 +11,7 @@ pub struct Flyouts {
     layers: Vec<Surface>,
     leaving: Vec<Surface>,
     moving_until: Option<Instant>,
+    menu_style: Option<GlassStyle>,
 }
 
 impl Flyouts {
@@ -36,6 +37,7 @@ impl Flyouts {
     pub fn sync(&mut self, panel: &Surface, cx: &Cx, root: &ContainerVisual, style: &GlassStyle,
                 overlay: (f32, f32), restyle: bool) -> Result<()> {
         let r = panel.rect;
+        if restyle { self.menu_style = None; }
         let mut want = Vec::new();
         if panel.what == What::Quick(Quick::Start) {
             if let Some(folder) = start::folder_rect(&cx.st.start, r) {
@@ -64,6 +66,15 @@ impl Flyouts {
             self.leaving.push(s);
         }
         for (i, (what, bounds, origin)) in want.into_iter().enumerate() {
+            // A menu on another glass surface needs less contact shadow.
+            // Keep one nine-grid per scene, invalidated on theme/DPI changes.
+            let style = if matches!(what, What::Menu(_)) {
+                if self.menu_style.is_none() {
+                    self.menu_style = Some(GlassStyle::new(cx.gfx, style.backdrop.clone(), cx.scale,
+                        crate::shadow_strength(cx.st.pal.dark) * 0.52)?);
+                }
+                self.menu_style.as_ref().unwrap()
+            } else { style };
             if let Some(s) = self.layers.get_mut(i) {
                 if restyle { s.redo(cx, style)?; }
                 s.glass.resize_overlay(overlay.0, overlay.1)?;

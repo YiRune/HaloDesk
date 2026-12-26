@@ -767,6 +767,7 @@ struct DockSession::Impl {
     HWINEVENTHOOK hook = nullptr, minimizeHook = nullptr, foregroundHook = nullptr;
     bool summonCapturing = false, summoned = false, smartSummoned = false, summonHotkeyRegistered = false, lastSyncedTaskbarHidden = false;
     std::optional<std::size_t> pendingEdgeSummon;
+    bool dismissOnStatusReturn = false;
     ULONGLONG edgeSummonAt = 0, smartLeaveAt = 0;
     // Cover of the music playing elsewhere, polled at most once a second.
     std::optional<NowPlaying> playing;
@@ -1938,6 +1939,7 @@ struct DockSession::Impl {
         if (now - smartLeaveAt >= SmartHideLeaveMs) EndSummon();
     }
     void EndSummon() {
+        dismissOnStatusReturn = false;
         CancelEdgeSummon();
         StopSmartHidePoll();
         const bool wasSummoned = summoned;
@@ -1945,6 +1947,14 @@ struct DockSession::Impl {
         SyncMouseHookState(false, true);
         if (!WantsEdgeSummon()) ReleaseSummonMouseHook();
         if (wasSummoned && summonedSlot < docks.size()) docks[summonedSlot]->RestoreDesktopLayer();
+    }
+    void DismissSummonedDock(POINT point) {
+        if (!summoned || summonedSlot >= docks.size() || HitSummonedDock(point)) return;
+        // While a status panel is open it owns the capsule pixels. Keep the
+        // complete Dock up until the panel has handed the capsule back. Arm
+        // before calling Close because reduced motion completes synchronously.
+        dismissOnStatusReturn = true;
+        if (!quickPanel.DismissToStatus(docks[summonedSlot]->Handle())) EndSummon();
     }
     void RaiseDock(std::size_t slot, bool allowFullscreen, bool smartAutoHide = false) {
         if (slot >= projected.size() || !docks[slot]->SummonTemporarily(allowFullscreen)) return;
@@ -2497,7 +2507,7 @@ struct DockSession::Impl {
         if (self && message == SummonedDockDismissed) {
             const POINT pt{static_cast<LONG>(static_cast<std::uint32_t>(w)),
                            static_cast<LONG>(static_cast<std::uint32_t>(l))};
-            if (self->summoned && !self->HitSummonedDock(pt)) self->EndSummon();
+            self->DismissSummonedDock(pt);
             return 0;
         }
         if (self && message == DockShellMenuResultMessage) {
@@ -3038,9 +3048,13 @@ struct DockSession::Impl {
                 prefs.startHiddenPins = std::move(next.startHiddenPins);
                 return true;
             };
-        } else origin.expanded = [this, slot](bool expanded) {
-            if (slot < docks.size()) docks[slot]->SetStatusExpanded(expanded);
-        };
+        } else {
+            origin.statusOwner = window.Handle();
+            origin.expanded = [this, slot](bool expanded) {
+                if (slot < docks.size()) docks[slot]->SetStatusExpanded(expanded);
+                if (!expanded && dismissOnStatusReturn && summoned && summonedSlot == slot) EndSummon();
+            };
+        }
         origin.quickTileOrder = prefs.quickTileOrder;
         origin.saveQuickTiles = [this](const std::vector<std::string>& order) {
             if (applying || stopped || !ready) return false;
@@ -3061,6 +3075,8 @@ struct DockSession::Impl {
             prefs.trayOrder = std::move(next.trayOrder);
             return true;
         };
+        // Opening another panel replaces any in-flight click-away.
+        dismissOnStatusReturn = false;
         const bool handled = quickPanel.Toggle(std::move(origin), PanelSnapshot(), [this, slot](auto command, int value) {
             if (stopped || !ready || slot >= projected.size()) return;
             activeSlot = slot;

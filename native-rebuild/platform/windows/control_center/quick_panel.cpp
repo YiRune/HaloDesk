@@ -1751,6 +1751,14 @@ void QuickPanel::Hide() {
 }
 bool QuickPanel::Visible() const { return impl_ && impl_->visible && IsWindowVisible(impl_->hwnd); }
 bool QuickPanel::Contains(POINT p) const { return Visible() && PtInRect(&impl_->destination, p); }
+bool QuickPanel::DismissToStatus(HWND owner) {
+    if (!owner || !Visible() || impl_->anchor.statusOwner != owner || !impl_->anchor.expanded ||
+        impl_->anchor.entry == Page::Start) return false;
+    // The mouse hook and WM_ACTIVATE can arrive in either order. Close is
+    // idempotent and Hide returns the capsule exactly once, even without motion.
+    impl_->Close(true);
+    return true;
+}
 bool QuickPanel::Toggle(PanelAnchor anchor, const DockSnapshot& snapshot, Action action) {
     if (!impl_) impl_ = std::make_unique<Impl>();
     return impl_->Toggle(anchor, snapshot, std::move(action));

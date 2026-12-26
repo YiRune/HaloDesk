@@ -54,13 +54,14 @@ struct Carrier {
         entering = show;
         from = opacity = show ? 1.f : 0.f;
     }
-    // The arrival wave starts near the pointer. Both lenses must start
-    // retreating in the same frame, even if the pointer changed sides.
-    float Carry(double now, bool show, float pull, float distance, float first, int bounce) {
+    // Distances are measured to each island's nearest edge, in Dock DIPs.
+    float Carry(double now, bool show, float pull, float distance, float first, float last) {
         const float nearFactor = std::max(0.f, 1.f - distance / 600.f);
-        const auto spring = show ? smooth::WithBounce(smooth::Emerge(nearFactor), bounce) : smooth::Sink;
+        const auto spring = show ? smooth::Emerge(nearFactor) : smooth::Sink;
         const bool stowed = opacity == 0.f;
-        const float delay = show && stowed ? smooth::Wave(distance - first) : 0.f;
+        const bool resting = along.Settled(now) && down.Settled(now) && zoom.Settled(now);
+        const float delay = show ? (stowed ? smooth::Wave(distance - first) : 0.f)
+                                 : (resting ? smooth::Wave((last - distance) * .4f) : 0.f);
         if (show && stowed) {
             along.Set(pull);
             down.Set(76.f);

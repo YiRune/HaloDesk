@@ -90,6 +90,9 @@ void TestPowerMenu(SmoothSurface& surface, PanelView& view, unsigned dpi) {
                            Command::SessionRestart, Command::SessionShutDown})
         Check(view.Find({cmd}) && view.Find({cmd})->bounds.height == 34.f, "Smooth power menu rows");
     const auto& signout = view.Find({Command::SessionSignOut})->bounds;
+    Check(signout.width >= 110.f && signout.width < 140.f &&
+          std::abs((signout.x + signout.width + 7.f) - (button.x + button.width)) <= 1.f,
+          "compact power menu aligns with the trailing edge of its opener");
     const float divider = signout.y + signout.height + 4.f;
     Check(view.MenuDivider(signout.x + 15, divider) && view.Hit(signout.x + 15, divider).command == Command::Empty,
           "hover crosses power divider without creating an actionable row");
