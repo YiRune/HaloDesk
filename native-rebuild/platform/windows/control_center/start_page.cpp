@@ -4,10 +4,21 @@
 
 namespace lume::platform::windows::control_center {
 namespace {
-bool Matches(const std::wstring& value, const std::wstring& query) {
-    return FindNLSStringEx(LOCALE_NAME_USER_DEFAULT,
-        FIND_FROMSTART | NORM_IGNORECASE | NORM_IGNOREWIDTH | NORM_IGNORENONSPACE,
-        value.c_str(), -1, query.c_str(), -1, nullptr, nullptr, nullptr, 0) >= 0;
+unsigned ComputeMenuFlags(const PanelAnchor& anchor, const StartApp& app) {
+    unsigned flags = AppMenuFlags::Uninstall;
+    if (app.canRunAsAdmin) flags |= AppMenuFlags::RunAsAdmin;
+    if (app.canOpenLocation) flags |= AppMenuFlags::OpenLocation;
+    if (!app.filePath.empty() && anchor.setDockPin) {
+        flags |= AppMenuFlags::DockPin;
+        if (anchor.isDockPinned && anchor.isDockPinned(app.filePath)) flags |= AppMenuFlags::DockPinned;
+    }
+    if (!app.shellPath.empty() && anchor.showShellMenu) flags |= AppMenuFlags::MoreOptions;
+    return flags;
+}
+unsigned ComputeFileMenuFlags(const PanelAnchor& anchor) {
+    unsigned flags = AppMenuFlags::IsFile | AppMenuFlags::OpenLocation;
+    if (anchor.showShellMenu) flags |= AppMenuFlags::MoreOptions;
+    return flags;
 }
 }
 
@@ -41,13 +52,14 @@ void StartPage::Project(const PanelAnchor& anchor, PanelView& view) const {
     const auto& apps = catalog.apps;
     if (apps.empty() || !view.search.empty()) view.category.clear();
     if (view.menu.owner.command == Command::LaunchApp) view.menu = {};
-    if (apps.empty()) return;
+    if (view.search.empty() && apps.empty()) return;
     std::map<std::wstring, std::vector<std::size_t>> groups;
     std::unordered_set<std::wstring> hidden(anchor.hidden.begin(), anchor.hidden.end());
     std::unordered_map<std::wstring, std::size_t> local;
     for (std::size_t i = 0; i < anchor.pins.size(); ++i) local.emplace(anchor.pins[i], i);
     std::vector<std::pair<std::size_t, std::size_t>> pins;
     std::vector<bool> pinned(apps.size());
+    std::vector<std::pair<int, std::size_t>> matched;
     for (std::size_t i = 0; i < apps.size(); ++i) {
         const auto& app = apps[i];
         if (app.pin >= 0 && !hidden.count(app.id)) {
@@ -58,38 +70,56 @@ void StartPage::Project(const PanelAnchor& anchor, PanelView& view) const {
             pinned[i] = true;
         }
         if (view.search.empty()) groups[app.group].push_back(i);
-        else if (Matches(app.name, view.search) || Matches(app.group, view.search))
-            groups[L"搜索结果"].push_back(i);
+        else if (const int score = ScoreStartAppMatch(view.search, app.name, app.group, app.filePath, app.id); score > 0)
+            matched.emplace_back(score + (pinned[i] ? 40 : 0), i);
     }
     auto header = [&](const std::wstring& name) {
         view.start.push_back({name, {}, true, false, 0});
     };
     auto add = [&](std::size_t i) {
         const auto it = cache_.find(i);
-        view.start.push_back({apps[i].name, it == cache_.end() ? Image{} : it->second, false, pinned[i], i});
+        view.start.push_back({apps[i].name, it == cache_.end() ? Image{} : it->second, false, pinned[i], i,
+                              ComputeMenuFlags(anchor, apps[i])});
     };
-    if (view.search.empty()) {
-        // Windows creates a distinct category once it contains at least three apps.
-        std::vector<std::size_t> other;
-        for (auto it = groups.begin(); it != groups.end(); ) {
-            if (it->first != L"其他应用" && it->second.size() < 3) {
-                other.insert(other.end(), it->second.begin(), it->second.end());
-                it = groups.erase(it);
-            } else ++it;
+    if (!view.search.empty()) {
+        std::sort(matched.begin(), matched.end(), [&](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return CompareStringEx(LOCALE_NAME_USER_DEFAULT, NORM_IGNORECASE | SORT_DIGITSASNUMBERS,
+                apps[a.second].name.c_str(), -1, apps[b.second].name.c_str(), -1, nullptr, nullptr, 0) == CSTR_LESS_THAN;
+        });
+        if (!matched.empty()) {
+            header(L"应用");
+            for (const auto& entry : matched) add(entry.second);
         }
-        if (!other.empty()) {
-            auto& rest = groups[L"其他应用"];
-            rest.insert(rest.end(), other.begin(), other.end());
+        if (filesQuery == view.search && !files.empty()) {
+            header(L"文件");
+            const unsigned fileFlags = ComputeFileMenuFlags(anchor);
+            for (std::size_t fi = 0; fi < files.size(); ++fi) {
+                const auto it = fileCache_.find(files[fi].path);
+                view.start.push_back({files[fi].name, it == fileCache_.end() ? Image{} : it->second,
+                                      false, false, fi, fileFlags, true});
+            }
         }
+        return;
+    }
+    // Windows creates a distinct category once it contains at least three apps.
+    std::vector<std::size_t> other;
+    for (auto it = groups.begin(); it != groups.end(); ) {
+        if (it->first != L"其他应用" && it->second.size() < 3) {
+            other.insert(other.end(), it->second.begin(), it->second.end());
+            it = groups.erase(it);
+        } else ++it;
+    }
+    if (!other.empty()) {
+        auto& rest = groups[L"其他应用"];
+        rest.insert(rest.end(), other.begin(), other.end());
     }
     if (!view.category.empty() && groups.find(view.category) == groups.end()) view.category.clear();
     // A category floats above this same projection. Keep the pins, group headers
     // and app identities available to both surfaces, including after a pin edit.
-    if (view.search.empty()) {
-        header(pins.empty() ? L"已固定   ·   右键应用可固定到这里" : L"已固定");
-        std::sort(pins.begin(), pins.end());
-        for (const auto& pin : pins) add(pin.second);
-    }
+    header(pins.empty() ? L"已固定   ·   右键应用可固定到这里" : L"已固定");
+    std::sort(pins.begin(), pins.end());
+    for (const auto& pin : pins) add(pin.second);
     for (auto& group : groups) {
         header(group.first);
         auto& ids = group.second;
@@ -104,20 +134,37 @@ void StartPage::Project(const PanelAnchor& anchor, PanelView& view) const {
 const StartApp* StartPage::Resolve(const PanelView& view, std::size_t slot) const {
     if (slot >= view.start.size()) return nullptr;
     const auto& tile = view.start[slot];
-    return !tile.header && tile.app < catalog.apps.size() ? &catalog.apps[tile.app] : nullptr;
+    return !tile.header && !tile.isFile && tile.app < catalog.apps.size() ? &catalog.apps[tile.app] : nullptr;
 }
 
-bool StartPage::OpenAppMenu(PanelView& view, std::uint32_t slot) const {
-    const auto* app = Resolve(view, slot);
-    if (!app || view.menu.Open() || view.page != Page::Start || !view.Find({Command::LaunchApp, slot})) return false;
-    view.menu = {{Command::LaunchApp, slot}, 0, 0, app->id, view.start[slot].pinned};
-    return true;
+const StartFileResult* StartPage::ResolveFile(const PanelView& view, std::size_t slot) const {
+    if (slot >= view.start.size()) return nullptr;
+    const auto& tile = view.start[slot];
+    return !tile.header && tile.isFile && tile.app < files.size() ? &files[tile.app] : nullptr;
+}
+
+bool StartPage::OpenAppMenu(PanelView& view, std::uint32_t slot, const PanelAnchor* anchor) const {
+    if (view.menu.Open() || view.page != Page::Start || !view.Find({Command::LaunchApp, slot})) return false;
+    if (const auto* app = Resolve(view, slot)) {
+        if (anchor) view.start[slot].menuFlags = ComputeMenuFlags(*anchor, *app);
+        view.menu = {{Command::LaunchApp, slot}, 0, 0, app->id, view.start[slot].pinned};
+        return true;
+    }
+    if (const auto* file = ResolveFile(view, slot)) {
+        if (anchor) view.start[slot].menuFlags = ComputeFileMenuFlags(*anchor);
+        view.menu = {{Command::LaunchApp, slot}, 0, 0, file->id, false};
+        return true;
+    }
+    return false;
 }
 
 bool StartPage::MatchesAppMenu(const PanelView& view, std::uint32_t slot) const {
-    const auto* app = Resolve(view, slot);
-    return app && view.page == Page::Start && view.menu.owner == Target{Command::LaunchApp, slot} &&
-           view.menu.appId == app->id && view.menu.pinned == view.start[slot].pinned;
+    if (view.page != Page::Start || !(view.menu.owner == Target{Command::LaunchApp, slot})) return false;
+    if (const auto* app = Resolve(view, slot))
+        return view.menu.appId == app->id && view.menu.pinned == view.start[slot].pinned;
+    if (const auto* file = ResolveFile(view, slot))
+        return view.menu.appId == file->id && !view.menu.pinned;
+    return false;
 }
 
 bool StartPage::TogglePin(PanelAnchor& anchor, const PanelView& view, std::size_t slot) const {
@@ -143,11 +190,13 @@ void VisibleStartApps(const PanelView& view, Visit visit) {
     for (const auto& spot : view.spots) {
         const auto i = static_cast<std::size_t>(spot.target.index);
         if (i >= view.start.size()) continue;
-        if (spot.target.command == Command::LaunchApp && !view.start[i].header) visit(view.start[i].app);
+        if (spot.target.command == Command::LaunchApp && !view.start[i].header && !view.start[i].isFile)
+            visit(view.start[i].app);
         if (spot.target.command != Command::OpenCategory || !view.start[i].header) continue;
         auto end = i + 1;
         while (end < view.start.size() && end < i + 8 && !view.start[end].header) ++end;
-        for (auto j = i + 4; j < end; ++j) visit(view.start[j].app);
+        for (auto j = i + 4; j < end; ++j)
+            if (!view.start[j].isFile) visit(view.start[j].app);
     }
 }
 }
@@ -177,7 +226,7 @@ void StartPage::Supply(PanelView& view, Icons icons) {
     fetching = false;
     for (auto& entry : icons) cache_[entry.first] = std::move(entry.second);
     for (auto& tile : view.start) {
-        if (tile.header) continue;
+        if (tile.header || tile.isFile) continue;
         if (const auto it = cache_.find(tile.app); it != cache_.end()) tile.image = it->second;
     }
     // A fast scroll through a large catalog must not retain every 96px bitmap.
@@ -188,7 +237,56 @@ void StartPage::Supply(PanelView& view, Icons icons) {
         for (auto it = cache_.begin(); it != cache_.end() && cache_.size() > 84; )
             if (!visible.count(it->first)) it = cache_.erase(it);
             else ++it;
-        for (auto& tile : view.start) if (!cache_.count(tile.app)) tile.image.reset();
+        for (auto& tile : view.start)
+            if (!tile.header && !tile.isFile && !cache_.count(tile.app)) tile.image.reset();
+    }
+}
+
+StartPage::FileRequest StartPage::MissingFileIcons(PanelView& view) {
+    FileRequest request;
+    if (fetchingFiles) return request;
+    for (const auto& spot : view.spots) {
+        if (spot.target.command != Command::LaunchApp) continue;
+        const auto i = static_cast<std::size_t>(spot.target.index);
+        if (i >= view.start.size()) continue;
+        const auto& tile = view.start[i];
+        if (tile.header || !tile.isFile || tile.app >= files.size()) continue;
+        const auto& path = files[tile.app].path;
+        if (!path.empty() && request.size() < 12 && fileCache_.try_emplace(path, nullptr).second)
+            request.push_back(path);
+    }
+    fetchingFiles = !request.empty();
+    return request;
+}
+
+void StartPage::SupplyFileIcons(PanelView& view, FileIcons icons) {
+    fetchingFiles = false;
+    for (auto& entry : icons) fileCache_[entry.first] = std::move(entry.second);
+    for (auto& tile : view.start) {
+        if (tile.header || !tile.isFile || tile.app >= files.size()) continue;
+        if (const auto it = fileCache_.find(files[tile.app].path); it != fileCache_.end())
+            tile.image = it->second;
+    }
+    if (fileCache_.size() > 96) {
+        std::unordered_set<std::wstring> visible;
+        for (const auto& spot : view.spots) {
+            if (spot.target.command != Command::LaunchApp) continue;
+            const auto i = static_cast<std::size_t>(spot.target.index);
+            if (i < view.start.size() && !view.start[i].header && view.start[i].isFile &&
+                view.start[i].app < files.size()) {
+                visible.insert(files[view.start[i].app].path);
+            }
+        }
+        for (auto it = fileCache_.begin(); it != fileCache_.end() && fileCache_.size() > 96; ) {
+            if (!visible.count(it->first)) it = fileCache_.erase(it);
+            else ++it;
+        }
+        for (auto& tile : view.start) {
+            if (!tile.header && tile.isFile && tile.app < files.size() &&
+                !fileCache_.count(files[tile.app].path)) {
+                tile.image.reset();
+            }
+        }
     }
 }
 } // namespace lume::platform::windows::control_center

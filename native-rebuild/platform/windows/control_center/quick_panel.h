@@ -22,6 +22,9 @@ struct PanelAnchor {
     using Pins = std::vector<std::wstring>;
     Pins pins, hidden;
     std::function<bool(const Pins&, const Pins&)> savePins;
+    std::function<bool(const std::wstring&)> isDockPinned;
+    std::function<bool(const std::wstring&, bool)> setDockPin;
+    std::function<bool(HWND, POINT, const std::wstring&)> showShellMenu;
     DockStatusLayout layout{};
     std::function<void(bool)> expanded;
     HWND statusOwner = nullptr; // identity only, never a Win32 parent

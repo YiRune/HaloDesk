@@ -206,6 +206,7 @@ struct LocalPin {
 struct ShellTarget {
     Pidl pidl;
     std::shared_ptr<const LocalPin> local;
+    std::wstring filePath;
 };
 
 struct Snapshot {
@@ -217,6 +218,17 @@ Pidl ItemPidl(IShellItem* item) {
     PIDLIST_ABSOLUTE raw = nullptr;
     if (FAILED(SHGetIDListFromObject(item, &raw)) || !raw) return {};
     return Pidl(static_cast<void*>(raw), CoTaskMemFree);
+}
+
+std::wstring ExpandPath(const std::wstring& path);
+bool HasSuffix(const std::wstring& path, const wchar_t* suffix);
+
+void PopulateAppPaths(StartApp& app, std::wstring filePath) {
+    app.filePath = std::move(filePath);
+    app.canOpenLocation = !app.filePath.empty();
+    app.canRunAsAdmin = !app.filePath.empty() &&
+                        (HasSuffix(app.filePath, L".lnk") || HasSuffix(app.filePath, L".exe"));
+    app.shellPath = !app.filePath.empty() ? app.filePath : (L"shell:AppsFolder\\" + app.id);
 }
 
 bool Enumerate(Snapshot& out, std::vector<Identity>& identities) {
@@ -245,7 +257,16 @@ bool Enumerate(Snapshot& out, std::vector<Identity>& identities) {
         auto pidl = ItemPidl(item.Get());
         if (!pidl) continue;
         app.group = Group(props.Get(), app, target);
-        Identity id{Property(props.Get(), PKEY_AppUserModel_ID), DisplayName(item.Get(), SIGDN_FILESYSPATH), target, {}};
+        const auto shortcut = DisplayName(item.Get(), SIGDN_FILESYSPATH);
+        std::wstring filePath;
+        if (!shortcut.empty() && LocalPath(shortcut, false)) {
+            filePath = shortcut;
+        } else {
+            const auto expandedTarget = ExpandPath(target);
+            if (!expandedTarget.empty() && LocalPath(expandedTarget, false)) filePath = expandedTarget;
+        }
+        PopulateAppPaths(app, filePath);
+        Identity id{Property(props.Get(), PKEY_AppUserModel_ID), shortcut, target, {}};
         if (props && !target.empty()) {
             // An unreadable argument list cannot prove two shortcuts equivalent.
             PROPVARIANT args{};
@@ -256,7 +277,7 @@ bool Enumerate(Snapshot& out, std::vector<Identity>& identities) {
             PropVariantClear(&args);
         }
         identities.push_back(std::move(id));
-        out.items.emplace(app.id, ShellTarget{std::move(pidl), {}});
+        out.items.emplace(app.id, ShellTarget{std::move(pidl), {}, std::move(filePath)});
         out.catalog.apps.push_back(std::move(app));
     }
 }
@@ -550,6 +571,14 @@ StartApp* AddPin(Snapshot& out, IShellItem2* item, std::wstring id, const std::w
     app.name = DisplayName(item, SIGDN_NORMALDISPLAY);
     if (!entry.pidl || app.name.empty()) return nullptr;
     app.group = Group(item, app, target);
+    std::wstring filePath;
+    if (entry.local && !entry.local->source.path.empty()) {
+        filePath = entry.local->source.path;
+    } else if (!target.empty() && LocalPath(target, false)) {
+        filePath = target;
+    }
+    entry.filePath = filePath;
+    PopulateAppPaths(app, std::move(filePath));
     if (!out.items.emplace(app.id, std::move(entry)).second) return nullptr;
     out.catalog.apps.push_back(std::move(app));
     return &out.catalog.apps.back();
@@ -874,7 +903,7 @@ std::shared_ptr<const WidgetBitmap> ReadStartIcon(const std::wstring& id) {
     return {};
 }
 
-bool LaunchStartApp(const std::wstring& id) {
+bool LaunchStartApp(const std::wstring& id, bool elevated) {
     const auto target = Lookup(id);
     PinAccess access;
     if (!access.Verify(target)) return false;
@@ -886,7 +915,12 @@ bool LaunchStartApp(const std::wstring& id) {
             if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) return;
             SHELLEXECUTEINFOW request{};
             request.cbSize = sizeof(request);
-            request.fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+            if (elevated) {
+                request.fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC;
+                request.lpVerb = L"runas";
+            } else {
+                request.fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+            }
             request.lpIDList = target.pidl.get();
             request.nShow = SW_SHOWNORMAL;
             launched = ShellExecuteExW(&request) != FALSE;
@@ -897,6 +931,80 @@ bool LaunchStartApp(const std::wstring& id) {
         return false;
     }
     return launched;
+}
+
+bool OpenStartAppLocation(const std::wstring& id) {
+    const auto target = Lookup(id);
+    PinAccess access;
+    if (!access.Verify(target) || target.filePath.empty() || !LocalPath(target.filePath, false)) return false;
+    bool opened = false;
+    try {
+        std::thread worker([&] {
+            if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) return;
+            PIDLIST_ABSOLUTE rawPidl = nullptr;
+            if (SUCCEEDED(SHParseDisplayName(target.filePath.c_str(), nullptr, &rawPidl, 0, nullptr)) && rawPidl) {
+                opened = SUCCEEDED(SHOpenFolderAndSelectItems(rawPidl, 0, nullptr, 0));
+                CoTaskMemFree(rawPidl);
+            }
+            CoUninitialize();
+        });
+        worker.join();
+    } catch (const std::system_error&) {
+        return false;
+    }
+    return opened;
+}
+
+bool UninstallStartApp(const std::wstring& id) {
+    const auto target = Lookup(id);
+    PinAccess access;
+    if (!access.Verify(target)) return false;
+    bool uninstalled = false;
+    try {
+        std::thread worker([&] {
+            if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) return;
+            struct ComGuard {
+                ~ComGuard() { CoUninitialize(); }
+            } comGuard;
+            ComPtr<IShellItem> item;
+            ComPtr<IContextMenu> context;
+            if (SUCCEEDED(SHCreateItemFromIDList(static_cast<PCIDLIST_ABSOLUTE>(target.pidl.get()),
+                                                 IID_PPV_ARGS(&item))) && item &&
+                SUCCEEDED(item->BindToHandler(nullptr, BHID_SFUIObject, IID_PPV_ARGS(&context))) && context) {
+                struct MenuGuard {
+                    HMENU value = nullptr;
+                    ~MenuGuard() { if (value) DestroyMenu(value); }
+                } menu{CreatePopupMenu()};
+                if (menu.value && SUCCEEDED(context->QueryContextMenu(menu.value, 0, 1, 0x7FFF, CMF_NORMAL))) {
+                    const int count = GetMenuItemCount(menu.value);
+                    for (int i = 0; i < count; ++i) {
+                        const UINT cmdId = GetMenuItemID(menu.value, i);
+                        if (cmdId < 1 || cmdId > 0x7FFF) continue;
+                        wchar_t verb[64]{};
+                        if (SUCCEEDED(context->GetCommandString(cmdId - 1, GCS_VERBW, nullptr,
+                                                                reinterpret_cast<CHAR*>(verb),
+                                                                static_cast<UINT>(ARRAYSIZE(verb)))) &&
+                            _wcsicmp(verb, L"uninstall") == 0) {
+                            CMINVOKECOMMANDINFOEX info{};
+                            info.cbSize = sizeof(info);
+                            info.fMask = CMIC_MASK_UNICODE;
+                            info.lpVerb = MAKEINTRESOURCEA(cmdId - 1);
+                            info.lpVerbW = MAKEINTRESOURCEW(cmdId - 1);
+                            info.nShow = SW_SHOWNORMAL;
+                            uninstalled = SUCCEEDED(context->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&info)));
+                            return;
+                        }
+                    }
+                }
+            }
+            uninstalled = reinterpret_cast<INT_PTR>(
+                ShellExecuteW(nullptr, L"open", L"ms-settings:appsfeatures", nullptr, nullptr, SW_SHOWNORMAL)) > 32;
+        });
+        worker.join();
+    } catch (const std::system_error&) {
+        return false;
+    }
+    return uninstalled;
 }
 
 }  // namespace lume::platform::windows::control_center

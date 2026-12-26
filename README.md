@@ -31,9 +31,9 @@
 <br />
 
 <p>
-  <a href="https://github.com/YiRune/HaloDesk/releases/latest"><b>⬇️ 立即下载 v2.2.0</b></a>
+  <a href="https://github.com/YiRune/HaloDesk/releases/latest"><b>⬇️ 立即下载 v2.3.0</b></a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="RELEASE-NOTES-v2.2.0.md"><b>🚀 发行说明</b></a>
+  <a href="RELEASE-NOTES-v2.3.0.md"><b>🚀 发行说明</b></a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="CHANGELOG.md"><b>📝 更新日志</b></a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
@@ -61,7 +61,7 @@
 
 ---
 
-## ✨ v2.2.0 · 从 Dock 打开 Smooth 面板
+## ✨ v2.3.0 · 从 Dock 打开 Smooth 面板
 
 启用 Dock 后，按一下 **Win** 搜索应用，按 **Win+A** 调节网络、音量或亮度。日历、通知和音乐控制都从时间入口打开。
 
@@ -78,7 +78,7 @@
 <details>
 <summary>预览更新后首次打开设置时的引导</summary>
 
-![HaloDesk 2.2.0 更新引导，含六项新功能和操作入口](docs/assets/whats-new-2.2.0.png)
+![HaloDesk 2.3.0 更新引导，含六项新功能和操作入口](docs/assets/whats-new-2.3.0.png)
 
 关闭后可在「设置 → 关于 → 查看更新亮点」里再次打开。
 
@@ -276,11 +276,11 @@
 | :--- | :--- |
 | **操作系统** | Windows 10 / 11 x64 |
 | **依赖运行时** | Microsoft Edge WebView2 Runtime（Windows 11 默认内置） |
-| **最新安装包** | [HaloDesk-Setup-2.2.0.exe](https://github.com/YiRune/HaloDesk/releases/download/v2.2.0/HaloDesk-Setup-2.2.0.exe) · 28.76 MiB |
+| **最新安装包** | [HaloDesk-Setup-2.3.0.exe](https://github.com/YiRune/HaloDesk/releases/download/v2.3.0/HaloDesk-Setup-2.3.0.exe) · 28.76 MiB |
 | **SHA-256** | `964F4D871BDDF24F9CA0D4F4B0CFA9970562C08544F63B66DF4B432E0F6CEEDB` |
 
 1. 已安装 HaloDesk 的用户可在「设置 → 关于 → 检查更新」里在线升级。
-2. 手动安装可从 [Releases](https://github.com/YiRune/HaloDesk/releases/latest) 下载安装包，在下载目录运行 `Get-FileHash .\HaloDesk-Setup-2.2.0.exe -Algorithm SHA256`，核对上表后再运行安装程序。
+2. 手动安装可从 [Releases](https://github.com/YiRune/HaloDesk/releases/latest) 下载安装包，在下载目录运行 `Get-FileHash .\HaloDesk-Setup-2.3.0.exe -Algorithm SHA256`，核对上表后再运行安装程序。
 3. 覆盖升级保留现有偏好和待办数据。首次从 Lume SE 或 Lume 迁移时会复制旧配置，原目录不动。
 
 ---
@@ -295,8 +295,8 @@ chcp 65001
 cmake -S native-rebuild -B build-artifacts/native-rebuild/release --preset windows-release
 cmake --build build-artifacts/native-rebuild/release --target LumeShell LumeIconHost LumeSetupShutdown lume-material-dll
 
-# 2. 打包生成安装程序（输出至 release\HaloDesk-Setup-2.2.0.exe）
-pwsh -NoProfile -ExecutionPolicy Bypass -File native-rebuild/tools/build-installer.ps1 -Version 2.2.0
+# 2. 打包生成安装程序（输出至 release\HaloDesk-Setup-2.3.0.exe）
+pwsh -NoProfile -ExecutionPolicy Bypass -File native-rebuild/tools/build-installer.ps1 -Version 2.3.0
 ```
 
 详细依赖与测试命令见 [**BUILDING.md**](BUILDING.md)。

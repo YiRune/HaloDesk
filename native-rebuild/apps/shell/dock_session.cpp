@@ -3048,6 +3048,31 @@ struct DockSession::Impl {
                 prefs.startHiddenPins = std::move(next.startHiddenPins);
                 return true;
             };
+            origin.isDockPinned = [this](const std::wstring& path) {
+                if (stopped || !ready || path.empty()) return false;
+                const auto key = pathKey(OrganizerUtf8(path));
+                if (key.empty()) return false;
+                for (const auto& pinned : prefs.pinned) {
+                    if (pathKey(pinned) == key) return true;
+                }
+                return false;
+            };
+            origin.setDockPin = [this](const std::wstring& path, bool pin) {
+                if (applying || stopped || !ready || path.empty()) return false;
+                const auto utf8 = OrganizerUtf8(path);
+                if (utf8.empty()) return false;
+                auto next = prefs;
+                const auto change = pin ? dock::Pin(next, utf8, pathKey) : dock::Unpin(next, utf8, pathKey);
+                if (change == dock::Change::Unchanged) return true;
+                if (change != dock::Change::Changed) return false;
+                const bool saved = Apply(std::move(next));
+                Changed(saved);
+                return saved;
+            };
+            origin.showShellMenu = [this](HWND owner, POINT point, const std::wstring& shellPath) {
+                if (stopped || !ready || !IsWindow(owner) || shellPath.empty() || options.verification) return false;
+                return ShowOrganizerShellContextMenu(owner, point, {shellPath});
+            };
         } else {
             origin.statusOwner = window.Handle();
             origin.expanded = [this, slot](bool expanded) {

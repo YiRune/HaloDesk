@@ -19,6 +19,54 @@ const GAP: f32 = 9.;
 const MARGIN: f32 = 12.;
 type Item = Option<(char, &'static str, Act)>;
 
+fn app_items(tile: &AppTile, slot: usize) -> Vec<Item> {
+    let f = tile.menu_flags;
+    if f & APP_MENU_IS_FILE != 0 {
+        let mut out = vec![Some(('\u{E8A7}', "打开", Command::MenuLaunch.at(slot)))];
+        if f & (APP_MENU_OPEN_LOCATION | APP_MENU_MORE_OPTIONS) != 0 {
+            out.push(None);
+            if f & APP_MENU_OPEN_LOCATION != 0 {
+                out.push(Some(('\u{E8DA}', "打开文件位置", Command::MenuOpenLocation.at(slot))));
+            }
+            if f & APP_MENU_MORE_OPTIONS != 0 {
+                out.push(Some(('\u{E712}', "更多选项…", Command::MenuMoreOptions.at(slot))));
+            }
+        }
+        return out;
+    }
+    let mut out = Vec::new();
+    out.push(Some(('\u{E8A7}', "打开", Command::MenuLaunch.at(slot))));
+    if f & APP_MENU_RUN_AS_ADMIN != 0 {
+        out.push(Some(('\u{E7EF}', "以管理员身份运行", Command::MenuRunAsAdmin.at(slot))));
+    }
+    out.push(None);
+    if tile.pinned {
+        out.push(Some(('\u{E77A}', "从开始菜单取消固定", Command::MenuPin.at(slot))));
+    } else {
+        out.push(Some(('\u{E718}', "固定到开始菜单", Command::MenuPin.at(slot))));
+    }
+    if f & APP_MENU_DOCK_PIN != 0 {
+        if f & APP_MENU_DOCK_PINNED != 0 {
+            out.push(Some(('\u{E77A}', "从 Dock 取消固定", Command::MenuDockPin.at(slot))));
+        } else {
+            out.push(Some(('\u{E718}', "固定到 Dock", Command::MenuDockPin.at(slot))));
+        }
+    }
+    if f & (APP_MENU_OPEN_LOCATION | APP_MENU_UNINSTALL | APP_MENU_MORE_OPTIONS) != 0 {
+        out.push(None);
+        if f & APP_MENU_OPEN_LOCATION != 0 {
+            out.push(Some(('\u{E8DA}', "打开文件位置", Command::MenuOpenLocation.at(slot))));
+        }
+        if f & APP_MENU_UNINSTALL != 0 {
+            out.push(Some(('\u{E74D}', "卸载", Command::MenuUninstall.at(slot))));
+        }
+        if f & APP_MENU_MORE_OPTIONS != 0 {
+            out.push(Some(('\u{E712}', "更多选项…", Command::MenuMoreOptions.at(slot))));
+        }
+    }
+    out
+}
+
 fn items(st: &State, menu: Menu) -> Vec<Item> {
     match menu {
         Menu::Power => vec![
@@ -29,18 +77,7 @@ fn items(st: &State, menu: Menu) -> Vec<Item> {
             Some(('\u{E777}', "重启", Command::SessionRestart.at(0))),
             Some((g::POWER, "关机", Command::SessionShutDown.at(0))),
         ],
-        Menu::App(slot) => {
-            let (glyph, label) = if st.start.tiles[slot].pinned {
-                ('\u{E77A}', "从开始菜单取消固定")
-            } else {
-                ('\u{E718}', "固定到开始菜单")
-            };
-            vec![
-                Some(('\u{E8A7}', "打开", Command::MenuLaunch.at(slot))),
-                None,
-                Some((glyph, label, Command::MenuPin.at(slot))),
-            ]
-        }
+        Menu::App(slot) => app_items(&st.start.tiles[slot], slot),
     }
 }
 
@@ -126,5 +163,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn app_menu_items_follow_menu_flags() {
+        let tile = |pinned, menu_flags| AppTile {
+            name: "Demo".into(),
+            header: false,
+            pinned,
+            menu_flags,
+            image: None,
+        };
+        let cmds = |rows: Vec<Item>| {
+            rows.into_iter()
+                .map(|item| item.map(|(_, label, act)| (label, act.command, act.index)))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            cmds(app_items(&tile(false, 0), 3)),
+            vec![
+                Some(("打开", Command::MenuLaunch, 3)),
+                None,
+                Some(("固定到开始菜单", Command::MenuPin, 3)),
+            ]
+        );
+
+        let full_unpinned = APP_MENU_RUN_AS_ADMIN
+            | APP_MENU_DOCK_PIN
+            | APP_MENU_OPEN_LOCATION
+            | APP_MENU_UNINSTALL
+            | APP_MENU_MORE_OPTIONS;
+        assert_eq!(
+            cmds(app_items(&tile(true, full_unpinned), 5)),
+            vec![
+                Some(("打开", Command::MenuLaunch, 5)),
+                Some(("以管理员身份运行", Command::MenuRunAsAdmin, 5)),
+                None,
+                Some(("从开始菜单取消固定", Command::MenuPin, 5)),
+                Some(("固定到 Dock", Command::MenuDockPin, 5)),
+                None,
+                Some(("打开文件位置", Command::MenuOpenLocation, 5)),
+                Some(("卸载", Command::MenuUninstall, 5)),
+                Some(("更多选项…", Command::MenuMoreOptions, 5)),
+            ]
+        );
+
+        assert_eq!(
+            cmds(app_items(&tile(false, full_unpinned | APP_MENU_DOCK_PINNED), 2)),
+            vec![
+                Some(("打开", Command::MenuLaunch, 2)),
+                Some(("以管理员身份运行", Command::MenuRunAsAdmin, 2)),
+                None,
+                Some(("固定到开始菜单", Command::MenuPin, 2)),
+                Some(("从 Dock 取消固定", Command::MenuDockPin, 2)),
+                None,
+                Some(("打开文件位置", Command::MenuOpenLocation, 2)),
+                Some(("卸载", Command::MenuUninstall, 2)),
+                Some(("更多选项…", Command::MenuMoreOptions, 2)),
+            ]
+        );
+
+        assert_eq!(
+            cmds(app_items(
+                &tile(false, APP_MENU_IS_FILE | APP_MENU_OPEN_LOCATION | APP_MENU_MORE_OPTIONS),
+                7
+            )),
+            vec![
+                Some(("打开", Command::MenuLaunch, 7)),
+                None,
+                Some(("打开文件位置", Command::MenuOpenLocation, 7)),
+                Some(("更多选项…", Command::MenuMoreOptions, 7)),
+            ]
+        );
     }
 }

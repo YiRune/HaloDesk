@@ -5,67 +5,40 @@ import { escapeHTML as h } from "./dom.js";
 import { t } from "./localization.js";
 import { HALODESK_LOGO, hdIcon } from "./halodesk-icons.js";
 
-export const WHATS_NEW_VERSION = "2.2.0";
+export const WHATS_NEW_VERSION = "2.3.0";
 const STORAGE_KEY = "halodesk.seenWhatsNewVersion";
 
 const RELEASES = [
   {
-    version: "v2.2.0",
+    version: "v2.3.0",
     badge: () => t("本次更新", "Latest"),
-    title: () => t("Smooth 桌面面板与交互更新", "Smooth Desktop Panels & Controls"),
+    title: () => t("开始菜单智能搜索与完整右键体验", "Smarter Start Search & Richer Context Menu"),
     items: [
       {
         icon: "overview",
-        title: () => t("Smooth 开始菜单与分类", "Smooth Start & Categories"),
+        title: () => t("应用智能搜索与中文拼音检索", "Smart App Search & Pinyin Matching"),
         desc: () =>
           t(
-            "单按 Win 搜索应用，点分类标题展开小窗。在这里调整固定项不会改动 Windows。",
-            "Press Win to search for apps. Click a category to expand it. Changes to pinned apps stay in HaloDesk."
-          ),
-      },
-      {
-        icon: "settings",
-        title: () => t("Win+A 控制中心与按钮换位", "Win+A Control Center & Tile Reordering"),
-        desc: () =>
-          t(
-            "按 Win+A 管理网络、蓝牙、音量与亮度。拖动快捷按钮，悬停在分页点上可跨页换位。",
-            "Press Win+A to manage Wi-Fi, Bluetooth, audio, and brightness. Drag a tile over a page dot to move it between pages."
-          ),
-      },
-      {
-        icon: "clock",
-        title: () => t("点时间看日历、通知与媒体", "Clock Flyout for Calendar, Alerts & Media"),
-        desc: () =>
-          t(
-            "点击时间打开月历，滚动切换月份。这里也能查看通知、管理待办和控制音乐。",
-            "Click the clock and scroll to change months, check notifications, manage tasks, or control music. Right-click the clock for a shortcut to Windows Notification Center."
+            "开始菜单支持按应用英文名、空格多词、首字母缩写及中文拼音首字母快速查找，并按相关度优先排序。",
+            "Search apps by executable name, multi-word keywords, acronyms, or Chinese Pinyin initials with relevance ranking."
           ),
       },
       {
         icon: "taskbar",
-        title: () => t("后台应用拖动与悬停提示", "Background Apps Drag & Hover Tips"),
+        title: () => t("内置本地文件搜索", "Built-in Local File Search"),
         desc: () =>
           t(
-            "打开后台应用，拖动托盘图标即可排序。悬停查看提示，右键打开应用菜单。",
-            "Open Background Apps from the status capsule to view tray icons in a grid, drag to reorder them, hover for tooltips, and right-click for app menus."
+            "在开始菜单输入关键词即可同步检索本地文件，结果按「应用」与「文件」两组平铺展示，点击直接打开。",
+            "Find local files right from the Start search bar alongside apps, grouped cleanly into Apps and Files sections."
           ),
       },
       {
-        icon: "performance",
-        title: () => t("AI 剩余额度环", "AI Usage Rings"),
+        icon: "settings",
+        title: () => t("开始菜单完整右键菜单", "Full Start Context Menu"),
         desc: () =>
           t(
-            "额度环位于输入法与时间之间。点击查看各服务的剩余额度、重置时间或手动刷新。",
-            "Check remaining AI quota rings between the IME indicator and clock, and click to view reset times or refresh manually."
-          ),
-      },
-      {
-        icon: "beauty",
-        title: () => t("动画弹性与 Smooth 材质", "Animation Bounce & Smooth Glass"),
-        desc: () =>
-          t(
-            "在「Dock栏美化 → 显示 → 动画弹性」选择无、小或大，调节弹窗的回弹幅度。",
-            "Launchpad, Dock groups, and menus share Smooth glass. Choose None, Low, or High for animation bounce under Dock → Display."
+            "右键应用可直接以管理员身份运行、固定或取消固定到 Dock、打开文件位置、卸载，或点击「更多选项…」在不关闭开始界面的情况下呼出系统原生右键菜单。",
+            "Right-click Start apps to run as administrator, pin or unpin from Dock, open file location, uninstall, or open native Shell options without closing Start."
           ),
       },
     ],

@@ -33,6 +33,7 @@ add_library(lume-control-center STATIC
   platform/windows/control_center/panel_accent.cpp
   platform/windows/control_center/panel_feed.cpp
   platform/windows/control_center/panel_start.cpp
+  platform/windows/control_center/panel_start_search.cpp
   platform/windows/control_center/start_page.cpp
   platform/windows/control_center/panel_antigravity.cpp
   platform/windows/control_center/panel_usage_process.cpp

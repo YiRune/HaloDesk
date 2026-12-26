@@ -16,6 +16,7 @@ pub enum Command {
     RefreshUsage, LaunchApp, StartSearch, ClearSearch, StartPin, OpenCategory, CloseCategory,
     DismissPopup = 70, MenuLaunch, MenuPin, SessionLock, SessionSleep, SessionSignOut, SessionRestart, SessionShutDown,
     CategoryTitle,
+    MenuRunAsAdmin = 79, MenuDockPin, MenuOpenLocation, MenuUninstall, MenuMoreOptions,
     CalendarStep = 90, CalendarZoom, CalendarToday, CalendarPick, CalendarExpand, ClockTab,
     TimeSettings, FocusMinutes, NotificationCenter, NotificationAccess, NotificationPrivacy,
     NoteOpen, NoteDismiss, NotesClear, TaskToggle, TaskEdit, TaskAdd,
@@ -57,10 +58,19 @@ pub struct Sound {
 }
 pub struct Tray { pub id: u64, pub tip: String, pub image: Option<Rc<Bitmap>> }
 pub enum IconRef { Tray(usize), App(usize) }
+pub const APP_MENU_RUN_AS_ADMIN: u32 = 1 << 0;
+pub const APP_MENU_DOCK_PIN: u32 = 1 << 1;
+pub const APP_MENU_DOCK_PINNED: u32 = 1 << 2;
+pub const APP_MENU_OPEN_LOCATION: u32 = 1 << 3;
+pub const APP_MENU_UNINSTALL: u32 = 1 << 4;
+pub const APP_MENU_MORE_OPTIONS: u32 = 1 << 5;
+pub const APP_MENU_IS_FILE: u32 = 1 << 6;
+
 pub struct AppTile {
     pub name: String,
     pub header: bool,
     pub pinned: bool,
+    pub menu_flags: u32,
     pub image: Option<Rc<Bitmap>>,
 }
 pub struct Limit { pub title: String, pub reset: String, pub used: f32 }

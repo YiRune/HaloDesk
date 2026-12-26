@@ -20,7 +20,7 @@ enum class Command {
     Vpn, EnergySaver, Nearby, Captions, Project, Rotation, Option, Microphone,
     RefreshUsage, LaunchApp, StartSearch, ClearSearch, StartPin, OpenCategory, CloseCategory,
     DismissPopup = 70, MenuLaunch, MenuPin, SessionLock, SessionSleep, SessionSignOut, SessionRestart, SessionShutDown,
-    CategoryTitle,
+    CategoryTitle, MenuRunAsAdmin = 79, MenuDockPin, MenuOpenLocation, MenuUninstall, MenuMoreOptions,
     CalendarStep = 90, CalendarZoom, CalendarToday, CalendarPick, CalendarExpand, ClockTab,
     TimeSettings, FocusMinutes, NotificationCenter, NotificationAccess, NotificationPrivacy,
     NoteOpen, NoteDismiss, NotesClear, TaskToggle, TaskEdit, TaskAdd,
@@ -57,11 +57,23 @@ struct UsageSummary {
     int used = -1;
     bool refreshing = false, cliUnavailable = false;
 };
+namespace AppMenuFlags {
+constexpr unsigned RunAsAdmin = 1u << 0;
+constexpr unsigned DockPin = 1u << 1;
+constexpr unsigned DockPinned = 1u << 2;
+constexpr unsigned OpenLocation = 1u << 3;
+constexpr unsigned Uninstall = 1u << 4;
+constexpr unsigned MoreOptions = 1u << 5;
+constexpr unsigned IsFile = 1u << 6;
+}  // namespace AppMenuFlags
+
 struct StartTile {
     std::wstring name;
     std::shared_ptr<const WidgetBitmap> image;
     bool header = false, pinned = false;
     std::size_t app = 0;
+    unsigned menuFlags = 0;
+    bool isFile = false;
 };
 struct PanelMenu {
     Target owner;

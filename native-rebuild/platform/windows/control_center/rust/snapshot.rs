@@ -179,6 +179,7 @@ impl Snapshot {
                     if row.kind == 12 && secondary { st.start.category = Some(st.start.tiles.len()); }
                     let old = previous.and_then(|s| s.start.tiles.get(st.start.tiles.len()));
                     st.start.tiles.push(AppTile { name, header: row.kind == 12, pinned: active,
+                        menu_flags: if row.kind == 13 { row.value as u32 } else { 0 },
                         image: row.image(old.and_then(|i| i.image.as_ref())) });
                 },
                 70 => st.quick_tiles.push((row.value as u32, row.secondary, row.active)),

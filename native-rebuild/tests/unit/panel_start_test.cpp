@@ -113,11 +113,11 @@ void TestEmptyAndOrder() {
 
     page.catalog.synced = true;
     page.catalog.apps = {
-        {L"id.native1", L"Native One", L"Tools", 1},
-        {L"id.native0", L"Native Zero", L"Tools", 0},
-        {L"id.localA", L"Local A", L"Dev", -1},
-        {L"id.localB", L"Local B", L"Dev", -1},
-        {L"id.other", L"Other", L"Dev", -1},
+        {L"id.native1", L"Native One", L"Tools", {}, {}, 1},
+        {L"id.native0", L"Native Zero", L"Tools", {}, {}, 0},
+        {L"id.localA", L"Local A", L"Dev", {}, {}, -1},
+        {L"id.localB", L"Local B", L"Dev", {}, {}, -1},
+        {L"id.other", L"Other", L"Dev", {}, {}, -1},
     };
     anchor.pins = {L"id.localB", L"id.localA"};
     page.Project(anchor, view);
@@ -142,9 +142,9 @@ void TestUnpinRestoreAndSameNameIdentity() {
     StartPage page;
     page.catalog.synced = true;
     page.catalog.apps = {
-        {L"pkg.terminal.stable", L"Terminal", L"Tools", 0},
-        {L"pkg.terminal.preview", L"Terminal", L"Tools", -1},
-        {L"pkg.editor", L"Editor", L"Tools", 1},
+        {L"pkg.terminal.stable", L"Terminal", L"Tools", {}, {}, 0},
+        {L"pkg.terminal.preview", L"Terminal", L"Tools", {}, {}, -1},
+        {L"pkg.editor", L"Editor", L"Tools", {}, {}, 1},
     };
 
     PanelAnchor anchor;
@@ -239,13 +239,13 @@ void TestUnpinRestoreAndSameNameIdentity() {
 void TestGroupingAndBilingualSearch() {
     StartPage page;
     page.catalog.apps = {
-        {L"app.item10", L"Item 10", L"B组", -1},
-        {L"app.item2", L"Item 2", L"B组", -1},
-        {L"app.item1", L"Item 1", L"B组", -1},
-        {L"app.calc", L"计算器", L"系统工具", 0},
-        {L"app.note", L"Note Pad", L"A组", -1},
-        {L"app.code", L"VS Code", L"开发工具", -1},
-        {L"app.git", L"Git Bash", L"开发工具", -1},
+        {L"app.item10", L"Item 10", L"B组", {}, {}, -1},
+        {L"app.item2", L"Item 2", L"B组", {}, {}, -1},
+        {L"app.item1", L"Item 1", L"B组", {}, {}, -1},
+        {L"app.calc", L"计算器", L"系统工具", {}, {}, 0},
+        {L"app.note", L"Note Pad", L"A组", {}, {}, -1},
+        {L"app.code", L"VS Code", L"开发工具", {}, {}, -1},
+        {L"app.git", L"Git Bash", L"开发工具", {}, {}, -1},
     };
     PanelAnchor anchor;
     PanelView view;
@@ -298,7 +298,7 @@ void TestGroupingAndBilingualSearch() {
     view.category = L"B组";
     view.search = L"开发";
     page.Project(anchor, view);
-    Check(view.category.empty() && SectionIds(view, page, L"搜索结果") ==
+    Check(view.category.empty() && SectionIds(view, page, L"应用") ==
               std::vector<std::wstring>{L"app.git", L"app.code"} &&
               PinnedIds(view, page).empty(),
           "search overrides category and matches original merged group name");
@@ -307,14 +307,14 @@ void TestGroupingAndBilingualSearch() {
     view.category.clear();
     view.search = L"计算";
     page.Project(anchor, view);
-    Check(SectionIds(view, page, L"搜索结果") == std::vector<std::wstring>{L"app.calc"} &&
+    Check(SectionIds(view, page, L"应用") == std::vector<std::wstring>{L"app.calc"} &&
               PinnedIds(view, page).empty(),
           "Chinese query matches app name under search results without pinned section");
 
     // English case-insensitive and full-width search.
     view.search = L"ｎｏｔｅ";
     page.Project(anchor, view);
-    Check(SectionIds(view, page, L"搜索结果") == std::vector<std::wstring>{L"app.note"},
+    Check(SectionIds(view, page, L"应用") == std::vector<std::wstring>{L"app.note"},
           "full-width case-insensitive query matches English app name");
 
     // Unmatched search.
@@ -334,7 +334,7 @@ void TestGroupingAndBilingualSearch() {
 
 void TestAppMenuIdentity() {
     StartPage page;
-    page.catalog.apps = {{L"one", L"同名", L"工具", -1}, {L"two", L"同名", L"工具", -1}};
+    page.catalog.apps = {{L"one", L"同名", L"工具", {}, {}, -1}, {L"two", L"同名", L"工具", {}, {}, -1}};
     PanelAnchor anchor;
     int saves = 0;
     anchor.savePins = [&](const auto&, const auto&) { ++saves; return true; };
@@ -360,15 +360,167 @@ void TestAppMenuIdentity() {
     Check(view.menu.Open() && !page.MatchesAppMenu(view, one), "catalog completion preserves the power submenu");
 }
 
+void TestAppMenuFlags() {
+    using namespace lume::platform::windows::control_center::AppMenuFlags;
+    StartPage page;
+    page.catalog.synced = true;
+
+    StartApp win32;
+    win32.id = L"app.win32";
+    win32.name = L"Win32 App";
+    win32.group = L"Tools";
+    win32.filePath = LR"(C:\Apps\Tool.lnk)";
+    win32.shellPath = win32.filePath;
+    win32.pin = -1;
+    win32.canRunAsAdmin = true;
+    win32.canOpenLocation = true;
+
+    StartApp packaged;
+    packaged.id = L"Vendor.Packaged_abc!App";
+    packaged.name = L"Packaged App";
+    packaged.group = L"Tools";
+    packaged.shellPath = L"shell:AppsFolder\\" + packaged.id;
+    packaged.pin = -1;
+    packaged.canRunAsAdmin = false;
+    packaged.canOpenLocation = false;
+
+    page.catalog.apps = {win32, packaged};
+
+    bool dockPinned = false;
+    PanelAnchor anchor;
+    anchor.isDockPinned = [&](const std::wstring& path) {
+        return dockPinned && path == win32.filePath;
+    };
+    anchor.setDockPin = [](const std::wstring&, bool) { return true; };
+    anchor.showShellMenu = [](HWND, POINT, const std::wstring&) { return true; };
+
+    PanelView view;
+    view.page = Page::Start;
+    page.Project(anchor, view);
+
+    const auto win32Slot = static_cast<std::uint32_t>(FindTile(view, page, win32.id, false));
+    const auto pkgSlot = static_cast<std::uint32_t>(FindTile(view, page, packaged.id, false));
+    Check(win32Slot != static_cast<std::uint32_t>(-1) && pkgSlot != static_cast<std::uint32_t>(-1),
+          "both win32 and packaged apps exist in projection");
+
+    const unsigned expectedWin32 = RunAsAdmin | DockPin | OpenLocation | Uninstall | MoreOptions;
+    const unsigned expectedPackaged = Uninstall | MoreOptions;
+    Check(view.start[win32Slot].menuFlags == expectedWin32,
+          "Project sets all Win32 menuFlags when unpinned on Dock");
+    Check(view.start[pkgSlot].menuFlags == expectedPackaged,
+          "Project omits RunAsAdmin, DockPin and OpenLocation for packaged apps");
+
+    // OpenAppMenu refreshes menuFlags dynamically from anchor without re-projecting.
+    dockPinned = true;
+    view.spots = {{{Command::LaunchApp, win32Slot}, {}}, {{Command::LaunchApp, pkgSlot}, {}}};
+    Check(page.OpenAppMenu(view, win32Slot, &anchor) &&
+              view.start[win32Slot].menuFlags == (expectedWin32 | DockPinned),
+          "OpenAppMenu refreshes DockPinned flag for Win32 app");
+
+    // Without Dock pin and shell menu callbacks, those actions are omitted.
+    view.menu = {};
+    anchor.setDockPin = nullptr;
+    anchor.showShellMenu = nullptr;
+    Check(page.OpenAppMenu(view, win32Slot, &anchor) &&
+              view.start[win32Slot].menuFlags == (RunAsAdmin | OpenLocation | Uninstall),
+          "OpenAppMenu omits DockPin and MoreOptions when callbacks are absent");
+    view.menu = {};
+    Check(page.OpenAppMenu(view, pkgSlot, &anchor) &&
+              view.start[pkgSlot].menuFlags == Uninstall,
+          "OpenAppMenu keeps only Uninstall for packaged app without showShellMenu");
+
+    // Re-project with showShellMenu restored and setDockPin still absent.
+    view.menu = {};
+    anchor.showShellMenu = [](HWND, POINT, const std::wstring&) { return true; };
+    page.Project(anchor, view);
+    Check(view.start[pkgSlot].menuFlags == expectedPackaged &&
+              (view.start[win32Slot].menuFlags & (DockPin | DockPinned)) == 0 &&
+              (view.start[win32Slot].menuFlags & MoreOptions) != 0,
+          "Project reflects current setDockPin and showShellMenu callbacks");
+}
+
+void TestEnhancedSearchAndFileResults() {
+    using namespace lume::platform::windows::control_center::AppMenuFlags;
+    StartPage page;
+    page.catalog.apps = {
+        {L"app.vscode", L"Visual Studio Code", L"开发工具", LR"(C:\Apps\Code.exe)", LR"(C:\Apps\Code.exe)", -1, true, true},
+        {L"app.wechat", L"微信", L"社交与通讯", LR"(C:\Apps\WeChat.exe)", LR"(C:\Apps\WeChat.exe)", -1, true, true},
+        {L"app.calc", L"计算器", L"系统工具", {}, L"shell:AppsFolder\\app.calc", -1, false, false},
+        {L"app.mycode", L"My Code Helper", L"工具", {}, L"shell:AppsFolder\\app.mycode", -1, false, false},
+        {L"app.codeprefix", L"Code Runner", L"工具", {}, L"shell:AppsFolder\\app.codeprefix", -1, false, false},
+    };
+    PanelAnchor anchor;
+    anchor.showShellMenu = [](HWND, POINT, const std::wstring&) { return true; };
+    PanelView view;
+    view.page = Page::Start;
+
+    view.search = L"vs code";
+    page.Project(anchor, view);
+    Check(SectionIds(view, page, L"应用") == std::vector<std::wstring>{L"app.vscode"},
+          "multi-word query matches Visual Studio Code");
+
+    view.search = L"vsc";
+    page.Project(anchor, view);
+    Check(!SectionIds(view, page, L"应用").empty() && SectionIds(view, page, L"应用").front() == L"app.vscode",
+          "acronym query matches Visual Studio Code");
+
+    view.search = L"wechat";
+    page.Project(anchor, view);
+    Check(SectionIds(view, page, L"应用") == std::vector<std::wstring>{L"app.wechat"},
+          "executable stem query matches localized app name");
+
+    view.search = L"wx";
+    page.Project(anchor, view);
+    Check(SectionIds(view, page, L"应用") == std::vector<std::wstring>{L"app.wechat"},
+          "Chinese Pinyin initials match WeChat");
+
+    view.search = L"jsq";
+    page.Project(anchor, view);
+    Check(SectionIds(view, page, L"应用") == std::vector<std::wstring>{L"app.calc"},
+          "Chinese Pinyin initials match Calculator");
+
+    view.search = L"code";
+    page.Project(anchor, view);
+    const auto ranked = SectionIds(view, page, L"应用");
+    const auto pos = [&](const std::wstring& id) {
+        const auto it = std::find(ranked.begin(), ranked.end(), id);
+        return it == ranked.end() ? ranked.size() : static_cast<std::size_t>(it - ranked.begin());
+    };
+    Check(ranked.size() == 3 && pos(L"app.vscode") < pos(L"app.mycode") &&
+              pos(L"app.codeprefix") < pos(L"app.mycode"),
+          "exact exe stem and name prefix rank ahead of mid-string match");
+
+    // File search section projects under L"文件" with IsFile flags and file context menu support.
+    page.files = {{L"start:file-search:C:\\Docs\\notes.txt", L"notes.txt", LR"(C:\Docs\notes.txt)"}};
+    page.filesQuery = L"notes";
+    view.search = L"notes";
+    page.Project(anchor, view);
+    std::uint32_t fileSlot = static_cast<std::uint32_t>(-1);
+    for (std::size_t i = 0; i < view.start.size(); ++i) {
+        if (!view.start[i].header && view.start[i].isFile) {
+            fileSlot = static_cast<std::uint32_t>(i);
+            break;
+        }
+    }
+    Check(fileSlot != static_cast<std::uint32_t>(-1) && page.Resolve(view, fileSlot) == nullptr &&
+              page.ResolveFile(view, fileSlot) != nullptr &&
+              page.ResolveFile(view, fileSlot)->path == LR"(C:\Docs\notes.txt)" &&
+              view.start[fileSlot].menuFlags == (IsFile | OpenLocation | MoreOptions),
+          "file search results project with IsFile flags and ResolveFile");
+    view.spots = {{{Command::LaunchApp, fileSlot}, {}}};
+    Check(page.OpenAppMenu(view, fileSlot, &anchor) && page.MatchesAppMenu(view, fileSlot),
+          "file search tile supports OpenAppMenu and MatchesAppMenu");
+}
+
 void TestCategoryPreviewIconsAndEviction() {
     StartPage page;
     // SmallGroup has 4 items, with its fourth app in the preview.
     // BigGroup has 8 items (0..7); OpenCategory should request preview indices 3..6 only.
     for (int i = 0; i < 4; ++i) {
-        page.catalog.apps.push_back({L"small." + std::to_wstring(i), L"Small " + std::to_wstring(i), L"SmallGroup", -1});
+        page.catalog.apps.push_back({L"small." + std::to_wstring(i), L"Small " + std::to_wstring(i), L"SmallGroup", {}, {}, -1});
     }
     for (int i = 0; i < 8; ++i) {
-        page.catalog.apps.push_back({L"big." + std::to_wstring(i), L"Big " + std::to_wstring(i), L"BigGroup", -1});
+        page.catalog.apps.push_back({L"big." + std::to_wstring(i), L"Big " + std::to_wstring(i), L"BigGroup", {}, {}, -1});
     }
 
     PanelAnchor anchor;
@@ -416,7 +568,7 @@ void TestCategoryPreviewIconsAndEviction() {
 
     // Eviction protection: grow cache past 108 entries while only BigGroup's OpenCategory header is in spots.
     for (int i = 0; i < 120; ++i) {
-        page.catalog.apps.push_back({L"pad." + std::to_wstring(i), L"Pad " + std::to_wstring(i), L"PadGroup", -1});
+        page.catalog.apps.push_back({L"pad." + std::to_wstring(i), L"Pad " + std::to_wstring(i), L"PadGroup", {}, {}, -1});
     }
     page.Project(anchor, view);
     const std::size_t bigHeaderAfter = findHeader(L"BigGroup");
@@ -565,6 +717,8 @@ int main() {
     TestUnpinRestoreAndSameNameIdentity();
     TestGroupingAndBilingualSearch();
     TestAppMenuIdentity();
+    TestAppMenuFlags();
+    TestEnhancedSearchAndFileResults();
     TestCategoryPreviewIconsAndEviction();
     TestIconBatchDedupLimitAndEviction();
     if (failures) return 1;

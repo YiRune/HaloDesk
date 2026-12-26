@@ -16,11 +16,27 @@ const CAPTION: f32 = 36.;
 struct Layout {
     grid: Range<usize>,
     categories: Vec<Range<usize>>,
+    sections: Vec<(usize, Range<usize>)>,
     side: f32,
 }
 impl Layout {
     fn new(st: &Start, width: f32) -> Self {
         let tiles = &st.tiles;
+        let side = (width - GAP * (GROUPS-1) as f32) / GROUPS as f32;
+        if !st.query.is_empty() {
+            let mut sections = Vec::new();
+            let mut head = None;
+            for i in tiles.iter().enumerate().filter_map(|(i, t)| t.header.then_some(i)) {
+                if let Some(h) = head {
+                    if h + 1 < i { sections.push((h, h + 1..i)); }
+                }
+                head = Some(i);
+            }
+            if let Some(h) = head {
+                if h + 1 < tiles.len() { sections.push((h, h + 1..tiles.len())); }
+            }
+            return Self { grid: 0..0, categories: Vec::new(), sections, side };
+        }
         let mut titles = tiles.iter().enumerate().filter_map(|(i,t)| t.header.then_some(i));
         let first = titles.next().map_or(0, |i| i + 1);
         let last = titles.next().unwrap_or(tiles.len());
@@ -30,10 +46,15 @@ impl Layout {
             if head + 1 < end { categories.push(head + 1..end); }
             head = end;
         }
-        let side = (width - GAP * (GROUPS-1) as f32) / GROUPS as f32;
-        Self { grid: first..last, categories, side }
+        Self { grid: first..last, categories, sections: Vec::new(), side }
     }
     fn height(&self) -> f32 {
+        if !self.sections.is_empty() {
+            let total: f32 = self.sections.iter()
+                .map(|(_, items)| HEADER + items.len().div_ceil(COLS) as f32 * TILE)
+                .sum();
+            return total + 8. * (self.sections.len() - 1) as f32;
+        }
         let grid = HEADER + self.grid.len().div_ceil(COLS) as f32 * TILE;
         if self.categories.is_empty() { return grid; }
         grid + HEADER + 8. + (self.side + CAPTION) * self.categories.len().div_ceil(GROUPS) as f32
@@ -46,13 +67,13 @@ pub fn draw(ui: &mut Ui) {
     let top = a.cut_top(44.);
     ui.p.fill(top, 18., c.well);
     let search = ui.out.spots.len();
-    ui.spot(top, "搜索应用", 18., Command::StartSearch.at(0));
+    ui.spot(top, "搜索应用和文件", 18., Command::StartSearch.at(0));
     let mut field = top.inset(14., 0.);
     ui.p.icon('\u{E721}', field.cut_left(22.), 16., c.dim);
     field.cut_left(8.);
     let preedit = &st.start.preedit;
     if st.start.query.is_empty() && preedit.is_empty() {
-        ui.text("搜索应用", field, 15., 400, c.dim);
+        ui.text("搜索应用和文件", field, 15., 400, c.dim);
     } else {
         ui.icon_button(field.cut_right(32.), '\u{E711}', "清空搜索", Command::ClearSearch.at(0));
         let width = ui.p.measure(&st.start.query, 15., 400);
@@ -86,7 +107,7 @@ pub fn draw(ui: &mut Ui) {
         ui.text(&st.message, foot.inset(6., 0.), 12., 400, c.dim);
     }
     if st.start.tiles.is_empty() {
-        let hint = if !st.start.query.is_empty() { "没有匹配的应用" }
+        let hint = if !st.start.query.is_empty() { "没有匹配的应用或文件" }
             else if !st.message.is_empty() { &st.message } else { "暂无应用" };
         ui.center(hint, a, 14., 500, c.dim);
     } else {
@@ -206,6 +227,18 @@ pub fn body(ui: &mut Ui, mut a: Rect) {
     let st = &ui.st.start;
     let Some(first) = st.tiles.first() else { return };
     let layout = Layout::new(st, a.w);
+    if !st.query.is_empty() {
+        for (pos, (head, mut items)) in layout.sections.into_iter().enumerate() {
+            if pos > 0 { a.cut_top(8.); }
+            ui.text(&st.tiles[head].name, a.cut_top(HEADER), 14., 600, ui.c.text);
+            while !items.is_empty() {
+                for (i, r) in items.by_ref().take(COLS).zip(a.cut_top(TILE).columns(COLS, 0.)) {
+                    app(ui, i, r.inset(1., 2.), true);
+                }
+            }
+        }
+        return;
+    }
     ui.text(&first.name, a.cut_top(HEADER), 14., 600, ui.c.text);
     let mut grid = layout.grid;
     while !grid.is_empty() {
@@ -231,7 +264,7 @@ mod tests {
 
     #[test]
     fn folder_uses_original_slots_and_caps_the_viewport_without_changing_the_grid() {
-        let tile = |header| AppTile { name: String::new(), image: None, header, pinned: false };
+        let tile = |header| AppTile { name: String::new(), image: None, header, pinned: false, menu_flags: 0 };
         let mut st = Start::default();
         st.tiles.extend([tile(true), tile(false), tile(true)]);
         st.tiles.extend((0..43).map(|_| tile(false)));
@@ -254,5 +287,26 @@ mod tests {
         st.category = Some(2);
         st.query = "工具".into();
         assert!(folder_items(&st).is_none());
+    }
+
+    #[test]
+    fn search_layout_uses_flat_sections_for_apps_and_files() {
+        let tile = |name: &str, header| AppTile {
+            name: name.into(),
+            image: None,
+            header,
+            pinned: false,
+            menu_flags: 0,
+        };
+        let mut st = Start::default();
+        st.query = "报告".into();
+        st.tiles.push(tile("应用", true));
+        st.tiles.extend((0..2).map(|i| tile(&format!("app-{i}"), false)));
+        st.tiles.push(tile("文件", true));
+        st.tiles.extend((0..7).map(|i| tile(&format!("file-{i}"), false)));
+        let layout = Layout::new(&st, 572.);
+        assert!(layout.categories.is_empty());
+        assert_eq!(layout.sections, vec![(0, 1..3), (3, 4..11)]);
+        assert_eq!(layout.height(), (HEADER + TILE) + 8. + (HEADER + 2. * TILE));
     }
 }

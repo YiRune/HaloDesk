@@ -192,7 +192,8 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
         for (const auto& tile : v.start) {
             const bool selected = tile.header && &tile != &v.start.front() && v.search.empty() &&
                                   !v.category.empty() && tile.name == v.category;
-            Row row{tile.name, nullptr, 0, 0, tile.header ? RowKind::Group : RowKind::App, 0, tile.pinned, selected};
+            Row row{tile.name, nullptr, 0, 0, tile.header ? RowKind::Group : RowKind::App,
+                    tile.header ? 0 : static_cast<int>(tile.menuFlags), tile.pinned, selected};
             if (HasPixels(tile.image)) {
                 row.pixels = tile.image->pixels.data();
                 row.width = tile.image->width;

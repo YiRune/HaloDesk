@@ -130,6 +130,53 @@ void TestAppMenu(SmoothSurface& surface, PanelView& view, unsigned dpi, std::uin
           SameRect(view.Find({Command::LaunchApp, slot})->bounds, tile), "dismiss restores owner without scrolling");
 }
 
+void TestFullAppMenu(SmoothSurface& surface, PanelView& view, unsigned dpi, std::uint32_t slot) {
+    const auto* owner = view.Find({Command::LaunchApp, slot});
+    Check(owner != nullptr, "full app menu opener is visible");
+    const auto tile = owner->bounds;
+    const auto scroll = view.scroll;
+    const auto savedFlags = view.start[slot].menuFlags;
+    const unsigned baseFlags = AppMenuFlags::RunAsAdmin | AppMenuFlags::DockPin |
+                               AppMenuFlags::OpenLocation | AppMenuFlags::Uninstall |
+                               AppMenuFlags::MoreOptions;
+    const auto width = view.PanelWidth(), height = view.Height();
+    for (const bool dockPinned : {false, true}) {
+        view.start[slot].menuFlags = baseFlags | (dockPinned ? AppMenuFlags::DockPinned : 0u);
+        view.menu.owner = {Command::LaunchApp, slot};
+        view.menu.x = static_cast<unsigned>(tile.x + tile.width * .5f);
+        view.menu.y = static_cast<unsigned>(tile.y + tile.height * .5f);
+        Draw(surface, view, dpi);
+        Check(view.spots.size() == 7 && !view.Find({Command::CloseCategory}) &&
+              !view.Find({Command::LaunchApp, slot}) && !surface.Scroll(view, -56.f),
+              "full app menu shows all 7 commands and blocks background input");
+        for (const auto cmd : {Command::MenuLaunch, Command::MenuRunAsAdmin, Command::MenuPin,
+                               Command::MenuDockPin, Command::MenuOpenLocation,
+                               Command::MenuUninstall, Command::MenuMoreOptions}) {
+            const auto* spot = view.Find({cmd, slot});
+            Check(spot != nullptr, "full app menu command present");
+            const auto& r = spot->bounds;
+            Check(r.x >= 0 && r.y >= 0 && r.x + r.width <= width && r.y + r.height <= height &&
+                  r.width > 0 && r.height == 34.f, "full app menu command bounds inside panel");
+        }
+        float x = static_cast<float>(view.menu.x), y = static_cast<float>(view.menu.y);
+        Check(surface.Hit(x, y).command == Command::DismissPopup,
+              "full app menu right-click origin only dismisses");
+        for (const auto before : {Command::MenuRunAsAdmin, Command::MenuDockPin}) {
+            const auto row = view.Find({before, slot})->bounds;
+            x = row.x + 20.f;
+            y = row.y + row.height + 4.f;
+            Check(view.MenuDivider(x, y) && surface.Hit(x, y).command == Command::Empty,
+                  "full app menu separator is inert");
+        }
+        view.menu = {};
+        Draw(surface, view, dpi);
+        Check(view.scroll == scroll && view.Find({Command::LaunchApp, slot}) &&
+              SameRect(view.Find({Command::LaunchApp, slot})->bounds, tile),
+              "dismissing full app menu restores owner without scrolling");
+    }
+    view.start[slot].menuFlags = savedFlags;
+}
+
 void TestFolderEdges(SmoothSurface& surface, PanelView& view, unsigned dpi) {
     for (const auto& edge : std::array<std::pair<float, float>, 4>{{{0.f, .5f}, {1.f, .5f}, {.5f, 0.f}, {.5f, 1.f}}}) {
         auto g = Geometry(view, dpi);
@@ -781,6 +828,7 @@ void TestPanel() {
               view.Find({Command::LaunchApp, 1}) && !view.Find({Command::OpenCategory}) &&
               !view.Find({Command::CloseCategory}), "start page search clear and launch");
         TestAppMenu(surface, view, dpi, 1);
+        TestFullAppMenu(surface, view, dpi, 1);
 
         view.search.clear();
         view.category.clear();

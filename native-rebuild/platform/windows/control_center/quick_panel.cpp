@@ -9,7 +9,9 @@
 #include "platform/windows/widget_ui/window_layer_policy.h"
 #include "platform/windows/control_center/panel_picker.h"
 #include "platform/windows/control_center/start_page.h"
+#include "platform/windows/control_center/panel_start_search.h"
 #include "platform/windows/control_center/panel_session_menu.h"
+#include "platform/windows/organizer/organizer_icon_protocol.h"
 #include <dwmapi.h>
 #include <windowsx.h>
 #include <imm.h>
@@ -26,6 +28,7 @@ constexpr auto ClassName = lume::window_ids::QuickPanelClass;
 constexpr UINT_PTR RefreshWifi = 0x287, Settle = 0x288, TrayRefresh = 0x289, TrayScroll = 0x28a;
 constexpr UINT_PTR TrayMenu = 0x28b, TrayTip = 0x28c;
 constexpr UINT_PTR TrayInventory = 0x28d;
+constexpr UINT_PTR StartFileSearch = 0x28e, ShellMenuGuard = 0x28f;
 constexpr UINT TrayTipDelayMs = 150, TrayTipSwitchMs = 65;
 constexpr UINT_PTR TileHover = 0x29e;
 enum class MenuStep : unsigned { KeepWaiting, TrackOwner, WaitForExit, Clear, Close, Restore };
@@ -55,7 +58,10 @@ struct QuickPanel::Impl {
     StartPage start;
     bool pendingStartIcons = false;
     bool suppressPopupChar = false;
+    bool shellMenuOpen = false;
+    unsigned fileSearchSeq = 0;
     Target categoryFocus, menuFocus;
+    POINT menuScreenPoint{};
     HIMC defaultIme = nullptr;
     bool composing = false;
     wchar_t highSurrogate = 0;
@@ -152,6 +158,8 @@ struct QuickPanel::Impl {
         const bool restore = visible;
         secret.reset();
         changing = trayPending = false;
+        shellMenuOpen = false;
+        ++fileSearchSeq;
         drag.Finish(view.devices.tray, false);
         dragPlace = 0;
         scrollStep = 0;
@@ -164,6 +172,8 @@ struct QuickPanel::Impl {
             KillTimer(hwnd, TrayRefresh);
             KillTimer(hwnd, TrayInventory);
             KillTimer(hwnd, TrayScroll);
+            KillTimer(hwnd, ShellMenuGuard);
+            KillTimer(hwnd, StartFileSearch);
             CancelTip();
             StopTileHover();
             EndTrayMenu();
@@ -191,11 +201,15 @@ struct QuickPanel::Impl {
         EndTrayMenu();
         secret.reset();
         changing = false;
+        shellMenuOpen = false;
+        ++fileSearchSeq;
         if (deactivated && anchor.entry != Page::Start) dismissed = AnimationSeconds();
         if (reduced) { Hide(); return; }
         sliding = false;
         if (GetCapture() == hwnd) ReleaseCapture();
         KillTimer(hwnd, RefreshWifi);
+        KillTimer(hwnd, ShellMenuGuard);
+        KillTimer(hwnd, StartFileSearch);
         backend->Begin();
         changedAt = AnimationSeconds();
         if (!surface.Present(view, geometry, true)) { Hide(); return; }
@@ -758,6 +772,17 @@ struct QuickPanel::Impl {
     void ProjectStart() {
         ResetInteraction();
         if (!view.HasPopup() && view.scroll > 0) surface.Scroll(view, -view.scrollLimit);
+        if (view.search.empty()) {
+            if (hwnd) KillTimer(hwnd, StartFileSearch);
+            ++fileSearchSeq;
+            start.files.clear();
+            start.filesQuery.clear();
+        } else if (start.filesQuery != view.search) {
+            if (hwnd) {
+                KillTimer(hwnd, StartFileSearch);
+                SetTimer(hwnd, StartFileSearch, 140, nullptr);
+            }
+        }
         start.Project(anchor, view);
         Invalidate();
     }
@@ -798,12 +823,17 @@ struct QuickPanel::Impl {
             if (!view.category.empty()) return;
             view.menu.owner = owner;
         } else {
-            if (!start.OpenAppMenu(view, owner.index)) return;
+            if (!start.OpenAppMenu(view, owner.index, &anchor)) return;
             if (point) {
                 const auto pos = Local(*point);
                 x = pos.first;
                 y = pos.second;
-            } else y += b.height * .5f;
+                menuScreenPoint = *point;
+            } else {
+                y += b.height * .5f;
+                menuScreenPoint = {destination.left + std::lround(x * dpi / 96.f),
+                                   destination.top + std::lround(y * dpi / 96.f)};
+            }
         }
         view.menu.x = static_cast<unsigned>(std::lround(std::max(x, 0.f)));
         view.menu.y = static_cast<unsigned>(std::lround(std::max(y, 0.f)));
@@ -825,7 +855,10 @@ struct QuickPanel::Impl {
         if (!start.MatchesAppMenu(view, choice.index)) { DismissPopup(false); return; }
         if (choice.command == Cmd::MenuLaunch) {
             DismissPopup(false);
-            LaunchApp(choice.index);
+            LaunchApp(choice.index, false);
+        } else if (choice.command == Cmd::MenuRunAsAdmin) {
+            DismissPopup(false);
+            LaunchApp(choice.index, true);
         } else if (choice.command == Cmd::MenuPin) {
             const bool pinned = view.menu.pinned;
             view.menu = {};
@@ -834,6 +867,78 @@ struct QuickPanel::Impl {
                                  : L"未能保存固定项";
             if (saved) start.Project(anchor, view);
             RefreshPopup();
+        } else if (choice.command == Cmd::MenuDockPin) {
+            const auto* app = start.Resolve(view, choice.index);
+            const bool dockPinned = (view.start[choice.index].menuFlags & AppMenuFlags::DockPinned) != 0;
+            view.menu = {};
+            const bool saved = app && !app->filePath.empty() && anchor.setDockPin &&
+                               anchor.setDockPin(app->filePath, !dockPinned);
+            view.message = saved ? (dockPinned ? L"已从 Dock 取消固定" : L"已固定到 Dock")
+                                 : L"未能更新 Dock 固定项";
+            if (saved) start.Project(anchor, view);
+            RefreshPopup();
+        } else if (choice.command == Cmd::MenuOpenLocation) {
+            if (const auto* file = start.ResolveFile(view, choice.index)) {
+                const auto path = file->path;
+                DismissPopup(false);
+                changing = true;
+                backend->Async(hwnd, [this, path] {
+                    bool ok = false;
+                    try { ok = OpenStartFileLocation(path); } catch (...) {}
+                    return [this, ok] {
+                        changing = false;
+                        if (ok) Close();
+                        else { view.message = L"无法打开文件位置"; Invalidate(); }
+                    };
+                });
+                return;
+            }
+            const auto* app = start.Resolve(view, choice.index);
+            if (!app) { DismissPopup(false); return; }
+            const auto id = app->id;
+            DismissPopup(false);
+            changing = true;
+            backend->Async(hwnd, [this, id] {
+                bool ok = false;
+                try { ok = OpenStartAppLocation(id); } catch (...) {}
+                return [this, ok] {
+                    changing = false;
+                    if (ok) Close();
+                    else { view.message = L"无法打开文件位置"; Invalidate(); }
+                };
+            });
+        } else if (choice.command == Cmd::MenuUninstall) {
+            const auto* app = start.Resolve(view, choice.index);
+            if (!app) { DismissPopup(false); return; }
+            const auto id = app->id;
+            DismissPopup(false);
+            changing = true;
+            backend->Async(hwnd, [this, id] {
+                bool ok = false;
+                try { ok = UninstallStartApp(id); } catch (...) {}
+                return [this, ok] {
+                    changing = false;
+                    if (ok) Close();
+                    else { view.message = L"无法打开卸载程序"; Invalidate(); }
+                };
+            });
+        } else if (choice.command == Cmd::MenuMoreOptions) {
+            const auto* app = start.Resolve(view, choice.index);
+            const auto* file = app ? nullptr : start.ResolveFile(view, choice.index);
+            const auto shellPath = app ? app->shellPath : (file ? file->path : std::wstring{});
+            const auto point = menuScreenPoint;
+            auto showShell = anchor.showShellMenu;
+            view.menu = {};
+            RefreshPopup();
+            if (!open) return;
+            if (showShell && !shellPath.empty()) {
+                shellMenuOpen = true;
+                SetTimer(hwnd, ShellMenuGuard, 500, nullptr);
+                if (!showShell(hwnd, point, shellPath)) {
+                    shellMenuOpen = false;
+                    KillTimer(hwnd, ShellMenuGuard);
+                }
+            }
         }
     }
     void LoadStart() {
@@ -849,34 +954,69 @@ struct QuickPanel::Impl {
         });
     }
     void LoadIcons() {
-        if (!open || view.page != Page::Start || start.fetching) return;
-        auto request = start.MissingIcons(view);
-        if (request.empty()) return;
-        backend->Async(hwnd, [this, batch = std::move(request)] {
-            StartPage::Icons icons;
-            for (const auto& item : batch) {
-                try { icons.emplace_back(item.first, ReadStartIcon(item.second)); } catch (...) {}
+        if (!open || view.page != Page::Start) return;
+        if (!start.fetching) {
+            auto request = start.MissingIcons(view);
+            if (!request.empty()) {
+                backend->Async(hwnd, [this, batch = std::move(request)] {
+                    StartPage::Icons icons;
+                    for (const auto& item : batch) {
+                        try { icons.emplace_back(item.first, ReadStartIcon(item.second)); } catch (...) {}
+                    }
+                    return [this, data = std::move(icons)]() mutable {
+                        if (!open || view.page != Page::Start) return;
+                        start.Supply(view, std::move(data));
+                        // The hit map did not change. Keep filling it in the background,
+                        // but never re-rasterize the entire opening grid for every batch.
+                        if (entering && AnimationSeconds() - changedAt < .145) {
+                            pendingStartIcons = true;
+                            LoadIcons();
+                        } else Invalidate();
+                    };
+                });
             }
-            return [this, data = std::move(icons)]() mutable {
-                if (!open || view.page != Page::Start) return;
-                start.Supply(view, std::move(data));
-                // The hit map did not change. Keep filling it in the background,
-                // but never re-rasterize the entire opening grid for every batch.
-                if (entering && AnimationSeconds() - changedAt < .145) {
-                    pendingStartIcons = true;
-                    LoadIcons();
-                } else Invalidate();
-            };
-        });
+        }
+        if (!start.fetchingFiles) {
+            auto fileRequest = start.MissingFileIcons(view);
+            if (!fileRequest.empty()) {
+                backend->Async(hwnd, [this, batch = std::move(fileRequest)] {
+                    StartPage::FileIcons icons;
+                    for (const auto& path : batch) {
+                        try { icons.emplace_back(path, ReadStartFileIcon(path)); } catch (...) {}
+                    }
+                    return [this, data = std::move(icons)]() mutable {
+                        if (!open || view.page != Page::Start) return;
+                        start.SupplyFileIcons(view, std::move(data));
+                        if (entering && AnimationSeconds() - changedAt < .145) {
+                            pendingStartIcons = true;
+                            LoadIcons();
+                        } else Invalidate();
+                    };
+                });
+            }
+        }
     }
-    void LaunchApp(std::size_t slot) {
+    void LaunchApp(std::size_t slot, bool elevated = false) {
         if (!open || view.page != Page::Start || changing) return;
+        if (const auto* file = start.ResolveFile(view, slot)) {
+            changing = true;
+            backend->Async(hwnd, [this, path = file->path] {
+                bool ok = false;
+                try { ok = OpenStartFile(path); } catch (...) {}
+                return [this, ok] {
+                    changing = false;
+                    if (ok) Close();
+                    else { view.message = L"无法打开文件"; Invalidate(); }
+                };
+            });
+            return;
+        }
         const auto* app = start.Resolve(view, slot);
         if (!app) return;
         changing = true;
-        backend->Async(hwnd, [this, id = app->id] {
+        backend->Async(hwnd, [this, id = app->id, elevated] {
             bool ok = false;
-            try { ok = LaunchStartApp(id); } catch (...) {}
+            try { ok = LaunchStartApp(id, elevated); } catch (...) {}
             return [this, ok] {
                 changing = false;
                 if (ok) Close();
@@ -1198,8 +1338,10 @@ struct QuickPanel::Impl {
             else LaunchApp(t.index);
             return;
         case Cmd::StartPin: OpenMenu({Cmd::LaunchApp, t.index}, point); return;
-        case Cmd::DismissPopup: case Cmd::MenuLaunch: case Cmd::MenuPin: case Cmd::SessionLock:
-        case Cmd::SessionSleep: case Cmd::SessionSignOut: case Cmd::SessionRestart: case Cmd::SessionShutDown:
+        case Cmd::DismissPopup: case Cmd::MenuLaunch: case Cmd::MenuPin: case Cmd::MenuRunAsAdmin:
+        case Cmd::MenuDockPin: case Cmd::MenuOpenLocation: case Cmd::MenuUninstall: case Cmd::MenuMoreOptions:
+        case Cmd::SessionLock: case Cmd::SessionSleep: case Cmd::SessionSignOut: case Cmd::SessionRestart:
+        case Cmd::SessionShutDown:
             return; // Never forward stale submenu actions to the Dock.
         case Cmd::StartSearch: keyFocus = {}; SetFocus(hwnd); return;
         case Cmd::ClearSearch: CancelComposition(); view.search.clear(); ProjectStart(); return;
@@ -1519,7 +1661,43 @@ struct QuickPanel::Impl {
             if (GetCapture() == window) self->deferredResults = w;
             else if (self->backend) self->backend->Dispatch(w);
             return 0;
+        case organizer_icon_ipc::ContextMenuFinishedMessage:
+            self->shellMenuOpen = false;
+            KillTimer(window, ShellMenuGuard);
+            return 0;
         case WM_TIMER:
+            if (w == StartFileSearch) {
+                KillTimer(window, StartFileSearch);
+                if (self->open && self->view.page == Page::Start && !self->view.search.empty()) {
+                    const auto seq = ++self->fileSearchSeq;
+                    const auto query = self->view.search;
+                    self->backend->Async(window, [self, seq, query] {
+                        std::vector<StartFileResult> results;
+                        try { results = SearchStartFiles(query, 18); } catch (...) {}
+                        return [self, seq, query, data = std::move(results)]() mutable {
+                            if (!self->open || self->view.page != Page::Start ||
+                                seq != self->fileSearchSeq || self->view.search != query) return;
+                            self->start.files = std::move(data);
+                            self->start.filesQuery = query;
+                            self->start.Project(self->anchor, self->view);
+                            self->Invalidate();
+                            self->LoadIcons();
+                        };
+                    });
+                }
+                return 0;
+            }
+            if (w == ShellMenuGuard) {
+                if (!self->shellMenuOpen || !self->open) {
+                    KillTimer(window, ShellMenuGuard);
+                    return 0;
+                }
+                if (!FindWindowW(L"LumeShellContextMenuOwner", nullptr) && GetForegroundWindow() == window) {
+                    self->shellMenuOpen = false;
+                    KillTimer(window, ShellMenuGuard);
+                }
+                return 0;
+            }
             if (w == TileHover) {
                 const int page = self->tileHoverPage;
                 self->StopTileHover();
@@ -1569,6 +1747,7 @@ struct QuickPanel::Impl {
             return 0;
         case WM_ACTIVATE:
             if (self->trackingMenu) self->CheckTrayMenu(false);
+            else if (self->shellMenuOpen) {}
             else if (LOWORD(w) == WA_INACTIVE &&
                      (self->view.page != Page::Start || reinterpret_cast<HWND>(l) != self->visual)) self->Close(true);
             return 0;
