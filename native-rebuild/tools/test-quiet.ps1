@@ -94,9 +94,12 @@ function Invoke-HaloTestGroup([string]$Name, [string]$Program, [string[]]$Argume
     $counts = [ordered]@{ passed = 0; failed = 0; skipped = 0 }
     foreach ($line in Get-Content -LiteralPath $log) {
         if ($Program -eq 'ctest') {
-            if ($line -match 'Test\s+#\d+: .+\.\.\.\s+Passed\b') { $counts.passed++ }
-            elseif ($line -match 'Test\s+#\d+: .+\.\.\.\s+\**Skipped') { $counts.skipped++ }
-            elseif ($line -match 'Test\s+#\d+: .+\.\.\.\s+\*\*\*') { $counts.failed++ }
+            # CTest can put ***Failed directly against the dot padding.
+            if ($line -match 'Test\s+#\d+: .+\.{3,}\s*(?<result>Passed\b|\**Skipped\b|\*\*\*|Not Run\b)') {
+                if ($Matches.result -eq 'Passed') { $counts.passed++ }
+                elseif ($Matches.result -like '*Skipped') { $counts.skipped++ }
+                else { $counts.failed++ }
+            }
         } elseif ($line -match '^[ℹ#]\s+(pass|fail|skipped)\s+(\d+)') {
             $field = @{ pass='passed'; fail='failed'; skipped='skipped' }[$Matches[1]]
             $counts[$field] = [int]$Matches[2]

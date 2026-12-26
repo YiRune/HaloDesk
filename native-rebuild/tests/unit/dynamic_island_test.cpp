@@ -1252,11 +1252,8 @@ void CheckReminderHistory() {
     SendMessageW(window.Handle(), WM_LBUTTONUP, 0, held);
     Check(deleted == 0, "a newer snapshot cancels a held delete before it can affect the next row");
     window.Settle();
-    POINT point{100, 100};
-    ClientToScreen(window.Handle(), &point);
     for (int i = 0; i < 10; ++i)
-        SendMessageW(window.Handle(), WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(-WHEEL_DELTA)),
-                     MAKELPARAM(point.x, point.y));
+        WheelAt(window.Handle(), 100, 100, -WHEEL_DELTA);
     window.Settle();
     Check(window.Page() == IslandPage::History, "the vertical wheel scrolls history without changing tabs");
     Click(window.Handle(), 100, 237);
