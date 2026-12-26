@@ -15,7 +15,7 @@ enum class Command {
     Privacy, Network, Output, Mode, Plan, ChannelMute, Appearance,
     TilePage, RetryBrightness, Connect, CancelConnect, Pair, Airplane, Hotspot,
     Vpn, EnergySaver, Nearby, Captions, Project, Rotation, Option, Microphone,
-    RefreshUsage, LaunchApp, StartSearch, ClearSearch, StartPin
+    RefreshUsage, LaunchApp, StartSearch, ClearSearch, StartPin, OpenCategory, CloseCategory
 };
 enum class Page { Main, Wifi, Bluetooth, Sound, Power, Background, Vpn, Access, Project, Usage, Start };
 struct Target {
@@ -45,7 +45,7 @@ struct UsageSummary {
     std::shared_ptr<const std::vector<UsageLine>> lines;
     std::array<int, 3> rings{{-1, -1, -1}};
     int used = -1;
-    bool refreshing = false;
+    bool refreshing = false, cliUnavailable = false;
 };
 struct StartTile {
     std::wstring name;
@@ -55,7 +55,7 @@ struct StartTile {
 };
 struct PanelView {
     UsageSummary usage;
-    std::wstring search;
+    std::wstring search, category;
     std::vector<StartTile> start;
     bool synced = false;
     float PanelWidth() const { return page == Page::Start ? 640.f : Width; }

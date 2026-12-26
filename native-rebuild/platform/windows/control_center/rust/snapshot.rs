@@ -160,11 +160,12 @@ impl Snapshot {
                     if let Some(used) = st.usage.rings.get_mut(row.secondary as usize) {
                         *used = (0..=100).contains(&row.value).then_some(row.value as f32 / 100.);
                     }
-                    st.usage.refreshing = active;
+                    st.usage.refreshing = row.active & 1 != 0;
+                    st.usage.cli_unavailable = row.active & 2 != 0;
                 },
                 9 => st.usage.lines.push(Limit { title: name, reset: String::new(), used: row.value.clamp(0, 100) as f32 / 100. }),
                 10 => if let Some(limit) = st.usage.lines.last_mut() { limit.reset = name; },
-                11 => { st.start.query = name; st.start.synced = active; },
+                11 => { st.start.query = name; st.start.synced = active; st.start.category = secondary; },
                 12 | 13 => {
                     let old = previous.and_then(|s| s.start.tiles.get(st.start.tiles.len()));
                     st.start.tiles.push(AppTile { name, header: row.kind == 12, pinned: active,

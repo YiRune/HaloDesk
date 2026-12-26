@@ -1,4 +1,5 @@
 #include "platform/windows/control_center/start_page.h"
+#include "platform/windows/control_center/panel_start_identity.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -80,6 +81,24 @@ std::vector<std::wstring> SectionIds(const PanelView& view, const StartPage& pag
         if (app) ids.push_back(app->id);
     }
     return ids;
+}
+
+void TestShortcutIdentity() {
+    using namespace lume::platform::windows::control_center::start_identity;
+    const Identity registered{L"Vendor.Tool", {}, LR"(C:\Apps\Tool.exe)", {}, true};
+    Identity link{L"vendor.tool", LR"(C:\Links\Shortcut.lnk)", {}, {}};
+    Check(Matches(link, L"app", registered), "virtual link matches its registered app without an EXE path");
+    link.modelId.clear();
+    Check(!Matches(link, L"app", registered), "no path and no model cannot identify an application");
+    link.target = LR"(c:\apps\tool.exe)";
+    Check(Matches(link, L"app", registered), "unambiguous local target and arguments are sufficient");
+    link.modelId = L"Other.Model";
+    Check(!Matches(link, L"app", registered), "mismatched model cannot reuse a shared executable");
+    link.modelId = L"Vendor.Tool";
+    link.arguments = L"--profile=other";
+    Check(!Matches(link, L"app", registered), "profile arguments remain distinct");
+    link.target.clear();
+    Check(!Matches(link, L"app", registered), "virtual links also preserve argument identity");
 }
 
 void TestEmptyAndOrder() {
@@ -221,35 +240,72 @@ void TestGroupingAndBilingualSearch() {
     page.catalog.apps = {
         {L"app.item10", L"Item 10", L"B组", -1},
         {L"app.item2", L"Item 2", L"B组", -1},
+        {L"app.item1", L"Item 1", L"B组", -1},
         {L"app.calc", L"计算器", L"系统工具", 0},
         {L"app.note", L"Note Pad", L"A组", -1},
         {L"app.code", L"VS Code", L"开发工具", -1},
+        {L"app.git", L"Git Bash", L"开发工具", -1},
     };
     PanelAnchor anchor;
     PanelView view;
 
-    // Default grouping: first group header prefixed with 全部应用   /   , numeric sort inside group.
+    // Category overview: no legacy prefix, exact category name, <3 categories merge into 其他应用.
     page.Project(anchor, view);
-    Check(SectionIds(view, page, L"B组") == std::vector<std::wstring>{L"app.item2", L"app.item10"},
-          "group sorting orders Item 2 before Item 10 using natural digit order");
-    bool sawAllPrefix = false;
+    Check(SectionIds(view, page, L"B组") ==
+              std::vector<std::wstring>{L"app.item1", L"app.item2", L"app.item10"},
+          "group sorting orders Item 1, Item 2 before Item 10 using natural digit order");
+    bool sawLegacyPrefix = false;
+    bool sawExactGroup = false;
+    bool sawSmallStandalone = false;
+    bool sawOther = false;
     for (const auto& tile : view.start) {
-        if (tile.header && tile.name.rfind(L"全部应用   /   ", 0) == 0) sawAllPrefix = true;
+        if (!tile.header) continue;
+        if (tile.name.rfind(L"全部应用   /   ", 0) == 0) sawLegacyPrefix = true;
+        if (tile.name == L"B组") sawExactGroup = true;
+        if (tile.name == L"A组" || tile.name == L"开发工具" || tile.name == L"系统工具") sawSmallStandalone = true;
+        if (tile.name == L"其他应用") sawOther = true;
     }
-    Check(sawAllPrefix, "first group header carries the all-apps prefix");
+    Check(!sawLegacyPrefix && sawExactGroup,
+          "first category header uses category name directly without legacy all-apps prefix");
+    Check(!sawSmallStandalone && sawOther &&
+              SectionIds(view, page, L"其他应用").size() == 4,
+          "categories with fewer than 3 apps merge into 其他应用");
+
+    // Enter a category: only that category, header has group name + 全部应用, no pinned section.
+    view.category = L"B组";
+    page.Project(anchor, view);
+    Check(PinnedIds(view, page).empty(), "category view omits pinned section");
+    const auto categoryHeader = std::find_if(view.start.begin(), view.start.end(), [](const auto& tile) {
+        return tile.header && tile.name.find(L"B组") != std::wstring::npos &&
+               tile.name.find(L"全部应用") != std::wstring::npos;
+    });
+    Check(categoryHeader != view.start.end() &&
+              SectionIds(view, page, L"B组") ==
+                  std::vector<std::wstring>{L"app.item1", L"app.item2", L"app.item10"},
+          "category view shows only the selected category under full group + 全部应用 header");
+
+    // Enter merged 其他应用 category.
+    view.category = L"其他应用";
+    page.Project(anchor, view);
+    Check(PinnedIds(view, page).empty() && SectionIds(view, page, L"其他应用").size() == 4,
+          "entering 其他应用 shows the merged apps without pinned section");
+
+    // Search takes priority over view.category and matches original raw app.group.
+    view.category = L"B组";
+    view.search = L"开发";
+    page.Project(anchor, view);
+    Check(SectionIds(view, page, L"搜索结果") ==
+              std::vector<std::wstring>{L"app.git", L"app.code"} &&
+              PinnedIds(view, page).empty(),
+          "search overrides category and matches original merged group name");
 
     // Chinese name search.
+    view.category.clear();
     view.search = L"计算";
     page.Project(anchor, view);
     Check(SectionIds(view, page, L"搜索结果") == std::vector<std::wstring>{L"app.calc"} &&
               PinnedIds(view, page).empty(),
           "Chinese query matches app name under search results without pinned section");
-
-    // Group name search.
-    view.search = L"开发";
-    page.Project(anchor, view);
-    Check(SectionIds(view, page, L"搜索结果") == std::vector<std::wstring>{L"app.code"},
-          "Chinese query matches group name");
 
     // English case-insensitive and full-width search.
     view.search = L"ｎｏｔｅ";
@@ -261,6 +317,114 @@ void TestGroupingAndBilingualSearch() {
     view.search = L"nonexistent-xyz";
     page.Project(anchor, view);
     Check(view.start.empty(), "unmatched search projects no tiles");
+
+    // Return to overview by clearing search and category.
+    view.search.clear();
+    view.category.clear();
+    page.Project(anchor, view);
+    Check(!PinnedIds(view, page).empty() &&
+              SectionIds(view, page, L"B组").size() == 3 &&
+              SectionIds(view, page, L"其他应用").size() == 4,
+          "clearing category and search restores overview with pinned and grouped sections");
+}
+
+void TestCategoryPreviewIconsAndEviction() {
+    StartPage page;
+    // SmallGroup has 4 items (no preview thumbnails needed beyond LaunchApp 0..2 / item 3).
+    // BigGroup has 8 items (0..7); OpenCategory should request preview indices 3..6 only.
+    for (int i = 0; i < 4; ++i) {
+        page.catalog.apps.push_back({L"small." + std::to_wstring(i), L"Small " + std::to_wstring(i), L"SmallGroup", -1});
+    }
+    for (int i = 0; i < 8; ++i) {
+        page.catalog.apps.push_back({L"big." + std::to_wstring(i), L"Big " + std::to_wstring(i), L"BigGroup", -1});
+    }
+
+    PanelAnchor anchor;
+    PanelView view;
+    page.Project(anchor, view);
+
+    auto findHeader = [&](const std::wstring& name) -> std::size_t {
+        for (std::size_t i = 0; i < view.start.size(); ++i) {
+            if (view.start[i].header && view.start[i].name == name) return i;
+        }
+        return static_cast<std::size_t>(-1);
+    };
+    const std::size_t smallHeader = findHeader(L"SmallGroup");
+    const std::size_t bigHeader = findHeader(L"BigGroup");
+    Check(smallHeader != static_cast<std::size_t>(-1) && bigHeader != static_cast<std::size_t>(-1),
+          "both category headers exist in overview");
+
+    // SmallGroup (<=4 items): OpenCategory alone must request no preview icons.
+    view.spots.clear();
+    view.spots.push_back({{Command::OpenCategory, static_cast<std::uint32_t>(smallHeader)}, {}});
+    Check(page.MissingIcons(view).empty() && !page.fetching,
+          "group with 4 items requests no extra OpenCategory preview thumbnails");
+
+    // BigGroup (>4 items): OpenCategory requests positions 3..6 only, deduplicated with duplicate spots & LaunchApp.
+    const std::size_t bigSlot3 = FindTile(view, page, L"big.3", false);
+    view.spots.clear();
+    view.spots.push_back({{Command::LaunchApp, static_cast<std::uint32_t>(bigSlot3)}, {}});
+    view.spots.push_back({{Command::OpenCategory, static_cast<std::uint32_t>(bigHeader)}, {}});
+    view.spots.push_back({{Command::OpenCategory, static_cast<std::uint32_t>(bigHeader)}, {}});
+
+    const auto batch = page.MissingIcons(view);
+    std::vector<std::wstring> requested;
+    for (const auto& item : batch) requested.push_back(item.second);
+    Check(requested.size() == 4 &&
+              std::count(requested.begin(), requested.end(), L"big.3") == 1 &&
+              std::count(requested.begin(), requested.end(), L"big.4") == 1 &&
+              std::count(requested.begin(), requested.end(), L"big.5") == 1 &&
+              std::count(requested.begin(), requested.end(), L"big.6") == 1,
+          "OpenCategory requests deduplicated preview indices 3..6 only for groups with >4 items");
+
+    StartPage::Icons delivered;
+    for (const auto& item : batch) delivered.emplace_back(item.first, MakeBitmap(0xff336699u));
+    page.Supply(view, std::move(delivered));
+
+    // Eviction protection: grow cache past 108 entries while only BigGroup's OpenCategory header is in spots.
+    for (int i = 0; i < 120; ++i) {
+        page.catalog.apps.push_back({L"pad." + std::to_wstring(i), L"Pad " + std::to_wstring(i), L"PadGroup", -1});
+    }
+    page.Project(anchor, view);
+    const std::size_t bigHeaderAfter = findHeader(L"BigGroup");
+    Check(bigHeaderAfter != static_cast<std::size_t>(-1), "BigGroup header present after catalog expansion");
+    std::vector<std::size_t> padSlots;
+    for (int i = 0; i < 120; ++i) {
+        padSlots.push_back(FindTile(view, page, L"pad." + std::to_wstring(i), false));
+    }
+    for (int round = 0; round < 9; ++round) {
+        view.spots.clear();
+        view.spots.push_back({{Command::OpenCategory, static_cast<std::uint32_t>(bigHeaderAfter)}, {}});
+        for (int j = 0; j < 108; ++j) {
+            view.spots.push_back({{Command::LaunchApp, static_cast<std::uint32_t>(padSlots[static_cast<std::size_t>(j)])}, {}});
+        }
+        auto req = page.MissingIcons(view);
+        if (req.empty()) break;
+        StartPage::Icons next;
+        for (const auto& item : req) next.emplace_back(item.first, MakeBitmap(0xff000001u));
+        page.Supply(view, std::move(next));
+    }
+    // Now cache holds 4 (big.3..6) + 108 (pad.0..107) = 112 entries (>108).
+    // Supply one fresh pad app with ONLY BigGroup's OpenCategory header + that pad app visible.
+    view.spots.clear();
+    view.spots.push_back({{Command::OpenCategory, static_cast<std::uint32_t>(bigHeaderAfter)}, {}});
+    view.spots.push_back({{Command::LaunchApp, static_cast<std::uint32_t>(padSlots[119])}, {}});
+    auto triggerReq = page.MissingIcons(view);
+    Check(triggerReq.size() == 1, "one uncached pad app triggers eviction wave");
+    StartPage::Icons triggerIcons;
+    for (const auto& item : triggerReq) triggerIcons.emplace_back(item.first, MakeBitmap(0xff000002u));
+    page.Supply(view, std::move(triggerIcons));
+    std::size_t padPopulated = 0;
+    for (const auto slot : padSlots) {
+        if (view.start[slot].image) ++padPopulated;
+    }
+    bool allBigPreviewsKept = true;
+    for (int i = 3; i <= 6; ++i) {
+        const std::size_t slot = FindTile(view, page, L"big." + std::to_wstring(i), false);
+        if (slot == static_cast<std::size_t>(-1) || !view.start[slot].image) allBigPreviewsKept = false;
+    }
+    Check(allBigPreviewsKept && padPopulated + 4 <= 84,
+          "Supply eviction drops non-visible entries to <=84 while protecting OpenCategory previews 3..6");
 }
 
 void TestIconBatchDedupLimitAndEviction() {
@@ -345,9 +509,11 @@ void TestIconBatchDedupLimitAndEviction() {
 }  // namespace
 
 int main() {
+    TestShortcutIdentity();
     TestEmptyAndOrder();
     TestUnpinRestoreAndSameNameIdentity();
     TestGroupingAndBilingualSearch();
+    TestCategoryPreviewIconsAndEviction();
     TestIconBatchDedupLimitAndEviction();
     if (failures) return 1;
     std::cout << "panel_start_test: passed\n";

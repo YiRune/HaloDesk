@@ -8,11 +8,8 @@
 
 namespace lume::platform::windows::control_center {
 
-// Reads Antigravity quota windows by running %LOCALAPPDATA%\agy\bin\agy.exe
-// usage --json directly (no shell, no window, stdout-only anonymous pipe,
-// bounded output and 12s timeout). When the caller is elevated, attempts to
-// run with the same-user unelevated desktop shell token and fails closed
-// (returns empty) if de-elevation or pipe inheritance is unavailable.
+// Reads official CLI output in the normal desktop user's context. An elevated
+// shell delegates to a one-shot HaloDeskIconHost over a private, PID-checked pipe.
 // Caller runs this on a background MTA worker and handles throttling.
 std::vector<UsageWindow> ReadAntigravityUsage();
 

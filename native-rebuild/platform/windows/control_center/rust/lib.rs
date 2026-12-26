@@ -104,7 +104,8 @@ impl Host {
         let what = if closing { What::Status } else { What::Quick(m.page()) };
         let r = if closing { capsule } else { g.panel.into() };
         let mut repainted = false;
-        if self.scene.is_none() {
+        let fresh = self.scene.is_none();
+        if fresh {
             let style = self.style(live, scale, st.pal.dark)?;
             let cx = context(&st, &self.gfx, scale, motion);
             let surface = Surface::new(&cx, &style, overlay, &What::Status, capsule, (g.ax, g.ay))?;
@@ -139,6 +140,18 @@ impl Host {
             s.page.focus(&cx, &s.what, None)?;
             scene.hover = None;
             scene.focus = None;
+        }
+        // Status collapses into a persistent replacement capsule. Start has
+        // only an anchor: hand back to the real Dock artwork while shrinking.
+        // Animate the complete composition root including the shadow and rim.
+        if m.page() == state::Quick::Start {
+            use smooth_compose::glass::fade;
+            use std::time::Duration;
+            if closing {
+                fade(&s.glass.root, None, 0., motion.popover(), motion.content_out().mul_f32(0.5))?;
+            } else if s.what == What::Status {
+                fade(&s.glass.root, fresh.then_some(0.), 1., motion.content_out(), Duration::ZERO)?;
+            }
         }
         let spring = if closing { motion.retreat() } else { motion.panel() };
         s.update(&cx, &what, r, u32::from(!repainted), spring)?;

@@ -7,6 +7,7 @@
 #include "platform/windows/widget_ui/window_layer_policy.h"
 #include "platform/windows/control_center/panel_picker.h"
 #include "platform/windows/control_center/start_page.h"
+#include "platform/windows/widget_ui/LumeWidgetMenu.h"
 #include <dwmapi.h>
 #include <windowsx.h>
 #include <imm.h>
@@ -47,6 +48,7 @@ struct QuickPanel::Impl {
     HMONITOR monitor = nullptr;
     PanelView view;
     StartPage start;
+    float overviewScroll = 0, restoreScroll = 0;
     HIMC defaultIme = nullptr;
     PanelAnchor anchor;
     Action perform;
@@ -598,11 +600,24 @@ struct QuickPanel::Impl {
             return [this, ok] { if (!ok && open) ReadSound(); };
         });
     }
-    void ProjectStart() {
+    void ProjectStart(bool resetScroll = true) {
         ResetInteraction();
-        if (view.scroll > 0) surface.Scroll(view, -view.scrollLimit);
+        if (resetScroll && view.scroll > 0) surface.Scroll(view, -view.scrollLimit);
         start.Project(anchor, view);
         Invalidate();
+    }
+    void OpenCategory(std::size_t index) {
+        if (view.page != Page::Start || !view.category.empty() || !view.search.empty() ||
+            !index || index >= view.start.size() || !view.start[index].header) return;
+        overviewScroll = view.scroll;
+        view.category = view.start[index].name;
+        ProjectStart();
+    }
+    void CloseCategory() {
+        if (view.page != Page::Start || view.category.empty()) return;
+        view.category.clear();
+        restoreScroll = overviewScroll;
+        ProjectStart();
     }
     void LoadStart() {
         backend->Async(hwnd, [this] {
@@ -632,16 +647,40 @@ struct QuickPanel::Impl {
             };
         });
     }
-    void UseApp(std::size_t slot, bool pin) {
-        if (view.page != Page::Start) return;
+    void UseApp(std::size_t slot, bool menu, std::optional<POINT> point = {}) {
+        if (!open || view.page != Page::Start || changing) return;
         const auto* app = start.Resolve(view, slot);
         if (!app) return;
-        if (pin) {
-            view.message = start.TogglePin(anchor, view, slot) ? L"" : L"未能保存固定项";
-            ProjectStart();
-            return;
+        if (menu) {
+            if (!point) {
+                const auto* spot = view.Find({Cmd::LaunchApp, static_cast<unsigned>(slot)});
+                if (!spot) return;
+                const auto& b = spot->bounds;
+                point = POINT{destination.left + std::lround((b.x + b.width * .5f) * dpi / 96.f),
+                              destination.top + std::lround((b.y + b.height * .5f) * dpi / 96.f)};
+            }
+            // The menu has a nested message loop. Validate the identity and
+            // action again after it returns, even if the list was refreshed.
+            const auto id = app->id;
+            const bool pinned = view.start[slot].pinned;
+            const HWND owner = hwnd;
+            const std::vector<LumeWidgetMenu::Action> actions{
+                {L"打开", 1}, {pinned ? L"从开始菜单取消固定" : L"固定到开始菜单", 2}};
+            const auto choice = LumeWidgetMenu::ShowItems(
+                owner, *point, actions, true, LumeWidgetMenu::Scope::Application);
+            if (!choice || GetWindowLongPtrW(owner, GWLP_USERDATA) != reinterpret_cast<LONG_PTR>(this) ||
+                !open || view.page != Page::Start || changing) return;
+            app = start.Resolve(view, slot);
+            if (!app || app->id != id || view.start[slot].pinned != pinned) return;
+            if (choice == 2) {
+                const bool saved = start.TogglePin(anchor, view, slot);
+                view.message = saved ? (pinned ? L"已在 HaloDesk 中取消固定" : L"已固定到 HaloDesk 开始菜单")
+                                     : L"未能保存固定项";
+                ProjectStart(false);
+                return;
+            }
+            if (choice != 1) return;
         }
-        if (changing) return;
         changing = true;
         backend->Async(hwnd, [this, id = app->id] {
             bool ok = false;
@@ -685,7 +724,11 @@ struct QuickPanel::Impl {
         if (!open && sameAnchor && now - dismissed < .20 && anchor.entry == page) return true;
         const bool resume = visible && sameAnchor && anchor.entry == page;
         if (!resume) Hide();
-        else view = {};
+        else {
+            view = {};
+            start = {}; // A cancelled icon batch cannot be reused by a new snapshot.
+        }
+        overviewScroll = restoreScroll = 0;
         anchor = std::move(next);
         monitor = target;
         perform = std::move(action);
@@ -727,6 +770,10 @@ struct QuickPanel::Impl {
         queued = false;
         if (!open) return true;
         if ((!arranged && !Layout()) || !open || !surface.Present(view, geometry)) return false;
+        if (restoreScroll > 0) {
+            surface.Scroll(view, restoreScroll - view.scroll);
+            restoreScroll = 0;
+        }
         LoadIcons();
         if (keyFocus.command != Cmd::Empty) surface.Input(Feedback::Focus, view.Place(keyFocus));
         else if (view.hovered.command != Cmd::Empty) surface.Input(Feedback::Hover, view.Place(view.hovered));
@@ -783,8 +830,10 @@ struct QuickPanel::Impl {
         auto call = perform;
         const auto launch = [this](const wchar_t* uri) { Hide(); OpenPage(uri); };
         switch (command) {
-        case Cmd::LaunchApp: UseApp(t.index, click == TrayClick::Right); return;
-        case Cmd::StartPin: UseApp(t.index, true); return;
+        case Cmd::OpenCategory: OpenCategory(t.index); return;
+        case Cmd::CloseCategory: CloseCategory(); return;
+        case Cmd::LaunchApp: UseApp(t.index, click == TrayClick::Right, point); return;
+        case Cmd::StartPin: UseApp(t.index, true, point); return;
         case Cmd::StartSearch: keyFocus = {}; SetFocus(hwnd); return;
         case Cmd::ClearSearch: view.search.clear(); ProjectStart(); return;
         case Cmd::RefreshUsage:
@@ -932,6 +981,10 @@ struct QuickPanel::Impl {
             return;
         }
         if (open && view.page == Page::Start) {
+            if ((key == VK_ESCAPE || key == VK_BACK) && view.search.empty() && !view.category.empty()) {
+                CloseCategory();
+                return;
+            }
             if (key == VK_BACK) return; // WM_CHAR handles deletion, including UTF-16 pairs.
             if (key == VK_ESCAPE && !view.search.empty()) { view.search.clear(); ProjectStart(); return; }
             if (key == VK_RETURN && !view.Find(keyFocus)) {
@@ -1181,7 +1234,8 @@ void QuickPanel::Update(const DockSnapshot& snapshot) {
         impl_->view.message.clear();
     if (!paletteChanged && old.usageRings == next.usageRings &&
         (impl_->view.page != Page::Usage || (impl_->view.usage.lines == snapshot.usage.lines &&
-        impl_->view.usage.refreshing == snapshot.usage.refreshing)) && old.time == next.time && old.date == next.date && old.input == next.input &&
+        impl_->view.usage.refreshing == snapshot.usage.refreshing &&
+        impl_->view.usage.cliUnavailable == snapshot.usage.cliUnavailable)) && old.time == next.time && old.date == next.date && old.input == next.input &&
         old.imeBadge == next.imeBadge && old.capsLock == next.capsLock &&
         old.audioVolume == next.audioVolume && old.audioMuted == next.audioMuted && old.audioAvailable == next.audioAvailable &&
         old.networkConnected == next.networkConnected && old.networkEthernet == next.networkEthernet &&

@@ -338,15 +338,17 @@ void TestPanel() {
         view.usage = {};
         view.scroll = 0;
 
-        // Start page (640 DIP): empty, search/clear/launch, multi-category scrollable list.
+        // Start page (640 DIP): empty, flat search, 3-column grouped cards, and opened category.
         view.page = Page::Start;
         view.start.clear();
         view.search.clear();
+        view.category.clear();
         view.synced = false;
         view.scroll = 0;
         Draw(surface, view, dpi);
         Check(view.PanelWidth() == 640.f && view.Find({Command::StartSearch}) &&
               !view.Find({Command::ClearSearch}) && !view.Find({Command::LaunchApp}) &&
+              !view.Find({Command::OpenCategory}) && !view.Find({Command::CloseCategory}) &&
               view.Find({Command::SessionMenu}) && view.Find({Command::Lock}) &&
               view.Find({Command::Settings}), "start page empty state");
 
@@ -357,30 +359,89 @@ void TestPanel() {
         };
         Draw(surface, view, dpi);
         Check(view.Find({Command::StartSearch}) && view.Find({Command::ClearSearch}) &&
-              view.Find({Command::LaunchApp, 1}), "start page search clear and launch");
+              view.Find({Command::LaunchApp, 1}) && !view.Find({Command::OpenCategory}) &&
+              !view.Find({Command::CloseCategory}), "start page search clear and launch");
 
         view.search.clear();
+        view.category.clear();
         view.synced = true;
         view.start.clear();
-        for (int group = 0; group < 3; ++group) {
+        // Group 0: pinned header + pinned apps.
+        view.start.push_back({L"已固定", nullptr, true, false, 0});
+        for (int i = 0; i < 2; ++i) {
+            const auto id = static_cast<std::size_t>(i);
+            view.start.push_back({L"Pinned " + std::to_wstring(i), icon, false, true, id});
+        }
+        std::size_t nextId = 2;
+        // Category with exactly 4 apps: all 4 tiles are directly launchable.
+        const auto exact4Header = static_cast<std::uint32_t>(view.start.size());
+        view.start.push_back({L"刚好四项", nullptr, true, false, 0});
+        for (int i = 0; i < 4; ++i) {
+            view.start.push_back({L"Four " + std::to_wstring(i), icon, false, false, nextId++});
+        }
+        // Category with >4 apps: first 3 are LaunchApp, 4th slot opens the category header index.
+        const auto bigHeader = static_cast<std::uint32_t>(view.start.size());
+        view.start.push_back({L"常用工具", nullptr, true, false, 0});
+        for (int i = 0; i < 14; ++i) {
+            view.start.push_back({L"Tool " + std::to_wstring(i), icon, false, false, nextId++});
+        }
+        // Extra categories so the 3-column card grid overflows and requires scrolling.
+        std::uint32_t lastHeader = bigHeader;
+        for (int group = 0; group < 10; ++group) {
+            lastHeader = static_cast<std::uint32_t>(view.start.size());
             view.start.push_back({L"分类 " + std::to_wstring(group), nullptr, true, false, 0});
-            for (int item = 0; item < 14; ++item) {
-                const std::size_t id = static_cast<std::size_t>(group * 14 + item);
-                view.start.push_back({L"App " + std::to_wstring(id), icon, false, group == 0, id});
+            for (int item = 0; item < 5; ++item) {
+                view.start.push_back({L"Item " + std::to_wstring(nextId), icon, false, false, nextId});
+                ++nextId;
             }
         }
         view.scroll = 0;
         Draw(surface, view, dpi);
         Check(view.Find({Command::StartSearch}) && !view.Find({Command::ClearSearch}) &&
+              !view.Find({Command::CloseCategory}) && view.Find({Command::LaunchApp, 1}) &&
+              view.Find({Command::LaunchApp, exact4Header + 1}) &&
+              view.Find({Command::LaunchApp, exact4Header + 2}) &&
+              view.Find({Command::LaunchApp, exact4Header + 3}) &&
+              view.Find({Command::LaunchApp, exact4Header + 4}) &&
+              view.Find({Command::LaunchApp, bigHeader + 1}) &&
+              view.Find({Command::LaunchApp, bigHeader + 2}) &&
+              view.Find({Command::LaunchApp, bigHeader + 3}) &&
+              !view.Find({Command::LaunchApp, bigHeader + 4}) &&
+              view.Find({Command::OpenCategory, bigHeader}) && view.scrollLimit > 0,
+              "start page 3-column grouped cards");
+        Check(surface.Scroll(view, view.scrollLimit), "start overview scrolls");
+        Draw(surface, view, dpi);
+        Check(view.scroll > 0 && view.Find({Command::OpenCategory, lastHeader}),
+              "start overview last category reachable after scrolling");
+
+        // Opened category view: simulates C++ projecting only the chosen category header and all its apps.
+        view.category = L"常用工具";
+        view.start.clear();
+        view.start.push_back({view.category, nullptr, true, false, 0});
+        for (int i = 0; i < 36; ++i) {
+            const auto id = static_cast<std::size_t>(i);
+            view.start.push_back({L"Tool " + std::to_wstring(i), icon, false, false, id});
+        }
+        view.scroll = 0;
+        Draw(surface, view, dpi);
+        Check(view.Find({Command::CloseCategory}) && !view.Find({Command::OpenCategory}) &&
               view.Find({Command::LaunchApp, 1}) && view.scrollLimit > 0,
-              "start page multi-category scrollable list");
+              "start opened category scrollable grid");
         const auto lastTile = static_cast<std::uint32_t>(view.start.size() - 1);
-        Check(surface.Scroll(view, view.scrollLimit), "start page scrolls");
+        Check(surface.Scroll(view, view.scrollLimit), "start category scrolls");
         Draw(surface, view, dpi);
         Check(view.scroll > 0 && view.Find({Command::LaunchApp, lastTile}),
-              "start page last tile visible after scrolling");
+              "start category last tile visible after scrolling");
+        const auto startGeometry = Geometry(view, dpi);
+        Check(surface.Present(view, startGeometry, true), "close grouped Start to its Dock anchor");
+        WidgetRect collapsed{};
+        Check(surface.Tick(collapsed) >= 0 && collapsed.height == 40.f * dpi / 96.f,
+              "Start contracts to the anchor");
+        Draw(surface, view, dpi);
+        Check(view.Find({Command::CloseCategory}), "reopened Start restores the category controls");
         view.start.clear();
         view.search.clear();
+        view.category.clear();
         view.synced = false;
         view.scroll = 0;
         view.page = Page::Bluetooth;

@@ -13,7 +13,7 @@ pub enum Command {
     Privacy, Network, Output, Mode, Plan, ChannelMute, Appearance,
     TilePage, RetryBrightness, Connect, CancelConnect, Pair, Airplane, Hotspot,
     Vpn, EnergySaver, Nearby, Captions, Project, Rotation, Option, Microphone,
-    RefreshUsage, LaunchApp, StartSearch, ClearSearch, StartPin
+    RefreshUsage, LaunchApp, StartSearch, ClearSearch, StartPin, OpenCategory, CloseCategory
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
@@ -57,9 +57,9 @@ pub struct AppTile {
 }
 pub struct Limit { pub title: String, pub reset: String, pub used: f32 }
 #[derive(Default)]
-pub struct Usage { pub rings: [Option<f32>; 3], pub refreshing: bool, pub lines: Vec<Limit> }
+pub struct Usage { pub rings: [Option<f32>; 3], pub refreshing: bool, pub cli_unavailable: bool, pub lines: Vec<Limit> }
 #[derive(Default)]
-pub struct Start { pub query: String, pub synced: bool, pub tiles: Vec<AppTile> }
+pub struct Start { pub query: String, pub category: bool, pub synced: bool, pub tiles: Vec<AppTile> }
 
 pub struct State {
     pub usage: Usage, pub start: Start, pub page: Quick,

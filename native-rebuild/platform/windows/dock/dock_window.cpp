@@ -567,6 +567,8 @@ struct DockWindow::Impl {
     dock_motion::Carrier apps, status;
     DockSpring statusLift, statusPress{1, 0}, usageHighlight;
     std::size_t statusFirst = None, quickFirst = None, quickLast = None;
+    float statusStart = 0.f, usageStart = 0.f;
+    bool usagePlaced = false;
     bool statusExpanded = false;
     bool usageHover = false, usagePressed = false;
     float stageOffset = 0;
@@ -704,21 +706,21 @@ struct DockWindow::Impl {
     bool HasUsageSlot() const noexcept { return static_cast<bool>(ports.openUsage) && statusFirst != None; }
     float UsageAdvance() const noexcept { return ports.openUsage ? (DockWindow::UsageWidth + DockWindow::StatusGap) : 0.f; }
     WidgetRect UsageSlot() const {
-        if (!HasUsageSlot()) return {};
+        if (!HasUsageSlot() || !usagePlaced) return {};
         const auto zone = StatusRest();
         const float cross = zone.height - 2 * StatusInset;
         const float inset = std::max(0.f, (cross - DockWindow::UsageWidth) * .5f);
-        return {zone.x + StatusPadding, zone.y + StatusInset + inset,
+        return {barLeft + usageStart, zone.y + StatusInset + inset,
                 DockWindow::UsageWidth, DockWindow::UsageWidth};
     }
     bool HitUsage(float x, float y) const {
-        if (!HasUsageSlot() || hiding || statusExpanded || status.opacity <= 0.f) return false;
+        if (!HasUsageSlot() || !usagePlaced || hiding || statusExpanded || status.opacity <= 0.f) return false;
         const auto slot = StatusFrame(UsageSlot());
         return x >= slot.x && x < slot.x + slot.width && y >= slot.y && y < slot.y + slot.height;
     }
     WidgetRect StatusRest() const {
         if (statusFirst >= layoutX.size()) return {};
-        const float x = barLeft + layoutX[statusFirst] - UsageAdvance() - StatusPadding;
+        const float x = barLeft + statusStart - StatusPadding;
         return {x, Headroom + (BarHeight - StatusHeight) * .5f, barLeft + barWidth - x, StatusHeight};
     }
     WidgetRect AppsRest() const {
@@ -867,6 +869,9 @@ struct DockWindow::Impl {
         layoutX.assign(items.size(), 0);
         float x = Lead(items);
         statusFirst = quickFirst = quickLast = None;
+        statusStart = usageStart = 0.f;
+        usagePlaced = false;
+        const float usageAdvance = UsageAdvance();
         std::size_t pinned = 0;
         bool gapPlaced = gap.value < .001f;
         for (std::size_t n = 0; n < order.size(); ++n) {
@@ -884,7 +889,14 @@ struct DockWindow::Impl {
             if (StatusZoneItem(kind)) {
                 if (statusFirst == None) {
                     statusFirst = i;
-                    x += UsageAdvance();
+                    statusStart = x;
+                }
+                // Place the AI usage ring immediately after IME and before Clock
+                // (or at the trailing edge when Clock is hidden).
+                if (!usagePlaced && usageAdvance > 0.f && kind == dock::Kind::Clock) {
+                    usageStart = x;
+                    usagePlaced = true;
+                    x += usageAdvance;
                 }
                 if (QuickClusterItem(kind)) {
                     if (quickFirst == None) quickFirst = i;
@@ -895,6 +907,11 @@ struct DockWindow::Impl {
             const float gapAfter = (n + 1 < order.size()) ? StepGap(items[i], items[order[n + 1]], Spacing()) : 0.f;
             // An icon dragged out shrinks its slot away, spacing included.
             x += width + (i == dragged && removing ? gapAfter * std::min(1.f, scale) : gapAfter);
+        }
+        if (statusFirst != None && !usagePlaced && usageAdvance > 0.f) {
+            usageStart = x;
+            usagePlaced = true;
+            x += usageAdvance;
         }
         if (!gapPlaced) x += GapWidth();
         barWidth = std::max(Lead(items) + Trail(items), x + Trail(items));
@@ -912,12 +929,13 @@ struct DockWindow::Impl {
     // The rest-layout position (bar-relative) shown at animated position q.
     float RestOf(float q) const {
         float restX = Lead(items);
-        bool sawStatus = false;
+        bool placedUsage = false;
+        const float usageAdvance = UsageAdvance();
         for (std::size_t n = 0; n < order.size(); ++n) {
             const auto i = order[n];
-            if (!sawStatus && StatusZoneItem(items[i].kind)) {
-                sawStatus = true;
-                restX += UsageAdvance();
+            if (!placedUsage && usageAdvance > 0.f && items[i].kind == dock::Kind::Clock) {
+                placedUsage = true;
+                restX += usageAdvance;
             }
             const float restWidth = SlotWidth(i);
             const float stepGap = (n + 1 < order.size()) ? StepGap(items[i], items[order[n + 1]], Spacing()) : Spacing();
@@ -1433,14 +1451,15 @@ struct DockWindow::Impl {
             else moving = true;
         }
         float restX = Lead(items);
-        bool sawStatus = false;
+        bool placedUsage = false;
+        const float usageAdvance = UsageAdvance();
         const bool hadAttention = (!statusExpanded && (trayStatus.trayHasAttention || trayStatus.clockNotificationCount > 0)) ||
             std::any_of(items.begin(), items.end(), [](const dock::Item& it) { return it.attention; });
         for (std::size_t n = 0; n < order.size(); ++n) {
             const auto i = order[n];
-            if (!sawStatus && StatusZoneItem(items[i].kind)) {
-                sawStatus = true;
-                restX += UsageAdvance();
+            if (!placedUsage && usageAdvance > 0.f && items[i].kind == dock::Kind::Clock) {
+                placedUsage = true;
+                restX += usageAdvance;
             }
             const float restWidth = SlotWidth(i);
             const float stepGap = (n + 1 < order.size()) ? StepGap(items[i], items[order[n + 1]], spacing) : spacing;
@@ -1790,19 +1809,27 @@ struct DockWindow::Impl {
         const bool vertical = Vertical();
         // Advance from the capsule's own left/top edge. Subtracting two
         // moving screen positions would add rounding noise to the cache key.
-        float along = StatusPadding;
-        if (ports.openUsage) {
+        const float usageAdvance = UsageAdvance();
+        const auto placeUsage = [&](float alongPos) {
             constexpr float cross = StatusHeight - 2 * StatusInset;
             const float side = DockWindow::UsageWidth;
             const float crossOffset = StatusInset + std::max(0.f, (cross - side) * .5f);
-            result.usage = vertical ? WidgetRect{crossOffset, along, side, side}
-                                    : WidgetRect{along, crossOffset, side, side};
-            along += side + StatusGap;
-        }
+            result.usage = vertical ? WidgetRect{crossOffset, alongPos, side, side}
+                                    : WidgetRect{alongPos, crossOffset, side, side};
+        };
+        float along = StatusPadding;
+        bool placedUsage = false;
+        bool sawStatus = false;
         for (const auto i : order) {
             const auto kind = items[i].kind;
             const auto index = StatusSlotIndex(kind);
             if (index == None) continue;
+            sawStatus = true;
+            if (!placedUsage && usageAdvance > 0.f && kind == dock::Kind::Clock) {
+                placeUsage(along);
+                placedUsage = true;
+                along += usageAdvance;
+            }
             const float length = SlotWidth(i);
             const float pad = kind == dock::Kind::Clock ? ChunkPad : 0.f;
             const float before = QuickClusterItem(kind) ? BeforeQuick(items, i) : pad;
@@ -1812,6 +1839,10 @@ struct DockWindow::Impl {
             result.slots[index] = vertical ? WidgetRect{StatusInset, start, cross, extent}
                                            : WidgetRect{start, StatusInset, extent, cross};
             along += length + StatusGap;
+        }
+        if (sawStatus && !placedUsage && usageAdvance > 0.f) {
+            placeUsage(along);
+            along += usageAdvance;
         }
         const float length = along - StatusGap + StatusPadding;
         result.width = vertical ? StatusHeight : length;
@@ -3017,6 +3048,8 @@ struct DockWindow::Impl {
         baseMonitor = {};
         SnapDock(true);
         statusFirst = quickFirst = quickLast = None;
+        statusStart = usageStart = 0.f;
+        usagePlaced = false;
         statusExpanded = false;
         ResetUsageState(false);
         statusType = {};

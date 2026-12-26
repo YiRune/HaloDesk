@@ -42,7 +42,7 @@ struct Hits {
     float scroll = 0, limit = 0;
     explicit Hits(PanelView& v) {
         // Only visible controls are exported, including at most 1 target per tray item.
-        v.spots.resize(96 + v.devices.tray.size() + v.devices.power.plans.size() +
+        v.spots.resize(96 + 2 * v.start.size() + v.devices.tray.size() + v.devices.power.plans.size() +
                        v.devices.outputs.size() + 2 * v.devices.mixer.size() + v.options.size());
         data = v.spots.data();
         capacity = v.spots.size();
@@ -113,7 +113,7 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
     }
     static const std::wstring caps = L"A", english = L"EN", emptyName;
     for (unsigned i = 0; i < v.usage.rings.size(); ++i)
-        rows.push_back({emptyName, nullptr, 0, 0, RowKind::Usage, v.usage.rings[i], v.usage.refreshing, i});
+        rows.push_back({emptyName, nullptr, 0, 0, RowKind::Usage, v.usage.rings[i], (v.usage.refreshing ? 1u : 0u) | (v.usage.cliUnavailable ? 2u : 0u), i});
     if (v.page == Page::Usage && v.usage.lines) {
         for (const auto& line : *v.usage.lines) {
             rows.push_back({line.title, nullptr, 0, 0, RowKind::Limit, line.used, 0, 0});
@@ -122,7 +122,7 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
     }
     if (v.page == Page::Start) {
         rows.reserve(rows.size() + v.start.size() + 1);
-        rows.push_back({v.search, nullptr, 0, 0, RowKind::Search, 0, v.synced, 0});
+        rows.push_back({v.search, nullptr, 0, 0, RowKind::Search, 0, v.synced, !v.category.empty() && v.search.empty()});
         for (const auto& tile : v.start) {
             Row row{tile.name, nullptr, 0, 0, tile.header ? RowKind::Group : RowKind::App, 0, tile.pinned, 0};
             if (HasPixels(tile.image)) {

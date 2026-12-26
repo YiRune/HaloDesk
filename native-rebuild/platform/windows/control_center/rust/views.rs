@@ -5,11 +5,11 @@ use crate::{bar, quick, state::*, ui::Ui};
 
 #[derive(PartialEq)]
 pub enum Change { InPlace, Content, Page }
-pub type Key = (What, bool, u32);
-pub fn key(st: &State, w: &What) -> Key { (*w, st.mixer, st.tile_page) }
+pub type Key = (What, bool, u32, bool);
+pub fn key(st: &State, w: &What) -> Key { (*w, st.mixer, st.tile_page, st.start.category) }
 pub fn change(old: &Key, new: &Key) -> Change {
     if old.0 != new.0 { Change::Page }
-    else if old.1 != new.1 || old.2 != new.2 { Change::Content }
+    else if old.1 != new.1 || old.2 != new.2 || old.3 != new.3 { Change::Content }
     else { Change::InPlace }
 }
 pub fn flows(from: &What, to: &What) -> bool { from == to }

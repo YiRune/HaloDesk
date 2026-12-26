@@ -77,6 +77,10 @@ void PanelFeed::Poll(HWND owner, UINT message, bool refresh) {
             std::vector<UsageWindow> cli;
             try { cli = ReadAntigravityUsage(); } catch (...) {}
             return [this, data = std::move(cli)]() mutable {
+                summary_.cliUnavailable = data.empty();
+                // Treat CLI failures as unavailable, never as a zero balance.
+                // Retry without waiting a whole normal background interval.
+                if (summary_.cliUnavailable) cliDue_ = GetTickCount64() + 120000;
                 cli_ = std::move(data);
                 summary_.refreshing = false;
                 Publish();

@@ -28,7 +28,7 @@ Copyright (c) 2026 Smooth contributors. HaloDesk 于 2026-12-26 接入以下 Rus
 | --- | --- | --- |
 | `bar.rs` | Smooth `54532c4`，`GPL-3.0-only`（2026-12-26） | 状态胶囊两端内容布局、图标与百分比辅助，调用 `smooth_compose::painter::Shared` 与 `smooth_shapes`。 |
 | `quick.rs` | Smooth `54532c4`，`GPL-3.0-only`（2026-12-26） | 快捷面板主视图、混音器、托盘网格与子页几何布局（使用 `smooth_shapes`），适配 HaloDesk 动作与状态字段。 |
-| `start.rs` | Smooth `54532c4`，`crates/shell/src/views/start.rs`，`GPL-3.0-only`（2026-12-27） | 开始菜单的搜索、应用网格和页脚。新增固定区与可滚动的应用分组。 |
+| `start.rs` | Smooth `54532c4`，`crates/shell/src/views/start.rs`，`GPL-3.0-only`（2026-12-27） | 开始菜单的搜索、应用网格和页脚。新增固定区、可滚动的分类卡片和分组详情。 |
 | `usage.rs` | Smooth `54532c4`，`crates/shell/src/views/{bar,widgets}.rs`，`GPL-3.0-only`（2026-12-27） | 悬浮岛按服务绘制同心额度环，详情列出每个额度窗口的剩余量和重置时间。 |
 | `surface.rs` | Smooth `54532c4`，`GPL-3.0-only`（2026-12-26） | 单一玻璃容器、合成器动画、分页与列表交叉淡入（使用 `smooth_compose::{glass,parts,play}`、`smooth_motion`、`smooth_shapes`）。 |
 | `ui.rs` | Smooth `54532c4`，`GPL-3.0-only`（2026-12-26） | 控件绘制、点击热区声明与 Segoe Fluent Icons 字形常量（使用 `smooth_compose`、`smooth_shapes`）。 |
@@ -60,7 +60,7 @@ Copyright (c) 2026 Smooth contributors. HaloDesk 于 2026-12-26 接入以下 Rus
 | `platform/windows/control_center/panel_start.{h,cpp}` | `crates/platform/src/{apps,image}.rs` | `GPL-3.0-only`。枚举和启动 Windows 应用，按需提取图标。HaloDesk 另从 Windows 导出的开始布局读取顺序。 |
 | `platform/windows/control_center/panel_usage.{h,cpp}`、`panel_feed.{h,cpp}` | `crates/core/src/{usage,date}.rs`、`crates/shell/src/jobs.rs`、`crates/platform/src/agents.rs` | `GPL-3.0-only`。限制本地额度数据的读取量，在后台汇总有效窗口。 |
 | `platform/windows/control_center/panel_accent.{h,cpp}` | `crates/shell/src/jobs.rs`、`crates/platform/src/wallpaper.rs` | `GPL-3.0-only`。壁纸采样经 `hd_panel_accent` 交给上游 `smooth_shapes::color::accent`。 |
-| `platform/windows/control_center/start_page.{h,cpp}`、`panel_antigravity.{h,cpp}` | HaloDesk 自有扩展 | 开始菜单的分组投影、固定项补充和图标缓存，以及 Antigravity CLI 额度适配。 |
+| `platform/windows/control_center/start_page.{h,cpp}`、`panel_start_identity.h`、`panel_antigravity.{h,cpp}`、`panel_usage_process.{h,cpp}` | HaloDesk 自有扩展 | 开始菜单的分组投影、固定项补充和图标缓存，以及 Antigravity CLI 额度适配。 |
 | `platform/windows/control_center/panel_backend.h`、`panel_actions`、`panel_access`、`panel_project`、`panel_vpn`、`panel_hotspot`、`panel_toggles` | HaloDesk Windows 接口封装 | 系统快捷操作。布尔属性的接口签名参考 [GPII ISettingItem](https://github.com/GPII/windows/blob/d5a5a66059c308729ca6f8099e06819f77fdddb9/settingsHelper/SettingsHelperLib/ISettingItem.h)。 |
 | `platform/windows/control_center/panel_devices.{h,cpp}`、`tray_catalog.{h,cpp}`、`system_controls.{h,cpp}` | HaloDesk 自身接口封装 | `tray_catalog` 将 Rust 托盘快照转换为界面数据，管理拖放预览与匿名顺序键。 |
 | `platform/windows/dock/dock_spring.h` | `crates/shell/src/{overlay,surface}.rs`、`crates/compose/src/{play,glass}.rs`（并复用 `smooth_motion.h`） | `GPL-3.0-only`；保留 Dock/启动台共用的逐帧弹簧接口。 |

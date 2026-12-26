@@ -39,6 +39,8 @@ pub fn draw(ui: &mut Ui, mut a: Rect) {
         ui.text(&ui.st.message, note, 12., 400, ui.c.dim);
     } else if limits.refreshing {
         ui.text("正在更新额度…", note, 12., 400, ui.c.dim);
+    } else if limits.cli_unavailable {
+        ui.text("暂时无法读取 Antigravity 额度，稍后会重试", note, 12., 400, ui.c.dim);
     } else {
         ui.text("从外到内按下方服务顺序显示最低剩余额度", note, 12., 400, ui.c.dim);
     }

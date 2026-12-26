@@ -71,10 +71,9 @@ pub fn battery_glyph(b: &Battery) -> char {
 // The collapsed Dock and the animated Glass share this exact content pass. The Dock
 // supplies its hit slots so hidden indicators do not appear during a transition.
 pub fn status(ui: &mut Ui) {
-    if ui.st.page == Quick::Start {
-        ui.p.icon('\u{E782}', ui.p.area(), 18., ui.c.text);
-        return;
-    }
+    // The Start icon stays painted by the Dock. There is no second capsule
+    // or duplicate Start glyph to leave behind when the overlay closes.
+    if ui.st.page == Quick::Start { return; }
     let layout = ui.st.layout;
     if layout.width > 0. && layout.height > 0. {
         let (st, c) = (ui.st, ui.c);

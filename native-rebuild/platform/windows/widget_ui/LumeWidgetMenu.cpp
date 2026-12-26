@@ -987,7 +987,8 @@ UINT ShowPopup(HWND owner, POINT position, MenuKind kind,
 	state.owner = owner;
 	wchar_t ownerClass[32]{};
 	GetClassNameW(owner, ownerClass, 32);
-	state.keepOwnerFocus = lstrcmpiW(ownerClass, L"EDIT") == 0;
+	state.keepOwnerFocus = lstrcmpiW(ownerClass, L"EDIT") == 0 ||
+        lstrcmpiW(ownerClass, L"HaloDesk.QuickPanel") == 0;
 	state.kind = kind;
 	state.scope = scope;
 	state.x = x;

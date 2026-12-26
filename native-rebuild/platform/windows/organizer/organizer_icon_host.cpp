@@ -6,6 +6,7 @@
 #include "platform/windows/windows_settings.h"
 #include <windows.h>
 #include <appmodel.h>
+#include "platform/windows/control_center/panel_usage_process.h"
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -610,6 +611,13 @@ int RunExitGuard(DWORD parentPid,const wchar_t* cleanEventName,const wchar_t* ta
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int) {
     SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX|SEM_NOOPENFILEERRORBOX);
     int count=0;auto** args=CommandLineToArgvW(GetCommandLineW(),&count);
+#ifndef LUME_ICON_TEST_FIXTURE
+    if(args&&count==4&&wcscmp(args[1],L"--usage-antigravity")==0) {
+        const int result=lume::platform::windows::control_center::ServeUsageQuery(args[2],args[3]);
+        LocalFree(args);
+        return result;
+    }
+#endif
     if(args&&count==3&&_wcsicmp(args[1],L"--open")==0) {
         // Hand the foreground right on to whatever the shell starts.
         AllowSetForegroundWindow(ASFW_ANY);

@@ -834,6 +834,46 @@ int main(int argc, char** argv) {
         Check(trayActivated == 3, "clicking the control center tile activates it");
         trayDock.Stop();
     }
+    {   // The status image and input window must agree on the new ring position.
+        const std::vector<Item> itemsWithClock{{Kind::Launchpad, {}, "Launchpad"},
+            {Kind::SystemTray, {}, "控制中心"}, {Kind::ImeIndicator, {}, "输入法"}, {Kind::Clock, {}, "时间"}};
+        DockStatusLayout imageLayout;
+        unsigned usageClicks = 0, otherClicks = 0;
+        DockWindowPorts usagePorts;
+        usagePorts.activate = [&](std::size_t) { ++otherClicks; };
+        usagePorts.openUsage = [&] { ++usageClicks; };
+        usagePorts.statusImage = [&](const DockSystemTrayStatus&, const DockStatusLayout& value) {
+            imageLayout = value;
+            return std::shared_ptr<const WidgetBitmap>{};
+        };
+        DockWindow usageDock(GetModuleHandleW(nullptr), usagePorts);
+        DockAppearance usageLook;
+        for (const auto edge : {lume::dock::Edge::Bottom, lume::dock::Edge::Top,
+                                lume::dock::Edge::Left, lume::dock::Edge::Right}) {
+            usageLook.edge = edge;
+            Check(usageDock.Show(itemsWithClock, usageLook), "usage Dock shows");
+            Pump(300);
+            const auto& ime = imageLayout.slots[5];
+            const auto& ring = imageLayout.usage;
+            const auto& clockSlot = imageLayout.slots[6];
+            const bool vertical = lume::dock::Vertical(edge);
+            Check(imageLayout.edge == static_cast<unsigned>(edge) && ring.width == DockWindow::UsageWidth &&
+                  (vertical ? (ime.y + ime.height <= ring.y && ring.y + ring.height <= clockSlot.y)
+                            : (ime.x + ime.width <= ring.x && ring.x + ring.width <= clockSlot.x)),
+                  "the quota ring lies between IME and clock");
+            const RECT capsule = usageDock.StatusBounds();
+            RECT layer{};
+            GetWindowRect(usageDock.Handle(), &layer);
+            const auto center = MAKELPARAM(
+                capsule.left - layer.left + std::lround((ring.x + ring.width / 2) * imageLayout.dpi / 96.f),
+                capsule.top - layer.top + std::lround((ring.y + ring.height / 2) * imageLayout.dpi / 96.f));
+            const auto before = usageClicks;
+            SendMessageW(usageDock.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, center);
+            SendMessageW(usageDock.Handle(), WM_LBUTTONUP, 0, center);
+            Check(usageClicks == before + 1 && otherClicks == 0, "ring click opens only usage on each edge");
+        }
+        usageDock.Stop();
+    }
     SystemItemDrops();
     {   // Dragging an icon up out of the Dock shows 移除 and removes it on release;
         // dragging it back in before release keeps it. Running icons request close.

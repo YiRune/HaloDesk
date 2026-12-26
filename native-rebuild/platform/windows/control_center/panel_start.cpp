@@ -3,6 +3,7 @@
 // Ported 2026-12-27. See vendor/smooth/LICENSE-GPL-3.0.
 // Windows Start pins are independent of Smooth's taskbar pins.
 #include "platform/windows/control_center/panel_start.h"
+#include "platform/windows/control_center/panel_start_identity.h"
 
 #include "vendor/nlohmann/json.hpp"
 
@@ -15,6 +16,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <condition_variable>
 #include <cstring>
 #include <cwchar>
@@ -50,9 +52,8 @@ std::wstring Property(IShellItem2* item, REFPROPERTYKEY key) {
     return text.value;
 }
 
-bool Same(const std::wstring& a, const std::wstring& b) {
-    return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_EQUAL;
-}
+using start_identity::Identity;
+using start_identity::Same;
 
 bool IsWebLink(const std::wstring& path) {
     return _wcsnicmp(path.c_str(), L"http:", 5) == 0 || _wcsnicmp(path.c_str(), L"https:", 6) == 0;
@@ -132,17 +133,91 @@ std::wstring Group(IShellItem2* item, const StartApp& app, const std::wstring& t
     return group.empty() ? L"其他应用" : group;
 }
 
-// Keep the Shell's absolute item identity. No apartment-bound COM objects,
-// executable command lines or caller-supplied paths cross the snapshot boundary.
-struct Snapshot {
-    StartCatalog catalog;
-    std::map<std::wstring, Pidl> items;
-    ULONGLONG expires = 0;
+std::wstring KnownPath(REFKNOWNFOLDERID folder) {
+    ShellString path;
+    if (FAILED(SHGetKnownFolderPath(folder, KF_FLAG_DONT_VERIFY, nullptr, &path.value)) || !path.value)
+        return {};
+    return path.value;
+}
+
+// Refuse device paths, UNC, streams, relative components and implicit Win32
+// trimming. Inspect each parent before descending, including redirected roots.
+bool LocalPath(std::wstring path, bool directory) {
+    if (directory && path.size() > 3 && path.back() == L'\\') path.pop_back();
+    if (path.size() < 3 || path.size() >= MAX_PATH || path[1] != L':' || path[2] != L'\\' ||
+        !((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')) ||
+        path.find_first_of(L"/:\"<>|*?", 2) != std::wstring::npos ||
+        std::any_of(path.begin(), path.end(), [](wchar_t ch) { return ch < L' '; })) return false;
+    const wchar_t root[]{path[0], L':', L'\\', L'\0'};
+    if (GetDriveTypeW(root) != DRIVE_FIXED) return false;
+    if (path.size() == 3) return directory;
+    for (std::size_t from = 3; ; ) {
+        auto end = path.find(L'\\', from);
+        if (end == std::wstring::npos) end = path.size();
+        if (from == end || path[end - 1] == L'.' || path[end - 1] == L' ') return false;
+        const bool last = end == path.size();
+        if (!last) path[end] = L'\0';
+        const auto attrs = GetFileAttributesW(path.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES ||
+            (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_DEVICE))) return false;
+        if (last) return ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) == directory;
+        if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) return false;
+        path[end] = L'\\';
+        from = end + 1;
+    }
+}
+
+// A hint only. The exported layout remains the sole source of Windows pins.
+// Never open a Start database. Directory enumeration also detects replacements,
+// new versions (start.bin, start2.bin, ...) and removal of the previous store.
+using PinStamp = std::map<std::wstring, std::array<DWORD, 6>>;
+PinStamp ReadPinStamp() {
+    const auto local = KnownPath(FOLDERID_LocalAppData);
+    if (local.empty()) return {};
+    const auto folder = local + L"\\Packages\\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\\LocalState";
+    if (!LocalPath(folder, true)) return {};
+    WIN32_FIND_DATAW data{};
+    struct Search {
+        HANDLE handle;
+        ~Search() { if (handle != INVALID_HANDLE_VALUE) FindClose(handle); }
+    } search{FindFirstFileW((folder + L"\\start*.bin").c_str(), &data)};
+    if (search.handle == INVALID_HANDLE_VALUE) return {};
+    PinStamp stamp;
+    do {
+        if (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        if (stamp.size() >= 32) return {};
+        stamp[data.cFileName] = {data.ftCreationTime.dwHighDateTime, data.ftCreationTime.dwLowDateTime,
+                                 data.ftLastWriteTime.dwHighDateTime, data.ftLastWriteTime.dwLowDateTime,
+                                 data.nFileSizeHigh, data.nFileSizeLow};
+    } while (FindNextFileW(search.handle, &data));
+    if (GetLastError() != ERROR_NO_MORE_FILES) return {};
+    return stamp;
+}
+
+// A pinned .lnk outside AppsFolder may be replaced while the panel is open.
+// Retain its identity and the target's, never a command line or an open handle.
+struct LocalFile {
+    std::wstring path;
+    std::array<DWORD, 7> stamp{};
+};
+struct LocalPin {
+    LocalFile source, executable;
+};
+struct ShellTarget {
+    Pidl pidl;
+    std::shared_ptr<const LocalPin> local;
 };
 
-struct Identity {
-    std::wstring modelId, shortcut, target, arguments;
+struct Snapshot {
+    StartCatalog catalog;
+    std::map<std::wstring, ShellTarget> items;
 };
+
+Pidl ItemPidl(IShellItem* item) {
+    PIDLIST_ABSOLUTE raw = nullptr;
+    if (FAILED(SHGetIDListFromObject(item, &raw)) || !raw) return {};
+    return Pidl(static_cast<void*>(raw), CoTaskMemFree);
+}
 
 bool Enumerate(Snapshot& out, std::vector<Identity>& identities) {
     ComPtr<IShellItem> folder;
@@ -167,14 +242,21 @@ bool Enumerate(Snapshot& out, std::vector<Identity>& identities) {
         (void)item.As(&props);
         const auto target = Property(props.Get(), PKEY_Link_TargetParsingPath);
         if (IsWebLink(target) || IsDocument(target)) continue;
-        PIDLIST_ABSOLUTE raw = nullptr;
-        if (FAILED(SHGetIDListFromObject(item.Get(), &raw)) || !raw) continue;
-        Pidl pidl(static_cast<void*>(raw), CoTaskMemFree);
+        auto pidl = ItemPidl(item.Get());
+        if (!pidl) continue;
         app.group = Group(props.Get(), app, target);
-        identities.push_back({Property(props.Get(), PKEY_AppUserModel_ID),
-                              DisplayName(item.Get(), SIGDN_FILESYSPATH), target,
-                              target.empty() ? std::wstring{} : Property(props.Get(), PKEY_Link_Arguments)});
-        out.items.emplace(app.id, std::move(pidl));
+        Identity id{Property(props.Get(), PKEY_AppUserModel_ID), DisplayName(item.Get(), SIGDN_FILESYSPATH), target, {}};
+        if (props && !target.empty()) {
+            // An unreadable argument list cannot prove two shortcuts equivalent.
+            PROPVARIANT args{};
+            if (SUCCEEDED(props->GetProperty(PKEY_Link_Arguments, &args))) {
+                id.argumentsKnown = args.vt == VT_EMPTY || (args.vt == VT_LPWSTR && args.pwszVal);
+                if (args.vt == VT_LPWSTR && args.pwszVal) id.arguments = args.pwszVal;
+            }
+            PropVariantClear(&args);
+        }
+        identities.push_back(std::move(id));
+        out.items.emplace(app.id, ShellTarget{std::move(pidl), {}});
         out.catalog.apps.push_back(std::move(app));
     }
 }
@@ -298,76 +380,280 @@ std::wstring Text(const Json& object, const char* key) {
     return result;
 }
 
-// Only consult metadata of local Start menu shortcuts. Never follow an export
-// to a web link, remote share, arbitrary document or a shortcut's executable.
-std::wstring StartLink(const std::wstring& path) {
-    if (path.empty()) return {};
+std::wstring ExpandPath(const std::wstring& path) {
+    if (path.empty() || path.front() != L'%') return path;
     const DWORD size = ExpandEnvironmentStringsW(path.c_str(), nullptr, 0);
-    if (!size || size > 32767) return {};
+    if (!size || size > MAX_PATH) return {};
     std::wstring expanded(size, L'\0');
     if (ExpandEnvironmentStringsW(path.c_str(), expanded.data(), size) != size) return {};
     expanded.resize(size - 1);
-    if (expanded.size() < 7 || expanded[1] != L':' || expanded[2] != L'\\' ||
-        expanded.find_first_of(L"/:", 2) != std::wstring::npos ||
-        expanded.find(L"\\..\\") != std::wstring::npos ||
-        _wcsicmp(expanded.c_str() + expanded.size() - 4, L".lnk") != 0) return {};
-    const wchar_t root[]{expanded[0], L':', L'\\', L'\0'};
-    if (GetDriveTypeW(root) != DRIVE_FIXED) return {};
-    for (const auto folder : {&FOLDERID_Programs, &FOLDERID_CommonPrograms}) {
-        ShellString base;
-        if (FAILED(SHGetKnownFolderPath(*folder, KF_FLAG_DONT_VERIFY, nullptr, &base.value)) || !base.value)
-            continue;
-        const std::wstring prefix = std::wstring(base.value) + L"\\";
-        if (_wcsnicmp(expanded.c_str(), prefix.c_str(), prefix.size()) == 0) return expanded;
-    }
-    return {};
+    return expanded;
 }
 
-StartApp* MatchPin(const Json& pin, std::vector<StartApp>& apps, const std::vector<Identity>& ids) {
-    // A secondary tile is a different launch target from its owning app.
-    if (!pin.is_object() || pin.contains("tileId") || pin.contains("secondaryTile")) return nullptr;
-    auto model = Text(pin, "packagedAppId");
-    if (model.empty()) model = Text(pin, "desktopAppId");
-    const auto link = StartLink(Text(pin, "desktopAppLink"));
-    std::wstring target, args;
-    if (model.empty() && !link.empty()) {
-        ComPtr<IShellItem2> item;
-        if (SUCCEEDED(SHCreateItemFromParsingName(link.c_str(), nullptr, IID_PPV_ARGS(&item)))) {
-            model = Property(item.Get(), PKEY_AppUserModel_ID);
-            target = Property(item.Get(), PKEY_Link_TargetParsingPath);
-            args = Property(item.Get(), PKEY_Link_Arguments);
-        }
-    }
-    if (link.empty() && model.empty()) return nullptr;
+bool HasSuffix(const std::wstring& path, const wchar_t* suffix) {
+    const auto size = std::wcslen(suffix);
+    return path.size() > size && _wcsicmp(path.c_str() + path.size() - size, suffix) == 0;
+}
 
-    // Never guess by label. Prefer a full shortcut path or exact parsing ID.
-    // A target match is usable only with the same arguments and no other owner.
-    StartApp* match = nullptr;
-    int best = 0;
-    for (std::size_t i = 0; i < apps.size(); ++i) {
-        const auto& id = ids[i];
-        int score = 0;
-        if (!link.empty() && (Same(link, id.shortcut) || Same(link, apps[i].id))) score = 4;
-        else if (!model.empty() && Same(model, apps[i].id)) score = 3;
-        else if (!model.empty() && Same(model, id.modelId)) score = 2;
-        else if (!target.empty() && Same(target, id.target) && args == id.arguments &&
-                 (model.empty() || id.modelId.empty())) score = 1;
-        if (score == 0 || score < best) continue;
-        match = score == best ? nullptr : &apps[i];
-        best = score;
+// Resolve known folder GUIDs used in Win32 parsing IDs. Never feed an arbitrary
+// desktopAppId to ShellExecute or walk a desktop looking for similar names.
+class PinRoots {
+public:
+    PinRoots() {
+        for (const auto folder : {&FOLDERID_Desktop, &FOLDERID_PublicDesktop, &FOLDERID_StartMenu,
+                                  &FOLDERID_CommonStartMenu, &FOLDERID_Programs, &FOLDERID_CommonPrograms})
+            Add(*folder, false);
+        for (const auto folder : {&FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86, &FOLDERID_ProgramFilesX64,
+                                  &FOLDERID_UserProgramFiles, &FOLDERID_System, &FOLDERID_SystemX86})
+            Add(*folder, true);
+        const auto pinned = KnownPath(FOLDERID_UserPinned);
+        if (!pinned.empty()) roots_.push_back({{}, pinned + L"\\StartMenu\\", false});
+    }
+
+    std::wstring Resolve(const std::wstring& value) const {
+        const bool exe = HasSuffix(value, L".exe");
+        if (!exe && !HasSuffix(value, L".lnk")) return {};
+        const auto expanded = ExpandPath(value);
+        for (const auto& root : roots_) {
+            if (root.exeOnly && !exe) continue;
+            if (!root.guid.empty() && StartsWith(expanded, root.guid))
+                return root.path + expanded.substr(root.guid.size());
+            if (StartsWith(expanded, root.path)) return expanded;
+        }
+        return {};
+    }
+
+private:
+    struct Root { std::wstring guid, path; bool exeOnly; };
+    std::vector<Root> roots_;
+
+    static bool StartsWith(const std::wstring& path, const std::wstring& prefix) {
+        return path.size() > prefix.size() &&
+               CompareStringOrdinal(path.c_str(), static_cast<int>(prefix.size()), prefix.c_str(),
+                                    static_cast<int>(prefix.size()), TRUE) == CSTR_EQUAL;
+    }
+    void Add(REFKNOWNFOLDERID folder, bool exeOnly) {
+        const auto path = KnownPath(folder);
+        wchar_t guid[40]{};
+        if (!path.empty() && StringFromGUID2(folder, guid, 40))
+            roots_.push_back({std::wstring(guid) + L"\\", path + L"\\", exeOnly});
+    }
+};
+
+// Hold a read share while acquiring the PIDL, extracting its icon or invoking
+// it. Check the opened file, not just the spelling of a path in the export.
+class PinFile {
+public:
+    PinFile() = default;
+    PinFile(const PinFile&) = delete;
+    PinFile& operator=(const PinFile&) = delete;
+    ~PinFile() { if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_); }
+
+    bool Open(const std::wstring& path, LocalFile& result) {
+        if (!LocalPath(path, false)) return false;
+        handle_ = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                              FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (handle_ == INVALID_HANDLE_VALUE || GetFileType(handle_) != FILE_TYPE_DISK ||
+            !GetFileInformationByHandle(handle_, &info) ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE)) ||
+            (!info.nFileSizeHigh && !info.nFileSizeLow)) return false;
+        wchar_t finalPath[MAX_PATH + 5]{};
+        const auto n = GetFinalPathNameByHandleW(handle_, finalPath, static_cast<DWORD>(ARRAYSIZE(finalPath)), VOLUME_NAME_DOS);
+        if (n < 5 || n >= ARRAYSIZE(finalPath) || !Same(finalPath, L"\\\\?\\" + path)) return false;
+        result.path = finalPath + 4;
+        result.stamp = {info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow,
+                        info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime,
+                        info.nFileSizeHigh, info.nFileSizeLow};
+        return true;
+    }
+    bool Verify(const LocalFile& file) {
+        LocalFile current;
+        return Open(file.path, current) && current.stamp == file.stamp;
+    }
+private:
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+};
+
+struct PinAccess {
+    PinFile source, executable;
+    bool Verify(const ShellTarget& item) {
+        return item.pidl && (!item.local || (source.Verify(item.local->source) &&
+            (item.local->executable.path.empty() || executable.Verify(item.local->executable))));
+    }
+};
+
+// Read the link as stored. No Resolve, Shell search, installer repair, or
+// accepting an arbitrary command from the JSON. Shell launches the link itself.
+bool ReadLink(LocalPin& pin, PinFile& executable, Identity& id) {
+    ComPtr<IShellLinkW> link;
+    ComPtr<IPersistFile> file;
+    ComPtr<IShellLinkDataList> data;
+    DWORD flags = 0;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) ||
+        FAILED(link.As(&file)) || FAILED(file->Load(pin.source.path.c_str(), STGM_READ)) ||
+        FAILED(link.As(&data)) || FAILED(data->GetFlags(&flags)) ||
+        (flags & (SLDF_HAS_DARWINID | SLDF_RUNAS_USER | SLDF_FORCE_UNCNAME | SLDF_RUN_WITH_SHIMLAYER))) return false;
+    if (flags & SLDF_HAS_ARGS) {
+        id.arguments.resize(32768);
+        if (link->GetArguments(id.arguments.data(), static_cast<int>(id.arguments.size())) != S_OK) return false;
+        id.arguments.resize(std::wcslen(id.arguments.c_str()));
+        if (id.arguments.size() >= 32767) return false;
+    }
+    wchar_t buffer[MAX_PATH]{};
+    // A virtual PIDL need not have a filesystem path. Keep the empty
+    // target for registered identity matching only, never for AddPin.
+    if (link->GetPath(buffer, MAX_PATH, nullptr, SLGP_RAWPATH) != S_OK || !*buffer)
+        return (flags & SLDF_HAS_ID_LIST) != 0;
+    id.target = ExpandPath(buffer);
+    if (!HasSuffix(id.target, L".exe") || !executable.Open(id.target, pin.executable)) return false;
+    if (flags & SLDF_HAS_ID_LIST) {
+        PIDLIST_ABSOLUTE raw = nullptr;
+        if (link->GetIDList(&raw) != S_OK || !raw) return false;
+        const Pidl pidl(static_cast<void*>(raw), CoTaskMemFree);
+        if (!SHGetPathFromIDListW(static_cast<PCIDLIST_ABSOLUTE>(pidl.get()), buffer) ||
+            !Same(buffer, id.target)) return false;
+    }
+    if (flags & SLDF_HAS_WORKINGDIR) {
+        if (link->GetWorkingDirectory(buffer, MAX_PATH) != S_OK ||
+            (*buffer && !LocalPath(ExpandPath(buffer), true))) return false;
+    }
+    if (flags & (SLDF_HAS_ICONLOCATION | SLDF_HAS_EXP_ICON_SZ)) {
+        int index = 0;
+        if (link->GetIconLocation(buffer, MAX_PATH, &index) != S_OK ||
+            (*buffer && !LocalPath(ExpandPath(buffer), false))) return false;
+    }
+    return true;
+}
+
+// Only the original AppsFolder rows have identities. Supplemental rows never
+// enter subsequent matches or perturb the existing application's group.
+struct AppMatch {
+    StartApp* app = nullptr;
+    bool ambiguous = false;
+};
+template<class Matches>
+AppMatch UniqueApp(Snapshot& out, const std::vector<Identity>& ids, Matches matches) {
+    AppMatch match;
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        auto& app = out.catalog.apps[i];
+        if (!matches(app, ids[i])) continue;
+        if (match.app) return {nullptr, true};
+        match.app = &app;
     }
     return match;
 }
 
-void ApplyPins(const Json& layout, StartCatalog& catalog, const std::vector<Identity>& identities) {
+StartApp* AddPin(Snapshot& out, IShellItem2* item, std::wstring id, const std::wstring& target, ShellTarget entry) {
+    StartApp app;
+    app.id = std::move(id);
+    app.name = DisplayName(item, SIGDN_NORMALDISPLAY);
+    if (!entry.pidl || app.name.empty()) return nullptr;
+    app.group = Group(item, app, target);
+    if (!out.items.emplace(app.id, std::move(entry)).second) return nullptr;
+    out.catalog.apps.push_back(std::move(app));
+    return &out.catalog.apps.back();
+}
+
+// Some registered Win32 apps are addressable by ID but absent from the
+// enumerator. Only accept a validated, direct AppsFolder child that reports
+// the exact requested identity. Never treat the ID as a filesystem path.
+StartApp* RegisteredPin(Snapshot& out, const std::wstring& model) {
+    if (model.empty() || model.size() > 128 || model.front() == L'.' ||
+        model.find_first_of(L"\\/:\"<>|*?") != std::wstring::npos ||
+        std::any_of(model.begin(), model.end(), [](wchar_t c) { return c <= L' '; })) return nullptr;
+    ComPtr<IShellItem2> item;
+    const auto name = L"shell:AppsFolder\\" + model;
+    SFGAOF attributes = 0;
+    if (FAILED(SHCreateItemFromParsingName(name.c_str(), nullptr, IID_PPV_ARGS(&item))) || !item ||
+        FAILED(item->GetAttributes(SFGAO_VALIDATE | SFGAO_FOLDER, &attributes)) || (attributes & SFGAO_FOLDER) ||
+        !Same(DisplayName(item.Get(), SIGDN_PARENTRELATIVEPARSING), model) ||
+        !Same(Property(item.Get(), PKEY_AppUserModel_ID), model)) return nullptr;
+    auto pidl = ItemPidl(item.Get());
+    PIDLIST_ABSOLUTE parent = nullptr;
+    if (!pidl || FAILED(SHGetKnownFolderIDList(FOLDERID_AppsFolder, KF_FLAG_DEFAULT, nullptr, &parent)) || !parent)
+        return nullptr;
+    const Pidl folder(static_cast<void*>(parent), CoTaskMemFree);
+    if (!ILIsParent(static_cast<PCIDLIST_ABSOLUTE>(folder.get()), static_cast<PCIDLIST_ABSOLUTE>(pidl.get()), TRUE))
+        return nullptr;
+    const auto target = ExpandPath(Property(item.Get(), PKEY_Link_TargetParsingPath));
+    if (!target.empty() && (!HasSuffix(target, L".exe") || !LocalPath(target, false))) return nullptr;
+    return AddPin(out, item.Get(), model, target, {std::move(pidl), {}});
+}
+
+StartApp* MatchPin(const Json& pin, Snapshot& out, const std::vector<Identity>& ids, const PinRoots& roots) {
+    if (!pin.is_object() || pin.contains("tileId") || pin.contains("secondaryTile")) return nullptr;
+    auto package = Text(pin, "packagedAppId");
+    if (package.empty()) package = Text(pin, "packagedAppID");
+    auto desktop = Text(pin, "desktopAppId");
+    if (desktop.empty()) desktop = Text(pin, "desktopAppID");
+    const auto link = Text(pin, "desktopAppLink");
+    if ((!package.empty() && (!desktop.empty() || !link.empty())) ||
+        (!desktop.empty() && !link.empty())) return nullptr;
+    const auto& model = package.empty() ? desktop : package;
+    if (!model.empty()) {
+        const auto match = UniqueApp(out, ids, [&](const StartApp& app, const Identity& id) {
+            return Same(model, app.id) || Same(model, id.modelId);
+        });
+        if (match.app || match.ambiguous || !package.empty()) return match.app;
+    }
+
+    const auto& fileId = link.empty() ? desktop : link;
+    const auto path = roots.Resolve(fileId);
+    if (path.empty()) {
+        // An installation on another drive can still identify a registered
+        // app. Never turn an arbitrary exported path into a launch target.
+        if (HasSuffix(fileId, L".exe")) {
+            const auto exe = ExpandPath(fileId);
+            if (exe.empty()) return nullptr;
+            const auto match = UniqueApp(out, ids, [&](const StartApp&, const Identity& id) {
+                return id.argumentsKnown && id.arguments.empty() && Same(exe, id.target);
+            });
+            return match.app && LocalPath(exe, false) ? match.app : nullptr;
+        }
+        return RegisteredPin(out, desktop);
+    }
+    const bool shortcut = HasSuffix(path, L".lnk");
+    if (shortcut) {
+        const auto exact = UniqueApp(out, ids, [&](const StartApp& app, const Identity& id) {
+            return Same(path, app.id) || Same(path, id.shortcut);
+        });
+        if (exact.app || exact.ambiguous) return exact.app;
+    }
+
+    PinAccess access;
+    auto local = std::make_shared<LocalPin>();
+    if (!access.source.Open(path, local->source)) return nullptr;
+    Identity candidate;
+    if (shortcut) {
+        if (!ReadLink(*local, access.executable, candidate)) return nullptr;
+    } else {
+        candidate.target = local->source.path;
+    }
+    ComPtr<IShellItem2> item;
+    if (FAILED(SHCreateItemFromParsingName(local->source.path.c_str(), nullptr, IID_PPV_ARGS(&item))) ||
+        !item || !Same(DisplayName(item.Get(), SIGDN_FILESYSPATH), local->source.path)) return nullptr;
+    candidate.modelId = Property(item.Get(), PKEY_AppUserModel_ID);
+    const auto match = UniqueApp(out, ids, [&](const StartApp& app, const Identity& id) {
+        return start_identity::Matches(candidate, app.id, id);
+    });
+    if (match.app || candidate.target.empty()) return match.app;
+    // Ambiguous target: keep the specific, verified shortcut, never a guess.
+    const auto key = L"start:file:" + local->source.path;
+    return AddPin(out, item.Get(), key, candidate.target, {ItemPidl(item.Get()), std::move(local)});
+}
+
+bool ApplyPins(const Json& layout, Snapshot& out, const std::vector<Identity>& identities) {
     const auto list = layout.find("pinnedList");
-    if (list == layout.end() || !list->is_array() || list->size() > 2048) return;
+    if (list == layout.end() || !list->is_array() || list->size() > 2048) return false;
+    const PinRoots roots;
     int next = 0;
     for (const auto& pin : *list) {
-        auto* app = MatchPin(pin, catalog.apps, identities);
+        auto* app = MatchPin(pin, out, identities, roots);
         if (app && app->pin < 0) app->pin = next++;
     }
-    catalog.synced = list->empty() || next > 0;
+    out.catalog.synced = list->empty() || next > 0;
+    return true;
 }
 
 bool Before(const StartApp& a, const StartApp& b) {
@@ -378,7 +664,7 @@ bool Before(const StartApp& a, const StartApp& b) {
     return a.id < b.id;
 }
 
-std::shared_ptr<const Snapshot> LoadSnapshot() {
+std::shared_ptr<const Snapshot> LoadSnapshot(bool& exported) {
     auto snapshot = std::make_shared<Snapshot>();
     std::vector<Identity> ids;
     LayoutExport layout;
@@ -386,12 +672,10 @@ std::shared_ptr<const Snapshot> LoadSnapshot() {
     if (!Enumerate(*snapshot, ids)) {
         // A missing or restarting Explorer must not start a new export on
         // every open. Never publish a partially enumerated identity table.
-        *snapshot = {};
-        snapshot->expires = GetTickCount64() + 30000;
-        return snapshot;
+        return {};
     }
     try {
-        ApplyPins(layout.Read(), snapshot->catalog, ids);
+        exported = ApplyPins(layout.Read(), *snapshot, ids);
     } catch (const Json::exception&) {
         // A malformed or unsupported export must not discard the application list.
         for (auto& app : snapshot->catalog.apps) app.pin = -1;
@@ -399,8 +683,6 @@ std::shared_ptr<const Snapshot> LoadSnapshot() {
     }
     auto& apps = snapshot->catalog.apps;
     std::sort(apps.begin(), apps.end(), Before);
-    // Coalesce repeated panel opens, even on machines where export is blocked.
-    snapshot->expires = GetTickCount64() + 120000;
     return snapshot;
 }
 
@@ -408,6 +690,8 @@ struct CatalogCache {
     std::mutex mutex;
     std::condition_variable ready;
     bool refreshing = false;
+    PinStamp stamp;
+    ULONGLONG expires = 0, retryAfter = 0;
     std::shared_ptr<const Snapshot> snapshot;
 };
 
@@ -418,13 +702,13 @@ CatalogCache& Cache() {
     return *cache;
 }
 
-Pidl Lookup(const std::wstring& id) {
+ShellTarget Lookup(const std::wstring& id) {
     auto& cache = Cache();
     std::lock_guard guard(cache.mutex);
     const auto& snapshot = cache.snapshot;
     if (!snapshot) return {};
     const auto it = snapshot->items.find(id);
-    return it == snapshot->items.end() ? Pidl{} : it->second;
+    return it == snapshot->items.end() ? ShellTarget{} : it->second;
 }
 
 // Smooth image.rs::trim keeps square, centered artwork and ignores faint margins.
@@ -508,22 +792,45 @@ std::shared_ptr<const WidgetBitmap> Drawn(IShellItem* item, IWICImagingFactory* 
 StartCatalog ReadStartApps() {
     auto& cache = Cache();
     std::shared_ptr<const Snapshot> snapshot;
+    // Use the pre-export stamp: a write racing a slow export invalidates
+    // the result on the next open, even if the process read the old layout.
+    auto stamp = ReadPinStamp();
+    bool refresh = false;
     {
         std::unique_lock lock(cache.mutex);
-        cache.ready.wait(lock, [&] { return !cache.refreshing; });
-        if (cache.snapshot && GetTickCount64() < cache.snapshot->expires) snapshot = cache.snapshot;
-        else cache.refreshing = true;
+        while (cache.refreshing) {
+            cache.ready.wait(lock, [&] { return !cache.refreshing; });
+            if (stamp == cache.stamp) break;
+            lock.unlock();
+            stamp = ReadPinStamp();
+            lock.lock();
+        }
+        const auto now = GetTickCount64();
+        if (now >= cache.retryAfter && (now >= cache.expires || stamp != cache.stamp)) {
+            cache.refreshing = refresh = true;
+        }
+        snapshot = cache.snapshot;
     }
-    if (!snapshot) {
+    if (refresh) {
         // Only refreshes serialize. Icon extraction and launch continue using
         // the previous snapshot without waiting on Shell or PowerShell I/O.
+        bool exported = false;
         try {
-            snapshot = LoadSnapshot();
+            if (auto updated = LoadSnapshot(exported)) snapshot = std::move(updated);
         } catch (...) {
             // Wake all waiting readers even if a provider or JSON conversion failed.
+            exported = false;
         }
         {
             std::lock_guard lock(cache.mutex);
+            const auto now = GetTickCount64();
+            // Re-enumerate installed apps periodically even on a stable layout.
+            // Unknown store versions use a shorter on-demand TTL. A failing
+            // provider must not start another PowerShell on every panel open.
+            cache.expires = now + (stamp.empty() ? 20000 : 120000);
+            cache.retryAfter = exported ? 0 : now + 20000;
+            if (!exported) cache.expires = cache.retryAfter;
+            cache.stamp = std::move(stamp);
             cache.snapshot = snapshot;
             cache.refreshing = false;
         }
@@ -533,13 +840,22 @@ StartCatalog ReadStartApps() {
 }
 
 std::shared_ptr<const WidgetBitmap> ReadStartIcon(const std::wstring& id) {
-    const auto pidl = Lookup(id);
+    const auto target = Lookup(id);
+    PinAccess access;
+    if (!access.Verify(target)) return {};
     ComPtr<IShellItem> item;
     ComPtr<IWICImagingFactory> factory;
-    if (!pidl || FAILED(SHCreateItemFromIDList(static_cast<PCIDLIST_ABSOLUTE>(pidl.get()), IID_PPV_ARGS(&item))) || !item ||
+    if (FAILED(SHCreateItemFromIDList(static_cast<PCIDLIST_ABSOLUTE>(target.pidl.get()), IID_PPV_ARGS(&item))) || !item ||
         FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_PPV_ARGS(&factory))) || !factory) return {};
     if (auto image = Drawn(item.Get(), factory.Get())) return image;
+    if (target.local && !target.local->executable.path.empty()) {
+        ComPtr<IShellItem> executable;
+        if (SUCCEEDED(SHCreateItemFromParsingName(target.local->executable.path.c_str(), nullptr,
+                                                  IID_PPV_ARGS(&executable))) && executable) {
+            if (auto image = Drawn(executable.Get(), factory.Get())) return image;
+        }
+    }
 
     ComPtr<IShellItemImageFactory> images;
     struct Bitmap {
@@ -559,9 +875,10 @@ std::shared_ptr<const WidgetBitmap> ReadStartIcon(const std::wstring& id) {
 }
 
 bool LaunchStartApp(const std::wstring& id) {
-    const auto pidl = Lookup(id);
-    if (!pidl) return false;
-    // Shell extensions can require an STA. Invoke the actual AppsFolder item
+    const auto target = Lookup(id);
+    PinAccess access;
+    if (!access.Verify(target)) return false;
+    // Shell extensions can require an STA. Invoke the catalog item
     // with its default verb, preserving shortcut arguments and packaged identity.
     bool launched = false;
     try {
@@ -570,7 +887,7 @@ bool LaunchStartApp(const std::wstring& id) {
             SHELLEXECUTEINFOW request{};
             request.cbSize = sizeof(request);
             request.fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
-            request.lpIDList = pidl.get();
+            request.lpIDList = target.pidl.get();
             request.nShow = SW_SHOWNORMAL;
             launched = ShellExecuteExW(&request) != FALSE;
             CoUninitialize();
