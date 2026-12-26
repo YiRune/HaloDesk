@@ -1,6 +1,6 @@
 # HaloDesk 新功能开发交接
 
-更新于 2026-12-26。四轮清理已收尾。主控已集成 Smooth 控制中心、Dock 收藏排序和动效。`99f5ee6` 的 Release 构建已部署到本机并核对主程序哈希。`56c8ba4` 只修正测试坐标和结果统计。下文保留重构阶段的历史基线。
+更新于 2026-12-27。四轮清理已收尾。主控已集成 Smooth 控制中心、Dock 收藏排序和动效。`99f5ee6` 的 Release 构建已部署到本机并核对主程序哈希。`56c8ba4` 只修正测试坐标和结果统计。下文保留重构阶段的历史基线。
 
 ## 新会话从哪里开始
 
@@ -20,9 +20,13 @@ git merge-base --is-ancestor ad1c064 HEAD
 ## Smooth 移植进度
 
 - [来源与许可](../native-rebuild/vendor/smooth/SOURCES.md)记录了上游提交和本地修改。Dock 内的悬浮岛使用 `platform/windows/control_center/rust/bar.rs` 绘制状态内容，`quick.rs` 负责控制中心与后台应用。Cargo 静态链接上游合成、动效和几何库。跨语言接口仅在同步调用期间借用文本和图像，修改时同步检查 `quick_panel_view.cpp`、`rust/snapshot.rs` 和多 DPI 测试。
-- `quick_panel.cpp` 管理窗口与异步读写。Dock 入口与 Win+A 使用同一面板，后台应用入口直达图标网格。验证模式不接管热键、托盘或输入。系统活动连接来自 Windows 的 Internet 配置，输入法仍跟踪原前台窗口。首次配对与新网络凭据交给 Windows。
+- `quick_panel.cpp` 管理窗口与异步读写。Dock 入口与 Win+A 使用同一面板，后台应用入口直达图标网格。验证模式不接管热键、托盘或输入。系统活动连接来自 Windows 的 Internet 配置，输入法仍跟踪原前台窗口。Wi-Fi 密钥在面板内输入，Rust 仅接收掩码长度。蓝牙发现与配对由后台 MTA 处理，必要时由 Windows 确认授权。
+- Dock 设置中的“使用 Windows 原生托盘和控制中心”对应 `nativeSystemPanel`，默认关闭。开启后释放 Win+A 和托盘接收窗口，两处入口一起使用 Windows 面板。验证模式不能调用真实快捷键。
+- 快捷按钮每页两行，每行四个。鼠标在按钮区时用滚轮切换，也支持分页圆点和 Page Up、Page Down。音量和亮度条独立处理滚轮。两页使用同一份 Rust 布局和命中信息。
+- `panel_brightness.cpp` 按显示器绑定读取通道，写入失败后重新探测。设备、投影与辅助功能操作由 `panel_actions.cpp` 分发。系统开关通过已知接口和布尔属性访问，接口不可用或策略受限时保留在本页面提示。投屏与投影共用本机显示模式页，尚未实现 Miracast 接收端发现和连接。
+- Rust `layout.rs` 原样取自 Smooth 的 `crates/core/src/layout.rs`。控制中心根据状态胶囊相对 Dock 中心的位置决定向外延伸方向。四边布局沿相应轴使用同一算法。
 - Dock 的应用、收藏和 HaloDesk 图标共享排序。旧配置继续可读。灵动岛与 Dock 的过渡使用 `core/ui/smooth_motion.h`，窗口静止后停止请求动画帧。
-- 后台应用由 Smooth 的 `rust/tray.rs`、`tray_host.rs` 和 `tray_image.rs` 接收应用发出的托盘消息并提取原始图标。`tray_menu.rs` 处理右键焦点交接。Dock 启动时请求应用重发注册，停止时销毁接收窗口。仍向 Explorer 转发消息以维护正常任务栏。访问真实任务栏使用 `platform/windows/taskbar/explorer_taskbar.h`，不要依赖首个 `Shell_TrayWnd`。
+- 后台应用由 Smooth 的 `rust/tray.rs`、`tray_host.rs` 和 `tray_image.rs` 接收应用发出的托盘消息并提取原始图标。`tray_menu.rs` 处理右键焦点交接。Smooth 模式启动时请求应用重发注册，停止时销毁接收窗口。仍向 Explorer 转发消息以维护正常任务栏。访问真实任务栏使用 `platform/windows/taskbar/explorer_taskbar.h`，不要依赖首个 `Shell_TrayWnd`。
 - 主面板、后台应用网格和列表共用拖放顺序，松手提交一次。配置 `trayOrder` 只保存不透明键。旧 `trayPins` 尽量按可信身份匹配，不再投影到 Dock。无法从应用消息复原的旧注册表编号不作猜测。回归运行 `pwsh -NoProfile -File .\native-rebuild\tools\test-quiet.ps1 -Suite Tray`。全局右键菜单样式暂未合入。
 - 验证时区分模拟数据的离屏绘制和真实设备写入。混合 DPI 跨屏切换、全屏游戏和第三方托盘菜单仍需实机验收。不要为了验收修改用户的无线连接、电源计划或默认音频设备。
 

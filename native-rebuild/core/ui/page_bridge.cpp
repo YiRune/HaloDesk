@@ -462,6 +462,8 @@ PageCommand ParsePageCommand(std::wstring_view message) noexcept {
         {L"v1|dock|systemTray|false", PageCommand::DockSystemTrayOff},
         {L"v1|dock|showNotificationArea|true", PageCommand::DockNotificationAreaOn},
         {L"v1|dock|showNotificationArea|false", PageCommand::DockNotificationAreaOff},
+        {L"v1|dock|nativeSystemPanel|true", PageCommand::DockNativeSystemPanelOn},
+        {L"v1|dock|nativeSystemPanel|false", PageCommand::DockNativeSystemPanelOff},
         {L"v1|dock|summonEnabled|true", PageCommand::DockSummonEnable},
         {L"v1|dock|summonEnabled|false", PageCommand::DockSummonDisable},
         {L"v1|dock|topmost|true", PageCommand::DockTopmostOn},

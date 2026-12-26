@@ -11,7 +11,7 @@ struct Text {
     std::size_t size;
     Text(const std::wstring& text) : data(text.data()), size(text.size()) {}
 };
-enum class RowKind : unsigned { Tray, Network, Paired, Output, Session, Plan };
+enum class RowKind : unsigned { Tray, Network, Paired, Output, Session, Plan, Option, Toggle };
 struct Row {
     Text name;
     const void* pixels = nullptr;
@@ -29,7 +29,8 @@ struct Snapshot {
     int volume;
     unsigned muted, connected, wireless, bars, blocked;
     int wifi, bluetooth, brightness, mode, battery;
-    unsigned ac, charging, saver;
+    unsigned ac, charging, saver, tilePage, readingBrightness;
+    int passwordLength;
 };
 struct Counts {
     unsigned page, tray, outputs, sessions, plans, brightness, battery, mode;
@@ -52,7 +53,7 @@ struct Hits {
         v.scrollLimit = limit;
     }
 };
-static_assert(sizeof(Row) == 48 && sizeof(Snapshot) == 224 && sizeof(Counts) == 32);
+static_assert(sizeof(Row) == 48 && sizeof(Snapshot) == 232 && sizeof(Counts) == 32);
 static_assert(sizeof(DockStatusLayout) == 128 && sizeof(PanelGeometry) == 56);
 static_assert(std::is_trivially_copyable_v<Spot> && sizeof(Spot) == 32 && sizeof(Hits) == 48);
 
@@ -79,7 +80,7 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
     const auto& d = v.devices;
     const auto& s = v.status;
     rows.reserve(d.tray.size() + d.wireless.networks.size() + d.paired.size() +
-                 d.outputs.size() + d.mixer.size() + d.power.plans.size());
+                 d.outputs.size() + d.mixer.size() + d.power.plans.size() + v.options.size() + v.toggles.size());
     for (const auto& item : d.tray) {
         Row r{item.label, nullptr, 0, 0, RowKind::Tray, 0, 0, 0};
         const auto& image = item.image;
@@ -93,7 +94,7 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
     for (const auto& net : d.wireless.networks)
         rows.push_back({net.ssid, nullptr, 0, 0, RowKind::Network, net.signal, net.connected, net.secure});
     for (const auto& device : d.paired)
-        rows.push_back({device.name, nullptr, 0, 0, RowKind::Paired, device.battery.value_or(-1), device.connected, 0});
+        rows.push_back({device.name, nullptr, 0, 0, RowKind::Paired, device.battery.value_or(-1), device.connected, device.paired});
     for (const auto& out : d.outputs)
         rows.push_back({out.name, nullptr, 0, 0, RowKind::Output, 0, out.active, out.headphones});
     for (const auto& app : d.mixer)
@@ -101,6 +102,15 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
     for (const auto& plan : d.power.plans)
         rows.push_back({plan.name, nullptr, 0, 0, RowKind::Plan, 0, plan.active, 0});
     auto radio = [](std::optional<bool> state) { return state ? static_cast<int>(*state) : -1; };
+    for (const auto& option : v.options)
+        rows.push_back({option.label, nullptr, 0, 0, RowKind::Option, radio(option.enabled), 0, 0});
+    if (v.page == Page::Main || v.page == Page::Sound) {
+        static const std::wstring empty;
+        for (std::size_t i = 0; i < v.toggles.size(); ++i) {
+            if (v.toggles[i]) rows.push_back({empty, nullptr, 0, 0, RowKind::Toggle,
+                static_cast<int>(PanelView::Toggles[i]), *v.toggles[i], 0});
+        }
+    }
     static const std::wstring caps = L"A", english = L"EN";
     return {v.networkName, s.date, s.time, s.imeBadge, s.capsLock ? caps : s.input.empty() ? english : s.input,
             v.message, s.batteryLabel, &v.layout,
@@ -109,7 +119,8 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
             s.audioMuted, s.networkConnected, s.networkWifi, static_cast<unsigned>(std::clamp(s.networkSignal / 25, 0, 4)),
             d.wireless.blocked, radio(d.wifi), radio(d.bluetooth), d.brightness.value_or(-1),
             d.power.mode ? static_cast<int>(*d.power.mode) : -1, s.batteryAvailable ? s.batteryPercent : -1,
-            s.batteryAc, s.batteryCharging, s.batteryPowerSaver};
+            s.batteryAc, s.batteryCharging, s.batteryPowerSaver, v.tilePage, v.readingBrightness,
+            v.passwordLength ? static_cast<int>(*v.passwordLength) : -1};
 }
 } // namespace
 
@@ -167,6 +178,17 @@ bool SmoothSurface::Scroll(PanelView& v, float delta) {
     return true;
 }
 
+bool PanelView::InTiles(float x, float y) const {
+    if (page != Page::Main || mixer) return false;
+    return x >= body.x && x < body.x + body.width && y >= body.y && y < body.y + body.height;
+}
+bool PanelView::ChangeTiles(int direction) {
+    if (page != Page::Main || mixer || !direction) return false;
+    const auto next = static_cast<unsigned>(std::clamp(static_cast<int>(tilePage) + direction, 0, 1));
+    if (tilePage == next) return false;
+    tilePage = next;
+    return true;
+}
 float PanelView::Height() const {
     const auto& d = devices;
     const Counts n{static_cast<unsigned>(page),

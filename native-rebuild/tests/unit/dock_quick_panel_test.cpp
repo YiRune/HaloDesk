@@ -15,6 +15,11 @@ void Check(bool valid, const char* what) {
     if (!valid) throw std::runtime_error(what);
 }
 
+bool SameRect(const WidgetRect& a, const WidgetRect& b) {
+    return std::abs(a.x - b.x) < .01f && std::abs(a.y - b.y) < .01f &&
+           std::abs(a.width - b.width) < .01f && std::abs(a.height - b.height) < .01f;
+}
+
 void TestMotion() {
     for (const auto spring : {motion::Panel, motion::Feedback, motion::Spring{16.f, 1.4f}}) {
         motion::Animated edge(8.f);
@@ -137,6 +142,12 @@ void TestPanel() {
     Draw(surface, view, 96);
     Check(!view.Find({Command::Volume}) && !view.Find({Command::Wifi}) &&
           view.Find({Command::WifiSettings}) && view.Find({Command::AudioSettings}), "unavailable devices");
+    Check(!view.Find({Command::Brightness}) && !view.Find({Command::RetryBrightness}), "reading brightness unavailable");
+    view.readingBrightness = false;
+    Draw(surface, view, 96);
+    Check(!view.Find({Command::Brightness}) && view.Find({Command::RetryBrightness}), "retry brightness when unavailable");
+    view.readingBrightness = true;
+    Draw(surface, view, 96);
     for (auto cmd : {Command::Quiet, Command::Focus, Command::Appearance, Command::Screenshot,
                      Command::Picker, Command::Night, Command::Cast, Command::Accessibility,
                      Command::SessionMenu, Command::Settings})
@@ -181,13 +192,42 @@ void TestPanel() {
         view.page = Page::Main;
         view.theme.dark = true;
         view.mixer = false;
+        view.tilePage = 0;
         view.scroll = 0;
         Draw(surface, view, dpi);
         const float mainHeight = view.Height();
-        Check(view.Find({Command::Volume}) && view.Find({Command::Brightness}) &&
+        const auto* volumeBefore = view.Find({Command::Volume});
+        const auto* trayBefore = view.Find({Command::Tray, 0});
+        Check(volumeBefore && view.Find({Command::Brightness}) &&
               view.Find({Command::Wifi}) && view.Find({Command::Bluetooth}) &&
-              view.Find({Command::Tray, 0}) && view.Find({Command::Tray, 15}) &&
+              trayBefore && view.Find({Command::Tray, 15}) &&
               view.Find({Command::Tray, 16}) && view.Find({Command::TrayPage}), "main tray icons");
+        const auto volumeRect = volumeBefore->bounds;
+        const auto trayRect = trayBefore->bounds;
+        for (auto cmd : {Command::Quiet, Command::Focus, Command::Appearance, Command::Screenshot,
+                         Command::Picker, Command::Night, Command::Cast, Command::Accessibility})
+            Check(view.Find({cmd}), "main tile page 0");
+        Check(view.Find({Command::TilePage, 0}) && view.Find({Command::TilePage, 1}), "tile page dots 0");
+
+        Check(view.ChangeTiles(1), "switch to tile page 1");
+        Draw(surface, view, dpi);
+        const auto* volumeAfter = view.Find({Command::Volume});
+        const auto* trayAfter = view.Find({Command::Tray, 0});
+        const auto* airplane = view.Find({Command::Airplane});
+        Check(view.Height() == mainHeight && volumeAfter && trayAfter &&
+              SameRect(volumeAfter->bounds, volumeRect) && SameRect(trayAfter->bounds, trayRect),
+              "tile page switch keeps height, volume and tray bounds");
+        for (auto cmd : {Command::Airplane, Command::Hotspot, Command::Vpn, Command::EnergySaver,
+                         Command::Nearby, Command::Captions, Command::Project, Command::Rotation})
+            Check(view.Find({cmd}), "main tile page 1");
+        Check(view.Find({Command::TilePage, 0}) && view.Find({Command::TilePage, 1}), "tile page dots 1");
+        Check(airplane && view.InTiles(airplane->bounds.x + airplane->bounds.width * .5f,
+                                       airplane->bounds.y + airplane->bounds.height * .5f),
+              "InTiles true inside tile");
+        Check(!view.InTiles(volumeAfter->bounds.x + volumeAfter->bounds.width * .5f,
+                            volumeAfter->bounds.y + volumeAfter->bounds.height * .5f),
+              "InTiles false in volume area");
+        Check(view.ChangeTiles(-1), "return to tile page 0");
 
         view.theme.dark = false;
         view.mixer = true;
@@ -224,14 +264,31 @@ void TestPanel() {
 
         view.page = Page::Wifi;
         view.scroll = 0;
+        view.passwordLength.reset();
         Draw(surface, view, dpi);
         Check(view.Find({Command::Back}) && view.Find({Command::Network}) &&
               view.Find({Command::WifiSettings}), "wifi page");
+        view.passwordLength = 3;
+        Draw(surface, view, dpi);
+        Check(view.Find({Command::Back}) && view.Find({Command::Connect}) &&
+              view.Find({Command::CancelConnect}) && !view.Find({Command::Network}), "wifi password prompt");
+        view.passwordLength.reset();
+        Draw(surface, view, dpi);
+        Check(view.Find({Command::Back}) && view.Find({Command::Network}), "wifi network list restored");
 
         view.page = Page::Bluetooth;
         view.scroll = 0;
         Draw(surface, view, dpi);
         Check(view.Find({Command::Back}) && view.Find({Command::BluetoothSettings}), "bluetooth page");
+
+        view.options = {{L"选项", true}, {L"另一项", false}};
+        for (const auto page : {Page::Access, Page::Project, Page::Vpn}) {
+            view.page = page;
+            view.scroll = 0;
+            Draw(surface, view, dpi);
+            Check(view.Find({Command::Back}) && view.Find({Command::Option, 1}), "detail option page");
+        }
+        view.options.clear();
         Check(surface.Present(view, Geometry(view, dpi), true), "close to capsule");
         WidgetRect bounds{};
         Check(surface.Tick(bounds) >= 0 && bounds.width == 216.f * dpi / 96.f && bounds.height == 40.f * dpi / 96.f, "capsule bounds");

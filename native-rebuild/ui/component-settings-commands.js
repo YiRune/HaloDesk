@@ -41,6 +41,7 @@ const toggles={
   'dock-show-start-menu':['dock','showStartMenu','showStartMenu'],
   'dock-system-tray':['dock','systemTray','systemTray'],
   'dock-show-notification-area':['dock','showNotificationArea','showNotificationArea'],
+  nativeSystemPanel:['dock','nativeSystemPanel','nativeSystemPanel'],
   'dock-show-status-network':['dock','showStatusNetwork','showStatusNetwork'],
   'dock-show-status-volume':['dock','showStatusVolume','showStatusVolume'],
   'dock-show-status-battery':['dock','showStatusBattery','showStatusBattery'],

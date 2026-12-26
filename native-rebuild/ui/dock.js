@@ -78,12 +78,13 @@ export function validDockState(message) {
   const keys=['version','type','enabled','running','material','reflection','systemTray',
     'iconScale','position','bottomOffset','iconSpacing','pinned','added',
     'materialStatus','loadStatus','error','result','saved'];
-  const optional=['screen','screenCount','screenNames','reflectionRatio','reflectionTransparency','showRunning','runningPreview','showStartMenu','startMenuAction','launchpadEnabled','edge','showNotificationArea','showStatusNetwork','showStatusVolume','showStatusBattery','showImeIndicator','showClock','topmost','summonEnabled','summonMode','summonShortcutCode','summonHotkeyRegistered','visibleItems','layersVisible','missingIcons','iconCachePaths','launchpadScale','launchpadIconScale','launchpadMaximized','launchpadTheme','launchpadRemoved','positionMode','positionOffset'];
+  const optional=['screen','screenCount','screenNames','reflectionRatio','reflectionTransparency','showRunning','runningPreview','showStartMenu','startMenuAction','launchpadEnabled','edge','showNotificationArea','nativeSystemPanel','showStatusNetwork','showStatusVolume','showStatusBattery','showImeIndicator','showClock','topmost','summonEnabled','summonMode','summonShortcutCode','summonHotkeyRegistered','visibleItems','layersVisible','missingIcons','iconCachePaths','launchpadScale','launchpadIconScale','launchpadMaximized','launchpadTheme','launchpadRemoved','positionMode','positionOffset'];
   return !!message&&typeof message==='object'&&!Array.isArray(message)&&
     keys.every(key=>Object.hasOwn(message,key))&&Object.keys(message).every(key=>keys.includes(key)||optional.includes(key))&&
     message.version===1&&message.type==='dock-state'&&
     ['enabled','running','saved','reflection','systemTray'].every(key=>typeof message[key]==='boolean')&&
     (!Object.hasOwn(message,'showNotificationArea')||typeof message.showNotificationArea==='boolean')&&
+    (!Object.hasOwn(message,'nativeSystemPanel')||typeof message.nativeSystemPanel==='boolean')&&
     (!Object.hasOwn(message,'showStatusNetwork')||typeof message.showStatusNetwork==='boolean')&&
     (!Object.hasOwn(message,'showStatusVolume')||typeof message.showStatusVolume==='boolean')&&
     (!Object.hasOwn(message,'showStatusBattery')||typeof message.showStatusBattery==='boolean')&&
@@ -289,6 +290,7 @@ export function dockPage(state,tab='dock') {
       `<button type="button" data-dock-running-preview="${preview}" aria-pressed="${preview===(state.dock.runningPreview??false)}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div></div>`+
     (systemTrayAvailable?`<div class="setting-row"><label>${t('控制中心入口','Control Center')}</label>${toggle(state.dock.systemTray,t('控制中心入口','Control Center'),'dock-system-tray',disabled)}</div>`:'')+
     `<div class="setting-row"><label>${t('后台应用','Background apps')}</label>${toggle(state.dock.showNotificationArea??true,t('后台应用','Background apps'),'dock-show-notification-area',disabled)}</div>`+
+    `<div class="setting-row"><label>${t('使用 Windows 原生托盘和控制中心','Use Windows native tray and Control Center')}<br><small>${t('同时切换 Win+A 控制中心和后台应用为 Windows 原生面板','Switch both Win+A Control Center and background apps to Windows native panels')}</small></label>${toggle(state.dock.nativeSystemPanel??false,t('使用 Windows 原生托盘和控制中心','Use Windows native tray and Control Center'),'nativeSystemPanel',disabled)}</div>`+
     `<div class="setting-row"><label>${t('状态栏网络（Wi-Fi/以太网）','Status network (Wi-Fi/Ethernet)')}</label>${toggle(state.dock.showStatusNetwork??true,t('状态栏网络','Status network'),'dock-show-status-network',disabled)}</div>`+
     `<div class="setting-row"><label>${t('状态栏音量（滚轮调节）','Status volume (scroll wheel)')}</label>${toggle(state.dock.showStatusVolume??true,t('状态栏音量','Status volume'),'dock-show-status-volume',disabled)}</div>`+
     `<div class="setting-row"><label>${t('状态栏电池百分比','Status battery')}</label>${toggle(state.dock.showStatusBattery??true,t('状态栏电池百分比','Status battery'),'dock-show-status-battery',disabled)}</div>`+
@@ -416,6 +418,11 @@ export function syncDockControls(root,state) {
     const shown=state.dock.showNotificationArea??true;
     button.classList.toggle('checked',shown);
     button.setAttribute('aria-checked',String(shown));syncSettingsControlBusy(button,disabled);
+  });
+  root.querySelectorAll('[data-action="nativeSystemPanel"]').forEach(button=>{
+    const enabled=state.dock.nativeSystemPanel??false;
+    button.classList.toggle('checked',enabled);
+    button.setAttribute('aria-checked',String(enabled));syncSettingsControlBusy(button,disabled);
   });
   for(const [action,key] of [['dock-show-status-network','showStatusNetwork'],['dock-show-status-volume','showStatusVolume'],['dock-show-status-battery','showStatusBattery']]) {
     root.querySelectorAll(`[data-action="${action}"]`).forEach(button=>{

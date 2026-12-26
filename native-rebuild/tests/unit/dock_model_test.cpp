@@ -282,6 +282,20 @@ int main() {
         old.showNotificationArea = false;
         Check(Encode(old, encoded) && Decode(encoded, reopened, key) && !reopened.showNotificationArea && reopened.controlCenter &&
               DockItemsFor(reopened, {}, {}, key).size() == 9, "the tray can be hidden across restarts while keeping Quick Settings");
+        Check(!Preferences{}.nativeSystemPanel && !old.nativeSystemPanel,
+              "nativeSystemPanel defaults to false for new and legacy Dock preferences");
+        Check(Encode(old, encoded) && encoded.find("\"nativeSystemPanel\"") == std::string::npos,
+              "default false nativeSystemPanel is omitted when encoded");
+        old.nativeSystemPanel = true;
+        Check(Encode(old, encoded) && encoded.find("\"nativeSystemPanel\":true") != std::string::npos &&
+              Decode(encoded, reopened, key) && reopened.nativeSystemPanel,
+              "enabled nativeSystemPanel is explicitly encoded and round-trips");
+        reopened.nativeSystemPanel = false;
+        for (const auto* invalid : {"0", "1", "\"true\"", "null", "[]", "{}"})
+            Check(!Decode(std::string(R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[],"nativeSystemPanel":)") +
+                          invalid + "}", reopened, key) && !reopened.nativeSystemPanel,
+                  "nativeSystemPanel rejects non-boolean values without mutating preferences");
+        old.nativeSystemPanel = false;
         old.showStatusNetwork = false;
         old.showStatusVolume = false;
         old.showStatusBattery = false;
@@ -536,6 +550,10 @@ int main() {
           lume::ui::ParsePageCommand(L"v1|dock|showStatusVolume|false")==PageCommand::DockStatusVolumeOff&&
           lume::ui::ParsePageCommand(L"v1|dock|showStatusBattery|true")==PageCommand::DockStatusBatteryOn&&
           lume::ui::ParsePageCommand(L"v1|dock|showStatusBattery|false")==PageCommand::DockStatusBatteryOff&&
+          lume::ui::ParsePageCommand(L"v1|dock|nativeSystemPanel|true")==PageCommand::DockNativeSystemPanelOn&&
+          lume::ui::ParsePageCommand(L"v1|dock|nativeSystemPanel|false")==PageCommand::DockNativeSystemPanelOff&&
+          lume::ui::ParsePageCommand(L"v1|dock|nativeSystemPanel|True")==PageCommand::Invalid&&
+          lume::ui::ParsePageCommand(L"v1|dock|nativeSystemPanel|true|extra")==PageCommand::Invalid&&
           lume::ui::ParsePageCommand(L"v1|dock|startMenuAction|launchpad")==PageCommand::DockStartMenuLaunchpad&&
           lume::ui::ParsePageCommand(L"v1|dock|startMenuAction|windows")==PageCommand::DockStartMenuWindows&&
           lume::ui::ParsePageCommand(L"v1|dock|startMenuAction|other")==PageCommand::Invalid,

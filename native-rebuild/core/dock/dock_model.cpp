@@ -286,6 +286,7 @@ bool Encode(const Preferences& value, std::string& output) {
         }
         if (!value.screenIdentity.empty()) text["screenIdentity"] = value.screenIdentity;
         if (!value.showNotificationArea) text["showNotificationArea"] = false;
+        if (value.nativeSystemPanel) text["nativeSystemPanel"] = true;
         if (!value.showStatusNetwork) text["showStatusNetwork"] = false;
         if (!value.showStatusVolume) text["showStatusVolume"] = false;
         if (!value.showStatusBattery) text["showStatusBattery"] = false;
@@ -334,6 +335,7 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
         optional += json.contains("edge") ? 1 : 0;
         optional += json.contains("summonMode") ? 1 : 0;
         optional += json.contains("showNotificationArea") ? 1 : 0;
+        optional += json.contains("nativeSystemPanel") ? 1 : 0;
         optional += json.contains("showStatusNetwork") ? 1 : 0;
         optional += json.contains("showStatusVolume") ? 1 : 0;
         optional += json.contains("showStatusBattery") ? 1 : 0;
@@ -360,6 +362,10 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
         if (json.contains("showNotificationArea")) {
             if (!json.at("showNotificationArea").is_boolean()) return false;
             value.showNotificationArea = json.at("showNotificationArea").get<bool>();
+        }
+        if (json.contains("nativeSystemPanel")) {
+            if (!json.at("nativeSystemPanel").is_boolean()) return false;
+            value.nativeSystemPanel = json.at("nativeSystemPanel").get<bool>();
         }
         if (json.contains("showStatusNetwork")) {
             if (!json.at("showStatusNetwork").is_boolean()) return false;

@@ -19,6 +19,13 @@ add_library(lume-control-center STATIC
   platform/windows/control_center/quick_panel.cpp
   platform/windows/control_center/quick_panel_view.cpp
   platform/windows/control_center/panel_devices.cpp
+  platform/windows/control_center/panel_brightness.cpp
+  platform/windows/control_center/panel_access.cpp
+  platform/windows/control_center/panel_actions.cpp
+  platform/windows/control_center/panel_hotspot.cpp
+  platform/windows/control_center/panel_project.cpp
+  platform/windows/control_center/panel_toggles.cpp
+  platform/windows/control_center/panel_vpn.cpp
   platform/windows/control_center/panel_outputs.cpp
   platform/windows/control_center/panel_power.cpp
   platform/windows/control_center/panel_wireless.cpp
@@ -30,7 +37,7 @@ add_library(lume-control-center STATIC
 target_include_directories(lume-control-center PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(lume-control-center PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 target_link_libraries(lume-control-center PRIVATE lume-core lume-platform-windows lume-dock-runtime
-  user32 ole32 oleaut32 dwmapi uuid windowscodecs runtimeobject advapi32 propsys wlanapi powrprof windowsapp CoreMessaging gdi32 comctl32 shell32)
+  user32 ole32 oleaut32 dwmapi uuid windowscodecs runtimeobject advapi32 propsys wlanapi powrprof wbemuuid rasapi32 imm32 windowsapp CoreMessaging gdi32 comctl32 shell32)
 lume_enable_native_warnings(lume-control-center)
 include(cmake/QuickPanelRust.cmake)
 lume_add_quick_panel_rust(lume-control-center)

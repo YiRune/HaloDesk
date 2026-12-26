@@ -9,8 +9,13 @@
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Foundation.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <string_view>
 #include <utility>
 
@@ -38,6 +43,15 @@ std::string_view SsidBytes(const DOT11_SSID& ssid) {
     return {reinterpret_cast<const char*>(ssid.ucSSID), ssid.uSSIDLength};
 }
 
+void AppendHex(std::wstring& result, std::string_view bytes) {
+    constexpr wchar_t hex[] = L"0123456789ABCDEF";
+    for (const auto c : bytes) {
+        const auto byte = static_cast<unsigned char>(c);
+        result += hex[byte >> 4];
+        result += hex[byte & 15];
+    }
+}
+
 std::wstring DisplaySsid(std::string_view bytes) {
     wchar_t text[DOT11_SSID_MAX_LENGTH]{};
     const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(),
@@ -46,13 +60,8 @@ std::wstring DisplaySsid(std::string_view bytes) {
         return std::wstring(text, static_cast<std::size_t>(size));
 
     // Arbitrary bytes (including embedded NULs) must not truncate a row.
-    constexpr wchar_t hex[] = L"0123456789ABCDEF";
     std::wstring result = L"0x";
-    for (const auto c : bytes) {
-        const auto byte = static_cast<unsigned char>(c);
-        result += hex[byte >> 4];
-        result += hex[byte & 15];
-    }
+    AppendHex(result, bytes);
     return result;
 }
 
@@ -134,9 +143,7 @@ void AddNetwork(WifiList& list, const WLAN_INTERFACE_INFO& adapter, const WLAN_A
     list.networks.push_back(std::move(row));
 }
 
-bool DisconnectCurrent(HANDLE client, const WifiNetwork& row) {
-    // WlanDisconnect takes only a GUID. Recheck the live association in
-    // case the user or auto-connect switched networks since the last scan.
+bool CurrentNetwork(HANDLE client, const WifiNetwork& row, bool temporary) {
     WlanBuffer<void> buffer;
     DWORD size = 0;
     if (WlanQueryInterface(client, &row.adapter, wlan_intf_opcode_current_connection, nullptr,
@@ -144,10 +151,105 @@ bool DisconnectCurrent(HANDLE client, const WifiNetwork& row) {
         return false;
     const auto& current = *static_cast<const WLAN_CONNECTION_ATTRIBUTES*>(buffer.get());
     const auto& link = current.wlanAssociationAttributes;
-    if (current.isState != wlan_interface_state_connected || Text(current.strProfileName) != row.profile ||
+    if (current.isState != wlan_interface_state_connected ||
         SsidBytes(link.dot11Ssid) != row.ssidBytes || static_cast<unsigned>(link.dot11BssType) != row.bssType ||
         (current.wlanSecurityAttributes.bSecurityEnabled != FALSE) != row.secure) return false;
-    return WlanDisconnect(client, &row.adapter, nullptr) == ERROR_SUCCESS;
+    if (!temporary) return Text(current.strProfileName) == row.profile;
+    return current.wlanConnectionMode == wlan_connection_mode_temporary_profile &&
+        static_cast<unsigned>(current.wlanSecurityAttributes.dot11AuthAlgorithm) == row.authentication &&
+        static_cast<unsigned>(current.wlanSecurityAttributes.dot11CipherAlgorithm) == row.cipher;
+}
+
+// Smooth net.rs profile(): use the adapter's actual security suite. Never
+// retry a protected network as open or submit an enterprise password as a PSK.
+const wchar_t* Authentication(const WifiNetwork& row) {
+    if (!row.secure)
+        return row.authentication == DOT11_AUTH_ALGO_80211_OPEN && row.cipher == DOT11_CIPHER_ALGO_NONE
+            ? L"open" : nullptr;
+    if (row.cipher != DOT11_CIPHER_ALGO_CCMP && row.cipher != DOT11_CIPHER_ALGO_TKIP) return nullptr;
+    if (row.authentication == DOT11_AUTH_ALGO_RSNA_PSK) return L"WPA2PSK";
+    if (row.authentication == DOT11_AUTH_ALGO_WPA_PSK) return L"WPAPSK";
+    if (row.authentication == DOT11_AUTH_ALGO_WPA3_SAE && row.cipher == DOT11_CIPHER_ALGO_CCMP) return L"WPA3SAE";
+    return nullptr;
+}
+
+void AppendEscaped(std::wstring& xml, std::wstring_view text) {
+    for (const auto c : text) {
+        switch (c) {
+        case L'&': xml += L"&amp;"; break;
+        case L'<': xml += L"&lt;"; break;
+        case L'>': xml += L"&gt;"; break;
+        case L'"': xml += L"&quot;"; break;
+        case L'\'': xml += L"&apos;"; break;
+        default: xml += c; break;
+        }
+    }
+}
+
+bool SubmitTemporary(HANDLE client, const WifiNetwork& row, const wchar_t* auth, std::wstring_view password) {
+    const bool rawKey = password.size() == 64 && row.authentication != DOT11_AUTH_ALGO_WPA3_SAE &&
+        std::all_of(password.begin(), password.end(), [](wchar_t c) {
+            return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f') || (c >= L'A' && c <= L'F');
+        });
+    if (row.secure) {
+        if (!rawKey && (password.empty() || password.size() > 63 ||
+            (password.size() < 8 && row.authentication != DOT11_AUTH_ALGO_WPA3_SAE))) return false;
+        if (std::any_of(password.begin(), password.end(), [](wchar_t c) { return c < L' '; })) return false;
+    } else if (!password.empty()) return false;
+
+    struct Profile {
+        std::wstring text;
+        ~Profile() { SecureZeroMemory(text.data(), text.size() * sizeof(wchar_t)); }
+    } profile;
+    auto& xml = profile.text;
+    xml = L"<?xml version=\"1.0\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>";
+    AppendEscaped(xml, row.ssid);
+    xml += L"</name><SSIDConfig><SSID><hex>";
+    AppendHex(xml, row.ssidBytes);
+    xml += L"</hex></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>";
+    xml += row.secure ? L"auto" : L"manual";
+    xml += L"</connectionMode><MSM><security><authEncryption><authentication>";
+    xml += auth;
+    xml += L"</authentication><encryption>";
+    xml += !row.secure ? L"none" : row.cipher == DOT11_CIPHER_ALGO_TKIP ? L"TKIP" : L"AES";
+    xml += L"</encryption><useOneX>false</useOneX></authEncryption>";
+    constexpr std::wstring_view end = L"</security></MSM></WLANProfile>";
+    if (row.secure) {
+        xml += L"<sharedKey><keyType>";
+        xml += rawKey ? L"networkKey" : L"passPhrase";
+        xml += L"</keyType><protected>false</protected><keyMaterial>";
+        // Allocate once before inserting any secret. No intermediate escaped
+        // password or reallocated buffer survives the synchronous API call.
+        constexpr std::wstring_view close = L"</keyMaterial></sharedKey>";
+        xml.reserve(xml.size() + password.size() * 6 + close.size() + end.size());
+        AppendEscaped(xml, password);
+        xml += close;
+    }
+    xml += end;
+    WLAN_CONNECTION_PARAMETERS params{};
+    params.wlanConnectionMode = wlan_connection_mode_temporary_profile;
+    params.strProfile = xml.c_str();
+    params.dot11BssType = dot11_BSS_type_infrastructure;
+    return WlanConnect(client, &row.adapter, &params, nullptr) == ERROR_SUCCESS;
+}
+
+struct Join {
+    const WifiNetwork& row;
+    winrt::handle done{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    std::atomic_bool success{false};
+};
+
+void WINAPI Joined(PWLAN_NOTIFICATION_DATA data, PVOID context) noexcept {
+    auto& join = *static_cast<Join*>(context);
+    if (!data || data->NotificationSource != WLAN_NOTIFICATION_SOURCE_ACM ||
+        data->NotificationCode != wlan_notification_acm_connection_complete ||
+        !IsEqualGUID(join.row.adapter, data->InterfaceGuid) || !data->pData ||
+        data->dwDataSize < offsetof(WLAN_CONNECTION_NOTIFICATION_DATA, strProfileXml)) return;
+    const auto& result = *static_cast<const WLAN_CONNECTION_NOTIFICATION_DATA*>(data->pData);
+    if (result.wlanConnectionMode != wlan_connection_mode_temporary_profile ||
+        SsidBytes(result.dot11Ssid) != join.row.ssidBytes) return;
+    join.success = result.wlanReasonCode == WLAN_REASON_CODE_SUCCESS;
+    SetEvent(join.done.get());
 }
 
 }  // namespace
@@ -202,7 +304,9 @@ bool SelectWifi(const WifiNetwork& network) {
     DWORD version = 0;
     if (WlanOpenHandle(WLAN_API_VERSION_2_0, nullptr, &version, client.put()) != ERROR_SUCCESS || !client)
         return false;
-    if (network.connected) return DisconnectCurrent(client.get(), network);
+    // WlanDisconnect takes only a GUID. Recheck in case the association changed.
+    if (network.connected) return CurrentNetwork(client.get(), network, false) &&
+        WlanDisconnect(client.get(), &network.adapter, nullptr) == ERROR_SUCCESS;
 
     WlanBuffer<WLAN_AVAILABLE_NETWORK_LIST> networks;
     if (WlanGetAvailableNetworkList(client.get(), &network.adapter, 0, nullptr, networks.put()) != ERROR_SUCCESS ||
@@ -221,15 +325,62 @@ bool SelectWifi(const WifiNetwork& network) {
     return false;
 }
 
+bool WifiNeedsPassword(const WifiNetwork& network) {
+    return !network.known && !network.connected && network.secure && Authentication(network) != nullptr;
+}
+
+bool ConnectWifi(const WifiNetwork& network, const std::wstring& password) {
+    if (network.connected) return false;
+    if (network.known) return password.empty() && SelectWifi(network);
+    const auto auth = Authentication(network);
+    if (!auth || network.bssType != static_cast<unsigned>(dot11_BSS_type_infrastructure) ||
+        IsEqualGUID(network.adapter, GUID{}) ||
+        network.ssidBytes.empty() || network.ssidBytes.size() > DOT11_SSID_MAX_LENGTH ||
+        network.ssid != DisplaySsid(network.ssidBytes) || !HasExistingCapabilityAccess(L"wiFiControl")) return false;
+
+    Join join{network}; // The notification context outlives the WLAN handle.
+    Client client;
+    DWORD version = 0;
+    if (!join.done || WlanOpenHandle(WLAN_API_VERSION_2_0, nullptr, &version, client.put()) != ERROR_SUCCESS ||
+        !client) return false;
+    WlanBuffer<WLAN_AVAILABLE_NETWORK_LIST> networks;
+    if (WlanGetAvailableNetworkList(client.get(), &network.adapter, 0, nullptr, networks.put()) != ERROR_SUCCESS ||
+        !networks) return false;
+    for (DWORD i = 0; i < networks.get()->dwNumberOfItems; ++i) {
+        const auto& item = networks.get()->Network[i];
+        if (!SameNetwork(network, item)) continue;
+        if (!item.bNetworkConnectable ||
+            (item.dwFlags & (WLAN_AVAILABLE_NETWORK_HAS_PROFILE | WLAN_AVAILABLE_NETWORK_CONNECTED))) return false;
+        if (WlanRegisterNotification(client.get(), WLAN_NOTIFICATION_SOURCE_ACM, FALSE, Joined, &join,
+            nullptr, nullptr) != ERROR_SUCCESS) return false;
+        // Smooth's Cmd::Check, without ever writing a failed password or
+        // deleting a profile created by another application during the join.
+        const bool completed = SubmitTemporary(client.get(), network, auth, password) &&
+            WaitForSingleObject(join.done.get(), 15000) == WAIT_OBJECT_0;
+        WlanRegisterNotification(client.get(), WLAN_NOTIFICATION_SOURCE_NONE, FALSE, nullptr, nullptr, nullptr, nullptr);
+        if (!completed || !join.success || !CurrentNetwork(client.get(), network, true)) return false;
+        const DWORD flags = WLAN_PROFILE_USER | WLAN_PROFILE_CONNECTION_MODE_SET_BY_CLIENT |
+            (network.secure ? WLAN_PROFILE_CONNECTION_MODE_AUTO : 0);
+        // A name collision or policy can disallow saving a successful connection.
+        WlanSaveTemporaryProfile(client.get(), &network.adapter, network.ssid.c_str(), nullptr, flags, FALSE, nullptr);
+        return true;
+    }
+    return false;
+}
+
 namespace {
 namespace bt = winrt::Windows::Devices::Bluetooth;
 using winrt::Windows::Devices::Enumeration::DeviceInformation;
 using winrt::Windows::Devices::Enumeration::DeviceInformationKind;
 using winrt::Windows::Devices::Enumeration::DeviceInformationCollection;
+using winrt::Windows::Devices::Enumeration::DeviceWatcher;
+using winrt::Windows::Devices::Enumeration::DevicePairingResultStatus;
 using winrt::Windows::Foundation::AsyncStatus;
 using DeviceQuery = winrt::Windows::Foundation::IAsyncOperation<DeviceInformationCollection>;
 
 constexpr wchar_t Connected[] = L"System.Devices.Aep.IsConnected";
+constexpr wchar_t Present[] = L"System.Devices.Aep.IsPresent";
+constexpr wchar_t Protocol[] = L"System.Devices.Aep.ProtocolId";
 constexpr wchar_t Address[] = L"System.Devices.Aep.DeviceAddress";
 constexpr wchar_t EndpointContainer[] = L"System.Devices.Aep.ContainerId";
 constexpr wchar_t DeviceContainer[] = L"System.Devices.ContainerId";
@@ -270,9 +421,16 @@ template<class Visitor> void VisitDevices(const DeviceQuery& query, ULONGLONG de
     } catch (const winrt::hresult_error&) { /* Keep results from the other transport. */ }
 }
 
-void AddEndpoint(std::vector<Endpoint>& endpoints, const DeviceInformation& item) {
+void AddEndpoint(std::vector<Endpoint>& endpoints, const DeviceInformation& item, bool paired) {
+    const auto id = item.Id();
+    if (id.empty()) return;
     const auto name = item.Name();
     const auto properties = item.Properties();
+    if (!paired) {
+        const auto pairing = item.Pairing();
+        if (name.empty() || pairing.IsPaired() || !pairing.CanPair() ||
+            !winrt::unbox_value_or<bool>(properties.TryLookup(Present), true)) return;
+    }
     const auto container = winrt::unbox_value_or<winrt::guid>(properties.TryLookup(EndpointContainer), {});
     const auto address = winrt::unbox_value_or<winrt::hstring>(properties.TryLookup(Address), L"");
     const bool connected = winrt::unbox_value_or<bool>(properties.TryLookup(Connected), false);
@@ -280,15 +438,81 @@ void AddEndpoint(std::vector<Endpoint>& endpoints, const DeviceInformation& item
     // A single device can expose both classic and LE endpoints. Different
     // headsets of the same model may have identical display names.
     auto match = std::find_if(endpoints.begin(), endpoints.end(), [&](const Endpoint& endpoint) {
-        return endpoint.Includes(container) || (!address.empty() &&
+        return endpoint.device.id == id.c_str() || endpoint.Includes(container) || (!address.empty() &&
             CompareStringOrdinal(address.c_str(), -1, endpoint.address.c_str(), -1, TRUE) == CSTR_EQUAL);
     });
-    if (match == endpoints.end()) match = endpoints.emplace(endpoints.end());
+    if (match == endpoints.end()) {
+        match = endpoints.emplace(endpoints.end());
+        match->device.id = id.c_str();
+        match->device.paired = paired;
+    } else if (match->device.paired && !paired) {
+        // A paired headset can advertise an additional unpaired LE endpoint.
+        return;
+    }
     match->device.connected = match->device.connected || connected;
     if (match->device.name.empty()) match->device.name = name.c_str();
     if (match->address.empty()) match->address = address;
     if (container != winrt::guid{} && !match->Includes(container)) match->containers.push_back(container);
 }
+
+// Unpaired selectors trigger discovery. Keep partial results even when the
+// radio's complete discovery cycle takes longer than the page's snapshot.
+class NearbyQuery {
+    struct State {
+        std::mutex mutex;
+        std::map<winrt::hstring, DeviceInformation> devices;
+        winrt::handle complete{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    };
+    // WinRT can deliver a final update after Stop. No callback owns a pointer
+    // to the panel, the caller's vector, or this stack object.
+    std::shared_ptr<State> state_ = std::make_shared<State>();
+    DeviceWatcher watcher_{nullptr};
+public:
+    explicit NearbyQuery(bool lowEnergy) {
+        if (!state_->complete) return;
+        try {
+            const auto selector = lowEnergy ? bt::BluetoothLEDevice::GetDeviceSelectorFromPairingState(false)
+                                            : bt::BluetoothDevice::GetDeviceSelectorFromPairingState(false);
+            auto watcher = DeviceInformation::CreateWatcher(selector, {Connected, EndpointContainer, Address, Present},
+                DeviceInformationKind::AssociationEndpoint);
+            watcher.Added([state = state_](const auto&, const DeviceInformation& item) {
+                std::lock_guard lock(state->mutex);
+                state->devices.insert_or_assign(item.Id(), item);
+            });
+            watcher.Updated([state = state_](const auto&, const auto& update) {
+                std::lock_guard lock(state->mutex);
+                const auto found = state->devices.find(update.Id());
+                if (found != state->devices.end()) found->second.Update(update);
+            });
+            watcher.Removed([state = state_](const auto&, const auto& update) {
+                std::lock_guard lock(state->mutex);
+                state->devices.erase(update.Id());
+            });
+            watcher.EnumerationCompleted([state = state_](const auto&, const auto&) {
+                SetEvent(state->complete.get());
+            });
+            watcher.Start();
+            watcher_ = std::move(watcher);
+        } catch (const winrt::hresult_error&) { /* Paired devices are still available. */ }
+    }
+    ~NearbyQuery() {
+        try { if (watcher_) watcher_.Stop(); } catch (const winrt::hresult_error&) {}
+    }
+    void Collect(std::vector<Endpoint>& endpoints, ULONGLONG deadline) {
+        if (!watcher_) return;
+        const auto now = GetTickCount64();
+        if (now < deadline) WaitForSingleObject(state_->complete.get(), static_cast<DWORD>(deadline - now));
+        std::map<winrt::hstring, DeviceInformation> devices;
+        {
+            std::lock_guard lock(state_->mutex);
+            devices.swap(state_->devices);
+        }
+        for (const auto& entry : devices) {
+            try { AddEndpoint(endpoints, entry.second, false); }
+            catch (const winrt::hresult_error&) { /* The endpoint left during scanning. */ }
+        }
+    }
+};
 
 void AddBattery(std::vector<Endpoint>& endpoints, const DeviceInformation& item) {
     const auto properties = item.Properties();
@@ -326,10 +550,12 @@ void AddBattery(std::vector<Endpoint>& endpoints, const DeviceInformation& item)
 
 std::vector<PairedDevice> ReadPairedDevices() {
     std::vector<Endpoint> endpoints;
-    const auto deadline = GetTickCount64() + 1500;
+    const auto start = GetTickCount64();
+    const auto deadline = start + 1500;
     const auto classic = QueryPaired(false);
     const auto lowEnergy = QueryPaired(true);
-    const auto collect = [&](const DeviceInformation& item) { AddEndpoint(endpoints, item); };
+    NearbyQuery availableClassic(false), availableLE(true);
+    const auto collect = [&](const DeviceInformation& item) { AddEndpoint(endpoints, item, true); };
     VisitDevices(classic, deadline, collect);
     VisitDevices(lowEnergy, deadline, collect);
 
@@ -344,15 +570,48 @@ std::vector<PairedDevice> ReadPairedDevices() {
         } catch (const winrt::hresult_error&) { /* Battery information is optional. */ }
     }
 
+    availableClassic.Collect(endpoints, start + 2500);
+    availableLE.Collect(endpoints, start + 2500);
     std::vector<PairedDevice> devices;
     for (auto& endpoint : endpoints) {
         if (!endpoint.device.name.empty()) devices.push_back(std::move(endpoint.device));
     }
     std::stable_sort(devices.begin(), devices.end(), [](const PairedDevice& a, const PairedDevice& b) {
+        if (a.paired != b.paired) return a.paired;
         if (a.connected != b.connected) return a.connected;
         return CompareStringOrdinal(a.name.c_str(), -1, b.name.c_str(), -1, TRUE) == CSTR_LESS_THAN;
     });
     return devices;
+}
+
+bool PairBluetooth(const PairedDevice& device) {
+    if (device.paired || device.id.empty()) return false;
+    try {
+        // Re-open the exact Bluetooth association endpoint, never a name match.
+        const auto lookup = DeviceInformation::CreateFromIdAsync(device.id, {Protocol, Present},
+            DeviceInformationKind::AssociationEndpoint);
+        const auto state = lookup.wait_for(std::chrono::seconds(3));
+        if (state == AsyncStatus::Started) lookup.Cancel();
+        if (state != AsyncStatus::Completed) return false;
+        const auto item = lookup.GetResults();
+        if (!item || device.id != item.Id().c_str()) return false;
+        const auto properties = item.Properties();
+        constexpr winrt::guid classic{"e0cbf06c-cd8b-4647-bb8a-263b43f0f974"};
+        constexpr winrt::guid lowEnergy{"bb7bb05e-5972-42b5-94fc-76eaa7084d49"};
+        const auto protocol = winrt::unbox_value_or<winrt::guid>(properties.TryLookup(Protocol), {});
+        if (protocol != classic && protocol != lowEnergy) return false;
+        const auto pairing = item.Pairing();
+        if (pairing.IsPaired()) return true;
+        if (!pairing.CanPair() || !winrt::unbox_value_or<bool>(properties.TryLookup(Present), true)) return false;
+
+        // Basic pairing leaves all PIN / confirmation UI to Windows.
+        const auto operation = pairing.PairAsync();
+        const auto completed = operation.wait_for(std::chrono::seconds(45));
+        if (completed == AsyncStatus::Started) operation.Cancel();
+        if (completed != AsyncStatus::Completed) return false;
+        const auto status = operation.GetResults().Status();
+        return status == DevicePairingResultStatus::Paired || status == DevicePairingResultStatus::AlreadyPaired;
+    } catch (const winrt::hresult_error&) { return false; }
 }
 
 }  // namespace lume::platform::windows::control_center

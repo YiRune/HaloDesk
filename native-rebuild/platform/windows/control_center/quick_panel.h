@@ -23,6 +23,8 @@ class QuickPanel {
 public:
     using Action = std::function<void(Command, int value)>;
     bool StartTray();
+    void StopTray();
+    void ToggleNative(const PanelAnchor&);
     std::shared_ptr<const WidgetBitmap> StatusImage(const DockSystemTrayStatus&, const DockStatusLayout&);
     QuickPanel();
     ~QuickPanel();

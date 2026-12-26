@@ -8,13 +8,11 @@
 #include "platform/windows/control_center/panel_picker.h"
 #include <dwmapi.h>
 #include <windowsx.h>
+#include <imm.h>
 #include <shellapi.h>
-#include <roapi.h>
+#include "platform/windows/control_center/panel_backend.h"
+#include "platform/windows/control_center/panel_actions.h"
 #include <cmath>
-#include <condition_variable>
-#include <deque>
-#include <mutex>
-#include <thread>
 #include <utility>
 
 namespace lume::platform::windows::control_center {
@@ -25,83 +23,20 @@ constexpr UINT_PTR RefreshWifi = 0x287, Settle = 0x288, TrayRefresh = 0x289, Tra
 constexpr UINT_PTR TrayMenu = 0x28b;
 enum class MenuStep : unsigned { KeepWaiting, TrackOwner, WaitForExit, Clear, Close, Restore };
 extern "C" MenuStep hd_tray_menu_step(HWND input, bool settled);
-constexpr float Margin = 6.f;
+constexpr float Margin = 8.f;
+extern "C" float hd_panel_grow(float start, float span, float target, float space, int side);
 using Cmd = Command;
 bool SameRect(const RECT& a, const RECT& b) { return EqualRect(&a, &b) != FALSE; }
 void OpenPage(const wchar_t* uri) { ShellExecuteW(nullptr, L"open", uri, nullptr, nullptr, SW_SHOWNORMAL); }
 
-// Only work requested by an open panel is queued. Never exchange COM pointers
-// across apartments or put an owning pointer in a message to a recycled HWND.
-class Backend {
-    using Apply = std::function<void()>;
-    using Query = std::function<Apply()>;
-    struct Job { UINT_PTR generation; Target target; Query query; };
-    std::mutex mutex_;
-    std::condition_variable wake_;
-    std::deque<Job> jobs_;
-    std::deque<Apply> done_;
-    std::thread worker_;
-    UINT_PTR generation_ = 0;
-    bool stopping_ = false;
-    void Run(HWND hwnd) {
-        const auto apartment = RoInitialize(RO_INIT_MULTITHREADED);
-        for (;;) {
-            Job job;
-            {
-                std::unique_lock lock(mutex_);
-                wake_.wait(lock, [&] { return stopping_ || !jobs_.empty(); });
-                if (stopping_) break;
-                job = std::move(jobs_.front());
-                jobs_.pop_front();
-            }
-            try {
-                auto apply = job.query();
-                std::lock_guard lock(mutex_);
-                if (!stopping_ && job.generation == generation_ && apply) {
-                    done_.push_back(std::move(apply));
-                    PostMessageW(hwnd, Results, generation_, 0);
-                }
-            } catch (...) { /* An unavailable device must not stop other queued reads. */ }
-        }
-        if (SUCCEEDED(apartment)) RoUninitialize();
-    }
-public:
-    ~Backend() {
-        {
-            std::lock_guard lock(mutex_);
-            stopping_ = true;
-            jobs_.clear();
-        }
-        wake_.notify_one();
-        if (worker_.joinable()) worker_.join();
-    }
-    void Begin() {
-        std::lock_guard lock(mutex_);
-        ++generation_;
-        // A later surface supersedes pending reads. Preserve committed device changes.
-        jobs_.erase(std::remove_if(jobs_.begin(), jobs_.end(),
-            [](const Job& j) { return j.target.command == Cmd::Empty; }), jobs_.end());
-        done_.clear();
-    }
-    void Queue(HWND hwnd, Target target, Query query) {
-        std::lock_guard lock(mutex_);
-        if (!worker_.joinable()) worker_ = std::thread([this, hwnd] { Run(hwnd); });
-        if (target.IsSlider() && !jobs_.empty() && jobs_.back().generation == generation_ && jobs_.back().target == target)
-            jobs_.pop_back();
-        jobs_.push_back({generation_, target, std::move(query)});
-        wake_.notify_one();
-    }
-    void Dispatch(UINT_PTR generation) {
-        for (;;) {
-            Apply apply;
-            {
-                std::lock_guard lock(mutex_);
-                if (generation != generation_ || done_.empty()) return;
-                apply = std::move(done_.front());
-                done_.pop_front();
-            }
-            apply();
-        }
+// The backing allocation never grows and is scrubbed on cancel, completion
+// or destruction. Only the masked length crosses the rendering boundary.
+struct WifiSecret {
+    std::wstring value;
+    WifiSecret() { value.reserve(64); }
+    ~WifiSecret() { SecureZeroMemory(value.data(), value.size() * sizeof(wchar_t)); }
+    void Erase() {
+        if (!value.empty()) { value.back() = 0; value.pop_back(); }
     }
 };
 }  // namespace
@@ -115,7 +50,11 @@ struct QuickPanel::Impl {
     SmoothSurface surface;
     HWND visual = nullptr;
     PanelGeometry geometry{};
-    std::unique_ptr<Backend> backend;
+    std::shared_ptr<Backend> backend;
+    std::shared_ptr<WifiSecret> secret;
+    WifiNetwork joining;
+    bool changing = false;
+    unsigned detailRequest = 0, brightnessRequest = 0;
     bool open = false, reduced = false, entering = false, visible = false, queued = false;
     double changedAt = 0, dismissed = -1;
     unsigned dpi = 96;
@@ -173,11 +112,16 @@ struct QuickPanel::Impl {
         DwmSetWindowAttribute(visual, DWMWA_EXCLUDED_FROM_PEEK, &yes, sizeof(yes));
         window_layer::SetAboveApplications(hwnd, true);
         window_layer::SetAboveApplications(visual, true);
-        backend = std::make_unique<Backend>();
+        // The only text accepted by this popup is a network key. Never
+        // expose its composition to the user's IME or suggestion history.
+        ImmAssociateContext(hwnd, nullptr);
+        backend = std::make_shared<Backend>(Results);
         return true;
     }
     void Hide() {
         const bool restore = visible;
+        secret.reset();
+        changing = trayPending = false;
         drag.Finish(view.devices.tray, false);
         scrollStep = 0;
         open = entering = sliding = visible = queued = false;
@@ -207,6 +151,8 @@ struct QuickPanel::Impl {
     void Close(bool deactivated = false) {
         if (!open) return;
         EndTrayMenu();
+        secret.reset();
+        changing = false;
         if (deactivated) dismissed = AnimationSeconds();
         if (reduced) { Hide(); return; }
         open = entering = sliding = false;
@@ -229,6 +175,8 @@ struct QuickPanel::Impl {
         const RECT screen = info.rcMonitor;
         const LONG roomX = screen.right - screen.left, roomY = screen.bottom - screen.top;
         const float w = PanelView::Width, h = view.Height();
+        if (visible && geometry.panel.height == h && geometry.panel.width == w &&
+            geometry.width == roomX && geometry.height == roomY) return true;
         if (roomX < 180 || roomY < 215 || h <= 0) return false;
         dpi = std::min({ownerDpi(), static_cast<unsigned>(roomX * 96.f / (w + 2.f * Margin)),
                         static_cast<unsigned>(roomY * 96.f / (h + 2.f * Margin))});
@@ -239,11 +187,21 @@ struct QuickPanel::Impl {
         const auto edge = anchor.edge;
         const float ax = edge == dock::Edge::Left ? 0.f : edge == dock::Edge::Right ? 1.f : .5f;
         const float ay = edge == dock::Edge::Top ? 0.f : edge == dock::Edge::Bottom ? 1.f : .5f;
-        // The outer edge stays on the capsule. Only shift inward to stay on this screen.
-        const LONG x = std::clamp(a.left + static_cast<LONG>(std::lround((a.right-a.left-px(w))*ax)),
-                                  screen.left + px(Margin), screen.right - px(Margin) - px(w));
-        const LONG y = std::clamp(a.top + static_cast<LONG>(std::lround((a.bottom-a.top-px(h))*ay)),
-                                  screen.top + px(Margin), screen.bottom - px(Margin) - px(h));
+        // Smooth positions the destination away from the central island. Its
+        // glass layer separately pins content to the middle of the outer edge.
+        const bool horizontal = edge == dock::Edge::Top || edge == dock::Edge::Bottom;
+        const auto& bar = anchor.bar;
+        const int side = horizontal ? (a.left - bar.left) - (bar.right - a.right)
+                                    : (a.top - bar.top) - (bar.bottom - a.bottom);
+        const auto fit = [&](LONG origin, LONG length, float extent, LONG start, LONG end, float align, bool grow) {
+            const LONG desired = grow ?
+                origin + px(hd_panel_grow((start - origin) / scale, (end - start) / scale, extent, length / scale, side)) :
+                start + static_cast<LONG>(std::lround((end - start - px(extent)) * align));
+            const LONG first = origin + px(Margin);
+            return std::clamp(desired, first, std::max(first, origin + length - px(Margin) - px(extent)));
+        };
+        const LONG x = fit(screen.left, roomX, w, a.left, a.right, ax, horizontal);
+        const LONG y = fit(screen.top, roomY, h, a.top, a.bottom, ay, !horizontal);
         const RECT next{x, y, x + px(w), y + px(h)};
         geometry = {{(a.left - screen.left)/scale, (a.top - screen.top)/scale,
                      (a.right - a.left)/scale, (a.bottom - a.top)/scale},
@@ -393,9 +351,12 @@ struct QuickPanel::Impl {
     void ReadWireless() {
         const auto page = view.page;
         if (page != Page::Bluetooth && page != Page::Wifi) return;
+        if (view.reading || secret) return;
         const auto id = ++wirelessRequest;
         view.reading = true;
-        backend->Queue(hwnd, {}, [this, page, id] {
+        view.message = page == Page::Wifi ? L"正在刷新网络…" : L"正在查找附近设备…";
+        Invalidate();
+        backend->Async(hwnd, [this, page, id] {
             Devices state;
             ReadRadios(state);
             if (page == Page::Wifi && state.wifi.value_or(false)) state.wireless = ReadWifiNetworks();
@@ -404,6 +365,7 @@ struct QuickPanel::Impl {
                 if (!open || view.page != page || id != wirelessRequest) return;
                 ResetInteraction();
                 view.reading = false;
+                view.message.clear();
                 if (page == Page::Wifi) {
                     view.devices.wifi = data.wifi;
                     view.devices.wireless = std::move(data.wireless);
@@ -415,9 +377,65 @@ struct QuickPanel::Impl {
             };
         });
     }
+    void LoadControls() {
+        const auto page = view.page;
+        const auto tile = view.tilePage;
+        if (page != Page::Main && page != Page::Sound && page != Page::Access &&
+            page != Page::Project && page != Page::Vpn) return;
+        const auto id = ++detailRequest;
+        backend->Async(hwnd, [this, page, tile, id] {
+            auto options = ReadOptions(page);
+            const auto toggles = page == Page::Main || page == Page::Sound ? ReadSwitches(page, tile) : ToggleValues{};
+            return [this, id, toggles, options = std::move(options)]() mutable {
+                if (!open || detailRequest != id) return;
+                view.options = std::move(options);
+                view.toggles = toggles;
+                Invalidate();
+            };
+        });
+    }
+    void InvokeControl(Target target) {
+        if (changing) return;
+        const auto page = view.page;
+        DetailOption row;
+        if (target.command == Cmd::Option) {
+            if (target.index >= view.options.size()) return;
+            row = view.options[target.index];
+        }
+        changing = true;
+        const auto id = ++detailRequest;
+        view.message = L"正在处理…";
+        backend->Async(hwnd, [this, page, target, row, id] {
+            const bool ok = target.command == Cmd::Option ? ActivateOption(page, target.index, row)
+                                                          : ActivateShortcut(target.command);
+            return [this, ok, target, id] {
+                if (!open || id != detailRequest) return;
+                changing = false;
+                view.message = ok ? L"" : L"此设备或系统不支持该操作";
+                if (!ok && view.page == Page::Vpn) view.message = L"无法连接，请检查 VPN 凭据或网络";
+                if (ok && target.command == Cmd::Airplane) RefreshRadios();
+                LoadControls();
+                Invalidate();
+            };
+        });
+        Invalidate();
+    }
+    void TurnTiles(int direction) {
+        if (GetCapture() == hwnd || !view.ChangeTiles(direction)) return;
+        ResetInteraction();
+        view.message.clear();
+        changing = false;
+        LoadControls();
+        Invalidate();
+    }
     void Navigate(Page page) {
         KillTimer(hwnd, RefreshWifi);
         ++wirelessRequest;
+        ++detailRequest;
+        secret.reset();
+        view.passwordLength.reset();
+        view.options.clear();
+        changing = false;
         ResetInteraction();
         view.message.clear();
         view.reading = false;
@@ -433,30 +451,37 @@ struct QuickPanel::Impl {
         if (page == Page::Wifi || page == Page::Bluetooth) ReadWireless();
         else if (page == Page::Sound) ReadSound();
         else if (page == Page::Power) ReadPower();
+        LoadControls();
     }
-    void Fetch() {
-        const auto screen = monitor;
-        ReadPower();
-        ReadSound();
-        backend->Queue(hwnd, {}, [this] {
-            Devices state;
-            ReadRadios(state);
-            if (state.bluetooth.value_or(false)) state.paired = ReadPairedDevices();
-            return [this, data = std::move(state)]() mutable {
-                if (!open || view.reading) return;
-                view.devices.wifi = data.wifi;
-                view.devices.bluetooth = data.bluetooth;
-                view.devices.paired = std::move(data.paired);
+    void ReadBrightness() {
+        const auto id = ++brightnessRequest;
+        view.readingBrightness = true;
+        backend->Async(hwnd, [this, screen = monitor, id] {
+            const auto value = ScreenBrightness(screen);
+            return [this, value, id] {
+                if (!open || id != brightnessRequest) return;
+                view.readingBrightness = false;
+                view.devices.brightness = value;
                 Invalidate();
             };
         });
-        backend->Queue(hwnd, {}, [this, screen] {
-            const auto value = ScreenBrightness(screen);
-            return [this, value] {
-                if (!open || !value) return;
-                ResetInteraction();
-                view.devices.brightness = value;
-                Resize();
+    }
+    void Fetch() {
+        ReadBrightness();
+        ReadPower();
+        ReadSound();
+        RefreshRadios();
+        LoadControls();
+    }
+    void RefreshRadios() {
+        backend->Queue(hwnd, {}, [this] {
+            Devices state;
+            ReadRadios(state);
+            return [this, data = std::move(state)] {
+                if (!open || view.page != Page::Main) return;
+                view.devices.wifi = data.wifi;
+                view.devices.bluetooth = data.bluetooth;
+                Invalidate();
             };
         });
     }
@@ -473,23 +498,75 @@ struct QuickPanel::Impl {
             };
         });
     }
-    void ChooseNetwork(Target target) {
-        if (view.reading || target.index >= view.devices.wireless.networks.size()) return;
-        const auto& network = view.devices.wireless.networks[target.index];
-        if (!network.known && !network.connected) {
-            Hide();
-            OpenPage(L"ms-availablenetworks:");
-            return;
-        }
+    void CancelJoin() {
+        secret.reset();
+        joining = {};
+        view.passwordLength.reset();
+        view.message.clear();
+        ResetInteraction();
+        Invalidate();
+    }
+    void PasswordChar(wchar_t ch) {
+        if (!open || !secret) return;
+        if (ch == L'\b') secret->Erase();
+        else if (ch >= L' ' && (ch < 127 || ch >= 160) && !(ch >= 0xd800 && ch <= 0xdfff) && secret->value.size() < 64) secret->value.push_back(ch);
+        else return;
+        view.passwordLength = static_cast<unsigned>(secret->value.size());
+        Invalidate();
+    }
+    void Join(WifiNetwork network) {
+        if (view.reading) return;
+        auto key = std::move(secret);
+        CancelJoin();
         view.message = network.connected ? L"正在断开…" : L"正在连接…";
+        view.reading = true;
         const auto id = ++wirelessRequest;
-        backend->Queue(hwnd, target, [this, network, id] {
-            const bool accepted = SelectWifi(network);
+        backend->Async(hwnd, [this, network = std::move(network), id, key = std::move(key)] {
+            const bool accepted = network.known || network.connected ? SelectWifi(network)
+                : ConnectWifi(network, key ? key->value : EmptyKey());
             return [this, accepted, id] {
                 if (!open || id != wirelessRequest || view.page != Page::Wifi) return;
-                view.message = accepted ? L"" : L"连接状态未改变";
+                view.reading = false;
+                view.message = accepted ? L"正在更新网络状态…" : L"无法连接，请检查密码或网络权限";
                 if (accepted) SetTimer(hwnd, RefreshWifi, 1400, nullptr);
-                else Invalidate();
+                Invalidate();
+            };
+        });
+        Invalidate();
+    }
+    static const std::wstring& EmptyKey() {
+        static const std::wstring empty;
+        return empty;
+    }
+    void ChooseNetwork(Target target) {
+        if (view.reading || secret || target.index >= view.devices.wireless.networks.size()) return;
+        KillTimer(hwnd, RefreshWifi);
+        const auto& network = view.devices.wireless.networks[target.index];
+        if (WifiNeedsPassword(network)) {
+            joining = network;
+            secret = std::make_shared<WifiSecret>();
+            view.passwordLength = 0;
+            view.message = network.ssid;
+            ResetInteraction();
+        } else if (network.secure && !network.known && !network.connected) {
+            view.message = L"此网络需要其他身份验证方式";
+        } else Join(network);
+    }
+    void PairDevice(Target target) {
+        if (view.reading || target.index >= view.devices.paired.size()) return;
+        const auto& device = view.devices.paired[target.index];
+        if (device.paired) return;
+        const auto id = ++wirelessRequest;
+        view.reading = true;
+        view.message = L"等待设备确认配对…";
+        backend->Async(hwnd, [this, device, id] {
+            const bool ok = PairBluetooth(device);
+            return [this, ok, id] {
+                if (!open || id != wirelessRequest || view.page != Page::Bluetooth) return;
+                view.reading = false;
+                if (ok) ReadWireless();
+                else view.message = L"未完成配对，请确认设备处于配对模式";
+                Invalidate();
             };
         });
     }
@@ -593,13 +670,15 @@ struct QuickPanel::Impl {
         } else if (t.command == Cmd::Brightness && view.devices.brightness) {
             if (*view.devices.brightness == next) return;
             view.devices.brightness = next;
-            backend->Queue(hwnd, t, [this, screen = monitor, next] {
+            const auto id = ++brightnessRequest;
+            backend->Queue(hwnd, t, [this, screen = monitor, next, id] {
                 const auto set = ScreenBrightness(screen, next);
-                return [this, set, next] {
-                    if (!open || set || view.devices.brightness != next) return;
-                    view.message = L"显示器未接受亮度调节";
-                    view.devices.brightness.reset();
-                    Resize();
+                return [this, set, id] {
+                    if (!open || id != brightnessRequest) return;
+                    view.readingBrightness = false;
+                    view.devices.brightness = set;
+                    if (!set) view.message = L"显示器未接受亮度调节";
+                    Invalidate();
                 };
             });
         } else if (t.command == Cmd::Channel && t.index < view.devices.mixer.size()) {
@@ -633,8 +712,12 @@ struct QuickPanel::Impl {
             ClickTray(t.index, click, *point);
             return;
         }
-        case Cmd::Back: Navigate(anchor.background ? Page::Background : Page::Main); return;
+        case Cmd::Pair: PairDevice(t); break;
+        case Cmd::CancelConnect: CancelJoin(); return;
+        case Cmd::Connect: if (secret) Join(joining); return;
+        case Cmd::Back: if (secret) { CancelJoin(); return; } Navigate(anchor.background ? Page::Background : Page::Main); return;
         case Cmd::Screenshot: launch(L"ms-screenclip:"); return;
+        case Cmd::RetryBrightness: view.message.clear(); ReadBrightness(); break;
         case Cmd::Picker: Hide(); PickScreenColor(hwnd); return;
         case Cmd::TrayPage: Navigate(Page::Tray); return;
         case Cmd::SoundPage: Navigate(Page::Sound); return;
@@ -649,7 +732,12 @@ struct QuickPanel::Impl {
         case Cmd::Appearance: darkOverride = view.theme.dark = !view.theme.dark; break;
         case Cmd::Bluetooth: case Cmd::Wifi: {
             auto& enabled = command == Cmd::Wifi ? view.devices.wifi : view.devices.bluetooth;
-            if (!enabled) return;
+            if (secret || view.reading) return;
+            if (!enabled) {
+                view.message = L"无线设备暂时不可用";
+                Invalidate();
+                return;
+            }
             const bool next = !*enabled;
             const auto kind = command == Cmd::Wifi ? RadioKind::Wifi : RadioKind::Bluetooth;
             ++wirelessRequest;
@@ -665,22 +753,27 @@ struct QuickPanel::Impl {
                         if (view.page == Page::Wifi || view.page == Page::Bluetooth) ReadWireless();
                     }
                     else {
-                        Hide();
-                        OpenPage(kind == RadioKind::Wifi ? L"ms-settings:network-wifi" : L"ms-settings:bluetooth");
+                        value = !next;
+                        view.message = L"系统未允许更改无线状态";
                     }
                     Invalidate();
                 };
             });
             break;
         }
-        case Cmd::BluetoothSettings: launch(L"ms-settings:bluetooth"); return;
-        case Cmd::WifiSettings: launch(view.page == Page::Main ? L"ms-settings:network" : L"ms-settings:network-wifi"); return;
-        case Cmd::AudioSettings: launch(L"ms-settings:sound"); return;
-        case Cmd::PowerSettings: launch(L"ms-settings:powersleep"); return;
-        case Cmd::Privacy: launch(L"ms-settings:privacy-location"); return;
-        case Cmd::Night: launch(L"ms-settings:nightlight"); return;
-        case Cmd::Cast: launch(L"ms-settings-connectabledevices:devicediscovery"); return;
-        case Cmd::Accessibility: launch(L"ms-settings:easeofaccess"); return;
+        case Cmd::BluetoothSettings: case Cmd::WifiSettings:
+            if (view.page == Page::Main) Navigate(command == Cmd::WifiSettings ? Page::Wifi : Page::Bluetooth);
+            else ReadWireless();
+            return;
+        case Cmd::AudioSettings: Navigate(Page::Sound); return;
+        case Cmd::PowerSettings: ReadPower(); return;
+        case Cmd::TilePage: TurnTiles(static_cast<int>(t.index) - static_cast<int>(view.tilePage)); return;
+        case Cmd::Vpn: Navigate(Page::Vpn); return;
+        case Cmd::Cast: case Cmd::Project: Navigate(Page::Project); return;
+        case Cmd::Accessibility: Navigate(Page::Access); return;
+        case Cmd::Night: case Cmd::Nearby: case Cmd::EnergySaver: case Cmd::Rotation:
+        case Cmd::Airplane: case Cmd::Hotspot: case Cmd::Microphone: case Cmd::Captions:
+        case Cmd::Option: InvokeControl(t); return;
         case Cmd::Lock: Hide(); LockWorkStation(); return;
         case Cmd::Quiet: case Cmd::Focus: case Cmd::Mute:
             if (call) call(command, 0);
@@ -738,9 +831,18 @@ struct QuickPanel::Impl {
             if (key == VK_ESCAPE) ReleaseCapture();
             return;
         }
+        if (secret) {
+            if (key == VK_ESCAPE) CancelJoin();
+            else if (key == VK_RETURN) Join(joining);
+            return;
+        }
         if (key == VK_ESCAPE || key == VK_BACK) {
             if (open && view.page != Page::Main && view.page != Page::Background) Navigate(anchor.background ? Page::Background : Page::Main);
             else if (key == VK_ESCAPE) Close();
+            return;
+        }
+        if (open && (key == VK_PRIOR || key == VK_NEXT) && view.page == Page::Main && !view.mixer) {
+            TurnTiles(key == VK_NEXT ? 1 : -1);
             return;
         }
         if (open && (key == VK_PRIOR || key == VK_NEXT) && surface.Scroll(view, key == VK_NEXT ? view.body.height : -view.body.height)) {
@@ -772,6 +874,7 @@ struct QuickPanel::Impl {
         if (!self) return DefWindowProcW(window, msg, w, l);
         switch (msg) {
         case TrayChanged:
+            if (!self->open) return 0;
             self->trayPending = true;
             if (self->open && self->ShowsTray()) SetTimer(window, TrayRefresh, 32, nullptr);
             return 0;
@@ -847,12 +950,24 @@ struct QuickPanel::Impl {
             self->Pointer(msg, pt);
             return 0;
         }
+        case WM_MOUSEHWHEEL:
         case WM_MOUSEWHEEL: {
             auto [x, y] = self->Local({GET_X_LPARAM(l), GET_Y_LPARAM(l)});
             const auto hit = self->surface.Hit(x, y);
             const bool up = GET_WHEEL_DELTA_WPARAM(w) > 0;
             if (!self->open || self->entering) return 0;
-            if (hit.IsSlider()) {
+            if (self->view.InTiles(x, y) && GetCapture() != window) {
+                auto& remainder = self->view.tileWheel;
+                const int delta = GET_WHEEL_DELTA_WPARAM(w) * (msg == WM_MOUSEHWHEEL ? 1 : -1);
+                if ((delta < 0) != (remainder < 0)) remainder = 0;
+                remainder += delta;
+                if (std::abs(remainder) >= WHEEL_DELTA) {
+                    const int direction = remainder > 0 ? 1 : -1;
+                    remainder %= WHEEL_DELTA;
+                    self->TurnTiles(direction);
+                }
+            } else if (msg == WM_MOUSEHWHEEL) return 0;
+            else if (hit.IsSlider()) {
                 if (const auto* spot = self->view.Find(hit)) self->Slider(hit, spot->value + (up ? 2 : -2));
             } else if (!self->sliding && self->surface.Scroll(self->view, up ? -56.f : 56.f)) {
                 self->keyFocus = self->view.hovered = {};
@@ -860,6 +975,7 @@ struct QuickPanel::Impl {
             }
             return 0;
         }
+        case WM_CHAR: self->PasswordChar(static_cast<wchar_t>(w)); return 0;
         case WM_KEYDOWN: self->Key(w); return 0;
         case WM_NCHITTEST:
             // Transparent space for the shadow and spring must not intercept Dock clicks.
@@ -879,6 +995,37 @@ QuickPanel::QuickPanel() = default;
 bool QuickPanel::StartTray() {
     if (!impl_) impl_ = std::make_unique<Impl>();
     return impl_->Create() && impl_->tray.Start(impl_->hwnd, TrayChanged);
+}
+void QuickPanel::StopTray() {
+    if (!impl_) return;
+    if (impl_->visible) impl_->Hide();
+    impl_->tray.Stop();
+    if (impl_->hwnd) {
+        MSG stale{};
+        while (PeekMessageW(&stale, impl_->hwnd, TrayChanged, TrayChanged, PM_REMOVE)) {}
+    }
+}
+void QuickPanel::ToggleNative(const PanelAnchor& origin) {
+    if (!impl_) impl_ = std::make_unique<Impl>();
+    if (!impl_->Create()) return;
+    // The OS may spend over a second waiting for Explorer. Serialize both
+    // native flyouts off the UI thread and supersede unstarted requests.
+    impl_->backend->Begin();
+    impl_->backend->Queue(impl_->hwnd, {}, [origin]() -> std::function<void()> {
+        auto r = origin.capsule;
+        const int gap = MulDiv(6, origin.dpi, 96);
+        POINT p{(r.left + r.right) / 2, (r.top + r.bottom) / 2};
+        auto placement = TrayPlacement::Above;
+        switch (origin.edge) {
+        case dock::Edge::Bottom: r.top = origin.bar.top; p.y = r.top - gap; break;
+        case dock::Edge::Top: placement = TrayPlacement::Below; r.bottom = origin.bar.bottom; p.y = r.bottom + gap; break;
+        case dock::Edge::Left: placement = TrayPlacement::Right; r.right = origin.bar.right; p.x = r.right + gap; break;
+        case dock::Edge::Right: placement = TrayPlacement::Left; r.left = origin.bar.left; p.x = r.left - gap; break;
+        }
+        if (origin.background) ToggleTrayOverflow(p, placement);
+        else ToggleNativeQuickSettings(r, placement);
+        return {};
+    });
 }
 std::shared_ptr<const WidgetBitmap> QuickPanel::StatusImage(const DockSystemTrayStatus& status,
                                                           const DockStatusLayout& layout) {

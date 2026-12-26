@@ -350,6 +350,12 @@ void RunningAreaScenario() {
     Check(trayActivations == 1, "only the separate tray icon opens the tray");
     Check(GetWindowRect(Find(L"LumeNativeDesktopDockBar"), &dockBounds) && trayAnchor.y < dockBounds.top &&
           trayAnchor.x > dockBounds.left && trayAnchor.x < dockBounds.right, "notification overflow is anchored above the Dock bar");
+    for (const bool native : {true, false}) {
+        const auto mode = session.HandlePage(ui::ParsePageCommand(native
+            ? L"v1|dock|nativeSystemPanel|true" : L"v1|dock|nativeSystemPanel|false"));
+        Check(mode && nlohmann::json::parse(*mode).value("nativeSystemPanel", !native) == native &&
+              session.Snapshot().controlCenter, "switch panel provider independently of Dock entries");
+    }
     const auto trayOff = session.HandlePage(ui::ParsePageCommand(L"v1|dock|showNotificationArea|false"));
     Check(trayOff && !nlohmann::json::parse(*trayOff).value("showNotificationArea", true) && session.Snapshot().controlCenter,
           "the tray setting hides only the tray, not Control Center");

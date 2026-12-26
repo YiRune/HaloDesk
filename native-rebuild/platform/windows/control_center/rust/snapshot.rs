@@ -36,7 +36,7 @@ pub struct Snapshot {
     quiet: u32, focus: u32, mixer: u32, volume: i32, muted: u32,
     connected: u32, wireless: u32, bars: u32, blocked: u32,
     wifi: i32, bluetooth: i32, brightness: i32, mode: i32,
-    battery: i32, ac: u32, charging: u32, saver: u32,
+    battery: i32, ac: u32, charging: u32, saver: u32, tile_page: u32, reading_brightness: u32, password_length: i32,
 }
 
 #[repr(C)]
@@ -61,7 +61,7 @@ pub struct Geometry {
     pub capsule: Bounds, pub panel: Bounds, pub width: f32, pub height: f32,
     pub scale: f32, pub ax: f32, pub ay: f32, pub reduced: u32,
 }
-const _: () = assert!(size_of::<Row>() == 48 && size_of::<Snapshot>() == 224 && size_of::<StatusLayout>() == 128 && size_of::<Geometry>() == 56);
+const _: () = assert!(size_of::<Row>() == 48 && size_of::<Snapshot>() == 232 && size_of::<StatusLayout>() == 128 && size_of::<Geometry>() == 56);
 
 fn toggle(value: i32) -> Option<bool> { (value >= 0).then_some(value != 0) }
 
@@ -72,11 +72,15 @@ impl Snapshot {
     pub fn quick(page: u32) -> Quick {
         match page {
             1 => Quick::Wifi, 2 => Quick::Bluetooth, 3 => Quick::Sound,
-            4 => Quick::Power, 5 => Quick::Tray, 6 => Quick::Background, _ => Quick::Main,
+            4 => Quick::Power, 5 => Quick::Tray, 6 => Quick::Background,
+            7 => Quick::Vpn, 8 => Quick::Access, 9 => Quick::Project, _ => Quick::Main,
         }
     }
     pub fn read(&self, previous: Option<&State>) -> State {
         let mut st = State {
+            tile_page: self.tile_page.min(1), reading_brightness: self.reading_brightness != 0,
+            password_length: (self.password_length >= 0).then_some(self.password_length.min(64) as usize),
+            options: Vec::new(), toggles: Vec::new(),
             pal: Palette::new(self.dark != 0, readable(rgb(self.accent)), 0.70),
             net: Net {
                 name: self.network.read(), online: self.connected != 0, wireless: self.wireless != 0,
@@ -132,7 +136,7 @@ impl Snapshot {
                     ssid: name, signal: row.value.clamp(0,100) as u32, secure: secondary, connected: active,
                 }),
                 2 => st.net.devices.push(Device {
-                    name, connected: active, battery: (0..=100).contains(&row.value).then_some(row.value as u8),
+                    name, paired: secondary, connected: active, battery: (0..=100).contains(&row.value).then_some(row.value as u8),
                 }),
                 3 => {
                     let id = st.sound.devices.len();
@@ -143,6 +147,8 @@ impl Snapshot {
                     name, volume: row.value.clamp(0,100) as f32 / 100., muted: active,
                 }),
                 5 => st.plans.push(Plan { id: st.plans.len(), name, active }),
+                6 => st.options.push((name, toggle(row.value))),
+                7 => st.toggles.push((row.value as u32, active)),
                 _ => {}
             }
         }

@@ -38,14 +38,14 @@ pub struct Counts {
 pub fn size(n: &Counts, ctx: Ctx, q: Quick) -> (f32, f32) {
     let h = match q {
         Quick::Main => {
-            let sliders = 1.0 + n.brightness as f32;
+            let sliders = 2.0; // Reserve the display row before the worker reports brightness.
             let rows = n.tray.div_ceil(TRAY_COLS as u32) as f32;
             PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + 2.0 * 66.0 + 8.0 + 12.0 + if n.tray > 0 { 28.0 + rows * 42.0 + 8.0 } else { 0.0 } + 36.0
         }
         Quick::Background => PAD * 2.0 + 36.0 + (n.tray as usize).max(1).div_ceil(TRAY_COLS) as f32 * 42.0,
-        Quick::Wifi | Quick::Bluetooth => 440.0,
+        Quick::Wifi | Quick::Bluetooth | Quick::Access | Quick::Project | Quick::Vpn => 440.0,
         Quick::Tray => (PAD * 2.0 + 48.0 + (n.tray as usize).max(1) as f32 * 46.0).min(500.0),
-        Quick::Sound => (PAD * 2.0 + 48.0 + 28.0 + n.outputs as f32 * 44.0 + 44.0 + n.sessions.max(1) as f32 * 56.).min(620.0),
+        Quick::Sound => (PAD * 2.0 + 48.0 + 46.0 + 28.0 + n.outputs as f32 * 44.0 + 44.0 + n.sessions.max(1) as f32 * 56.).min(620.0),
         Quick::Power => PAD * 2.0 + 48.0 + if n.battery != 0 { 76.0 } else { 0.0 } + if n.mode != 0 { 28.0 + 40.0 + 12.0 } else { 0.0 } + 28.0 + n.plans as f32 * 42.0 + 44.0,
     };
     (W, h.min(ctx.h - 24.0))
@@ -74,10 +74,28 @@ pub fn draw(ui: &mut Ui, q: Quick) {
         Quick::Sound => {
             let mut a = a;
             head(ui, &mut a, "声音", None);
+            let label = match active(ui.st, Command::Microphone) {
+                Some(true) => "取消麦克风静音", Some(false) => "麦克风静音", None => "麦克风不可用",
+            };
+            ui.button(a.cut_top(36.0), Some('\u{E720}'), label, Command::Microphone.at(0));
+            a.cut_top(10.0);
             let st = ui.st;
             ui.out.body = Some((a, 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)));
         }
         Quick::Power => power(ui, a),
+        Quick::Access | Quick::Vpn | Quick::Project => {
+            let mut a = a;
+            let title = match q { Quick::Access => "辅助功能", Quick::Vpn => "VPN", _ => "投影" };
+            head(ui, &mut a, title, None);
+            if !ui.st.message.is_empty() {
+                ui.text(&ui.st.message, a.cut_bottom(32.0), 12.0, 400, ui.c.dim);
+            }
+            if ui.st.options.is_empty() {
+                ui.center(if q == Quick::Vpn { "没有可用的 VPN 配置" } else { "正在读取…" }, a, 13.0, 400, ui.c.dim);
+            } else {
+                ui.out.body = Some((a, ui.st.options.len() as f32 * 48.0));
+            }
+        }
     }
 }
 
@@ -178,10 +196,21 @@ fn main(ui: &mut Ui, mut a: Rect) {
     let saver = st.battery.is_some_and(|b| b.saver) || st.mode == Some(Mode::Efficiency);
     wide(ui, row[1], if saver { g::LEAF } else { g::SPEED }, "电源", plan, saver, Command::Power.at(0), Some(Command::Power.at(2)));
     a.cut_top(12.0);
+    let display = a.cut_top(38.0);
     if let Some(s) = brightness(st, ui.ctx) {
-        ui.slider(a.cut_top(38.0), s.level, Some(g::SUN), "亮度", Command::Brightness.at(0));
-        a.cut_top(10.0);
+        ui.slider(display, s.level, Some(g::SUN), "亮度", Command::Brightness.at(0));
+    } else {
+        ui.p.fill(display, 19.0, c.card);
+        let mut row = display.inset(12.0, 0.0);
+        ui.p.icon(g::SUN, row.cut_left(26.0), 16.0, c.dim);
+        let text = if st.reading_brightness { "正在读取亮度…" } else { "显示器亮度不可用" };
+        ui.text(text, row, 12.5, 500, c.dim);
+        if !st.reading_brightness {
+            ui.right("重试", row, 12.5, 500, c.accent);
+            ui.spot(display, "重新读取亮度", 19.0, Command::RetryBrightness.at(0));
+        }
     }
+    a.cut_top(10.0);
     let mut volume = a.cut_top(38.0);
     let button = volume.cut_right(38.0);
     volume.cut_right(6.0);
@@ -200,7 +229,9 @@ fn main(ui: &mut Ui, mut a: Rect) {
         tiles.cut_bottom(12.0);
         ui.out.body = Some((tiles, session_height(st)));
     } else {
-        shortcuts(ui, tiles);
+        // Smooth cross-fades the replaceable body. Keep the sliders, the
+        // tray and the footer in the stationary chrome on either page.
+        ui.out.body = Some((tiles, tiles.h));
     }
     if !st.tray.is_empty() {
         tray_grid(ui, &mut a);
@@ -233,37 +264,56 @@ fn footer(ui: &mut Ui, mut a: Rect) {
     ui.icon_button(foot.cut_right(36.0), g::POWER, "电源", Command::SessionMenu.at(0));
     ui.icon_button(foot.cut_right(36.0), g::SETTINGS, "设置", Command::Settings.at(0));
     ui.icon_button(foot.cut_right(36.0), g::LOCK, "锁定", Command::Lock.at(0));
-    if let Some(b) = &st.battery {
+    if !st.message.is_empty() {
+        ui.text(&st.message, foot, 12.5, 400, c.dim);
+    } else if let Some(b) = &st.battery {
         ui.p.icon(battery_glyph(b), foot.cut_left(24.0), 18.0, c.text);
         foot.cut_left(6.0);
         let mut charge = format!("{}%", b.percent);
         if !st.battery_time.is_empty() { charge.push_str(" · "); charge.push_str(&st.battery_time); }
         ui.text(&charge, foot, 12.5, 400, c.dim);
-    } else if !st.message.is_empty() {
-        ui.text(&st.message, foot, 12.5, 400, c.dim);
     }
+}
+
+fn active(st: &State, cmd: Command) -> Option<bool> {
+    st.toggles.iter().find(|t| t.0 == cmd as u32).map(|t| t.1)
 }
 
 fn shortcuts(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
-    let tiles: [(char, &str, Option<bool>, Act); 8] = [
+    let tiles: [(char, &str, Option<bool>, Act); 8] = if st.tile_page == 0 { [
         (g::BELL, "勿扰", Some(st.quiet), Command::Quiet.at(0)),
         (g::FOCUS, "专注", Some(st.focus), Command::Focus.at(0)),
         (g::BRUSH, if c.dark { "深色" } else { "浅色" }, Some(c.dark), Command::Appearance.at(0)),
         (g::PICTURE, "截图", None, Command::Screenshot.at(0)),
         (g::PICKER, "取色器", None, Command::Picker.at(0)),
-        (g::NIGHT, "夜间模式", None, Command::Night.at(0)),
+        (g::NIGHT, "夜间模式", active(st, Command::Night), Command::Night.at(0)),
         (g::CAST, "投屏", None, Command::Cast.at(0)),
         (g::ACCESS, "辅助功能", None, Command::Accessibility.at(0)),
-    ];
+    ] } else { [
+        ('\u{E709}', "飞行模式", active(st, Command::Airplane), Command::Airplane.at(0)),
+        ('\u{ECAD}', "移动热点", active(st, Command::Hotspot), Command::Hotspot.at(0)),
+        ('\u{E705}', "VPN", None, Command::Vpn.at(0)),
+        (g::LEAF, "节能模式", active(st, Command::EnergySaver).or(st.battery.map(|b| b.saver)), Command::EnergySaver.at(0)),
+        ('\u{E72D}', "附近共享", active(st, Command::Nearby), Command::Nearby.at(0)),
+        ('\u{E7F0}', "实时字幕", None, Command::Captions.at(0)),
+        ('\u{EBC6}', "投影", None, Command::Project.at(0)),
+        ('\u{E755}', "旋转锁定", active(st, Command::Rotation), Command::Rotation.at(0)),
+    ] };
+    let pager = a.cut_bottom(12.0).center(56.0, 12.0);
+    for (i, button) in pager.columns(2, 0.0).into_iter().enumerate() {
+        let selected = st.tile_page as usize == i;
+        ui.p.fill(button.center(if selected { 14.0 } else { 5.0 }, 5.0), 2.5, if selected { c.accent } else { c.faint });
+        ui.spot(button, if i == 0 { "第一页" } else { "第二页" }, 6.0, Command::TilePage.at(i)).role = Role::Radio(selected);
+    }
     let mut it = tiles.into_iter();
     for _ in 0..2 {
-        for r in a.cut_top(66.0).columns(4, 8.0) {
+        for r in a.cut_top(65.0).columns(4, 8.0) {
             if let Some((gl, l, on, act)) = it.next() {
                 small(ui, r, gl, l, on, act);
             }
         }
-        a.cut_top(8.0);
+        if a.h >= 8.0 { a.cut_top(8.0); }
     }
 }
 
@@ -271,14 +321,27 @@ fn wifi(ui: &mut Ui, mut a: Rect) {
     let st = ui.st;
     let on = st.net.wifi.unwrap_or(false);
     head(ui, &mut a, "Wi-Fi", st.net.wifi.map(|on| (on, Command::Wifi.at(0))));
+    if let Some(length) = st.password_length {
+        let row = a.cut_bottom(36.0).columns(2, 8.0);
+        ui.button(row[0], None, "取消", Command::CancelConnect.at(0));
+        ui.button(row[1], None, "连接", Command::Connect.at(0));
+        ui.text(&st.message, a.cut_top(48.0), 15.0, 600, ui.c.text);
+        let field = a.cut_top(44.0);
+        ui.p.fill(field, 12.0, ui.c.card);
+        let masked = if length == 0 { "输入网络安全密钥".to_string() } else { "•".repeat(length.min(32)) };
+        ui.text(&masked, field.inset(12.0, 0.0), 14.0, 500, ui.c.text);
+        ui.p.fill(rect(field.x + 10.0, field.bottom() - 2.0, field.w - 20.0, 2.0), 1.0, ui.c.accent);
+        ui.text("按 Enter 连接，按 Esc 取消", a.cut_top(40.0), 12.0, 400, ui.c.dim);
+        return;
+    }
     let foot = a.cut_bottom(36.0);
-    ui.button(foot, None, "网络设置", Command::WifiSettings.at(0));
+    ui.button(foot, None, "刷新网络", Command::WifiSettings.at(0));
+    if !st.message.is_empty() { ui.text(&st.message, a.cut_bottom(30.0), 12.0, 400, ui.c.dim); }
     a.cut_bottom(10.0);
     if !on {
         ui.empty(a, g::WIFI[0], "Wi-Fi 已关闭", "");
     } else if st.net.blocked {
         ui.empty(rect(a.x, a.y, a.w, a.h - 40.0), g::PLACE, "Windows 已隐藏网络列表", "允许桌面应用访问位置信息");
-        ui.button(rect(a.cx() - 90.0, a.bottom() - 110.0, 180.0, 34.0), None, "打开设置", Command::Privacy.at(0));
     } else if st.net.networks.is_empty() {
         ui.empty(a, g::WIFI[4], "正在查找网络…", "");
     } else {
@@ -291,12 +354,13 @@ fn bluetooth(ui: &mut Ui, mut a: Rect) {
     let on = st.net.bluetooth.unwrap_or(false);
     head(ui, &mut a, "蓝牙", st.net.bluetooth.map(|on| (on, Command::Bluetooth.at(0))));
     let foot = a.cut_bottom(36.0);
-    ui.button(foot, Some(g::ADD), "设备", Command::BluetoothSettings.at(0));
+    ui.button(foot, Some(g::ADD), "重新查找设备", Command::BluetoothSettings.at(0));
+    if !st.message.is_empty() { ui.text(&st.message, a.cut_bottom(30.0), 12.0, 400, ui.c.dim); }
     a.cut_bottom(10.0);
     if !on {
         ui.empty(a, g::BLUETOOTH, "蓝牙已关闭", "");
     } else if st.net.devices.is_empty() {
-        ui.empty(a, g::BLUETOOTH, "没有已配对的设备", "");
+        ui.empty(a, g::BLUETOOTH, "未找到蓝牙设备", "");
     } else {
         ui.out.body = Some((a, st.net.devices.len() as f32 * 48.0));
     }
@@ -336,7 +400,7 @@ fn power(ui: &mut Ui, mut a: Rect) {
         choice(ui, r, &p.name, p.active, Command::Plan.at(p.id));
     }
     a.cut_top(8.0);
-    ui.button(a.cut_top(36.0), None, "电源设置", Command::PowerSettings.at(0));
+    ui.button(a.cut_top(36.0), None, "刷新电源计划", Command::PowerSettings.at(0));
 }
 
 fn choice(ui: &mut Ui, r: Rect, label: &str, on: bool, act: Act) {
@@ -387,15 +451,17 @@ pub fn body(ui: &mut Ui, q: Quick) {
             }
         }
         Quick::Bluetooth => {
-            for d in &st.net.devices {
-                let mut r = a.cut_top(48.0).inset(12.0, 2.0);
+            for (index, d) in st.net.devices.iter().enumerate() {
+                let row = a.cut_top(48.0).inset(0.0, 2.0);
+                if !d.paired { ui.spot(row, &d.name, 12.0, Command::Pair.at(index)); }
+                let mut r = row.inset(12.0, 0.0);
                 ui.p.icon(g::BLUETOOTH, r.cut_left(20.0), 15.0, if d.connected { c.accent } else { c.dim });
                 r.cut_left(12.0);
                 if let Some(b) = d.battery {
                     ui.right(&format!("{b}%"), r.cut_right(44.0), 12.5, 600, c.dim);
                 }
                 ui.text(&d.name, rect(r.x, r.y + 4.0, r.w, 20.0), 13.0, 600, c.text);
-                ui.text(if d.connected { "已连接" } else { "已配对" }, rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.dim);
+                ui.text(if d.connected { "已连接" } else if d.paired { "已配对" } else { "点击配对" }, rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.dim);
             }
         }
         Quick::Sound => {
@@ -409,7 +475,25 @@ pub fn body(ui: &mut Ui, q: Quick) {
             a.cut_top(4.0);
             sessions(ui, a);
         }
+        Quick::Vpn | Quick::Access | Quick::Project => {
+            for (i, (label, enabled)) in st.options.iter().enumerate() {
+                let row = a.cut_top(48.0).inset(0.0, 2.0);
+                let cmd = Command::Option.at(i);
+                if q == Quick::Project {
+                    choice(ui, row, label, *enabled == Some(true), cmd);
+                } else if let Some(on) = enabled {
+                    ui.p.fill(row, 12.0, c.card);
+                    ui.toggle(row, 12.0, 12.0, *on, label, cmd);
+                    let mut text = row.inset(12.0, 0.0);
+                    text.cut_right(52.0);
+                    ui.text(label, text, 13.0, 500, c.text);
+                } else {
+                    ui.button(row, None, label, cmd);
+                }
+            }
+        }
         Quick::Main if st.mixer => sessions(ui, a),
+        Quick::Main => shortcuts(ui, a),
         _ => {}
     }
 }

@@ -3,6 +3,7 @@
 #include "platform/windows/dock/dock_window.h"
 #include "platform/windows/widget_ui/windows_theme.h"
 #include <algorithm>
+#include <array>
 #include <cstddef>
 
 namespace lume::platform::windows::control_center {
@@ -11,9 +12,11 @@ enum class Command {
     Brightness, Volume, Mixer, Channel, Quiet, Focus, Screenshot, Night, Cast,
     Accessibility, Picker, SessionMenu, Tray, Lock, Settings,
     Back, TrayPage, WifiSettings, BluetoothSettings, AudioSettings, PowerSettings,
-    Privacy, Network, Output, Mode, Plan, ChannelMute, Appearance
+    Privacy, Network, Output, Mode, Plan, ChannelMute, Appearance,
+    TilePage, RetryBrightness, Connect, CancelConnect, Pair, Airplane, Hotspot,
+    Vpn, EnergySaver, Nearby, Captions, Project, Rotation, Option, Microphone
 };
-enum class Page { Main, Wifi, Bluetooth, Sound, Power, Tray, Background };
+enum class Page { Main, Wifi, Bluetooth, Sound, Power, Tray, Background, Vpn, Access, Project };
 struct Target {
     Command command = Command::Empty;
     std::uint32_t index = 0;
@@ -29,12 +32,26 @@ struct Spot {
     std::uint32_t place = 0;
     int Percentage(float x) const;
 };
+struct DetailOption {
+    std::wstring label;
+    std::optional<bool> enabled;
+};
 struct PanelView {
     DockSystemTrayStatus status;
     DockStatusLayout layout;
     bool quiet = false, focus = false, mixer = false, reading = false;
     Page page = Page::Main;
     std::wstring networkName;
+    unsigned tilePage = 0;
+    bool readingBrightness = true;
+    std::optional<unsigned> passwordLength;
+    std::vector<DetailOption> options;
+    static constexpr std::array<Command, 7> Toggles{Command::Airplane, Command::Hotspot,
+        Command::EnergySaver, Command::Nearby, Command::Rotation, Command::Night, Command::Microphone};
+    std::array<std::optional<bool>, Toggles.size()> toggles{};
+    bool InTiles(float x, float y) const;
+    bool ChangeTiles(int direction);
+    int tileWheel = 0;
     WindowsThemeColors theme;
     Devices devices;
     float scroll = 0, scrollLimit = 0;

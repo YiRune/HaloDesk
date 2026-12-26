@@ -10,7 +10,9 @@ pub enum Command {
     Brightness, Volume, Mixer, Channel, Quiet, Focus, Screenshot, Night, Cast,
     Accessibility, Picker, SessionMenu, Tray, Lock, Settings,
     Back, TrayPage, WifiSettings, BluetoothSettings, AudioSettings, PowerSettings,
-    Privacy, Network, Output, Mode, Plan, ChannelMute, Appearance
+    Privacy, Network, Output, Mode, Plan, ChannelMute, Appearance,
+    TilePage, RetryBrightness, Connect, CancelConnect, Pair, Airplane, Hotspot,
+    Vpn, EnergySaver, Nearby, Captions, Project, Rotation, Option, Microphone
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
@@ -21,7 +23,7 @@ impl Command {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Quick { Main, Wifi, Bluetooth, Sound, Power, Tray, Background }
+pub enum Quick { Main, Wifi, Bluetooth, Sound, Power, Tray, Background, Vpn, Access, Project }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum What { Status, Quick(Quick) }
 
@@ -32,7 +34,7 @@ pub struct Screen { pub monitor: isize, pub level: f32 }
 pub struct Battery { pub percent: u8, pub plugged: bool, pub charging: bool, pub saver: bool }
 pub struct Plan { pub name: String, pub active: bool, pub id: usize }
 pub struct Network { pub ssid: String, pub signal: u32, pub secure: bool, pub connected: bool }
-pub struct Device { pub name: String, pub connected: bool, pub battery: Option<u8> }
+pub struct Device { pub paired: bool, pub name: String, pub connected: bool, pub battery: Option<u8> }
 pub struct Net {
     pub name: String, pub online: bool, pub wireless: bool, pub bars: u32,
     pub wifi: Option<bool>, pub bluetooth: Option<bool>, pub blocked: bool,
@@ -48,6 +50,8 @@ pub struct Tray { pub tip: String, pub image: Option<Rc<Bitmap>> }
 pub enum IconRef { Tray(usize) }
 
 pub struct State {
+    pub tile_page: u32, pub reading_brightness: bool, pub password_length: Option<usize>,
+    pub options: Vec<(String, Option<bool>)>, pub toggles: Vec<(u32, bool)>,
     pub pal: Palette, pub net: Net, pub sound: Sound, pub battery: Option<Battery>,
     pub screens: Vec<Screen>, pub mode: Option<Mode>, pub plans: Vec<Plan>, pub tray: Vec<Tray>,
     pub quiet: bool, pub focus: bool, pub mixer: bool, pub message: String,

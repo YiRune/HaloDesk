@@ -31,15 +31,21 @@ struct PairedDevice {
     std::wstring name;
     bool connected = false;
     std::optional<int> battery;
+    std::wstring id;
+    bool paired = true;
 };
 
 // Called on the panel's MTA worker, only when the respective page is opened.
 WifiList ReadWifiNetworks();
 std::vector<PairedDevice> ReadPairedDevices();
 
-// Only on an explicit click. True means Windows accepted the request.
-// The next list refresh supplies the actual connection state. Unknown
-// profiles and credentials are handled by the Windows network flyout.
+// SelectWifi retains the existing disconnect / saved-profile click behaviour.
 bool SelectWifi(const WifiNetwork& network);
+bool WifiNeedsPassword(const WifiNetwork& network);
+
+// Explicit user actions only. Run on an MTA worker, as these wait for Windows.
+// Pass an empty password for open Wi-Fi. The caller owns and clears its input.
+bool ConnectWifi(const WifiNetwork& network, const std::wstring& password);
+bool PairBluetooth(const PairedDevice& device);
 
 }  // namespace lume::platform::windows::control_center

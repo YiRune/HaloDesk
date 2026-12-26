@@ -1307,6 +1307,7 @@ struct DockSession::Impl {
         value.reflectionTransparency = dock::DefaultReflectionTransparency;
         value.showRunning = true;
         value.showNotificationArea = true;
+        value.nativeSystemPanel = false;
         value.showStatusNetwork = true;
         value.showStatusVolume = true;
         value.showStatusBattery = true;
@@ -1357,6 +1358,7 @@ struct DockSession::Impl {
             {"reflectionRatio", prefs.reflectionRatio}, {"reflectionTransparency", prefs.reflectionTransparency},
             {"systemTray", dock::SystemTrayAvailable && prefs.controlCenter},
             {"showNotificationArea", prefs.showNotificationArea},
+            {"nativeSystemPanel", prefs.nativeSystemPanel},
             {"showStatusNetwork", prefs.showStatusNetwork},
             {"showStatusVolume", prefs.showStatusVolume},
             {"showStatusBattery", prefs.showStatusBattery},
@@ -1812,7 +1814,7 @@ struct DockSession::Impl {
         SyncMouseHookState(true, true);
     }
     void SyncPanelShortcut() {
-        if (!helper || !ready || stopped || gameIdle || !prefs.enabled || options.verification) {
+        if (!helper || !ready || stopped || gameIdle || !prefs.enabled || prefs.nativeSystemPanel || options.verification) {
             panelShortcut.Stop();
         } else if (!panelShortcut.Start(helper, OpenControlCenter)) {
             diag::Log("dock", "Win+A registration failed");
@@ -2481,6 +2483,7 @@ struct DockSession::Impl {
             return 0;
         }
         if (self && message == OpenControlCenter) {
+            if (self->prefs.nativeSystemPanel || !self->prefs.enabled) return 0;
             if (!self->ready || self->gameIdle || self->stopped || self->options.verification) return 0;
             POINT cursor{};
             if (GetCursorPos(&cursor)) {
@@ -2540,9 +2543,15 @@ struct DockSession::Impl {
             return false;
         }
         ready = true;
+        if (value.nativeSystemPanel) {
+            panelShortcut.Stop();
+            quickPanel.StopTray();
+        }
         if (!Refresh(true)) return false;
-        if (!options.verification && !quickPanel.StartTray())
+        if (!value.nativeSystemPanel && !options.verification && !quickPanel.StartTray()) {
             diag::Log("dock", "Unable to start Smooth notification area");
+            if (applying) return false;
+        }
         if (value.launchpadEnabled) {
             launchpad.SetMaterial(value.frosted, value.transparent, value.acrylic);
             launchpad.SetBackdropTransparent(value.launchpadTransparent);
@@ -2639,7 +2648,7 @@ struct DockSession::Impl {
         if (stopped || applying || !dock::Valid(next, pathKey)) return false;
         applying = true;
         const auto previous = prefs;
-        if (next.edge != prefs.edge) {
+        if (next.edge != prefs.edge || next.nativeSystemPanel != prefs.nativeSystemPanel) {
             quickPanel.Hide();
             collectionPopup.Hide();
             launchpad.Hide();
@@ -2888,6 +2897,10 @@ struct DockSession::Impl {
         if (slot < statusLayouts.size()) origin.layout = statusLayouts[slot];
         if (IsRectEmpty(&origin.capsule) && index < items.size()) origin.capsule = window.IconBounds(index);
         if (IsRectEmpty(&origin.capsule)) origin.capsule = origin.bar;
+        if (prefs.nativeSystemPanel) {
+            quickPanel.ToggleNative(origin);
+            return;
+        }
         origin.expanded = [this, slot](bool expanded) {
             if (slot < docks.size()) docks[slot]->SetStatusExpanded(expanded);
         };
@@ -4001,6 +4014,8 @@ struct DockSession::Impl {
                 else return State(false, false);
                 break;
             case PageCommand::DockSystemTrayOff: next.controlCenter = false; break;
+            case PageCommand::DockNativeSystemPanelOn: next.nativeSystemPanel = true; break;
+            case PageCommand::DockNativeSystemPanelOff: next.nativeSystemPanel = false; break;
             case PageCommand::DockNotificationAreaOn: next.showNotificationArea = true; break;
             case PageCommand::DockNotificationAreaOff: next.showNotificationArea = false; break;
             case PageCommand::DockStatusNetworkOn: next.showStatusNetwork = true; break;

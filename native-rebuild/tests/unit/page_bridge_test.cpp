@@ -37,6 +37,21 @@ void TestExactVersionedCommands() {
            "Dock summon enable command");
     Expect(ParsePageCommand(L"v1|dock|summonEnabled|false") == PageCommand::DockSummonDisable,
            "Dock summon disable command");
+    Expect(ParsePageCommand(L"v1|dock|nativeSystemPanel|true") == PageCommand::DockNativeSystemPanelOn &&
+           ParsePageCommand(L"v1|dock|nativeSystemPanel|false") == PageCommand::DockNativeSystemPanelOff &&
+           lume::ui::ParsePageJson(L"\"v1|dock|nativeSystemPanel|true\"") == PageCommand::DockNativeSystemPanelOn &&
+           lume::ui::ParsePageJson(L"\"v1|dock|nativeSystemPanel|false\"") == PageCommand::DockNativeSystemPanelOff &&
+           static_cast<int>(PageCommand::DockNativeSystemPanelOn) > static_cast<int>(PageCommand::DockStatusBatteryOff) &&
+           static_cast<int>(PageCommand::DockNativeSystemPanelOff) == static_cast<int>(PageCommand::DockNativeSystemPanelOn) + 1,
+           "Dock nativeSystemPanel commands parse canonically and append after existing enum ranges");
+    for (const auto* message : {L"v1|dock|nativeSystemPanel", L"v1|dock|nativeSystemPanel|True",
+                                L"v1|dock|nativeSystemPanel|1", L"v1|dock|nativeSystemPanel|false|extra"}) {
+        Expect(ParsePageCommand(message) == PageCommand::Invalid,
+               "Dock nativeSystemPanel rejects malformed or noncanonical payloads");
+    }
+    Expect(lume::ui::ParsePageJson(L"\"v1|dock|nativeSystemPanel|true\" ") == PageCommand::Invalid &&
+           lume::ui::ParsePageJson(L"\"v1|dock|nativeSystemPanel|tru\\u0065\"") == PageCommand::Invalid,
+           "Dock nativeSystemPanel rejects noncanonical JSON");
     Expect(ParsePageCommand(L"v1|dock|summonMode|shortcut") == PageCommand::DockSummonShortcutMode &&
            lume::ui::ParsePageJson(L"\"v1|dock|summonMode|edge\"") == PageCommand::DockSummonEdgeMode,
            "Dock summon accepts shortcut and edge modes through the page bridge");

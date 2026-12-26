@@ -1,5 +1,7 @@
 //! One UI-thread composition target. Smooth animates the same Glass through both
 //! views. The Win32 host supplies a snapshot and takes back bounded hit targets.
+#[allow(dead_code)]
+mod layout;
 mod bar;
 mod quick;
 mod snapshot;
@@ -18,7 +20,7 @@ use surface::{Cx, Place, Surface};
 use ui::Ctx;
 use smooth_compose::{Backdrop, Gfx, GlassStyle};
 use smooth_motion::Motion;
-use smooth_shapes::Rect;
+use smooth_shapes::{rect, Rect};
 use std::{panic::{catch_unwind, AssertUnwindSafe}, rc::Rc, time::Instant};
 use windows::core::{Error, Interface, Result};
 use windows::System::{DispatcherQueue, DispatcherQueueController};
@@ -99,6 +101,7 @@ impl Host {
         let capsule: Rect = g.capsule.into();
         let what = if closing { What::Status } else { What::Quick(m.page()) };
         let r = if closing { capsule } else { g.panel.into() };
+        let mut repainted = false;
         if self.scene.is_none() {
             let style = self.style(live, scale, st.pal.dark)?;
             let cx = context(&st, &self.gfx, scale, motion);
@@ -121,12 +124,14 @@ impl Host {
                 scene.live = live;
                 let cx = context(&scene.state, &self.gfx, scale, motion);
                 scene.surface.redo(&cx, &scene.style)?;
+                repainted = true;
             }
         }
         let scene = self.scene.as_mut().unwrap();
         let cx = context(&scene.state, &self.gfx, scale, motion);
         let s = &mut scene.surface;
         s.glass.resize_overlay(g.width, g.height)?;
+        s.glass.set_anchor(g.ax, g.ay)?;
         if s.what != what || scene.hover.is_some() || scene.focus.is_some() {
             s.page.hover(&cx, None)?;
             s.page.focus(&cx, &s.what, None)?;
@@ -134,7 +139,7 @@ impl Host {
             scene.focus = None;
         }
         let spring = if closing { motion.retreat() } else { motion.panel() };
-        s.update(&cx, &what, r, 1, spring)?;
+        s.update(&cx, &what, r, u32::from(!repainted), spring)?;
         s.tick(Instant::now());
         Ok(())
     }
@@ -240,6 +245,19 @@ pub unsafe extern "C" fn hd_panel_destroy(ptr: *mut Host) {
 #[no_mangle]
 pub extern "C" fn hd_panel_reset(host: &mut Host) -> i32 { guard(|| host.reset()) }
 
+// Use the same grow calculation as Smooth's shell/src/layout.rs. The Dock
+// supplies the resting row and owns the neighboring icons.
+#[no_mangle]
+pub extern "C" fn hd_panel_grow(start: f32, span: f32, target: f32, space: f32, side: i32) -> f32 {
+    let hold = match side.cmp(&0) {
+        std::cmp::Ordering::Less => 1.0,
+        std::cmp::Ordering::Equal => 0.5,
+        std::cmp::Ordering::Greater => 0.0,
+    };
+    let item = layout::Placed { kind: (), x: start, w: span };
+    layout::grow(&[item], (), target, hold, space, 8.0, 8.0)[0].x
+}
+
 #[no_mangle]
 pub extern "C" fn hd_panel_height(n: &quick::Counts) -> f32 {
     catch_unwind(AssertUnwindSafe(|| quick::size(n, context_size(), Snapshot::quick(n.page)).1)).unwrap_or(0.)
@@ -285,8 +303,14 @@ pub extern "C" fn hd_panel_hit(host: &Host, x: &mut f32, y: &mut f32, hit: &mut 
         let now = surface.glass.shape(Instant::now()).rect;
         let target = surface.glass.target().rect;
         if now.w <= 0. || now.h <= 0. { return None; }
-        *x = (*x * scene.scale + target.x - now.x) * target.w / (now.w * scene.scale);
-        *y = (*y * scene.scale + target.y - now.y) * target.h / (now.h * scene.scale);
+        // Invert Glass::pin. The glass uncovers the page around its resting
+        // point, it does not stretch the page into the intermediate bounds.
+        let (ax, ay) = surface.glass.anchor();
+        let sx = *x * scene.scale + target.x;
+        let sy = *y * scene.scale + target.y;
+        *x = (sx - now.x + (target.w - now.w) * ax) / scene.scale;
+        *y = (sy - now.y + (target.h - now.h) * ay) / scene.scale;
+        if !now.contains(sx, sy) { return None; }
         let place = surface.page.hit(*x, *y)?;
         Some(surface.page.spot(place)?.act)
     })).ok().flatten().unwrap_or(none);
@@ -304,4 +328,16 @@ pub extern "C" fn hd_panel_tick(host: &mut Host, bounds: &mut Bounds) -> i32 {
         Ok(())
     });
     if status < 0 { status } else { active as i32 }
+}
+
+#[cfg(test)]
+mod grow_tests {
+    use super::hd_panel_grow;
+    #[test]
+    fn panels_grow_away_from_the_center_on_either_axis() {
+        for (start, side, want) in [(300., -1, 132.), (300., 0, 216.), (300., 1, 300.),
+                                    (12., -1, 8.), (950., 1, 808.)] {
+            assert_eq!(hd_panel_grow(start, 216., 384., 1200., side), want);
+        }
+    }
 }

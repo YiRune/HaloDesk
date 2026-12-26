@@ -7,8 +7,12 @@ use crate::tray_image;
 use crate::tray_menu::{Action, Foreground, MenuFocus};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex, mpsc, atomic::{AtomicBool, Ordering}};
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    mpsc, Arc, Condvar, Mutex,
+};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
@@ -16,11 +20,21 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+const FORWARD_TIMEOUT_MS: u32 = 500;
+const STOPPING_FORWARD_TIMEOUT_MS: u32 = 150;
+const STOP_WAIT: Duration = Duration::from_millis(1200);
+const RAISE: usize = 1;
+
+static ACTIVE_HOSTS: AtomicUsize = AtomicUsize::new(0);
+
 struct Shared {
     icons: Mutex<Vec<Icon>>,
     pending: AtomicBool,
+    stopping: AtomicBool,
+    done: (Mutex<bool>, Condvar),
     notify: isize,
     message: u32,
+    stop_msg: u32,
 }
 
 impl Shared {
@@ -28,9 +42,40 @@ impl Shared {
         self.icons.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn changed(&self) {
-        if !self.pending.swap(true, Ordering::AcqRel) &&
-           unsafe { PostMessageW(Some(hwnd(self.notify)), self.message, WPARAM(0), LPARAM(0)) }.is_err() {
+        if self.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        if !self.pending.swap(true, Ordering::AcqRel)
+            && unsafe { PostMessageW(Some(hwnd(self.notify)), self.message, WPARAM(0), LPARAM(0)) }.is_err()
+        {
             self.pending.store(false, Ordering::Release);
+        }
+    }
+    fn signal_done(&self) {
+        let (lock, cvar) = &self.done;
+        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *finished = true;
+        cvar.notify_all();
+    }
+}
+
+struct DoneGuard(Arc<Shared>);
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        self.0.signal_done();
+    }
+}
+
+struct ClassGuard {
+    instance: HMODULE,
+    class: PCWSTR,
+}
+impl Drop for ClassGuard {
+    fn drop(&mut self) {
+        if ACTIVE_HOSTS.fetch_sub(1, Ordering::AcqRel) == 1 {
+            unsafe {
+                let _ = UnregisterClassW(self.class, Some(self.instance.into()));
+            }
         }
     }
 }
@@ -55,13 +100,19 @@ fn explorer() -> Option<HWND> {
     }
 }
 
-fn forward(m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+fn forward_timeout(m: u32, w: WPARAM, l: LPARAM, timeout_ms: u32) -> LRESULT {
     let Some(h) = explorer() else { return LRESULT(0) };
     let mut out = 0usize;
     unsafe {
-        let _ = SendMessageTimeoutW(h, m, w, l, SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 500, Some(&mut out));
+        let _ = SendMessageTimeoutW(
+            h, m, w, l, SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, timeout_ms, Some(&mut out),
+        );
     }
     LRESULT(out as isize)
+}
+
+fn forward(m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    forward_timeout(m, w, l, FORWARD_TIMEOUT_MS)
 }
 
 /// Programs look on the first taskbar for the window that keeps the list of tasks. Without it `ITaskbarList` refuses to
@@ -77,15 +128,30 @@ unsafe fn lend_tasks(h: HWND) {
     }
 }
 
-const RAISE: usize = 1;
-
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
+        let (stopping, stop_msg) = HOST.with_borrow(|state| match state.as_ref() {
+            Some(s) => (s.stopping.load(Ordering::Acquire), s.stop_msg),
+            None => (true, 0),
+        });
+        if stop_msg != 0 && m == stop_msg && stopping {
+            let _ = KillTimer(Some(h), RAISE);
+            let _ = RemovePropW(h, w!("TaskbandHWND"));
+            let _ = DestroyWindow(h);
+            return LRESULT(0);
+        }
         match m {
             WM_COPYDATA if l.0 != 0 => {
                 let c = &*(l.0 as *const COPYDATASTRUCT);
                 if c.dwData != 1 || c.lpData.is_null() || c.cbData > 4096 {
-                    return forward(m, w, l);
+                    return forward_timeout(
+                        m, w, l, if stopping { STOPPING_FORWARD_TIMEOUT_MS } else { FORWARD_TIMEOUT_MS },
+                    );
+                }
+                if stopping {
+                    // Preserve Shell_NotifyIcon delivery to Explorer while draining shutdown,
+                    // without mutating our list or emitting panel callbacks.
+                    return forward_timeout(m, w, l, STOPPING_FORWARD_TIMEOUT_MS);
                 }
                 let bytes = std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize);
                 let Some(r) = tray::parse(bytes) else { return forward(m, w, l) };
@@ -93,6 +159,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 // or borrow across a cross-process call (it can reenter us).
                 let applied = HOST.with_borrow(|state| {
                     let shared = state.as_ref()?;
+                    if shared.stopping.load(Ordering::Acquire) {
+                        return None;
+                    }
                     let changed = tray::apply(&mut shared.icons(), &r, |i| tray_image::from_hicon(HICON(i as _)))?;
                     if changed { shared.changed(); }
                     Some(())
@@ -101,12 +170,19 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 if applied.is_some() { LRESULT(1) } else { through }
             }
             WM_TIMER if w.0 == RAISE => {
+                if stopping {
+                    let _ = KillTimer(Some(h), RAISE);
+                    return LRESULT(0);
+                }
                 lend_tasks(h);
                 if FindWindowW(w!("Shell_TrayWnd"), None).is_ok_and(|f| f != h && Some(f) == explorer()) {
                     let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 }
                 HOST.with_borrow(|state| {
                     if let Some(shared) = state {
+                        if shared.stopping.load(Ordering::Acquire) {
+                            return;
+                        }
                         let mut icons = shared.icons();
                         let n = icons.len();
                         icons.retain(Icon::live);
@@ -117,25 +193,35 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             WM_CLOSE => LRESULT(0),
             WM_DESTROY => {
+                let _ = KillTimer(Some(h), RAISE);
                 let _ = RemovePropW(h, w!("TaskbandHWND"));
                 PostQuitMessage(0);
                 LRESULT(0)
             }
             // Registered broadcasts (including TaskbarCreated) already reach
             // Explorer. Relaying them again can cause a re-registration loop.
-            WM_USER..=0xbfff => forward(m, w, l),
+            WM_USER..=0xbfff => forward_timeout(
+                m, w, l, if stopping { STOPPING_FORWARD_TIMEOUT_MS } else { FORWARD_TIMEOUT_MS },
+            ),
             _ => DefWindowProcW(h, m, w, l),
         }
     }
 }
 
-fn serve(state: Arc<Shared>, ready: mpsc::Sender<u32>) {
+fn serve(state: Arc<Shared>, ready: mpsc::Sender<(u32, isize)>) {
+    // Dropped last (after DestroyWindow, HOST clear, and UnregisterClassW) so
+    // hd_tray_stop observes a fully torn-down proxy class and window.
+    let _done = DoneGuard(state.clone());
     unsafe {
         let Ok(hi) = GetModuleHandleW(None) else { return };
         let class = w!("Shell_TrayWnd");
         let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi.into(), lpszClassName: class, ..Default::default() };
-        if RegisterClassW(&wc) == 0 { return; }
-        HOST.set(Some(state));
+        if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            return;
+        }
+        ACTIVE_HOSTS.fetch_add(1, Ordering::AcqRel);
+        let _class = ClassGuard { instance: hi, class };
+        HOST.set(Some(state.clone()));
         let flags = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         if let Ok(h) = CreateWindowExW(flags, class, None, WS_POPUP, 0, 0, 0, 0, None, None, Some(hi.into()), None) {
             let _ = CreateWindowExW(Default::default(), w!("Static"), None, WS_CHILD, 0, 0, 0, 0, Some(h), None, Some(hi.into()), None);
@@ -143,21 +229,26 @@ fn serve(state: Arc<Shared>, ready: mpsc::Sender<u32>) {
             lend_tasks(h);
             let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             SetTimer(Some(h), RAISE, 2000, None);
-            if ready.send(GetCurrentThreadId()).is_ok() {
+            if ready.send((GetCurrentThreadId(), h.0 as isize)).is_ok() {
                 // Never broadcast from an isolated test desktop with no real shell.
-                if explorer().is_some() {
+                if !state.stopping.load(Ordering::Acquire) && explorer().is_some() {
                     let msg = RegisterWindowMessageW(w!("TaskbarCreated"));
                     if msg != 0 { let _ = SendNotifyMessageW(HWND_BROADCAST, msg, WPARAM(0), LPARAM(0)); }
                 }
-                let mut m = MSG::default();
-                while GetMessageW(&mut m, None, 0, 0).0 > 0 {
-                    DispatchMessageW(&m);
+                if !state.stopping.load(Ordering::Acquire) {
+                    let mut m = MSG::default();
+                    while GetMessageW(&mut m, None, 0, 0).0 > 0 {
+                        DispatchMessageW(&m);
+                    }
                 }
             }
-            let _ = DestroyWindow(h);
+            if IsWindow(Some(h)).as_bool() {
+                let _ = KillTimer(Some(h), RAISE);
+                let _ = RemovePropW(h, w!("TaskbandHWND"));
+                let _ = DestroyWindow(h);
+            }
         }
         HOST.set(None);
-        let _ = UnregisterClassW(class, Some(hi.into()));
     }
 }
 
@@ -165,28 +256,66 @@ pub struct Host {
     shared: Arc<Shared>,
     thread: JoinHandle<()>,
     id: u32,
+    window: isize,
 }
 
 #[no_mangle]
 pub extern "C" fn hd_tray_start(notify: isize, message: u32) -> *mut Host {
-    let shared = Arc::new(Shared { icons: Mutex::default(), pending: AtomicBool::new(false), notify, message });
+    MENU.set(None);
+    let stop_msg = unsafe { RegisterWindowMessageW(w!("HaloDesk.TrayHost.Stop")) };
+    let shared = Arc::new(Shared {
+        icons: Mutex::default(),
+        pending: AtomicBool::new(false),
+        stopping: AtomicBool::new(false),
+        done: (Mutex::new(false), Condvar::new()),
+        notify,
+        message,
+        stop_msg,
+    });
     let state = shared.clone();
     let (tx, rx) = mpsc::channel();
     let Ok(thread) = thread::Builder::new().name("Smooth tray".into()).spawn(move || serve(state, tx)) else {
         return std::ptr::null_mut();
     };
-    let Ok(id) = rx.recv() else {
+    let Ok((id, window)) = rx.recv() else {
         let _ = thread.join();
         return std::ptr::null_mut();
     };
-    Box::into_raw(Box::new(Host { shared, thread, id }))
+    Box::into_raw(Box::new(Host { shared, thread, id, window }))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn hd_tray_stop(host: *mut Host) {
+    // Always clear panel-STA menu tracking TLS on stop (even if host is null).
+    MENU.set(None);
     if host.is_null() { return; }
     let host = Box::from_raw(host);
-    if PostThreadMessageW(host.id, WM_QUIT, WPARAM(0), LPARAM(0)).is_ok() {
+    host.shared.stopping.store(true, Ordering::Release);
+    host.shared.pending.store(false, Ordering::Release);
+    // Prefer a posted window message over PostThreadMessageW(WM_QUIT), which can
+    // be dropped during modal/reentrant dispatches. Fall back to WM_QUIT only if
+    // the stop message could not be posted.
+    let posted = host.shared.stop_msg != 0
+        && PostMessageW(Some(hwnd(host.window)), host.shared.stop_msg, WPARAM(0), LPARAM(0)).is_ok();
+    if !posted {
+        let _ = PostThreadMessageW(host.id, WM_QUIT, WPARAM(0), LPARAM(0));
+    }
+    // Wait with a bounded timeout instead of an unconditional thread.join(). If a
+    // synchronous WM_COPYDATA sender or Explorer relay transitively waits on the
+    // caller's UI thread, an unbounded join would deadlock; once stopping is set,
+    // the worker emits no further callbacks and tears down its window on unwind.
+    let (lock, cvar) = &host.shared.done;
+    let deadline = Instant::now() + STOP_WAIT;
+    let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !*finished {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else { break };
+        let (guard, timeout) = cvar.wait_timeout(finished, remaining).unwrap_or_else(|e| e.into_inner());
+        finished = guard;
+        if timeout.timed_out() { break; }
+    }
+    let exited = *finished;
+    drop(finished);
+    if exited {
         let _ = host.thread.join();
     }
 }
@@ -212,6 +341,9 @@ const _: () = assert!(size_of::<Row>() == 72);
 
 #[no_mangle]
 pub unsafe extern "C" fn hd_tray_read(host: &Host, ctx: *mut c_void, visit: extern "C" fn(*mut c_void, &Row)) {
+    if host.shared.stopping.load(Ordering::Acquire) {
+        return;
+    }
     host.shared.pending.store(false, Ordering::Release);
     let icons = host.shared.icons().clone();
     for icon in icons.iter().filter(|i| i.available() && i.live()) {
@@ -228,6 +360,9 @@ pub unsafe extern "C" fn hd_tray_read(host: &Host, ctx: *mut c_void, visit: exte
 
 #[no_mangle]
 pub extern "C" fn hd_tray_invoke(host: &Host, token: u64, action: u32, x: i32, y: i32) -> bool {
+    if host.shared.stopping.load(Ordering::Acquire) {
+        return false;
+    }
     let item = host.shared.icons().iter().find(|i| i.token == token && i.available()).cloned();
     let Some(icon) = item.filter(|i| i.live()) else { return false };
     let click = match action {

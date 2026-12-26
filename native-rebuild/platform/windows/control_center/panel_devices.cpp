@@ -2,8 +2,6 @@
 #include <mmdeviceapi.h>
 #include <audiopolicy.h>
 #include <functiondiscoverykeys_devpkey.h>
-#include <physicalmonitorenumerationapi.h>
-#include <highlevelmonitorconfigurationapi.h>
 #include <wrl/client.h>
 #include <winrt/Windows.Devices.Radios.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -94,20 +92,6 @@ template<class Handler> bool VisitRadios(Handler visit) {
     } catch (const winrt::hresult_error&) {}
     return false;
 }
-// Keep DDC/CI optional. In particular, never apply a change to the first
-// physical monitor when Windows has combined multiple outputs under one handle.
-struct MonitorApi {
-    HMODULE lib = LoadLibraryExW(L"Dxva2.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    template<class T> T Get(const char* name) const {
-        return lib ? reinterpret_cast<T>(reinterpret_cast<void*>(GetProcAddress(lib, name))) : nullptr;
-    }
-    decltype(&GetNumberOfPhysicalMonitorsFromHMONITOR) count = Get<decltype(count)>("GetNumberOfPhysicalMonitorsFromHMONITOR");
-    decltype(&GetPhysicalMonitorsFromHMONITOR) open = Get<decltype(open)>("GetPhysicalMonitorsFromHMONITOR");
-    decltype(&DestroyPhysicalMonitor) close = Get<decltype(close)>("DestroyPhysicalMonitor");
-    decltype(&GetMonitorBrightness) read = Get<decltype(read)>("GetMonitorBrightness");
-    decltype(&SetMonitorBrightness) write = Get<decltype(write)>("SetMonitorBrightness");
-    ~MonitorApi() { if (lib) FreeLibrary(lib); }
-};
 }  // namespace
 
 void ReadAudioDevices(Devices& devices) {
@@ -141,25 +125,5 @@ bool SetRadio(RadioKind kind, bool enabled) {
         return true; // Never try a second adapter on failure.
     });
     return applied;
-}
-std::optional<int> ScreenBrightness(HMONITOR monitor, std::optional<int> set) {
-    if (!monitor) return {};
-    MonitorApi api;
-    PHYSICAL_MONITOR panel{};
-    DWORD count = 0, lo = 0, current = 0, hi = 0;
-    if (!api.count || !api.open || !api.close || !api.read || !api.write ||
-        !api.count(monitor, &count) || count != 1 || !api.open(monitor, 1, &panel)) return {};
-    std::optional<int> result;
-    if (api.read(panel.hPhysicalMonitor, &lo, &current, &hi) && hi > lo && current >= lo && current <= hi) {
-        const auto range = static_cast<double>(hi - lo);
-        if (!set) result = static_cast<int>(std::lround((current - lo) * 100. / range));
-        else {
-            const int next = std::clamp(*set, 0, 100);
-            const DWORD raw = lo + static_cast<DWORD>(std::llround(next * range / 100.));
-            if (api.write(panel.hPhysicalMonitor, raw)) result = next;
-        }
-    }
-    api.close(panel.hPhysicalMonitor);
-    return result;
 }
 }  // namespace lume::platform::windows::control_center

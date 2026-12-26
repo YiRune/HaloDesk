@@ -87,6 +87,11 @@ test('component buttons toggle the current confirmed property and preserve speci
     f.state[scope][property]=value;f.controller.action(`${scope}-${action}`);
     assert.deepEqual(f.commands.at(-1),[scope,key,!value]);
   }
+  for(const value of [true,false]) {
+    f.state.dock.nativeSystemPanel=value;
+    assert.equal(f.controller.action('nativeSystemPanel'),true);
+    assert.deepEqual(f.commands.at(-1),['dock','nativeSystemPanel',!value]);
+  }
   for(const key of ['panelColor','textColor','highlightColor']) {
     f.controller.action(`calendar-${key}`);assert.deepEqual(f.commands.at(-1),['calendar',key]);
   }

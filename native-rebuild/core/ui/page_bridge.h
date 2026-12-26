@@ -236,6 +236,7 @@ enum class PageCommand {
     DockStatusNetworkOn, DockStatusNetworkOff,
     DockStatusVolumeOn, DockStatusVolumeOff,
     DockStatusBatteryOn, DockStatusBatteryOff,
+    DockNativeSystemPanelOn, DockNativeSystemPanelOff,
 };
 
 // Only the exact, versioned page protocol is accepted; no normalization.

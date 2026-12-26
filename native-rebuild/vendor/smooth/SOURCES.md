@@ -36,6 +36,7 @@ Copyright (c) 2026 Smooth contributors. HaloDesk 于 2026-12-26 接入以下 Rus
 | `state.rs` | HaloDesk 桥接源码（未标注上游文件头） | 静态库内部自有视图数据与 `Command` 枚举。 |
 | `tray.rs`、`tray_host.rs` | Smooth `54532c4`，`crates/platform/src/tray.rs`，`GPL-3.0-only`（2026-12-26） | 托盘消息解析、增删改、GUID 身份、版本化点击回调、兼容转发和接收窗口。改用独立线程生命周期、合并通知和每次注册独有的令牌。 |
 | `tray_image.rs` | Smooth `54532c4`，`crates/platform/src/image.rs`，`GPL-3.0-only`（2026-12-26） | 从应用传入的 HICON 提取预乘像素，兼容掩码与单色图标。 |
+| `layout.rs` | Smooth `54532c4`，`crates/core/src/layout.rs`，`GPL-3.0-only` | 原文件及测试原样移入。`lib.rs` 调用 `grow`，按 `shell/src/layout.rs` 的边距和相对位置计算展开方向。 |
 | `tray_menu.rs` | Smooth `54532c4`，`crates/core/src/tray_menu.rs`，`GPL-3.0-only` | 原文件及测试原样移入。右键菜单焦点转换由 `tray_host.rs` 与 `quick_panel.cpp` 按上游 `shell/src/app.rs` 衔接。 |
 
 ## 3. C++ 实现与改动出处
@@ -49,10 +50,12 @@ Copyright (c) 2026 Smooth contributors. HaloDesk 于 2026-12-26 接入以下 Rus
 | `platform/windows/control_center/quick_panel_view.{h,cpp}` | 无直接移植声明（桥接 `halodesk_smooth` ABI） | 线程亲和的 Windows 快照与动作桥接层，布局/绘制/动画由 Rust 静态库持有。 |
 | `platform/windows/control_center/panel_outputs.{h,cpp}` | `crates/platform/src/audio.rs`、`crates/shell/src/views/quick.rs` | `GPL-3.0-only`；音频输出枚举/切换与未公开音频策略客户端移植。 |
 | `platform/windows/control_center/panel_power.{h,cpp}` | `crates/platform/src/power.rs`（L35-L105: `Mode`/`plans`/`set_mode`/`set_plan`），参考 `crates/shell/src/views/quick.rs` | `GPL-3.0-only`；电源方案通过 `powrprof.lib`，overlay 模式动态解析 `powrprof.dll` 导出，不含电池/亮度逻辑。 |
-| `platform/windows/control_center/panel_wireless.{h,cpp}` | `crates/platform/src/net.rs`、`crates/shell/src/views/quick.rs` | `GPL-3.0-only`；异步 `WlanScan` 与按适配器/配置文件/安全类型标识的无线网络切换。 |
+| `platform/windows/control_center/panel_brightness.cpp` | `crates/platform/src/power.rs` | `GPL-3.0-only`。按显示目标绑定内屏、WMI、HDR 或 DDC/CI 通道。 |
+| `platform/windows/control_center/panel_wireless.{h,cpp}` | `crates/platform/src/net.rs`、`crates/shell/src/views/quick.rs` | `GPL-3.0-only`；异步扫描、已知网络切换、临时配置首次连接和蓝牙设备发现配对。 |
 | `platform/windows/control_center/panel_picker.{h,cpp}` | `crates/shell/src/{pick,acts,input}.rs` | `GPL-3.0-only`；用户显式点击后启动屏幕取色器。 |
 | `platform/windows/control_center/panel_session_menu.{h,cpp}` | `crates/shell/src/views/menu.rs`（`Menu::Power`）、`acts.rs`、`crates/platform/src/util.rs` | `GPL-3.0-only`；电源会话菜单。 |
 | `platform/windows/control_center/panel_shortcut.{h,cpp}` | `crates/platform/src/keys.rs` | `GPL-3.0-only`；Win+A 快捷键状态机。 |
+| `platform/windows/control_center/panel_backend.h`、`panel_actions`、`panel_access`、`panel_project`、`panel_vpn`、`panel_hotspot`、`panel_toggles` | HaloDesk Windows 接口封装 | 系统快捷操作。布尔属性的接口签名参考 [GPII ISettingItem](https://github.com/GPII/windows/blob/d5a5a66059c308729ca6f8099e06819f77fdddb9/settingsHelper/SettingsHelperLib/ISettingItem.h)。 |
 | `platform/windows/control_center/panel_devices.{h,cpp}`、`tray_catalog.{h,cpp}`、`system_controls.{h,cpp}` | HaloDesk 自身接口封装 | `tray_catalog` 将 Rust 托盘快照转换为界面数据，管理拖放预览与匿名顺序键。 |
 | `platform/windows/dock/dock_spring.h` | `crates/shell/src/{overlay,surface}.rs`、`crates/compose/src/{play,glass}.rs`（并复用 `smooth_motion.h`） | `GPL-3.0-only`；保留 Dock/启动台共用的逐帧弹簧接口。 |
 | `platform/windows/dock/dock_window.cpp`（L46 起） | `crates/shell/src/views/{bar,widgets}.rs`、`crates/shell/src/{overlay,surface,ui,render}.rs`、`crates/shapes/src/color.rs`、`crates/compose/src/{painter,play,glass}.rs` | `GPL-3.0-only`；在 Dock DIP 坐标下适配状态区、变换与绘制。 |
