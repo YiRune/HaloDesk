@@ -28,6 +28,12 @@ add_library(lume-control-center STATIC
   platform/windows/control_center/panel_vpn.cpp
   platform/windows/control_center/panel_outputs.cpp
   platform/windows/control_center/panel_power.cpp
+  platform/windows/control_center/panel_accent.cpp
+  platform/windows/control_center/panel_feed.cpp
+  platform/windows/control_center/panel_start.cpp
+  platform/windows/control_center/start_page.cpp
+  platform/windows/control_center/panel_antigravity.cpp
+  platform/windows/control_center/panel_usage.cpp
   platform/windows/control_center/panel_wireless.cpp
   platform/windows/control_center/panel_picker.cpp
   platform/windows/control_center/panel_shortcut.cpp

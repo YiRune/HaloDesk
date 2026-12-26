@@ -8,12 +8,17 @@ struct DockSnapshot {
     DockSystemTrayStatus status;
     std::wstring network;
     bool quiet = false, focus = false;
+    UsageSummary usage{};
 };
 struct PanelAnchor {
     RECT capsule{}, bar{};
     dock::Edge edge = dock::Edge::Bottom;
     unsigned dpi = 96;
     bool background = false;
+    Page entry = Page::Main;
+    using Pins = std::vector<std::wstring>;
+    Pins pins, hidden;
+    std::function<bool(const Pins&, const Pins&)> savePins;
     DockStatusLayout layout{};
     std::function<void(bool)> expanded;
     TrayOrder order;

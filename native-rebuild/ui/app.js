@@ -390,8 +390,8 @@ content.addEventListener("click", (event) => {
   } else if (button.dataset.dockMaterial) {
     if (button.dataset.dockMaterial !== state.dock.material) request('dock', 'material', button.dataset.dockMaterial);
   } else if (button.dataset.dockStartAction) {
-    if ((state.dock.showStartMenu ?? true) && ['launchpad', 'windows'].includes(button.dataset.dockStartAction) &&
-        button.dataset.dockStartAction !== (state.dock.startMenuAction ?? 'windows'))
+    if (['smooth', 'launchpad', 'windows'].includes(button.dataset.dockStartAction) &&
+        button.dataset.dockStartAction !== (state.dock.startMenuAction ?? 'smooth'))
       request('dock', 'startMenuAction', button.dataset.dockStartAction);
   } else if (button.dataset.dockLayer) {
     const topmost = button.dataset.dockLayer === 'above';

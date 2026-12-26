@@ -4,6 +4,8 @@
 mod layout;
 mod bar;
 mod quick;
+mod start;
+mod usage;
 mod snapshot;
 mod state;
 mod surface;
@@ -245,6 +247,17 @@ pub unsafe extern "C" fn hd_panel_destroy(ptr: *mut Host) {
 #[no_mangle]
 pub extern "C" fn hd_panel_reset(host: &mut Host) -> i32 { guard(|| host.reset()) }
 
+// Same 320x180 wallpaper sample and dominant-colour algorithm as Smooth jobs::wallpaper.
+#[no_mangle]
+pub unsafe extern "C" fn hd_panel_accent(rgba: *const u8, bytes: usize) -> u32 {
+    const FALLBACK: u32 = 0x7aa2f7;
+    if rgba.is_null() || bytes != 320 * 180 * 4 { return FALLBACK; }
+    let sample = unsafe { std::slice::from_raw_parts(rgba, bytes) };
+    let Some(c) = smooth_shapes::color::accent(sample) else { return FALLBACK };
+    let byte = |x: f32| (x * 255.0).round() as u32;
+    (byte(c.r) << 16) | (byte(c.g) << 8) | byte(c.b)
+}
+
 // Use the same grow calculation as Smooth's shell/src/layout.rs. The Dock
 // supplies the resting row and owns the neighboring icons.
 #[no_mangle]
@@ -332,7 +345,24 @@ pub extern "C" fn hd_panel_tick(host: &mut Host, bounds: &mut Bounds) -> i32 {
 
 #[cfg(test)]
 mod grow_tests {
-    use super::hd_panel_grow;
+    use super::{hd_panel_accent, hd_panel_grow};
+
+    #[test]
+    fn panel_selection_uses_smooth_wallpaper_palette() {
+        for rgb in [[0x18, 0xb0, 0x73, 255], [0x93, 0x71, 0xd5, 255], [112, 112, 112, 255]] {
+            let sample = rgb.repeat(320 * 180);
+            let accent = unsafe { hd_panel_accent(sample.as_ptr(), sample.len()) };
+            if rgb[0] == rgb[1] {
+                assert_eq!(accent, 0x7aa2f7);
+            } else {
+                let reference = smooth_shapes::color::accent(&sample).unwrap();
+                let actual = smooth_shapes::color::rgb(accent);
+                assert!((actual.r - reference.r).abs() < 1. / 255.);
+                assert!((actual.g - reference.g).abs() < 1. / 255.);
+                assert!((actual.b - reference.b).abs() < 1. / 255.);
+            }
+        }
+    }
     #[test]
     fn panels_grow_away_from_the_center_on_either_axis() {
         for (start, side, want) in [(300., -1, 132.), (300., 0, 216.), (300., 1, 300.),

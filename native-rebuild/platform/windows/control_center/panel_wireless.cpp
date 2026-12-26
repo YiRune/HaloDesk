@@ -13,6 +13,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cwchar>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -104,60 +106,117 @@ bool ScanAdapters(HANDLE client, std::vector<Scan>& scans) {
 
 // The adapter, saved profile and security type are part of a row's identity.
 // In particular a similarly named open network cannot inherit a saved profile.
+bool SameProfile(std::wstring_view a, std::wstring_view b) {
+    return a.size() == b.size() &&
+        (a.empty() || _wcsnicmp(a.data(), b.data(), a.size()) == 0);
+}
+
+bool SameRadioNetwork(const WifiNetwork& a, const WifiNetwork& b) {
+    return IsEqualGUID(a.adapter, b.adapter) && a.ssidBytes == b.ssidBytes &&
+        a.bssType == b.bssType && a.secure == b.secure &&
+        a.authentication == b.authentication && a.cipher == b.cipher;
+}
+
 bool SameNetwork(const WifiNetwork& row, const WLAN_AVAILABLE_NETWORK& item) {
-    return SsidBytes(item.dot11Ssid) == row.ssidBytes && Text(item.strProfileName) == row.profile &&
+    return SsidBytes(item.dot11Ssid) == row.ssidBytes && SameProfile(Text(item.strProfileName), row.profile) &&
         row.bssType == static_cast<unsigned>(item.dot11BssType) &&
         row.secure == (item.bSecurityEnabled != FALSE) &&
         row.authentication == static_cast<unsigned>(item.dot11DefaultAuthAlgorithm) &&
         row.cipher == static_cast<unsigned>(item.dot11DefaultCipherAlgorithm);
 }
 
-void AddNetwork(WifiList& list, const WLAN_INTERFACE_INFO& adapter, const WLAN_AVAILABLE_NETWORK& item) {
+WifiNetwork FromWlanItem(const WLAN_INTERFACE_INFO& adapter, const WLAN_AVAILABLE_NETWORK& item) {
     const auto bytes = SsidBytes(item.dot11Ssid);
-    if (bytes.empty()) return;
-    auto match = std::find_if(list.networks.begin(), list.networks.end(), [&](const WifiNetwork& row) {
-        return IsEqualGUID(row.adapter, adapter.InterfaceGuid) && SameNetwork(row, item);
-    });
-    const auto signal = static_cast<int>(std::min<ULONG>(item.wlanSignalQuality, 100));
-    const bool connected = (item.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED) != 0;
-    const bool known = (item.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE) != 0 && item.strProfileName[0] != L'\0';
-    if (match != list.networks.end()) {
-        match->signal = std::max(match->signal, signal);
-        match->connected = match->connected || connected;
-        match->known = match->known || known;
-        return;
-    }
     WifiNetwork row;
+    if (bytes.empty()) return row;
     row.ssid = DisplaySsid(bytes);
     row.profile = Text(item.strProfileName);
     row.adapter = adapter.InterfaceGuid;
-    row.signal = signal;
+    row.signal = static_cast<int>(std::min<ULONG>(item.wlanSignalQuality, 100));
     row.secure = item.bSecurityEnabled != FALSE;
-    row.known = known;
-    row.connected = connected;
+    row.known = (item.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE) != 0 && !row.profile.empty();
+    row.connected = (item.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED) != 0;
     row.ssidBytes = bytes;
     row.adapterName = Text(adapter.strInterfaceDescription);
     row.bssType = static_cast<unsigned>(item.dot11BssType);
     row.authentication = static_cast<unsigned>(item.dot11DefaultAuthAlgorithm);
     row.cipher = static_cast<unsigned>(item.dot11DefaultCipherAlgorithm);
-    list.networks.push_back(std::move(row));
+    return row;
+}
+
+struct ActiveConnection {
+    bool valid = false;
+    bool temporary = false;
+    std::string ssidBytes;
+    std::wstring profile;
+    unsigned bssType = 0;
+    bool secure = false;
+    unsigned authentication = 0;
+    unsigned cipher = 0;
+};
+
+ActiveConnection QueryActiveConnection(HANDLE client, const GUID& adapter) {
+    ActiveConnection active;
+    WlanBuffer<void> buffer;
+    DWORD size = 0;
+    if (WlanQueryInterface(client, &adapter, wlan_intf_opcode_current_connection, nullptr,
+        &size, buffer.put(), nullptr) != ERROR_SUCCESS || !buffer || size < sizeof(WLAN_CONNECTION_ATTRIBUTES))
+        return active;
+    const auto& current = *static_cast<const WLAN_CONNECTION_ATTRIBUTES*>(buffer.get());
+    if (current.isState != wlan_interface_state_connected) return active;
+    const auto bytes = SsidBytes(current.wlanAssociationAttributes.dot11Ssid);
+    if (bytes.empty()) return active;
+    active.valid = true;
+    active.temporary = current.wlanConnectionMode == wlan_connection_mode_temporary_profile;
+    active.ssidBytes = bytes;
+    active.profile = Text(current.strProfileName);
+    active.bssType = static_cast<unsigned>(current.wlanAssociationAttributes.dot11BssType);
+    active.secure = current.wlanSecurityAttributes.bSecurityEnabled != FALSE;
+    active.authentication = static_cast<unsigned>(current.wlanSecurityAttributes.dot11AuthAlgorithm);
+    active.cipher = static_cast<unsigned>(current.wlanSecurityAttributes.dot11CipherAlgorithm);
+    return active;
+}
+
+bool MatchesActive(const ActiveConnection& active, const WifiNetwork& row) {
+    return active.valid && row.ssidBytes == active.ssidBytes && row.bssType == active.bssType &&
+        row.secure == active.secure && row.authentication == active.authentication && row.cipher == active.cipher;
+}
+
+void ReconcileActiveConnection(std::vector<WifiNetwork>& rows, const ActiveConnection& active) {
+    if (!active.valid) return;
+    if (!active.temporary && !active.profile.empty()) {
+        // Ensure the real saved-profile connection owns connected=true and a
+        // duplicate profileless beacon row cannot steal connected state.
+        bool matchedProfile = false;
+        for (auto& row : rows) {
+            if (!MatchesActive(active, row)) continue;
+            if (!row.profile.empty() && SameProfile(row.profile, active.profile)) {
+                row.connected = true;
+                row.known = true;
+                matchedProfile = true;
+            }
+        }
+        if (matchedProfile) {
+            for (auto& row : rows) {
+                if (MatchesActive(active, row) && row.profile.empty()) row.connected = false;
+            }
+        }
+    } else if (active.temporary) {
+        // A temporary-profile connection has no saved profile; keep it on the
+        // profileless row so SelectWifi disconnects via the temporary check.
+        for (auto& row : rows) {
+            if (!MatchesActive(active, row)) continue;
+            row.connected = row.profile.empty();
+        }
+    }
 }
 
 bool CurrentNetwork(HANDLE client, const WifiNetwork& row, bool temporary) {
-    WlanBuffer<void> buffer;
-    DWORD size = 0;
-    if (WlanQueryInterface(client, &row.adapter, wlan_intf_opcode_current_connection, nullptr,
-        &size, buffer.put(), nullptr) != ERROR_SUCCESS || !buffer || size < sizeof(WLAN_CONNECTION_ATTRIBUTES))
-        return false;
-    const auto& current = *static_cast<const WLAN_CONNECTION_ATTRIBUTES*>(buffer.get());
-    const auto& link = current.wlanAssociationAttributes;
-    if (current.isState != wlan_interface_state_connected ||
-        SsidBytes(link.dot11Ssid) != row.ssidBytes || static_cast<unsigned>(link.dot11BssType) != row.bssType ||
-        (current.wlanSecurityAttributes.bSecurityEnabled != FALSE) != row.secure) return false;
-    if (!temporary) return Text(current.strProfileName) == row.profile;
-    return current.wlanConnectionMode == wlan_connection_mode_temporary_profile &&
-        static_cast<unsigned>(current.wlanSecurityAttributes.dot11AuthAlgorithm) == row.authentication &&
-        static_cast<unsigned>(current.wlanSecurityAttributes.dot11CipherAlgorithm) == row.cipher;
+    const auto active = QueryActiveConnection(client, row.adapter);
+    if (!active.valid || row.ssidBytes != active.ssidBytes || row.bssType != active.bssType ||
+        row.secure != active.secure) return false;
+    if (!temporary) return !row.profile.empty() && SameProfile(active.profile, row.profile);
+    return active.temporary && active.authentication == row.authentication && active.cipher == row.cipher;
 }
 
 // Smooth net.rs profile(): use the adapter's actual security suite. Never
@@ -254,6 +313,164 @@ void WINAPI Joined(PWLAN_NOTIFICATION_DATA data, PVOID context) noexcept {
 
 }  // namespace
 
+std::wstring SecurityLabel(const WifiNetwork& row) {
+    if (!row.secure) return L"开放";
+    std::wstring base;
+    switch (row.authentication) {
+    case DOT11_AUTH_ALGO_WPA3_SAE: base = L"WPA3"; break;
+    case DOT11_AUTH_ALGO_WPA3_ENT:
+    case DOT11_AUTH_ALGO_WPA3_ENT_192: base = L"WPA3-企业"; break;
+    case DOT11_AUTH_ALGO_RSNA_PSK: base = L"WPA2"; break;
+    case DOT11_AUTH_ALGO_RSNA: base = L"WPA2-企业"; break;
+    case DOT11_AUTH_ALGO_WPA_PSK: base = L"WPA"; break;
+    case DOT11_AUTH_ALGO_WPA: base = L"WPA-企业"; break;
+    case DOT11_AUTH_ALGO_OWE: base = L"OWE"; break;
+    default: base = L"加密"; break;
+    }
+    if (row.cipher == DOT11_CIPHER_ALGO_TKIP) base += L"/TKIP";
+    return base;
+}
+
+std::wstring BssLabel(unsigned bssType) {
+    if (bssType == static_cast<unsigned>(dot11_BSS_type_independent)) return L"Ad-hoc";
+    if (bssType == static_cast<unsigned>(dot11_BSS_type_infrastructure)) return L"基础架构";
+    return L"BSS " + std::to_wstring(bssType);
+}
+
+void AssignDisplayNames(std::vector<WifiNetwork>& rows) {
+    for (auto& row : rows) row.displayName = row.ssid;
+
+    // Group indices strictly by displayed SSID text. Unique rows stay untouched.
+    std::map<std::wstring, std::vector<std::size_t>> groups;
+    for (std::size_t i = 0; i < rows.size(); ++i) groups[rows[i].ssid].push_back(i);
+
+    for (const auto& [ssid, indices] : groups) {
+        if (indices.size() <= 1) continue;
+
+        const auto& first = rows[indices[0]];
+        bool diffAdapter = false;
+        bool diffSecurity = false;
+        bool diffBss = false;
+        bool diffProfile = false;
+        for (std::size_t idx : indices) {
+            const auto& row = rows[idx];
+            if (!IsEqualGUID(row.adapter, first.adapter)) diffAdapter = true;
+            if (row.secure != first.secure || row.authentication != first.authentication ||
+                row.cipher != first.cipher) diffSecurity = true;
+            if (row.bssType != first.bssType) diffBss = true;
+            if (!SameProfile(row.profile, first.profile)) diffProfile = true;
+        }
+
+        // Only qualify along dimensions that actually differ in this group.
+        std::map<std::wstring, unsigned> seen;
+        for (std::size_t idx : indices) {
+            auto& row = rows[idx];
+            std::wstring detail;
+            auto append = [&](std::wstring_view part) {
+                if (part.empty()) return;
+                if (!detail.empty()) detail += L" · ";
+                detail += part;
+            };
+            if (diffAdapter) {
+                append(row.adapterName.empty() ? L"网卡" : row.adapterName);
+            }
+            if (diffSecurity) {
+                append(SecurityLabel(row));
+            }
+            if (diffBss) {
+                append(BssLabel(row.bssType));
+            }
+            if (diffProfile) {
+                if (!row.profile.empty()) append(row.profile);
+                else append(row.connected ? L"临时连接" : L"未保存");
+            }
+            row.displayName = detail.empty() ? ssid : (ssid + L" (" + detail + L")");
+            ++seen[row.displayName];
+        }
+
+        // Fallback ordinal only when rows still collide (e.g. identical empty
+        // adapter names or raw non-UTF-8 SSIDs sharing "0x..." text).
+        std::map<std::wstring, unsigned> emitted;
+        for (std::size_t idx : indices) {
+            auto& row = rows[idx];
+            if (seen[row.displayName] <= 1) continue;
+            const unsigned number = ++emitted[row.displayName];
+            if (number > 1) {
+                row.displayName += L" (" + std::to_wstring(number) + L")";
+            }
+        }
+    }
+}
+
+std::vector<WifiNetwork> NormalizeWifiNetworks(const std::vector<WifiNetwork>& raw) {
+    std::vector<WifiNetwork> out;
+    out.reserve(raw.size());
+    std::vector<WifiNetwork> profilelessIdle;
+
+    auto merge = [](WifiNetwork& dst, const WifiNetwork& src) {
+        dst.signal = std::max(dst.signal, std::clamp(src.signal, 0, 100));
+        dst.connected = dst.connected || src.connected;
+        dst.known = dst.known || (src.known && !src.profile.empty());
+        if (dst.profile.empty() && !src.profile.empty()) dst.profile = src.profile;
+        if (dst.adapterName.empty() && !src.adapterName.empty()) dst.adapterName = src.adapterName;
+    };
+
+    // Pass 1: preserve distinct saved profiles and active profileless
+    // (temporary-profile) connections on each adapter. A duplicate connected
+    // raw row matching an already-connected saved profile collapses into it.
+    for (const auto& input : raw) {
+        if (input.ssidBytes.empty()) continue;
+        WifiNetwork item = input;
+        item.signal = std::clamp(item.signal, 0, 100);
+        if (item.profile.empty()) item.known = false;
+
+        if (item.profile.empty() && !item.connected) {
+            profilelessIdle.push_back(std::move(item));
+            continue;
+        }
+
+        auto match = std::find_if(out.begin(), out.end(), [&](const WifiNetwork& existing) {
+            if (!SameRadioNetwork(existing, item)) return false;
+            if (SameProfile(existing.profile, item.profile)) return true;
+            // On one adapter only one connection can be active at a time, so a
+            // profileless connected duplicate belongs to the connected profile.
+            if (existing.connected && item.connected &&
+                (existing.profile.empty() != item.profile.empty())) return true;
+            return false;
+        });
+        if (match != out.end()) merge(*match, item);
+        else out.push_back(std::move(item));
+    }
+
+    // Pass 2: Windows WlanGetAvailableNetworkList emits a raw profileless row
+    // alongside a saved-profile row for the same network. Fold it into the
+    // best matching radio row (connected > known > strongest signal), never
+    // across adapters, raw SSID bytes, BSS types, or security suites.
+    for (const auto& item : profilelessIdle) {
+        WifiNetwork* best = nullptr;
+        for (auto& existing : out) {
+            if (!SameRadioNetwork(existing, item)) continue;
+            if (!best ||
+                (existing.connected && !best->connected) ||
+                (existing.connected == best->connected && existing.known && !best->known) ||
+                (existing.connected == best->connected && existing.known == best->known &&
+                 existing.signal > best->signal)) {
+                best = &existing;
+            }
+        }
+        if (best) merge(*best, item);
+        else out.push_back(item);
+    }
+
+    std::stable_sort(out.begin(), out.end(), [](const WifiNetwork& a, const WifiNetwork& b) {
+        if (a.connected != b.connected) return a.connected;
+        if (a.known != b.known) return a.known;
+        return a.signal > b.signal;
+    });
+    AssignDisplayNames(out);
+    return out;
+}
+
 WifiList ReadWifiNetworks() {
     WifiList list;
     // The callback context stays immutable from registration through handle
@@ -277,21 +494,25 @@ WifiList ReadWifiNetworks() {
             winrt::handle{CreateEventW(nullptr, TRUE, FALSE, nullptr)}});
     }
     bool denied = ScanAdapters(client.get(), scans);
+    std::vector<WifiNetwork> raw;
     for (DWORD i = 0; i < adapters.get()->dwNumberOfItems; ++i) {
         const auto& adapter = adapters.get()->InterfaceInfo[i];
         WlanBuffer<WLAN_AVAILABLE_NETWORK_LIST> networks;
         status = WlanGetAvailableNetworkList(client.get(), &adapter.InterfaceGuid, 0, nullptr, networks.put());
         if (status == ERROR_ACCESS_DENIED) denied = true;
         if (status != ERROR_SUCCESS || !networks) continue;
-        for (DWORD j = 0; j < networks.get()->dwNumberOfItems; ++j)
-            AddNetwork(list, adapter, networks.get()->Network[j]);
+        std::vector<WifiNetwork> adapterRows;
+        adapterRows.reserve(networks.get()->dwNumberOfItems);
+        for (DWORD j = 0; j < networks.get()->dwNumberOfItems; ++j) {
+            auto row = FromWlanItem(adapter, networks.get()->Network[j]);
+            if (!row.ssidBytes.empty()) adapterRows.push_back(std::move(row));
+        }
+        ReconcileActiveConnection(adapterRows, QueryActiveConnection(client.get(), adapter.InterfaceGuid));
+        raw.insert(raw.end(),
+            std::make_move_iterator(adapterRows.begin()), std::make_move_iterator(adapterRows.end()));
     }
+    list.networks = NormalizeWifiNetworks(raw);
     list.blocked = denied && list.networks.empty();
-    std::stable_sort(list.networks.begin(), list.networks.end(), [](const WifiNetwork& a, const WifiNetwork& b) {
-        if (a.connected != b.connected) return a.connected;
-        if (a.known != b.known) return a.known;
-        return a.signal > b.signal;
-    });
     return list;
 }
 
@@ -305,8 +526,11 @@ bool SelectWifi(const WifiNetwork& network) {
     if (WlanOpenHandle(WLAN_API_VERSION_2_0, nullptr, &version, client.put()) != ERROR_SUCCESS || !client)
         return false;
     // WlanDisconnect takes only a GUID. Recheck in case the association changed.
-    if (network.connected) return CurrentNetwork(client.get(), network, false) &&
-        WlanDisconnect(client.get(), &network.adapter, nullptr) == ERROR_SUCCESS;
+    if (network.connected) {
+        const bool temporary = !network.known && network.profile.empty();
+        return CurrentNetwork(client.get(), network, temporary) &&
+            WlanDisconnect(client.get(), &network.adapter, nullptr) == ERROR_SUCCESS;
+    }
 
     WlanBuffer<WLAN_AVAILABLE_NETWORK_LIST> networks;
     if (WlanGetAvailableNetworkList(client.get(), &network.adapter, 0, nullptr, networks.put()) != ERROR_SUCCESS ||

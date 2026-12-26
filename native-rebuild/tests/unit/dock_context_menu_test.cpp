@@ -369,9 +369,12 @@ void RunningAreaScenario() {
     Check(clockOff && !nlohmann::json::parse(*clockOff).value("showClock", true), "hide clock independently");
     const auto clockOn = session.HandlePage(ui::ParsePageCommand(L"v1|dock|showClock|true"));
     Check(clockOn && nlohmann::json::parse(*clockOn).value("showClock", false), "restore clock");
+    const auto smoothStart = session.HandlePage(ui::ParsePageCommand(L"v1|dock|startMenuAction|smooth"));
+    Check(smoothStart && nlohmann::json::parse(*smoothStart).value("startMenuAction", "") == "smooth" &&
+          session.Snapshot().startMenuUsesSmooth && !session.Snapshot().startMenuUsesLaunchpad, "Smooth Start action");
     const auto startWin = session.HandlePage(ui::ParsePageCommand(L"v1|dock|startMenuAction|windows"));
     Check(startWin && nlohmann::json::parse(*startWin).value("startMenuAction", "") == "windows" &&
-          !session.Snapshot().startMenuUsesLaunchpad, "start button action switches to Windows Start");
+          !session.Snapshot().startMenuUsesLaunchpad && !session.Snapshot().startMenuUsesSmooth, "start button action switches to Windows Start");
     const auto startPad = session.HandlePage(ui::ParsePageCommand(L"v1|dock|startMenuAction|launchpad"));
     Check(startPad && nlohmann::json::parse(*startPad).value("startMenuAction", "") == "launchpad" &&
           session.Snapshot().startMenuUsesLaunchpad, "start button action switches back to Launchpad");
@@ -728,6 +731,7 @@ void Scenario() {
         lume::dock::Preferences prefs;
         prefs.enabled = prefs.transparent = true;
         prefs.showStartMenu = false;
+        prefs.startMenuUsesSmooth = false; // Native start input is stubbed in this scenario.
         prefs.summonEnabled = true;
         prefs.summonShortcutCode = 7 * 256 + VK_F24; // Ctrl+Alt+Shift+F24 on the isolated desktop.
         prefs.pinned = {"C:\\LumeContextFixture\\first-application.exe", "C:\\LumeContextFixture\\second-application.exe",

@@ -90,7 +90,7 @@ export function validDockState(message) {
     (!Object.hasOwn(message,'showStatusBattery')||typeof message.showStatusBattery==='boolean')&&
     (!Object.hasOwn(message,'showImeIndicator')||typeof message.showImeIndicator==='boolean')&&
     (!Object.hasOwn(message,'showClock')||typeof message.showClock==='boolean')&&
-    (!Object.hasOwn(message,'startMenuAction')||['launchpad','windows'].includes(message.startMenuAction))&&
+    (!Object.hasOwn(message,'startMenuAction')||['smooth','launchpad','windows'].includes(message.startMenuAction))&&
     (!Object.hasOwn(message,'topmost')||typeof message.topmost==='boolean')&&
     (message.screen===undefined||inRange(message.screen,0,64))&&
     (message.screenCount===undefined||inRange(message.screenCount,0,64))&&
@@ -283,8 +283,8 @@ export function dockPage(state,tab='dock') {
     `<div class="setting-row dock-display-row"><span id="dock-layer-label">${t('显示层级','Display layer')}</span><div class="island-appearance__segments" role="group" aria-labelledby="dock-layer-label">${[['desktop',t('桌面层','Desktop layer')],['above',t('智能隐藏','Auto-hide')]].map(([value,label])=>
       `<button type="button" data-dock-layer="${value}" aria-pressed="${(state.dock.topmost?'above':'desktop')===value}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div></div>`+
     `<div class="setting-row"><label>${t('开始菜单','Start menu')}</label>${toggle(state.dock.showStartMenu??true,t('开始菜单','Start menu'),'dock-show-start-menu',disabled)}</div>`+
-    `<div class="setting-row dock-display-row" data-dock-start-action-row${state.dock.showStartMenu===false?' hidden':''}><span id="dock-start-action-label">${t('开始按钮行为','Start button action')}</span><div class="island-appearance__segments" role="group" aria-labelledby="dock-start-action-label">${[['windows',t('系统开始','Windows Start')],['launchpad',t('应用启动台','Apps')]].map(([value,label])=>
-      `<button type="button" data-dock-start-action="${value}" aria-pressed="${(state.dock.startMenuAction??'windows')===value}" ${disabled||state.dock.showStartMenu===false?'disabled':''}>${label}</button>`).join('')}</div></div>`+
+    `<div class="setting-row dock-display-row" data-dock-start-action-row><span class="setting-row__label"><span id="dock-start-action-label">${t('开始按钮行为','Start button action')}</span><small>${t('选择 Smooth 后，单按 Win 也打开新版开始菜单。其他选项保留系统 Win 键行为。组合键不变。','Smooth also opens when you press Win alone. Other options keep Windows Start on Win. Shortcuts stay the same.')}</small></span><div class="island-appearance__segments" role="group" aria-labelledby="dock-start-action-label">${[['smooth',t('Smooth 开始','Smooth Start')],['windows',t('系统开始','Windows Start')],['launchpad',t('应用启动台','Apps')]].map(([value,label])=>
+      `<button type="button" data-dock-start-action="${value}" aria-pressed="${(state.dock.startMenuAction??'smooth')===value}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div></div>`+
     `<div class="setting-row"><label>${t('运行区','Running apps')}</label>${toggle(state.dock.showRunning??true,t('运行区','Running apps'),'dock-show-running',disabled)}</div>`+
     `<div class="setting-row dock-display-row" data-dock-running-style${state.dock.showRunning===false?' hidden':''}><span id="dock-running-style-label">${t('显示方式','Display style')}</span><div class="island-appearance__segments" role="group" aria-labelledby="dock-running-style-label">${[[false,t('图标','Icon')],[true,t('预览','Preview')]].map(([preview,label])=>
       `<button type="button" data-dock-running-preview="${preview}" aria-pressed="${preview===(state.dock.runningPreview??false)}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div></div>`+
@@ -398,11 +398,11 @@ export function syncDockControls(root,state) {
   });
   const startActionRow=root.querySelector('[data-dock-start-action-row]');
   if(startActionRow){
-    startActionRow.hidden=state.dock.showStartMenu===false;
-    const action=state.dock.startMenuAction??'windows';
+    startActionRow.hidden=false;
+    const action=state.dock.startMenuAction??'smooth';
     startActionRow.querySelectorAll('[data-dock-start-action]').forEach(button=>{
       button.setAttribute('aria-pressed',String(button.dataset.dockStartAction===action));
-      syncSettingsControlBusy(button,disabled||startActionRow.hidden);
+      syncSettingsControlBusy(button,disabled);
     });
   }
   root.querySelectorAll('[data-action="dock-show-running"]').forEach(button=>{

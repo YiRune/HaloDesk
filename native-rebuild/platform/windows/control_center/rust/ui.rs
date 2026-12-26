@@ -20,7 +20,6 @@ pub mod g {
     pub const LOCK: char = '\u{E72E}';
     pub const BELL: char = '\u{EA8F}';
     pub const ADD: char = '\u{E710}';
-    pub const REORDER: char = '\u{E8CB}';
     pub const CHECK: char = '\u{E73E}';
     pub const RIGHT: char = '\u{E76C}';
     pub const LEFT: char = '\u{E76B}';
@@ -196,6 +195,10 @@ impl<'a, 'p> Ui<'a, 'p> {
             return;
         }
         match i {
+            IconRef::App(index) => match &self.st.start.tiles[*index].image {
+                Some(b) => self.p.image_fit(b, r, 1.0),
+                None => letter(self.p, &self.c, &self.st.start.tiles[*index].name, r),
+            },
             IconRef::Tray(index) => match &self.st.tray[*index].image {
                 Some(b) => self.p.image_fit(b, r, 1.0),
                 None => letter(self.p, &self.c, &self.st.tray[*index].tip, r),

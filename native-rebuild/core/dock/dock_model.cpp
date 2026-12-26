@@ -236,9 +236,131 @@ static bool ValidTrayOrder(const std::vector<std::string>& order) {
     }
     return true;
 }
+static bool IsStartControlChar(std::uint32_t cp) noexcept {
+    return cp < 0x20u || (cp >= 0x7Fu && cp <= 0x9Fu);
+}
+static bool EncodeWideUtf8Strict(std::wstring_view input, std::string& output) {
+    output.clear();
+    if (input.empty() || input.size() > MaxStartPinIdLength) return false;
+    output.reserve(input.size());
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        std::uint32_t cp = static_cast<std::uint32_t>(input[i]);
+        if constexpr (sizeof(wchar_t) == 2) {
+            if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                if (i + 1 >= input.size()) return false;
+                const std::uint32_t low = static_cast<std::uint32_t>(input[++i]);
+                if (low < 0xDC00u || low > 0xDFFFu) return false;
+                cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+            } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                return false;
+            }
+        } else if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+            return false;
+        }
+        if (IsStartControlChar(cp)) return false;
+        if (cp <= 0x7Fu) {
+            output.push_back(static_cast<char>(cp));
+        } else if (cp <= 0x7FFu) {
+            output.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            output.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0xFFFFu) {
+            output.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+            output.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            output.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else {
+            output.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            output.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            output.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            output.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+    }
+    return true;
+}
+static bool DecodeUtf8WideStrict(std::string_view input, std::wstring& output) {
+    output.clear();
+    if (input.empty()) return false;
+    std::size_t i = 0;
+    while (i < input.size()) {
+        const unsigned char lead = static_cast<unsigned char>(input[i]);
+        std::uint32_t cp = 0;
+        std::size_t extra = 0;
+        std::uint32_t minCp = 0;
+        if (lead <= 0x7Fu) {
+            cp = lead;
+            extra = 0;
+            minCp = 0;
+        } else if ((lead & 0xE0u) == 0xC0u) {
+            cp = lead & 0x1Fu;
+            extra = 1;
+            minCp = 0x80u;
+        } else if ((lead & 0xF0u) == 0xE0u) {
+            cp = lead & 0x0Fu;
+            extra = 2;
+            minCp = 0x800u;
+        } else if ((lead & 0xF8u) == 0xF0u) {
+            cp = lead & 0x07u;
+            extra = 3;
+            minCp = 0x10000u;
+        } else {
+            return false;
+        }
+        if (i + extra >= input.size()) return false;
+        for (std::size_t k = 1; k <= extra; ++k) {
+            const unsigned char cont = static_cast<unsigned char>(input[i + k]);
+            if ((cont & 0xC0u) != 0x80u) return false;
+            cp = (cp << 6) | (cont & 0x3Fu);
+        }
+        i += extra + 1;
+        if (cp < minCp || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu) || IsStartControlChar(cp)) {
+            return false;
+        }
+        if constexpr (sizeof(wchar_t) == 2) {
+            if (cp <= 0xFFFFu) {
+                output.push_back(static_cast<wchar_t>(cp));
+            } else {
+                const std::uint32_t offset = cp - 0x10000u;
+                output.push_back(static_cast<wchar_t>(0xD800u + (offset >> 10)));
+                output.push_back(static_cast<wchar_t>(0xDC00u + (offset & 0x3FFu)));
+            }
+        } else {
+            output.push_back(static_cast<wchar_t>(cp));
+        }
+        if (output.size() > MaxStartPinIdLength) return false;
+    }
+    return !output.empty();
+}
+static bool ValidStartPinId(std::wstring_view id) {
+    std::string encoded;
+    return EncodeWideUtf8Strict(id, encoded);
+}
+static bool ValidStartPins(const std::vector<std::wstring>& pins,
+                           const std::vector<std::wstring>& hiddenPins) {
+    if (pins.size() > MaxStartPins || hiddenPins.size() > MaxStartPins) return false;
+    std::set<std::wstring_view> seen;
+    for (const auto& id : pins) {
+        if (!ValidStartPinId(id) || !seen.insert(id).second) return false;
+    }
+    for (const auto& id : hiddenPins) {
+        if (!ValidStartPinId(id) || !seen.insert(id).second) return false;
+    }
+    return true;
+}
+static bool ReadStartPins(const Json& value, std::vector<std::wstring>& output) {
+    if (!value.is_array() || value.size() > MaxStartPins) return false;
+    output.clear();
+    output.reserve(value.size());
+    for (const auto& item : value) {
+        if (!item.is_string()) return false;
+        std::wstring decoded;
+        if (!DecodeUtf8WideStrict(item.get<std::string>(), decoded)) return false;
+        output.push_back(std::move(decoded));
+    }
+    return true;
+}
 bool Valid(const Preferences& value, const TextKey& pathKey) {
     std::set<std::string> dockIds;
-    if (value.dockCollections.size() > MaxCollections || !ValidDockSlots(value) || !ValidTrayOrder(value.trayOrder)) return false;
+    if (value.dockCollections.size() > MaxCollections || !ValidDockSlots(value) ||
+        !ValidTrayOrder(value.trayOrder) || !ValidStartPins(value.startPins, value.startHiddenPins)) return false;
     for (const auto& id : value.dockCollections)
         if (!FindCollection(value, id) || !dockIds.insert(id).second) return false;
     return ValidScreen(value) && value.iconScale >= MinIconScale && value.iconScale <= MaxIconScale &&
@@ -257,7 +379,8 @@ bool Valid(const Preferences& value, const TextKey& pathKey) {
 }
 
 bool Encode(const Preferences& value, std::string& output) {
-    if (!ValidScreen(value) || !ValidDockSlots(value) || !ValidTrayOrder(value.trayOrder)) return false;
+    if (!ValidScreen(value) || !ValidDockSlots(value) || !ValidTrayOrder(value.trayOrder) ||
+        !ValidStartPins(value.startPins, value.startHiddenPins)) return false;
     try {
         Json collections = Json::array();
         for (const auto& collection : value.collections)
@@ -278,6 +401,24 @@ bool Encode(const Preferences& value, std::string& output) {
                          {"collections", collections}, {"dockCollections", value.dockCollections}};
         if (!value.dockCollectionSlots.empty()) text["dockCollectionSlots"] = value.dockCollectionSlots;
         if (!value.trayOrder.empty()) text["trayOrder"] = value.trayOrder;
+        if (!value.startPins.empty()) {
+            Json arr = Json::array();
+            for (const auto& id : value.startPins) {
+                std::string utf8;
+                if (!EncodeWideUtf8Strict(id, utf8)) return false;
+                arr.push_back(std::move(utf8));
+            }
+            text["startPins"] = std::move(arr);
+        }
+        if (!value.startHiddenPins.empty()) {
+            Json arr = Json::array();
+            for (const auto& id : value.startHiddenPins) {
+                std::string utf8;
+                if (!EncodeWideUtf8Strict(id, utf8)) return false;
+                arr.push_back(std::move(utf8));
+            }
+            text["startHiddenPins"] = std::move(arr);
+        }
         // A missing mode is the original shortcut behavior and keeps older
         // clients able to read preferences that still use that behavior.
         if (value.summonMode != SummonMode::Shortcut) {
@@ -293,6 +434,7 @@ bool Encode(const Preferences& value, std::string& output) {
         if (!value.showImeIndicator) text["showImeIndicator"] = false;
         if (!value.showClock) text["showClock"] = false;
         if (value.startMenuUsesLaunchpad) text["startMenuUsesLaunchpad"] = true;
+        if (!value.startMenuUsesSmooth) text["startMenuUsesSmooth"] = false;
         if (value.topmost) text["topmost"] = true;
         if (value.launchpadTransparent) text["launchpadTransparent"] = true;
         auto encoded = text.dump();
@@ -342,6 +484,9 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
         optional += json.contains("showImeIndicator") ? 1 : 0;
         optional += json.contains("showClock") ? 1 : 0;
         optional += json.contains("startMenuUsesLaunchpad") ? 1 : 0;
+        optional += json.contains("startMenuUsesSmooth") ? 1 : 0;
+        optional += json.contains("startPins") ? 1 : 0;
+        optional += json.contains("startHiddenPins") ? 1 : 0;
         optional += json.contains("topmost") ? 1 : 0;
         optional += json.contains("launchpadTransparent") ? 1 : 0;
         for (const auto* key : {"transparent", "acrylic", "reflection", "systemTray", "controlCenter", "showRunning", "runningPreview", "launchpadEnabled", "summonEnabled", "summonShortcutCode", "iconScale", "position", "positionMode", "positionOffset", "bottomOffset", "iconSpacing","launchpadScale","launchpadIconScale",
@@ -390,6 +535,10 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
         if (json.contains("startMenuUsesLaunchpad")) {
             if (!json.at("startMenuUsesLaunchpad").is_boolean()) return false;
             value.startMenuUsesLaunchpad = json.at("startMenuUsesLaunchpad").get<bool>();
+        }
+        if (json.contains("startMenuUsesSmooth")) {
+            if (!json.at("startMenuUsesSmooth").is_boolean()) return false;
+            value.startMenuUsesSmooth = json.at("startMenuUsesSmooth").get<bool>();
         }
         if (json.contains("topmost")) {
             if (!json.at("topmost").is_boolean()) return false;
@@ -482,6 +631,8 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
                 value.trayOrder.push_back(entry.get<std::string>());
             }
         }
+        if (json.contains("startPins") && !ReadStartPins(json.at("startPins"), value.startPins)) return false;
+        if (json.contains("startHiddenPins") && !ReadStartPins(json.at("startHiddenPins"), value.startHiddenPins)) return false;
         if (!ReadPaths(json.at("pinned"), value.pinned) || !ReadPaths(json.at("added"), value.added) ||
             (json.contains("dockCollections") && !ReadPaths(json.at("dockCollections"), value.dockCollections)) ||
             (ordered && !ReadPaths(json.at("order"), value.order)) ||

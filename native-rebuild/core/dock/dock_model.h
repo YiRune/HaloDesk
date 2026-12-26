@@ -12,7 +12,8 @@ namespace lume::dock {
 // Preferences::controlCenter is on. Paired with systemTrayAvailable in ui/dock.js.
 inline constexpr bool SystemTrayAvailable = true;
 inline constexpr std::size_t MaxPinned = 32, MaxAdded = 200, MaxOrder = 1000,
-                                 MaxPreferencesBytes = 512 * 1024, MaxCollections = 32, MaxTrayOrder = 512;
+                                 MaxPreferencesBytes = 512 * 1024, MaxCollections = 32, MaxTrayOrder = 512,
+                                 MaxStartPins = 512, MaxStartPinIdLength = 2048;
 inline constexpr int Columns = 7, Rows = 3, PageSize = Columns * Rows;
 
 // Paths are normalized UTF-8 local paths (organizer::NormalizeLocalPath).
@@ -75,7 +76,8 @@ struct Preferences {
     bool showRunning = true;   // separate running-app section; pinned running state is retained
     bool runningPreview = false;
     bool showStartMenu = true;
-    bool startMenuUsesLaunchpad = false;
+    bool startMenuUsesLaunchpad = false;  // takes priority over startMenuUsesSmooth when true
+    bool startMenuUsesSmooth = true;      // default Start action when launchpad is false
     bool launchpadEnabled = true;
     Edge edge = Edge::Bottom;
     int screen = -1;
@@ -105,6 +107,8 @@ struct Preferences {
     // while hidden. Empty means all zero (the original v1 leading groups).
     std::vector<std::size_t> dockCollectionSlots;
     std::vector<std::string> trayOrder;  // opaque tray-item order keys (no titles/paths)
+    std::vector<std::wstring> startPins;        // manually pinned Start stable app IDs
+    std::vector<std::wstring> startHiddenPins;  // hidden native Start pinned stable app IDs (mutually exclusive)
 };
 using TextKey = organizer::TextKey;
 bool Valid(const Preferences&, const TextKey& pathKey);

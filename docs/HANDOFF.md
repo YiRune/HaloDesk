@@ -27,7 +27,11 @@ git merge-base --is-ancestor ad1c064 HEAD
 - Rust `layout.rs` 原样取自 Smooth 的 `crates/core/src/layout.rs`。控制中心根据状态胶囊相对 Dock 中心的位置决定向外延伸方向。四边布局沿相应轴使用同一算法。
 - Dock 的应用、收藏和 HaloDesk 图标共享排序。旧配置继续可读。灵动岛与 Dock 的过渡使用 `core/ui/smooth_motion.h`，窗口静止后停止请求动画帧。
 - 后台应用由 Smooth 的 `rust/tray.rs`、`tray_host.rs` 和 `tray_image.rs` 接收应用发出的托盘消息并提取原始图标。`tray_menu.rs` 处理右键焦点交接。Smooth 模式启动时请求应用重发注册，停止时销毁接收窗口。仍向 Explorer 转发消息以维护正常任务栏。访问真实任务栏使用 `platform/windows/taskbar/explorer_taskbar.h`，不要依赖首个 `Shell_TrayWnd`。
-- 主面板、后台应用网格和列表共用拖放顺序，松手提交一次。配置 `trayOrder` 只保存不透明键。旧 `trayPins` 尽量按可信身份匹配，不再投影到 Dock。无法从应用消息复原的旧注册表编号不作猜测。回归运行 `pwsh -NoProfile -File .\native-rebuild\tools\test-quiet.ps1 -Suite Tray`。全局右键菜单样式暂未合入。
+- 控制中心主页不再重复展示后台应用。Dock 的后台应用入口直接打开网格，在网格内拖动排序，松手提交一次。配置 `trayOrder` 只保存不透明键。旧 `trayPins` 尽量按可信身份匹配，不再投影到 Dock。无法从应用消息复原的旧注册表编号不作猜测。回归运行 `pwsh -NoProfile -File .\native-rebuild\tools\test-quiet.ps1 -Suite Tray`。全局右键菜单样式暂未合入。
+- 新版开始菜单独立于启动台。Dock 的开始按钮和单按 Win 默认打开新版，设置可选 Windows 或启动台。后两种选择释放单按 Win，Dock 按钮按所选方式打开。Win+A 和单按 Win 分别控制。验证模式不安装输入钩子。
+- `panel_start.cpp` 异步枚举 AppsFolder，按应用元数据自动分组，通过 `Export-StartLayout` 读取可匹配的 Windows 11 固定项和顺序。正常缓存两分钟，过期后再次打开开始菜单时刷新。`start_page.cpp` 将 `startPins` 和 `startHiddenPins` 叠加到系统列表，右键增删仅影响 HaloDesk。启动台索引范围保持不变。
+- 状态胶囊按服务显示最低剩余额度。点击圆环查看各额度窗口与重置时间。`panel_feed.cpp` 在后台每两分钟更新本地数据，每十五分钟调用一次 `agy usage --json`，手动刷新最短间隔一分钟。验证模式使用合成数据。壁纸取色使用 Smooth 的 `smooth_shapes`，不可读取时回退到 `0x7aa2f7`。
+- 2026-12-27 新版开始菜单和额度环已完成本地 Release 构建，尚未部署。静默 All 通过 62 项原生、通知接收连续 3 次、277 项 UI、5 项浏览器与 5 项动效，2 项旧协议测试跳过。另通过 Tray 10 项、Rust 16 项、开始设置中英文宽窄布局、UI 完整性及灵动岛浏览器遮挡场景。普通权限下已验证固定项读取和额度来源。实际 Win 键接管、提权启动时的 CLI 读取及多屏显示仍需实机验收。
 - 本机 `8937a70` 静默验证通过。All 包含 57 项原生、通知接收 3 次、277 项 UI、5 项无头浏览器及 5 项动效。旧登录与壁纸配额测试跳过 2 项。Tray 专项 5 项和 Rust 15 项通过。只读设备检查能取得本机亮度、飞行模式、热点、附近共享和节能状态，旋转锁与夜间模式不可用。系统布尔属性依赖 Windows 内部接口，版本和策略会影响可用性。
 - 验证时区分模拟数据的离屏绘制和真实设备写入。混合 DPI 跨屏切换、全屏游戏和第三方托盘菜单仍需实机验收。不要为了验收修改用户的无线连接、电源计划或默认音频设备。
 

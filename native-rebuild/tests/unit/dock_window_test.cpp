@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <shellscalingapi.h>
 #include <shlobj.h>
 #include <string>
 #include <string_view>
@@ -98,6 +99,90 @@ void Pump(DWORD milliseconds = 0) {
         if (milliseconds) Sleep(5);
     } while (GetTickCount64() < end);
 }
+
+struct PrimaryDisplay {
+    HMONITOR handle = nullptr;
+    MONITORINFOEXW info{};
+    UINT dpiX = 0, dpiY = 0;
+    bool valid = false;
+};
+PrimaryDisplay ReadPrimaryDisplay() {
+    PrimaryDisplay display;
+    display.handle = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    auto& info = display.info;
+    info.cbSize = sizeof(info);
+    display.valid = display.handle && GetMonitorInfoW(display.handle, &info) &&
+        (info.dwFlags & MONITORINFOF_PRIMARY) != 0 && info.szDevice[0] != L'\0' &&
+        !IsRectEmpty(&info.rcMonitor) && !IsRectEmpty(&info.rcWork) &&
+        SUCCEEDED(GetDpiForMonitor(display.handle, MDT_EFFECTIVE_DPI, &display.dpiX, &display.dpiY)) &&
+        display.dpiX != 0 && display.dpiY != 0;
+    return display;
+}
+bool SameDisplay(const PrimaryDisplay& a, const PrimaryDisplay& b) {
+    return a.handle == b.handle && wcscmp(a.info.szDevice, b.info.szDevice) == 0 &&
+           EqualRect(&a.info.rcMonitor, &b.info.rcMonitor) && EqualRect(&a.info.rcWork, &b.info.rcWork) &&
+           a.dpiX == b.dpiX && a.dpiY == b.dpiY;
+}
+std::ostream& operator<<(std::ostream& out, const RECT& r) {
+    return out << '[' << r.left << ',' << r.top << ',' << r.right << ',' << r.bottom << ']';
+}
+std::ostream& operator<<(std::ostream& out, const PrimaryDisplay& display) {
+    return out << (display.valid ? "" : "INVALID ") << display.handle << ' ' << OrganizerUtf8(display.info.szDevice)
+               << " bounds=" << display.info.rcMonitor << " work=" << display.info.rcWork
+               << " dpi=" << display.dpiX << 'x' << display.dpiY;
+}
+
+// Show reads the primary work area afresh. Display and work-area messages can
+// reposition the Dock again during Pump, long after the initial layout check.
+void CheckDockEdge(DockWindow& dock, const std::vector<Item>& items, const DockAppearance& look) {
+    using lume::dock::Edge;
+    const auto edge = look.edge;
+    const auto insetOf = [edge](const RECT& bar, const RECT& work) {
+        if (edge == Edge::Left) return bar.left - work.left;
+        if (edge == Edge::Right) return work.right - bar.right;
+        if (edge == Edge::Top) return bar.top - work.top;
+        return work.bottom - bar.bottom;
+    };
+    constexpr int maxAttempts = 3;
+    for (int attempt = 1; attempt <= maxAttempts; ++attempt) {
+        const auto before = ReadPrimaryDisplay();
+        const bool shown = dock.Show(items, look);
+        const auto immediate = dock.ScreenBounds();
+        const auto after = ReadPrimaryDisplay();
+        Pump(120);
+        const auto bar = dock.ScreenBounds();
+        const auto pumped = ReadPrimaryDisplay();
+        const bool sampled = before.valid && after.valid && pumped.valid;
+        const bool stable = sampled && SameDisplay(before, after) && SameDisplay(after, pumped);
+        const auto& work = pumped.info.rcWork;
+        const auto initialInset = insetOf(immediate, after.info.rcWork);
+        const auto inset = insetOf(bar, work);
+        // The 100 DIP cross-axis span includes display fit and any shrink-to-fit.
+        // Only the along-axis length animates. Pixel endpoints round separately.
+        const auto thickness = lume::dock::Vertical(edge) ? bar.right - bar.left : bar.bottom - bar.top;
+        const int expected = MulDiv(static_cast<int>(DockWindow::BottomMargin), static_cast<int>(thickness),
+                                    static_cast<int>(DockWindow::BarHeight));
+        const bool contained = !IsRectEmpty(&bar) && bar.left >= work.left && bar.top >= work.top &&
+                               bar.right <= work.right && bar.bottom <= work.bottom;
+        const bool placed = contained && inset >= 0 && inset < 50 && inset == initialInset &&
+                            std::abs(inset - expected) <= 1;
+        if (shown && stable && placed) return;
+
+        std::cerr << "Dock edge=" << lume::dock::EdgeName(edge) << " attempt=" << attempt
+                  << " shown=" << shown << " windowDpi=" << GetDpiForWindow(dock.Handle())
+                  << "\n  before " << before << "\n  shown  " << after << " bar=" << immediate
+                  << " inset=" << initialInset << "\n  pumped " << pumped << " bar=" << bar
+                  << " inset=" << inset << " expected=" << expected << '\n';
+        // A bad Show, unreadable display or stable placement failure is final.
+        if (shown && sampled && !stable && attempt < maxAttempts) continue;
+        if (!shown) Check(false, "render the Dock at each edge");
+        else if (!sampled) Check(false, "read the primary display for Dock edge placement");
+        else if (!stable) Check(false, "primary display remains stable during Dock edge placement");
+        else Check(false, "dock bar is contained and close to its chosen work-area edge");
+        return;
+    }
+}
+
 float Scale(HWND window) { return static_cast<float>(GetDpiForWindow(window)) / 96; }
 LPARAM At(HWND window, float x, float y) {
     const float scale = Scale(window);
@@ -696,15 +781,9 @@ int main(int argc, char** argv) {
     edgeLook.transparent = true;
     for (const auto edge : {lume::dock::Edge::Top, lume::dock::Edge::Left, lume::dock::Edge::Right, lume::dock::Edge::Bottom}) {
         edgeLook.edge = edge;
-        Check(dock.Show(edgeItems, edgeLook), "render the Dock at each edge");
-        Pump(120);
-        const auto bar = dock.ScreenBounds();
+        CheckDockEdge(dock, edgeItems, edgeLook);
         const bool vertical = lume::dock::Vertical(edge);
         const auto first = dock.IconBounds(0), second = dock.IconBounds(1);
-        const LONG inset = edge == lume::dock::Edge::Left ? bar.left - monitor.rcWork.left :
-                           edge == lume::dock::Edge::Right ? monitor.rcWork.right - bar.right :
-                           edge == lume::dock::Edge::Top ? bar.top - monitor.rcWork.top : monitor.rcWork.bottom - bar.bottom;
-        Check(inset >= 0 && inset < 50, "dock bar is contained and close to its chosen work-area edge");
         // The newly inserted Start icon can still be growing. Compare the
         // baseline facing the chosen screen edge, which is fixed at every scale.
         const LONG baselineDelta = edge == lume::dock::Edge::Left ? first.left - second.left :

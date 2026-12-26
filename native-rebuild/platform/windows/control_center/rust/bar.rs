@@ -71,12 +71,19 @@ pub fn battery_glyph(b: &Battery) -> char {
 // The collapsed Dock and the animated Glass share this exact content pass. The Dock
 // supplies its hit slots so hidden indicators do not appear during a transition.
 pub fn status(ui: &mut Ui) {
+    if ui.st.page == Quick::Start {
+        ui.p.icon('\u{E782}', ui.p.area(), 18., ui.c.text);
+        return;
+    }
     let layout = ui.st.layout;
     if layout.width > 0. && layout.height > 0. {
         let (st, c) = (ui.st, ui.c);
         let vertical = layout.edge >= 2;
         let [tray, network, volume, battery, settings, ime, clock] = layout.slots.map(Rect::from);
         let visible = |r: Rect| r.w > 0. && r.h > 0.;
+        if visible(layout.usage.into()) {
+            crate::usage::badge(ui, layout.usage.into());
+        }
         if visible(tray) {
             let glyph = [g::UP, g::DOWN, g::RIGHT, g::LEFT][layout.edge.min(3) as usize];
             ui.p.icon(glyph, tray, 12., c.text);

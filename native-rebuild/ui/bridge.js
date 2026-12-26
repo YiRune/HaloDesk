@@ -457,7 +457,7 @@ export function createBridge(webview = globalThis.window?.chrome?.webview) {
         (kind === "ready" && parts.length === 1) ||
         (kind === 'dock' && ((parts.length===2 && action==='reset') ||
           (parts.length===3 && ((['enabled','reflection','showRunning','runningPreview','showStartMenu','launchpadEnabled','systemTray','showNotificationArea','nativeSystemPanel','showStatusNetwork','showStatusVolume','showStatusBattery','showImeIndicator','showClock','topmost','summonEnabled','summonCapture'].includes(action) && typeof value==='boolean') ||
-            (action==='startMenuAction' && ['launchpad','windows'].includes(value)) ||
+            (action==='startMenuAction' && ['smooth','launchpad','windows'].includes(value)) ||
             (action==='screen' && integerIn(value,0,64)) ||
             (action==='summonMode' && validDockSummonMode(value)) ||
             (action==='summonShortcut' && validDockSummonShortcut(value)) ||

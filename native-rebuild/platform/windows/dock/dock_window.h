@@ -4,6 +4,7 @@
 #include "platform/windows/material/widget_material_runtime.h"
 #include "platform/windows/widget_ui/widget_canvas.h"
 #include <windows.h>
+#include <array>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -63,6 +64,9 @@ struct DockSystemTrayStatus {
     std::wstring batteryTooltip;
     std::wstring batteryLabel;
     std::wstring bluetooth;
+    int usagePercent = -1;  // 0..100 used, -1 unavailable
+    std::array<int, 3> usageRings{{-1, -1, -1}};
+    unsigned usageAccent = 0x7aa2f7;  // RGB ring accent color for the AI usage slot
 };
 // Resting content rectangles in DIPs from the capsule's top-left corner,
 // after edge orientation and before animation. Absent items have empty slots.
@@ -72,6 +76,7 @@ struct DockStatusLayout {
     unsigned dpi = 96;
     float width = 0, height = 0;
     unsigned edge = 0;  // 0 bottom, 1 top, 2 left, 3 right (including a single slot)
+    WidgetRect usage{};  // optional 24 DIP square AI usage slot when openUsage is set
 };
 struct DockWindowPorts {
     std::function<std::shared_ptr<const WidgetBitmap>(const dock::Item&)> icon;
@@ -109,6 +114,8 @@ struct DockWindowPorts {
     // Transparent premultiplied BGRA foreground only. The Dock supplies
     // glass, hover and press feedback, attention dots and the volume HUD.
     std::function<std::shared_ptr<const WidgetBitmap>(const DockSystemTrayStatus&, const DockStatusLayout&)> statusImage = {};
+    // Optional AI usage ring slot inside the status capsule (leading edge near tray).
+    std::function<void()> openUsage = {};
 };
 // The Dock: a glass bar at desktop level, positioned in the primary work
 // area (bottom-centre by default), with a transparent icon layer above it so icons can magnify past the
@@ -121,7 +128,7 @@ public:
     // (BarHeight = IconSize + 2 * IconBottom) and Padding on each side.
     static constexpr float BarHeight = 100, Headroom = 72, IconSize = 58, Gap = 10, Padding = 24,
                            CornerRadius = 34, BottomMargin = 10, IconBottom = 21, MaxScale = 1.5f,
-                           ExtraWidth = 200, SystemTrayWidth = 34, NotificationWidth = 32,
+                           ExtraWidth = 200, SystemTrayWidth = 34, NotificationWidth = 32, UsageWidth = 24,
                            NetworkWidth = 30, VolumeWidth = 25, BatteryWidth = 60,
                            ImeWidth = 48, ClockWidth = 104, StatusGap = 0, StatusZoneLeadGap = 8,
                            StatusHeight = 40, StatusPadding = 6, StatusInset = 4;

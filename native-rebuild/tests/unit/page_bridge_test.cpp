@@ -39,13 +39,17 @@ void TestExactVersionedCommands() {
            "Dock summon disable command");
     Expect(ParsePageCommand(L"v1|dock|nativeSystemPanel|true") == PageCommand::DockNativeSystemPanelOn &&
            ParsePageCommand(L"v1|dock|nativeSystemPanel|false") == PageCommand::DockNativeSystemPanelOff &&
+           ParsePageCommand(L"v1|dock|startMenuAction|smooth") == PageCommand::DockStartMenuSmooth &&
+           lume::ui::ParsePageJson(L"\"v1|dock|startMenuAction|smooth\"") == PageCommand::DockStartMenuSmooth &&
+           static_cast<int>(PageCommand::DockStartMenuSmooth) == static_cast<int>(PageCommand::DockNativeSystemPanelOff) + 1 &&
            lume::ui::ParsePageJson(L"\"v1|dock|nativeSystemPanel|true\"") == PageCommand::DockNativeSystemPanelOn &&
            lume::ui::ParsePageJson(L"\"v1|dock|nativeSystemPanel|false\"") == PageCommand::DockNativeSystemPanelOff &&
            static_cast<int>(PageCommand::DockNativeSystemPanelOn) > static_cast<int>(PageCommand::DockStatusBatteryOff) &&
            static_cast<int>(PageCommand::DockNativeSystemPanelOff) == static_cast<int>(PageCommand::DockNativeSystemPanelOn) + 1,
            "Dock nativeSystemPanel commands parse canonically and append after existing enum ranges");
     for (const auto* message : {L"v1|dock|nativeSystemPanel", L"v1|dock|nativeSystemPanel|True",
-                                L"v1|dock|nativeSystemPanel|1", L"v1|dock|nativeSystemPanel|false|extra"}) {
+                                L"v1|dock|nativeSystemPanel|1", L"v1|dock|nativeSystemPanel|false|extra",
+                                L"v1|dock|startMenuAction|Smooth", L"v1|dock|startMenuAction|smooth|extra"}) {
         Expect(ParsePageCommand(message) == PageCommand::Invalid,
                "Dock nativeSystemPanel rejects malformed or noncanonical payloads");
     }

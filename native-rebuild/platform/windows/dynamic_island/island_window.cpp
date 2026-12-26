@@ -576,14 +576,18 @@ struct IslandWindow::Impl {
     void Activity(ULONGLONG hold = IdleDelay, bool animate = true) {
         activeUntil = std::max(activeUntil, GetTickCount64() + hold);
         SyncIdleTimer();
-        if (!hwnd || !display.autoHide) return;
+        if (!hwnd) return;
+        if (AboveApplications() && visible) EnsureLayerOrder(false, false);
+        if (!display.autoHide) return;
         if (animate) Animate();
     }
     void AutomaticActivity(ULONGLONG hold = IdleDelay, bool animate = true) {
         if (!display.autoPopupEnabled) return;
         automaticActiveUntil = std::max(automaticActiveUntil, GetTickCount64() + hold);
         SyncIdleTimer();
-        if (animate && hwnd && display.autoHide) Animate();
+        if (!hwnd) return;
+        if (AboveApplications() && visible) EnsureLayerOrder(false, false);
+        if (animate && display.autoHide) Animate();
     }
     void ReconcileAutoPopup() {
         if (!hwnd) return;
@@ -613,7 +617,7 @@ struct IslandWindow::Impl {
     void Animate() {
         if (!hwnd) return;
         Targets();
-        if (presence.target > 0 && !visible) {
+        if (presence.target > 0 && (!visible || !IsWindowVisible(hwnd))) {
             ResetContent();
             // Appear as a small droplet that springs open, like the iOS island.
             width.Snap(width.target * .5f);
@@ -640,7 +644,7 @@ struct IslandWindow::Impl {
         shape.Snap(shape.target);
         StopClock();
         if (presence.x <= 0) { Show(false); return; }
-        if (!visible) Show(true);
+        if (!visible || !IsWindowVisible(hwnd)) Show(true);
         Place();
     }
     void StopClock() {
@@ -807,19 +811,63 @@ struct IslandWindow::Impl {
         }
         SyncFrameClock();
     }
-    void Show(bool show) {
-        if (!hwnd || visible == show) return;
-        if(!show)StopClockFlip();
-        visible = show;
-        Pulse();
-        if (!show) { DetachGlass(); ForgetAcrylicWindow(hwnd); window_layer::WantHidden(hwnd); ShowWindow(hwnd, SW_HIDE); return; }
-        Place();
-        if (AboveApplications())
-            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        else {
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            desktop_level::Place(hwnd, true);
+    // Windows maintains the topmost band above normal applications. Repair lost
+    // membership without competing with later menus, capture tools or system UI.
+    void EnsureLayerOrder(bool ensureShow, bool forceRestack) {
+        if (!hwnd || suppressed || window_layer::Suppressed(hwnd)) return;
+        if (AboveApplications()) {
+            if (menuOpen) return;
+            const bool needShow = ensureShow || (visible && !IsWindowVisible(hwnd));
+            const bool needTopmost = needShow || !(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST);
+            if (needTopmost) {
+                UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+                if (needShow) flags |= SWP_SHOWWINDOW;
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+                if (IsWindowVisible(hwnd)) desktop_level::KeepOwnedGlassBelow(hwnd);
+            } else if (forceRestack && IsWindowVisible(hwnd)) {
+                desktop_level::KeepOwnedGlassBelow(hwnd);
+            }
+            return;
         }
+        bool demoted = false;
+        if ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
+            desktop_level::PlacementScope scope(hwnd);
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            demoted = true;
+        }
+        const bool needShow = ensureShow || (visible && !IsWindowVisible(hwnd));
+        if (needShow || forceRestack || demoted) {
+            desktop_level::Place(hwnd, needShow);
+        }
+    }
+    void Show(bool show) {
+        if (!hwnd) return;
+        if (!show) {
+            if (!visible && !IsWindowVisible(hwnd)) return;
+            StopClockFlip();
+            visible = false;
+            Pulse();
+            DetachGlass();
+            ForgetAcrylicWindow(hwnd);
+            // Keep window_layer::wanted intact during suppression so policy
+            // recovery restores and restacks the island automatically.
+            if (!suppressed && !window_layer::Suppressed(hwnd)) window_layer::WantHidden(hwnd);
+            ShowWindow(hwnd, SW_HIDE);
+            return;
+        }
+        if (suppressed || window_layer::Suppressed(hwnd)) {
+            visible = false;
+            return;
+        }
+        if (visible && IsWindowVisible(hwnd)) {
+            EnsureLayerOrder(false, false);
+            return;
+        }
+        visible = true;
+        Pulse();
+        Place();
+        EnsureLayerOrder(true, true);
     }
     bool Place() {
         if (!hwnd || !canvas || !visible) return false;
@@ -2020,26 +2068,27 @@ struct IslandWindow::Impl {
         }
         return notificationDisplayStatus=="ready";
     }
-    void SyncNoticeLayer() {
+    void SyncNoticeLayer(bool forceRaise = false) {
         const bool next = expanded || activeHud.has_value() || (notice && notice->transient);
-        if (transientLayer == next) return;
+        const bool changed = transientLayer != next;
         transientLayer = next;
         if (!hwnd) return;
-        window_layer::ConfigureIsland(hwnd, AboveApplications(), transientLayer || display.hideFullscreen);
-        if (AboveApplications()) {
-            RemovePropW(hwnd, lume::window_ids::DesktopWidgetProp);
-            desktop_level::Forget(hwnd);
-            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-        } else {
-            SetPropW(hwnd, lume::window_ids::DesktopWidgetProp, reinterpret_cast<HANDLE>(1));
-            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-            desktop_level::Place(hwnd, false);
+        if (changed) {
+            window_layer::ConfigureIsland(hwnd, AboveApplications(), transientLayer || display.hideFullscreen);
+            if (AboveApplications()) {
+                RemovePropW(hwnd, lume::window_ids::DesktopWidgetProp);
+                desktop_level::Forget(hwnd);
+            } else {
+                SetPropW(hwnd, lume::window_ids::DesktopWidgetProp, reinterpret_cast<HANDLE>(1));
+                desktop_level::PlacementScope scope(hwnd);
+                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            }
         }
+        if (changed || forceRaise) EnsureLayerOrder(false, forceRaise || changed);
     }
     void ArmNotice() {
-        SyncNoticeLayer();
+        SyncNoticeLayer(notice && notice->transient);
         if (!notice || !hwnd) return;
         const UINT duration = notice->transient ? notice->durationMs : NoticeMilliseconds;
         SetTimer(hwnd, NoticeTimer, duration, nullptr);
@@ -2604,10 +2653,26 @@ struct IslandWindow::Impl {
             std::any_of(queued.begin(), queued.end(), [](const Notice& item) { return item.transient; });
         if (hasNotifications && !NotificationsAllowed()) ClearNotifications();
         const bool next = FullscreenInFront();
-        if (next == suppressed) return;
+        if (next == suppressed) {
+            if (!suppressed && visible) EnsureLayerOrder(false, false);
+            return;
+        }
         suppressed = next;
-        if (suppressed) { PresentNotice(false); expanded = hoverExpanded = notificationDetail = false; notice.reset(); queued.clear(); SyncNoticeLayer(); WatchOutside(false); SyncPerformance(); Settle(); }  // Leave at once, no animation over a game.
-        else Animate();
+        if (suppressed) {
+            PresentNotice(false);
+            activeHud.reset();
+            if (hwnd) KillTimer(hwnd, HudTimer);
+            expanded = hoverExpanded = notificationDetail = false;
+            notice.reset();
+            queued.clear();
+            SyncNoticeLayer();
+            WatchOutside(false);
+            SyncPerformance();
+            Settle();
+        } else {
+            Animate();
+            EnsureLayerOrder(hwnd && !IsWindowVisible(hwnd), true);
+        }
         Pulse();
     }
     static void CALLBACK ForegroundEvent(HWINEVENTHOOK hook, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
@@ -2628,7 +2693,7 @@ struct IslandWindow::Impl {
             if (popupChanged) ReconcileAutoPopup();
             window_layer::ConfigureIsland(hwnd,AboveApplications(),transientLayer || display.hideFullscreen);
             SyncPerformance();
-            CheckForeground();Animate();return true;
+            CheckForeground();Animate();EnsureLayerOrder(false,true);return true;
         }
         WNDCLASSEXW wc{sizeof(wc)};
         wc.hInstance = instance;
@@ -2756,7 +2821,7 @@ struct IslandWindow::Impl {
         if (!hwnd || !prefs.enabled || suppressed || window_layer::Suppressed(hwnd)) return;
         if (expanded || (notice && notice->transient)) return;
         activeHud = hud;
-        SyncNoticeLayer();
+        SyncNoticeLayer(true);
         const UINT dur = std::clamp(hud.durationMs, 600u, 5000u);
         SetTimer(hwnd, HudTimer, dur, nullptr);
         Activity(dur);
@@ -2781,7 +2846,7 @@ struct IslandWindow::Impl {
             previousForegroundForPaste=nullptr;
         }
         if(next)activeHud.reset();
-        SyncNoticeLayer();
+        SyncNoticeLayer(next);
         hoverExpanded = next && byHover;
         SyncPerformance();
         WatchOutside(next);
@@ -3013,6 +3078,7 @@ struct IslandWindow::Impl {
             if (hwnd && expanded && !hovered) SetTimer(hwnd, CollapseTimer, 3500, nullptr);
             break;
         }
+        if (command != 1 && hwnd && visible) EnsureLayerOrder(false, false);
     }
     void SyncHoverExpansion() {
         if(!hwnd)return;
@@ -3068,8 +3134,9 @@ struct IslandWindow::Impl {
         if(message==desktop_level::Message()) {
             self->CheckForeground();
             if(!self->suppressed&&!window_layer::Suppressed(hwnd)) {
-                self->Animate();
-                if(!self->AboveApplications()&&IsWindowVisible(hwnd))desktop_level::Place(hwnd,false);
+                const bool hiddenWithIntent = self->Wanted() && (!self->visible || !IsWindowVisible(hwnd));
+                if (hiddenWithIntent) self->Animate();
+                self->EnsureLayerOrder(hiddenWithIntent, true);
             }
             return 0;
         }
@@ -3080,11 +3147,15 @@ struct IslandWindow::Impl {
         case WM_CANCELMODE:
             if(window_layer::Suppressed(hwnd)) {
                 self->suppressed=true;
+                self->visible=false;
+                self->presence.Snap(0);
                 self->PresentNotice(false);
+                self->activeHud.reset();
+                KillTimer(hwnd, HudTimer);
                 self->notice.reset();self->queued.clear();
                 self->expanded=self->hoverExpanded=self->notificationDetail=false;self->SyncNoticeLayer();self->WatchOutside(false);
                 self->ResetContent();self->pressed=-1;
-                self->DetachGlass();self->clock.Pause();self->animating=false;
+                self->DetachGlass();self->StopClock();
                 ForgetAcrylicWindow(hwnd);
             } else self->ReleasePress();
             if (GetCapture() == hwnd) ReleaseCapture();
@@ -3165,7 +3236,7 @@ struct IslandWindow::Impl {
                     self->calendarInfo.clear();
                     if (self->visible && !self->animating) self->Place();
                 }
-                // Other topmost windows may have covered the island.
+                // CheckForeground above already re-asserts overlay Z-order when occluded.
                 if (self->act) self->act(dynamic_island::Action::Tick);
                 return 0;
             }
@@ -3295,7 +3366,7 @@ void IslandWindow::SetMonitor(const IslandMonitor& monitor) {
     SetWindowPos(impl_->hwnd,nullptr,monitor.work.left+(monitor.work.right-monitor.work.left-(current.right-current.left))/2,
         monitor.work.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
     impl_->dpi=GetDpiForWindow(impl_->hwnd);if(!impl_->dpi)impl_->dpi=96;
-    impl_->CheckForeground();impl_->Activity();impl_->Place();impl_->Animate();
+    impl_->CheckForeground();impl_->Activity();impl_->Place();impl_->Animate();impl_->EnsureLayerOrder(false,true);
 }
 void IslandWindow::Stop() { impl_->Stop(); }
 bool IslandWindow::SetDisplay(const IslandDisplay& d) {

@@ -11,12 +11,13 @@ enum class Command {
     Empty, Wifi, NetworkPage, Bluetooth, BluetoothPage, Mute, SoundPage, Power,
     Brightness, Volume, Mixer, Channel, Quiet, Focus, Screenshot, Night, Cast,
     Accessibility, Picker, SessionMenu, Tray, Lock, Settings,
-    Back, TrayPage, WifiSettings, BluetoothSettings, AudioSettings, PowerSettings,
+    Back, WifiSettings, BluetoothSettings, AudioSettings, PowerSettings,
     Privacy, Network, Output, Mode, Plan, ChannelMute, Appearance,
     TilePage, RetryBrightness, Connect, CancelConnect, Pair, Airplane, Hotspot,
-    Vpn, EnergySaver, Nearby, Captions, Project, Rotation, Option, Microphone
+    Vpn, EnergySaver, Nearby, Captions, Project, Rotation, Option, Microphone,
+    RefreshUsage, LaunchApp, StartSearch, ClearSearch, StartPin
 };
-enum class Page { Main, Wifi, Bluetooth, Sound, Power, Tray, Background, Vpn, Access, Project };
+enum class Page { Main, Wifi, Bluetooth, Sound, Power, Background, Vpn, Access, Project, Usage, Start };
 struct Target {
     Command command = Command::Empty;
     std::uint32_t index = 0;
@@ -36,7 +37,28 @@ struct DetailOption {
     std::wstring label;
     std::optional<bool> enabled;
 };
+struct UsageLine {
+    std::wstring title, reset;
+    int used;
+};
+struct UsageSummary {
+    std::shared_ptr<const std::vector<UsageLine>> lines;
+    std::array<int, 3> rings{{-1, -1, -1}};
+    int used = -1;
+    bool refreshing = false;
+};
+struct StartTile {
+    std::wstring name;
+    std::shared_ptr<const WidgetBitmap> image;
+    bool header = false, pinned = false;
+    std::size_t app = 0;
+};
 struct PanelView {
+    UsageSummary usage;
+    std::wstring search;
+    std::vector<StartTile> start;
+    bool synced = false;
+    float PanelWidth() const { return page == Page::Start ? 640.f : Width; }
     DockSystemTrayStatus status;
     DockStatusLayout layout;
     bool quiet = false, focus = false, mixer = false, reading = false;

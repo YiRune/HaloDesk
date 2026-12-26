@@ -9,10 +9,11 @@ pub enum Command {
     Empty, Wifi, NetworkPage, Bluetooth, BluetoothPage, Mute, SoundPage, Power,
     Brightness, Volume, Mixer, Channel, Quiet, Focus, Screenshot, Night, Cast,
     Accessibility, Picker, SessionMenu, Tray, Lock, Settings,
-    Back, TrayPage, WifiSettings, BluetoothSettings, AudioSettings, PowerSettings,
+    Back, WifiSettings, BluetoothSettings, AudioSettings, PowerSettings,
     Privacy, Network, Output, Mode, Plan, ChannelMute, Appearance,
     TilePage, RetryBrightness, Connect, CancelConnect, Pair, Airplane, Hotspot,
-    Vpn, EnergySaver, Nearby, Captions, Project, Rotation, Option, Microphone
+    Vpn, EnergySaver, Nearby, Captions, Project, Rotation, Option, Microphone,
+    RefreshUsage, LaunchApp, StartSearch, ClearSearch, StartPin
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
@@ -23,7 +24,7 @@ impl Command {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Quick { Main, Wifi, Bluetooth, Sound, Power, Tray, Background, Vpn, Access, Project }
+pub enum Quick { Main, Wifi, Bluetooth, Sound, Power, Background, Vpn, Access, Project, Usage, Start }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum What { Status, Quick(Quick) }
 
@@ -47,9 +48,21 @@ pub struct Sound {
     pub device: usize, pub devices: Vec<Output>, pub sessions: Vec<Session>,
 }
 pub struct Tray { pub tip: String, pub image: Option<Rc<Bitmap>> }
-pub enum IconRef { Tray(usize) }
+pub enum IconRef { Tray(usize), App(usize) }
+pub struct AppTile {
+    pub name: String,
+    pub header: bool,
+    pub pinned: bool,
+    pub image: Option<Rc<Bitmap>>,
+}
+pub struct Limit { pub title: String, pub reset: String, pub used: f32 }
+#[derive(Default)]
+pub struct Usage { pub rings: [Option<f32>; 3], pub refreshing: bool, pub lines: Vec<Limit> }
+#[derive(Default)]
+pub struct Start { pub query: String, pub synced: bool, pub tiles: Vec<AppTile> }
 
 pub struct State {
+    pub usage: Usage, pub start: Start, pub page: Quick,
     pub tile_page: u32, pub reading_brightness: bool, pub password_length: Option<usize>,
     pub options: Vec<(String, Option<bool>)>, pub toggles: Vec<(u32, bool)>,
     pub pal: Palette, pub net: Net, pub sound: Sound, pub battery: Option<Battery>,

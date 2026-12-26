@@ -6,6 +6,7 @@
 #include "platform/windows/dock/dock_spring.h"
 #include "platform/windows/widget_ui/window_layer_policy.h"
 #include "platform/windows/control_center/panel_picker.h"
+#include "platform/windows/control_center/start_page.h"
 #include <dwmapi.h>
 #include <windowsx.h>
 #include <imm.h>
@@ -45,6 +46,8 @@ struct QuickPanel::Impl {
     HWND hwnd = nullptr;
     HMONITOR monitor = nullptr;
     PanelView view;
+    StartPage start;
+    HIMC defaultIme = nullptr;
     PanelAnchor anchor;
     Action perform;
     SmoothSurface surface;
@@ -112,9 +115,8 @@ struct QuickPanel::Impl {
         DwmSetWindowAttribute(visual, DWMWA_EXCLUDED_FROM_PEEK, &yes, sizeof(yes));
         window_layer::SetAboveApplications(hwnd, true);
         window_layer::SetAboveApplications(visual, true);
-        // The only text accepted by this popup is a network key. Never
-        // expose its composition to the user's IME or suggestion history.
-        ImmAssociateContext(hwnd, nullptr);
+        // Restore composition for application search only. Never expose network keys to the IME.
+        defaultIme = ImmAssociateContext(hwnd, nullptr);
         backend = std::make_shared<Backend>(Results);
         return true;
     }
@@ -142,6 +144,8 @@ struct QuickPanel::Impl {
         }
         surface.Reset();
         if (restore && anchor.expanded) anchor.expanded(false);
+        if (view.page == Page::Start && hwnd) ImmAssociateContext(hwnd, nullptr);
+        start = {};
         anchor = {};
         view = {};
         lastClick = 0;
@@ -165,6 +169,8 @@ struct QuickPanel::Impl {
     }
     void SetStatus(const DockSnapshot& snapshot) {
         view.status = snapshot.status;
+        view.theme.accent = view.status.usageAccent;
+        view.usage = snapshot.usage;
         view.networkName = snapshot.network;
         view.quiet = snapshot.quiet;
         view.focus = snapshot.focus;
@@ -174,7 +180,7 @@ struct QuickPanel::Impl {
         if (!GetMonitorInfoW(monitor, &info)) return false;
         const RECT screen = info.rcMonitor;
         const LONG roomX = screen.right - screen.left, roomY = screen.bottom - screen.top;
-        const float w = PanelView::Width, h = view.Height();
+        const float w = view.PanelWidth(), h = view.Height();
         if (visible && geometry.panel.height == h && geometry.panel.width == w &&
             geometry.width == roomX && geometry.height == roomY) return true;
         if (roomX < 180 || roomY < 215 || h <= 0) return false;
@@ -228,7 +234,7 @@ struct QuickPanel::Impl {
         view.spots.clear();
     }
     bool ShowsTray() const {
-        return view.page == Page::Main || view.page == Page::Background || view.page == Page::Tray;
+        return view.page == Page::Background;
     }
     void RefreshTray() {
         if (!open || !ShowsTray() || GetCapture() == hwnd) return;
@@ -294,7 +300,7 @@ struct QuickPanel::Impl {
         if (hit.command == Cmd::Tray && drag.Preview(view.devices.tray, hit.index)) Invalidate();
         const auto& body = view.body;
         float step = 0;
-        if (view.page == Page::Tray && view.scrollLimit > 0) {
+        if (ShowsTray() && view.scrollLimit > 0) {
             if (y <= body.y + 18) step = -14;
             else if (y >= body.y + body.height - 18) step = 14;
         }
@@ -443,7 +449,7 @@ struct QuickPanel::Impl {
         if (ShowsTray()) {
             view.devices.tray = tray.Read(anchor.order);
             trayPending = false;
-        }
+        } else view.devices.tray.clear();
         view.scroll = 0;
         entering = !reduced;
         changedAt = AnimationSeconds();
@@ -592,21 +598,92 @@ struct QuickPanel::Impl {
             return [this, ok] { if (!ok && open) ReadSound(); };
         });
     }
+    void ProjectStart() {
+        ResetInteraction();
+        if (view.scroll > 0) surface.Scroll(view, -view.scrollLimit);
+        start.Project(anchor, view);
+        Invalidate();
+    }
+    void LoadStart() {
+        backend->Async(hwnd, [this] {
+            StartCatalog catalog;
+            try { catalog = ReadStartApps(); } catch (...) {}
+            return [this, data = std::move(catalog)]() mutable {
+                if (!open || view.page != Page::Start) return;
+                start.catalog = std::move(data);
+                view.message = start.catalog.apps.empty() ? L"暂时无法读取应用列表" : L"";
+                ProjectStart();
+            };
+        });
+    }
+    void LoadIcons() {
+        if (!open || view.page != Page::Start || start.fetching) return;
+        auto request = start.MissingIcons(view);
+        if (request.empty()) return;
+        backend->Async(hwnd, [this, batch = std::move(request)] {
+            StartPage::Icons icons;
+            for (const auto& item : batch) {
+                try { icons.emplace_back(item.first, ReadStartIcon(item.second)); } catch (...) {}
+            }
+            return [this, data = std::move(icons)]() mutable {
+                if (!open || view.page != Page::Start) return;
+                start.Supply(view, std::move(data));
+                Invalidate();
+            };
+        });
+    }
+    void UseApp(std::size_t slot, bool pin) {
+        if (view.page != Page::Start) return;
+        const auto* app = start.Resolve(view, slot);
+        if (!app) return;
+        if (pin) {
+            view.message = start.TogglePin(anchor, view, slot) ? L"" : L"未能保存固定项";
+            ProjectStart();
+            return;
+        }
+        if (changing) return;
+        changing = true;
+        backend->Async(hwnd, [this, id = app->id] {
+            bool ok = false;
+            try { ok = LaunchStartApp(id); } catch (...) {}
+            return [this, ok] {
+                changing = false;
+                if (ok) Close();
+                else { view.message = L"无法打开应用，请重新打开开始菜单"; Invalidate(); }
+            };
+        });
+    }
+    void SearchChar(wchar_t ch) {
+        if (!open || (ch < L' ' && ch != L'\b') || ch == 127) return;
+        if (ch == L'\b') {
+            if (view.search.empty()) return;
+            if (IS_LOW_SURROGATE(view.search.back())) view.search.pop_back();
+            if (!view.search.empty()) view.search.pop_back();
+        } else {
+            if (view.search.size() >= 128) return;
+            view.search.push_back(ch);
+            if (IS_HIGH_SURROGATE(ch)) return;
+        }
+        ProjectStart();
+    }
     bool Toggle(PanelAnchor next, const DockSnapshot& snapshot, Action action) {
         if (IsRectEmpty(&next.capsule) || !Create()) return false;
         const auto target = MonitorFromRect(&next.capsule, MONITOR_DEFAULTTONEAREST);
-        const Page page = next.background ? Page::Background : Page::Main;
-        if (open && monitor == target) {
-            if (view.page != page && anchor.background != next.background) {
-                anchor.background = next.background;
+        const auto page = next.background ? Page::Background : next.entry;
+        next.entry = page;
+        const bool sameAnchor = monitor == target && SameRect(next.capsule, anchor.capsule) &&
+                                (page == Page::Start) == (anchor.entry == Page::Start);
+        if (open && sameAnchor) {
+            if (anchor.entry != page) {
+                anchor = std::move(next);
                 Navigate(page);
                 if (page == Page::Main) Fetch();
             } else Close();
             return true;
         }
         const double now = AnimationSeconds();
-        if (!open && monitor == target && now - dismissed < .20 && anchor.background == next.background) return true;
-        const bool resume = visible && target == monitor && SameRect(next.capsule, anchor.capsule);
+        if (!open && sameAnchor && now - dismissed < .20 && anchor.entry == page) return true;
+        const bool resume = visible && sameAnchor && anchor.entry == page;
         if (!resume) Hide();
         else view = {};
         anchor = std::move(next);
@@ -616,10 +693,13 @@ struct QuickPanel::Impl {
         reduced = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &motion, 0) && !motion;
         view.theme = WindowsTheme();
         if (darkOverride) view.theme.dark = *darkOverride;
-        if (!ThemeRegistryValue(L"ColorPrevalence", 0)) view.theme.accent = 0x8d7df9;
+        if (page == Page::Start) {
+            ImmAssociateContext(hwnd, defaultIme);
+            view.message = L"正在读取应用…";
+        }
         view.page = page;
         view.layout = anchor.layout;
-        view.devices.tray = tray.Read(anchor.order);
+        if (ShowsTray()) view.devices.tray = tray.Read(anchor.order);
         trayPending = false;
         SetStatus(snapshot);
         open = true;
@@ -637,6 +717,7 @@ struct QuickPanel::Impl {
         if (!IsWindowVisible(hwnd) || !IsWindowVisible(visual)) { Hide(); return true; }
         if (!resume && anchor.expanded) anchor.expanded(true);
         if (page == Page::Main) Fetch();
+        else if (page == Page::Start) LoadStart();
         return true;
     }
     void Invalidate() {
@@ -646,6 +727,7 @@ struct QuickPanel::Impl {
         queued = false;
         if (!open) return true;
         if ((!arranged && !Layout()) || !open || !surface.Present(view, geometry)) return false;
+        LoadIcons();
         if (keyFocus.command != Cmd::Empty) surface.Input(Feedback::Focus, view.Place(keyFocus));
         else if (view.hovered.command != Cmd::Empty) surface.Input(Feedback::Hover, view.Place(view.hovered));
         const auto remaining = std::max(0., .145 - (AnimationSeconds() - changedAt));
@@ -701,6 +783,18 @@ struct QuickPanel::Impl {
         auto call = perform;
         const auto launch = [this](const wchar_t* uri) { Hide(); OpenPage(uri); };
         switch (command) {
+        case Cmd::LaunchApp: UseApp(t.index, click == TrayClick::Right); return;
+        case Cmd::StartPin: UseApp(t.index, true); return;
+        case Cmd::StartSearch: keyFocus = {}; SetFocus(hwnd); return;
+        case Cmd::ClearSearch: view.search.clear(); ProjectStart(); return;
+        case Cmd::RefreshUsage:
+            view.message.clear();
+            if (call) call(command, 0);
+            if (!view.usage.refreshing) {
+                view.message = L"手动刷新每分钟可用一次，请稍后再试";
+                Invalidate();
+            }
+            return;
         case Cmd::Tray: {
             if (!point) {
                 const auto* spot = view.Find(t);
@@ -719,7 +813,6 @@ struct QuickPanel::Impl {
         case Cmd::Screenshot: launch(L"ms-screenclip:"); return;
         case Cmd::RetryBrightness: view.message.clear(); ReadBrightness(); break;
         case Cmd::Picker: Hide(); PickScreenColor(hwnd); return;
-        case Cmd::TrayPage: Navigate(Page::Tray); return;
         case Cmd::SoundPage: Navigate(Page::Sound); return;
         case Cmd::Power: Navigate(Page::Power); return;
         case Cmd::NetworkPage: Navigate(Page::Wifi); return;
@@ -806,7 +899,9 @@ struct QuickPanel::Impl {
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
             TrackMouseEvent(&track);
         } else if ((message == WM_LBUTTONDOWN && hit.command != Cmd::Empty) ||
-                   ((message == WM_RBUTTONDOWN || message == WM_MBUTTONDOWN) && hit.command == Cmd::Tray)) {
+                   ((message == WM_RBUTTONDOWN || message == WM_MBUTTONDOWN) && hit.command == Cmd::Tray) ||
+                   (message == WM_RBUTTONDOWN && hit.command == Cmd::LaunchApp)) {
+            if (hit.command == Cmd::LaunchApp && !view.Find(hit)) return;
             if (GetCapture() == hwnd) return;
             releaseButton = message == WM_RBUTTONDOWN ? WM_RBUTTONUP : message == WM_MBUTTONDOWN ? WM_MBUTTONUP : WM_LBUTTONUP;
             pressedAt = point;
@@ -836,8 +931,20 @@ struct QuickPanel::Impl {
             else if (key == VK_RETURN) Join(joining);
             return;
         }
+        if (open && view.page == Page::Start) {
+            if (key == VK_BACK) return; // WM_CHAR handles deletion, including UTF-16 pairs.
+            if (key == VK_ESCAPE && !view.search.empty()) { view.search.clear(); ProjectStart(); return; }
+            if (key == VK_RETURN && !view.Find(keyFocus)) {
+                for (const auto& spot : view.spots) {
+                    if (spot.target.command == Cmd::LaunchApp) { Invoke(spot.target); return; }
+                }
+                return;
+            }
+            if (key == VK_APPS && keyFocus.command == Cmd::LaunchApp) { UseApp(keyFocus.index, true); return; }
+            if (key == VK_SPACE) return;
+        }
         if (key == VK_ESCAPE || key == VK_BACK) {
-            if (open && view.page != Page::Main && view.page != Page::Background) Navigate(anchor.background ? Page::Background : Page::Main);
+            if (open && view.page != anchor.entry) Navigate(anchor.entry);
             else if (key == VK_ESCAPE) Close();
             return;
         }
@@ -848,6 +955,7 @@ struct QuickPanel::Impl {
         if (open && (key == VK_PRIOR || key == VK_NEXT) && surface.Scroll(view, key == VK_NEXT ? view.body.height : -view.body.height)) {
             keyFocus = view.hovered = {};
             surface.Input(Feedback::Hover);
+            LoadIcons();
             return;
         }
         if (!open || entering || view.spots.empty()) return;
@@ -874,7 +982,7 @@ struct QuickPanel::Impl {
         if (!self) return DefWindowProcW(window, msg, w, l);
         switch (msg) {
         case TrayChanged:
-            if (!self->open) return 0;
+            if (!self->open || !self->ShowsTray()) return 0;
             self->trayPending = true;
             if (self->open && self->ShowsTray()) SetTimer(window, TrayRefresh, 32, nullptr);
             return 0;
@@ -972,10 +1080,14 @@ struct QuickPanel::Impl {
             } else if (!self->sliding && self->surface.Scroll(self->view, up ? -56.f : 56.f)) {
                 self->keyFocus = self->view.hovered = {};
                 self->surface.Input(Feedback::Hover);
+                self->LoadIcons();
             }
             return 0;
         }
-        case WM_CHAR: self->PasswordChar(static_cast<wchar_t>(w)); return 0;
+        case WM_CHAR:
+            if (self->view.page == Page::Start) self->SearchChar(static_cast<wchar_t>(w));
+            else self->PasswordChar(static_cast<wchar_t>(w));
+            return 0;
         case WM_KEYDOWN: self->Key(w); return 0;
         case WM_NCHITTEST:
             // Transparent space for the shadow and spring must not intercept Dock clicks.
@@ -1033,9 +1145,11 @@ std::shared_ptr<const WidgetBitmap> QuickPanel::StatusImage(const DockSystemTray
     if (!impl_->Create() || !impl_->surface.Attach(impl_->visual)) return {};
     PanelView idle;
     idle.status = status;
+    idle.usage.rings = status.usageRings;
     idle.layout = layout;
     idle.networkName = status.network;
     idle.theme.dark = !status.lightTheme;
+    idle.theme.accent = status.usageAccent;
     return impl_->surface.StatusImage(idle);
 }
 QuickPanel::~QuickPanel() = default;
@@ -1061,7 +1175,13 @@ void QuickPanel::Update(const DockSnapshot& snapshot) {
     }
     const auto& old = impl_->view.status;
     const auto& next = snapshot.status;
-    if (old.time == next.time && old.date == next.date && old.input == next.input &&
+    const bool paletteChanged = old.usageAccent != next.usageAccent;
+    if (impl_->view.page == Page::Start && !paletteChanged) return;
+    if (impl_->view.page == Page::Usage && impl_->view.usage.lines != snapshot.usage.lines)
+        impl_->view.message.clear();
+    if (!paletteChanged && old.usageRings == next.usageRings &&
+        (impl_->view.page != Page::Usage || (impl_->view.usage.lines == snapshot.usage.lines &&
+        impl_->view.usage.refreshing == snapshot.usage.refreshing)) && old.time == next.time && old.date == next.date && old.input == next.input &&
         old.imeBadge == next.imeBadge && old.capsLock == next.capsLock &&
         old.audioVolume == next.audioVolume && old.audioMuted == next.audioMuted && old.audioAvailable == next.audioAvailable &&
         old.networkConnected == next.networkConnected && old.networkEthernet == next.networkEthernet &&

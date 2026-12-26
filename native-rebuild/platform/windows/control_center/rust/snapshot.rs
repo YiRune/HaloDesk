@@ -2,7 +2,7 @@
 //! Text is UTF-16, bitmaps are small premultiplied BGRA images. The Rust state owns both.
 use crate::state::*;
 use smooth_compose::Bitmap;
-use smooth_shapes::color::{rgb, readable, Palette};
+use smooth_shapes::color::{rgb, Palette};
 use smooth_shapes::Rect;
 
 #[repr(C)]
@@ -54,6 +54,7 @@ impl From<Rect> for Bounds {
 pub struct StatusLayout {
     pub slots: [Bounds; 7],
     pub dpi: u32, pub width: f32, pub height: f32, pub edge: u32,
+    pub usage: Bounds,
 }
 
 #[repr(C)]
@@ -61,10 +62,26 @@ pub struct Geometry {
     pub capsule: Bounds, pub panel: Bounds, pub width: f32, pub height: f32,
     pub scale: f32, pub ax: f32, pub ay: f32, pub reduced: u32,
 }
-const _: () = assert!(size_of::<Row>() == 48 && size_of::<Snapshot>() == 232 && size_of::<StatusLayout>() == 128 && size_of::<Geometry>() == 56);
+const _: () = assert!(size_of::<Row>() == 48 && size_of::<Snapshot>() == 232 && size_of::<StatusLayout>() == 144 && size_of::<Geometry>() == 56);
 
 fn toggle(value: i32) -> Option<bool> { (value >= 0).then_some(value != 0) }
 
+impl Row {
+    fn image(&self, previous: Option<&std::rc::Rc<Bitmap>>) -> Option<std::rc::Rc<Bitmap>> {
+        if self.pixels.is_null() || !(1..=512).contains(&self.width) || !(1..=512).contains(&self.height) {
+            return None;
+        }
+        let bytes = (self.width * self.height * 4) as usize;
+        // SAFETY: Capture verifies the BGRA pixel count and borrows it for this call only.
+        let data = unsafe { std::slice::from_raw_parts(self.pixels, bytes) };
+        if let Some(old) = previous {
+            if old.w == self.width && old.h == self.height && old.bgra == data {
+                return Some(old.clone());
+            }
+        }
+        Some(Bitmap::new(self.width, self.height, data.to_vec()))
+    }
+}
 impl Snapshot {
     pub fn page(&self) -> Quick {
         Self::quick(self.page)
@@ -72,16 +89,18 @@ impl Snapshot {
     pub fn quick(page: u32) -> Quick {
         match page {
             1 => Quick::Wifi, 2 => Quick::Bluetooth, 3 => Quick::Sound,
-            4 => Quick::Power, 5 => Quick::Tray, 6 => Quick::Background,
-            7 => Quick::Vpn, 8 => Quick::Access, 9 => Quick::Project, _ => Quick::Main,
+            4 => Quick::Power, 5 => Quick::Background,
+            6 => Quick::Vpn, 7 => Quick::Access, 8 => Quick::Project,
+            9 => Quick::Usage, 10 => Quick::Start, _ => Quick::Main,
         }
     }
     pub fn read(&self, previous: Option<&State>) -> State {
         let mut st = State {
             tile_page: self.tile_page.min(1), reading_brightness: self.reading_brightness != 0,
             password_length: (self.password_length >= 0).then_some(self.password_length.min(64) as usize),
+            usage: Usage::default(), start: Start::default(), page: self.page(),
             options: Vec::new(), toggles: Vec::new(),
-            pal: Palette::new(self.dark != 0, readable(rgb(self.accent)), 0.70),
+            pal: Palette::new(self.dark != 0, rgb(self.accent), 0.62),
             net: Net {
                 name: self.network.read(), online: self.connected != 0, wireless: self.wireless != 0,
                 bars: self.bars, blocked: self.blocked != 0, wifi: toggle(self.wifi),
@@ -117,19 +136,7 @@ impl Snapshot {
             let name = row.name.read();
             match row.kind {
                 0 => {
-                    let available = !row.pixels.is_null() && (1..=512).contains(&row.width) && (1..=512).contains(&row.height);
-                    let image = available.then(|| {
-                        let bytes = (row.width * row.height * 4) as usize;
-                        // SAFETY: the host bounds-checks the pixel count before passing the pointer.
-                        let data = unsafe { std::slice::from_raw_parts(row.pixels, bytes) };
-                        // Reuse Direct2D resources only for identical pixels, never a borrowed pointer.
-                        if let Some(old) = previous.and_then(|s| s.tray.get(st.tray.len())).and_then(|i| i.image.as_ref()) {
-                            if old.w == row.width && old.h == row.height && old.bgra == data {
-                                return old.clone();
-                            }
-                        }
-                        Bitmap::new(row.width, row.height, data.to_vec())
-                    });
+                    let image = row.image(previous.and_then(|s| s.tray.get(st.tray.len())).and_then(|i| i.image.as_ref()));
                     st.tray.push(Tray { tip: name, image });
                 }
                 1 => st.net.networks.push(Network {
@@ -149,6 +156,20 @@ impl Snapshot {
                 5 => st.plans.push(Plan { id: st.plans.len(), name, active }),
                 6 => st.options.push((name, toggle(row.value))),
                 7 => st.toggles.push((row.value as u32, active)),
+                8 => {
+                    if let Some(used) = st.usage.rings.get_mut(row.secondary as usize) {
+                        *used = (0..=100).contains(&row.value).then_some(row.value as f32 / 100.);
+                    }
+                    st.usage.refreshing = active;
+                },
+                9 => st.usage.lines.push(Limit { title: name, reset: String::new(), used: row.value.clamp(0, 100) as f32 / 100. }),
+                10 => if let Some(limit) = st.usage.lines.last_mut() { limit.reset = name; },
+                11 => { st.start.query = name; st.start.synced = active; },
+                12 | 13 => {
+                    let old = previous.and_then(|s| s.start.tiles.get(st.start.tiles.len()));
+                    st.start.tiles.push(AppTile { name, header: row.kind == 12, pinned: active,
+                        image: row.image(old.and_then(|i| i.image.as_ref())) });
+                },
                 _ => {}
             }
         }

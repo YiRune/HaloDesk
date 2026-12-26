@@ -341,7 +341,7 @@ struct StatusGlass {
 
 // Only these seven items belong to Smooth's collapsed Status island.
 // The separate tray pin row and the app strip have their own surfaces.
-static_assert(sizeof(DockStatusLayout) == 128, "Keep the layout in sync with Rust snapshot.rs::StatusLayout");
+static_assert(sizeof(DockStatusLayout) == 144, "Keep the layout in sync with Rust snapshot.rs::StatusLayout");
 static_assert(static_cast<unsigned>(dock::Edge::Bottom) == 0 && static_cast<unsigned>(dock::Edge::Top) == 1 &&
               static_cast<unsigned>(dock::Edge::Left) == 2 && static_cast<unsigned>(dock::Edge::Right) == 3);
 constexpr std::size_t StatusSlotIndex(dock::Kind kind) {
@@ -371,6 +371,10 @@ struct StatusArtwork {
             const auto& b = next.slots[n];
             if (a.x != b.x || a.y != b.y || a.width != b.width || a.height != b.height) return false;
         }
+        if (layout.usage.x != next.usage.x || layout.usage.y != next.usage.y ||
+            layout.usage.width != next.usage.width || layout.usage.height != next.usage.height) return false;
+        if (next.usage.width > 0.f &&
+            (data.usageRings != state.usageRings || data.usagePercent != state.usagePercent || data.usageAccent != state.usageAccent)) return false;
         // Native pulses and tooltip changes don't alter the foreground.
         const auto shown = [&](dock::Kind kind) { return layout.slots[StatusSlotIndex(kind)].width > 0.f; };
         if (shown(dock::Kind::Network) && (data.network != state.network || data.networkConnected != state.networkConnected ||
@@ -561,9 +565,10 @@ struct DockWindow::Impl {
     // The two islands share the existing layered HWND pair. Its origin follows
     // the outermost carrier so the fixed-size icon DIB can follow either edge.
     dock_motion::Carrier apps, status;
-    DockSpring statusLift, statusPress{1, 0};
+    DockSpring statusLift, statusPress{1, 0}, usageHighlight;
     std::size_t statusFirst = None, quickFirst = None, quickLast = None;
     bool statusExpanded = false;
+    bool usageHover = false, usagePressed = false;
     float stageOffset = 0;
     StatusType statusType;
     StatusArtwork statusArt;
@@ -689,9 +694,31 @@ struct DockWindow::Impl {
         if (StatusZoneItem(kind)) return RestItemWidth(items, index);
         return ItemWidth(items[index], scale);
     }
+    void ResetUsageState(bool releaseCapture = false) {
+        const bool wasPressed = usagePressed;
+        usageHover = false;
+        usagePressed = false;
+        usageHighlight = {};
+        if (releaseCapture && wasPressed && icons && GetCapture() == icons) ReleaseCapture();
+    }
+    bool HasUsageSlot() const noexcept { return static_cast<bool>(ports.openUsage) && statusFirst != None; }
+    float UsageAdvance() const noexcept { return ports.openUsage ? (DockWindow::UsageWidth + DockWindow::StatusGap) : 0.f; }
+    WidgetRect UsageSlot() const {
+        if (!HasUsageSlot()) return {};
+        const auto zone = StatusRest();
+        const float cross = zone.height - 2 * StatusInset;
+        const float inset = std::max(0.f, (cross - DockWindow::UsageWidth) * .5f);
+        return {zone.x + StatusPadding, zone.y + StatusInset + inset,
+                DockWindow::UsageWidth, DockWindow::UsageWidth};
+    }
+    bool HitUsage(float x, float y) const {
+        if (!HasUsageSlot() || hiding || statusExpanded || status.opacity <= 0.f) return false;
+        const auto slot = StatusFrame(UsageSlot());
+        return x >= slot.x && x < slot.x + slot.width && y >= slot.y && y < slot.y + slot.height;
+    }
     WidgetRect StatusRest() const {
         if (statusFirst >= layoutX.size()) return {};
-        const float x = barLeft + layoutX[statusFirst] - StatusPadding;
+        const float x = barLeft + layoutX[statusFirst] - UsageAdvance() - StatusPadding;
         return {x, Headroom + (BarHeight - StatusHeight) * .5f, barLeft + barWidth - x, StatusHeight};
     }
     WidgetRect AppsRest() const {
@@ -720,7 +747,7 @@ struct DockWindow::Impl {
         const float margin = StatusGlass::Reach * status.scale * statusPress.value;
         const float dx = std::abs(x - MidX(zone)) - zone.width * .5f;
         const float dy = std::abs(y - MidY(zone)) - zone.height * .5f;
-        return std::max(dx, dy) > 0.f && std::max(dx, dy) <= margin && HitAt(x, y) == None;
+        return std::max(dx, dy) > 0.f && std::max(dx, dy) <= margin && HitAt(x, y) == None && !HitUsage(x, y);
     }
     WidgetRect StatusSlot(std::size_t index) const {
         const auto zone = StatusRest();
@@ -824,8 +851,14 @@ struct DockWindow::Impl {
     float Spacing() const { return static_cast<float>(look.iconSpacing); }
     float RestWidth() const {
         float width = Width(items, Spacing());
-        for (std::size_t i = 0; i < items.size(); ++i)
-            if (StatusZoneItem(items[i].kind)) width += SlotWidth(i) - RestItemWidth(items, i);
+        bool hasStatus = false;
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            if (StatusZoneItem(items[i].kind)) {
+                hasStatus = true;
+                width += SlotWidth(i) - RestItemWidth(items, i);
+            }
+        }
+        if (hasStatus && ports.openUsage) width += DockWindow::UsageWidth + DockWindow::StatusGap;
         return width;
     }
     float GapWidth() const { return gap.value * (IconSize + Spacing()); }
@@ -849,7 +882,10 @@ struct DockWindow::Impl {
             const float scale = MotionOf(i).scale.value;
             const float width = SlotWidth(i, scale);
             if (StatusZoneItem(kind)) {
-                if (statusFirst == None) statusFirst = i;
+                if (statusFirst == None) {
+                    statusFirst = i;
+                    x += UsageAdvance();
+                }
                 if (QuickClusterItem(kind)) {
                     if (quickFirst == None) quickFirst = i;
                     quickLast = i;
@@ -876,8 +912,13 @@ struct DockWindow::Impl {
     // The rest-layout position (bar-relative) shown at animated position q.
     float RestOf(float q) const {
         float restX = Lead(items);
+        bool sawStatus = false;
         for (std::size_t n = 0; n < order.size(); ++n) {
             const auto i = order[n];
+            if (!sawStatus && StatusZoneItem(items[i].kind)) {
+                sawStatus = true;
+                restX += UsageAdvance();
+            }
             const float restWidth = SlotWidth(i);
             const float stepGap = (n + 1 < order.size()) ? StepGap(items[i], items[order[n + 1]], Spacing()) : Spacing();
             const auto* found = FindMotion(i);
@@ -1039,6 +1080,7 @@ struct DockWindow::Impl {
         }
         if (desktopLayer.Covered()) {
             hovering = false;
+            ResetUsageState(true);
             HidePreview();
             ResetMaterial();
         } else {
@@ -1162,6 +1204,7 @@ struct DockWindow::Impl {
             pendingRestore = false;
             SnapDock(false);
             hovering = false;
+            ResetUsageState(true);
             HidePreview();
             acrylicCache.Reset();
             material.Detach();
@@ -1218,6 +1261,7 @@ struct DockWindow::Impl {
         const float previousPointerX = pointerX, previousPointerY = pointerY;
         const bool hadPointer = hovering && previousPointerX > -1e8f && previousPointerY > -1e8f;
         pressed = hover = None;
+        ResetUsageState(true);
         bloom = {};
         HidePreview();
         std::map<std::string, Motion> kept;
@@ -1289,6 +1333,7 @@ struct DockWindow::Impl {
                 pressed = None;
                 if (GetCapture() == icons) ReleaseCapture();
             }
+            ResetUsageState(true);
             for (const auto i : order)
                 if (inStatus(i)) MotionOf(i).highlight = {};
         }
@@ -1322,6 +1367,8 @@ struct DockWindow::Impl {
             trayStatus.batteryPercent == next.batteryPercent &&
             trayStatus.batteryTooltip == next.batteryTooltip &&
             trayStatus.batteryLabel == next.batteryLabel &&
+            trayStatus.usageRings == next.usageRings && trayStatus.usagePercent == next.usagePercent &&
+            trayStatus.usageAccent == next.usageAccent &&
             trayStatus.inputTooltip == next.inputTooltip && trayStatus.clockTooltip == next.clockTooltip) return;
         const bool themeChanged = trayStatus.lightTheme != next.lightTheme;
         const bool wasAlerting = trayStatus.trayHasAttention || trayStatus.clockNotificationCount > 0;
@@ -1338,7 +1385,10 @@ struct DockWindow::Impl {
                 Anchor();
             }
             SyncRestBounds();
-            if (pointerKnown && !contextMenuOpen && dragged == None) hover = HitAt(pointerX, pointerY);
+            if (pointerKnown && !contextMenuOpen && dragged == None) {
+                usageHover = !hiding && !ExpandedAt(pointerX, pointerY) && HitUsage(pointerX, pointerY);
+                hover = usageHover ? None : HitAt(pointerX, pointerY);
+            }
         }
         if (themeChanged && previewIndex != None) RepaintPreviewChrome();
         if (startPulse && !reducedMotion) attentionPulseUntil = AnimationSeconds() + 2.4;
@@ -1366,25 +1416,32 @@ struct DockWindow::Impl {
         const float unscaled = pivot + (pointerX - pivot - apps.x) / apps.scale;
         const float pointerRest = layoutX.size() == items.size() ? RestOf(unscaled - barLeft) : -1e9f;
         const bool feedback = dragged == None && gapSlot == None && dropCollection.empty() && !hiding;
-        const bool onStatus = hover < items.size() && StatusZoneItem(items[hover].kind);
+        const bool onStatus = usageHover || (hover < items.size() && StatusZoneItem(items[hover].kind));
         // A press and release can land between two VBlanks. Give a quick tap
         // enough time for the spring to start without delaying its action.
         const auto pressIndex = pressed == None && now - bloom.start < .04 ? bloom.item : pressed;
-        const bool downStatus = pressIndex < items.size() && StatusZoneItem(items[pressIndex].kind);
+        const bool downStatus = usagePressed || (pressIndex < items.size() && StatusZoneItem(items[pressIndex].kind));
         const bool effectsOff = reducedMotion || window_layer::balancedIdle;
         moving |= statusLift.Step(onStatus && feedback && !effectsOff ? smooth::Lift : 0.f,
                                   dt, smooth::Follow, .01f, effectsOff);
         moving |= statusPress.Step(downStatus && feedback && !effectsOff ? smooth::PressScale : 1.f,
                                    dt, downStatus ? smooth::Feedback : smooth::Bounce, .0005f, effectsOff);
+        moving |= usageHighlight.Step(feedback && usageHover ? 1.f : 0.f,
+                                      dt, smooth::Feedback, .005f, effectsOff);
         if (bloom.item != None) {
             if (!feedback || effectsOff || now - bloom.start >= smooth::Bloom) bloom = {};
             else moving = true;
         }
         float restX = Lead(items);
+        bool sawStatus = false;
         const bool hadAttention = (!statusExpanded && (trayStatus.trayHasAttention || trayStatus.clockNotificationCount > 0)) ||
             std::any_of(items.begin(), items.end(), [](const dock::Item& it) { return it.attention; });
         for (std::size_t n = 0; n < order.size(); ++n) {
             const auto i = order[n];
+            if (!sawStatus && StatusZoneItem(items[i].kind)) {
+                sawStatus = true;
+                restX += UsageAdvance();
+            }
             const float restWidth = SlotWidth(i);
             const float stepGap = (n + 1 < order.size()) ? StepGap(items[i], items[order[n + 1]], spacing) : spacing;
             auto& m = MotionOf(i);
@@ -1419,10 +1476,12 @@ struct DockWindow::Impl {
         // A stationary pointer can still meet a different sprite as the wave
         // passes underneath it. Do not restart the preview dwell on each frame.
         if (wasCarrying && pointerKnown && !hiding && !contextMenuOpen && dragged == None) {
-            const auto hit = HitAt(pointerX, pointerY);
-            if (hit != hover) {
+            const bool overUsage = !ExpandedAt(pointerX, pointerY) && HitUsage(pointerX, pointerY);
+            const auto hit = overUsage ? None : HitAt(pointerX, pointerY);
+            if (hit != hover || overUsage != usageHover) {
+                usageHover = overUsage;
                 hover = hit;
-                hovering = hit != None;
+                hovering = overUsage || hit != None;
                 SyncPreview();
                 moving = true;
             }
@@ -1588,6 +1647,8 @@ struct DockWindow::Impl {
         }
         if (hasStatus && status.opacity > 0.f) DrawStatusZone();
         if (labelled != None && previewIndex == None && !hiding && (!carrying || hideAlpha >= .99f)) DrawLabel(labelled);
+        else if (usageHover && HasUsageSlot() && !statusExpanded && dragged == None && gapSlot == None &&
+                 dropCollection.empty() && previewIndex == None && !hiding && (!carrying || hideAlpha >= .99f)) DrawUsageLabel();
         if (dragged != None) PaintGhost();
         const unsigned surfaceWidth = iconCanvas->SurfaceWidth(), surfaceHeight = iconCanvas->SurfaceHeight();
         void* targetPixels = iconSurface.LockTarget(surfaceWidth, surfaceHeight);
@@ -1730,6 +1791,14 @@ struct DockWindow::Impl {
         // Advance from the capsule's own left/top edge. Subtracting two
         // moving screen positions would add rounding noise to the cache key.
         float along = StatusPadding;
+        if (ports.openUsage) {
+            constexpr float cross = StatusHeight - 2 * StatusInset;
+            const float side = DockWindow::UsageWidth;
+            const float crossOffset = StatusInset + std::max(0.f, (cross - side) * .5f);
+            result.usage = vertical ? WidgetRect{crossOffset, along, side, side}
+                                    : WidgetRect{along, crossOffset, side, side};
+            along += side + StatusGap;
+        }
         for (const auto i : order) {
             const auto kind = items[i].kind;
             const auto index = StatusSlotIndex(kind);
@@ -1825,6 +1894,10 @@ struct DockWindow::Impl {
 
         // Smooth's chunks have no rules between them. Each 32 DIP hot area
         // sits under its contents, including the single shared quick group.
+        if (HasUsageSlot() && usageHighlight.value > 0.f) {
+            const auto plate = Physical(UsageSlot());
+            canvas.Rounded(plate, std::min(plate.width, plate.height) * .5f, c.ink, c.glow * a * usageHighlight.value);
+        }
         for (const auto i : order) {
             if (!StatusZoneItem(items[i].kind)) continue;
             if (Group(i) == i) {
@@ -1836,6 +1909,19 @@ struct DockWindow::Impl {
             }
         }
         const bool rendered = DrawStatusImage(zone, a);
+        if (!rendered && HasUsageSlot()) {
+            const auto box = Physical(UsageSlot());
+            const auto ring = CenteredBox(box, 18.f, 18.f);
+            const bool hasUsage = trayStatus.usagePercent >= 0;
+            const int remaining = hasUsage ? (100 - std::clamp(trayStatus.usagePercent, 0, 100)) : -1;
+            const bool high = hasUsage && trayStatus.usagePercent >= 90;
+            const auto accent = trayStatus.usageAccent & 0xffffffu;
+            const auto color = high ? (trayStatus.lightTheme ? 0xdc2626u : 0xf87171u)
+                                    : (hasUsage ? accent : c.text);
+            canvas.StrokeRounded(ring, 9.f, color, a * (hasUsage ? .85f : c.dim), 1.6f);
+            const std::wstring text = hasUsage ? std::to_wstring(remaining) : std::wstring(L"AI");
+            statusType.Paint(canvas, dpi, text, ring, 8.f, color, a, true, false, true);
+        }
         for (const auto i : order) {
             const auto kind = items[i].kind;
             if (!StatusZoneItem(kind)) continue;
@@ -2516,6 +2602,29 @@ struct DockWindow::Impl {
         mirrors[source.get()] = {source, result};
         return result;
     }
+    void DrawUsageLabel() {
+        const auto icon = Physical(StatusFrame(UsageSlot()));
+        const std::wstring rawLabel = trayStatus.usagePercent >= 0
+            ? (L"AI 最低剩余 " + std::to_wstring(100 - std::clamp(trayStatus.usagePercent, 0, 100)) + L"%")
+            : std::wstring(L"AI 额度");
+        const float textSpace = Vertical()
+            ? (look.edge == dock::Edge::Left ? SurfaceDepth - icon.x - icon.width : icon.x) - 28
+            : 260.f;
+        const auto text = FitText(*iconCanvas, rawLabel, std::max(24.f, textSpace), 12);
+        const float width = iconCanvas->MeasureText(text, 12) + 20, height = 24;
+        float x = MidX(icon) - width / 2;
+        float y = MidY(icon) - height / 2;
+        switch (look.edge) {
+        case dock::Edge::Top: y = icon.y + icon.height + 8; break;
+        case dock::Edge::Left: x = icon.x + icon.width + 8; break;
+        case dock::Edge::Right: x = icon.x - width - 8; break;
+        default: y = icon.y - height - 8; break;
+        }
+        x = std::clamp(x, 0.f, std::max(0.f, (Vertical() ? SurfaceDepth : overlayWidth) - width));
+        y = std::clamp(y, 0.f, std::max(0.f, (Vertical() ? overlayWidth : SurfaceDepth) - height));
+        iconCanvas->Rounded({x, y, width, height}, 8, 0x1c1c1e, .72f);
+        iconCanvas->Text(text, {x, y, width, height}, 12, 0xffffff, .95f, false, WidgetTextAlign::Center);
+    }
     void DrawLabel(std::size_t i) {
         const auto icon = IconRect(i);
         std::wstring rawLabel;
@@ -2607,8 +2716,10 @@ struct DockWindow::Impl {
     }
     void Pointer(float x, float y) {
         if (contextMenuOpen) return;
-        const auto hit = HitAt(x, y);
-        hovering = dragged != None || hit != None ||
+        const bool overUsage = !hiding && !ExpandedAt(x, y) && HitUsage(x, y);
+        const auto hit = overUsage ? None : HitAt(x, y);
+        usageHover = overUsage;
+        hovering = dragged != None || overUsage || hit != None ||
                    (!hiding && !ExpandedAt(x, y) && y >= Headroom && y <= Headroom + BarHeight &&
                     x >= barLeft && x <= barLeft + barWidth);
         pointerKnown = true;
@@ -2646,7 +2757,7 @@ struct DockWindow::Impl {
             }
             return;
         }
-        hovering = false; hover = None; SyncPreview(); Animate();
+        hovering = false; hover = None; usageHover = false; SyncPreview(); Animate();
     }
     void SetContextMenuOpen(bool open) {
         if (contextMenuOpen == open) return;
@@ -2832,6 +2943,7 @@ struct DockWindow::Impl {
         if (!dropCollection.empty()) {
             gapSlot = hover = None;
             hovering = false;
+            ResetUsageState(false);
             HidePreview();
             Animate();
             return;
@@ -2906,6 +3018,7 @@ struct DockWindow::Impl {
         SnapDock(true);
         statusFirst = quickFirst = quickLast = None;
         statusExpanded = false;
+        ResetUsageState(false);
         statusType = {};
         statusArt = {};
         statusArtDirty = true;
@@ -3112,6 +3225,7 @@ struct DockWindow::Impl {
             self->dropCollection.clear();self->gapSlot=None;self->SetDropHover({});
             self->RequestPaint();
             self->pressed = self->middlePressed = None;
+            self->ResetUsageState(false);
             self->bloom = {};
             self->Animate();
             return 0;
@@ -3175,7 +3289,17 @@ struct DockWindow::Impl {
             if (self->dragged == None) self->Leave();
             return 0;
         case WM_LBUTTONDOWN: {
-            const auto hit = self->HitAt(self->Dip(l, false), self->Dip(l, true));
+            const float x = self->Dip(l, false), y = self->Dip(l, true);
+            if (!self->ExpandedAt(x, y) && self->HitUsage(x, y)) {
+                self->pressed = None;
+                self->usagePressed = true;
+                self->HidePreview();
+                SetCapture(hwnd);
+                self->Animate();
+                return 0;
+            }
+            self->usagePressed = false;
+            const auto hit = self->HitAt(x, y);
             self->pressed = hit;
             self->HidePreview();
             self->pressPoint = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
@@ -3184,6 +3308,17 @@ struct DockWindow::Impl {
             return 0;
         }
         case WM_LBUTTONUP: {
+            const bool wasUsagePressed = self->usagePressed;
+            self->usagePressed = false;
+            if (wasUsagePressed) {
+                if (GetCapture() == hwnd) ReleaseCapture();
+                const float x = self->Dip(l, false), y = self->Dip(l, true);
+                if (!self->ExpandedAt(x, y) && self->HitUsage(x, y) && self->ports.openUsage) {
+                    self->ports.openUsage();
+                }
+                self->Animate();
+                return 0;
+            }
             const bool wasDragging = self->dragged != None;
             const auto pressed = self->pressed;
             self->pressed = None;
@@ -3213,13 +3348,24 @@ struct DockWindow::Impl {
             return 0;
         }
         case WM_MBUTTONDOWN: {
-            const auto hit = self->HitAt(self->Dip(l, false), self->Dip(l, true));
+            const float x = self->Dip(l, false), y = self->Dip(l, true);
+            if (!self->ExpandedAt(x, y) && self->HitUsage(x, y)) {
+                self->middlePressed = None;
+                self->HidePreview();
+                return 0;
+            }
+            const auto hit = self->HitAt(x, y);
             self->middlePressed = hit;
             self->HidePreview();
             return 0;
         }
         case WM_MBUTTONUP: {
-            const auto hit = self->HitAt(self->Dip(l, false), self->Dip(l, true));
+            const float x = self->Dip(l, false), y = self->Dip(l, true);
+            if (!self->ExpandedAt(x, y) && self->HitUsage(x, y)) {
+                self->middlePressed = None;
+                return 0;
+            }
+            const auto hit = self->HitAt(x, y);
             const auto prev = std::exchange(self->middlePressed, None);
             if (hit != None && hit == prev && self->ports.middleClick) self->ports.middleClick(hit);
             return 0;
@@ -3231,7 +3377,7 @@ struct DockWindow::Impl {
                 const LPARAM pt = MAKELPARAM(client.x, client.y);
                 const float x = self->Dip(pt, false);
                 const float y = self->Dip(pt, true);
-                if (self->ExpandedAt(x, y)) return 0;
+                if (self->ExpandedAt(x, y) || self->HitUsage(x, y)) return 0;
                 const auto hit = self->HitAt(x, y);
                 const bool onBar = y >= Headroom && y <= Headroom + BarHeight &&
                                    x >= self->barLeft && x <= self->barLeft + self->barWidth;
@@ -3244,15 +3390,17 @@ struct DockWindow::Impl {
         }
         case WM_CAPTURECHANGED:
             if (self->dragged != None && reinterpret_cast<HWND>(l) != hwnd) self->EndDrag(false);
-            if (self->pressed != None) self->Animate();
+            if (self->pressed != None || self->usagePressed) self->Animate();
             self->pressed = None;
+            self->usagePressed = false;
             self->middlePressed = None;
             return 0;
         case WM_KEYDOWN:
             if (w == VK_ESCAPE && self->dragged != None) { ReleaseCapture(); return 0; }
             break;
         case WM_RBUTTONUP: {
-            if (self->ExpandedAt(self->Dip(l, false), self->Dip(l, true))) return 0;
+            const float x = self->Dip(l, false), y = self->Dip(l, true);
+            if (self->ExpandedAt(x, y) || self->HitUsage(x, y)) return 0;
             self->HidePreview();
             POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
             ClientToScreen(hwnd, &point);

@@ -31,9 +31,9 @@ test('Dock running-area switch uses the real page, acknowledgement and saved sta
             if(!fail){
               if(['showRunning','runningPreview','showStartMenu','launchpadEnabled','summonEnabled','reflection'].includes(key))state[key]=value==='true';
               else if(['screen','reflectionRatio','reflectionTransparency'].includes(key))state[key]=Number(value);
-              else if(['material','edge','summonMode'].includes(key))state[key]=value;
+              else if(['material','edge','summonMode','startMenuAction'].includes(key))state[key]=value;
               else if(key==='summonShortcut')Object.assign(state,{summonShortcutCode:Number(value),summonHotkeyRegistered:!!Number(value)});
-              else if(key==='reset')Object.assign(state,{screen:1,showRunning:true,showStartMenu:true,launchpadEnabled:true,edge:'bottom',material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,
+              else if(key==='reset')Object.assign(state,{screen:1,showRunning:true,showStartMenu:true,startMenuAction:'smooth',launchpadEnabled:true,edge:'bottom',material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,
                 iconScale:100,position:50,bottomOffset:0,iconSpacing:10,launchpadScale:100,launchpadIconScale:100});
               else throw new Error(`Unexpected Dock action ${key}`);
               localStorage.setItem('dock-running-area-test',JSON.stringify(state));
@@ -96,6 +96,18 @@ test('Dock running-area switch uses the real page, acknowledgement and saved sta
           report.passed=true;
           return;
         }
+        const startOptions = page.locator('[data-dock-start-action-row]');
+        const choice = name => startOptions.locator('[data-dock-start-action="' + name + '"]');
+        assert.equal(await choice('smooth').getAttribute('aria-pressed'), 'true');
+        assert.ok(await startOptions.evaluate(row => row.scrollWidth <= row.clientWidth + 1),
+          'start choices and note fit the settings column');
+        for (const action of ['windows', 'launchpad', 'smooth']) {
+          await choice(action).click();
+          assert.equal(await page.evaluate(() => runningAreaFixture.pending), 'v1|dock|startMenuAction|' + action);
+          await page.evaluate(() => runningAreaFixture.reply());
+          assert.equal(await choice(action).getAttribute('aria-pressed'), 'true');
+        }
+        report.cases.push('Smooth, Windows and launchpad Start routing');
         if(resetOnly){
           const preview=page.locator('[data-dock-running-style]').getByRole('button',{
             name:language==='en'?'Preview':'预览',exact:true,

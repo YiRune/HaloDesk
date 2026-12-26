@@ -11,7 +11,7 @@ struct Text {
     std::size_t size;
     Text(const std::wstring& text) : data(text.data()), size(text.size()) {}
 };
-enum class RowKind : unsigned { Tray, Network, Paired, Output, Session, Plan, Option, Toggle };
+enum class RowKind : unsigned { Tray, Network, Paired, Output, Session, Plan, Option, Toggle, Usage, Limit, Reset, Search, Group, App };
 struct Row {
     Text name;
     const void* pixels = nullptr;
@@ -42,7 +42,8 @@ struct Hits {
     float scroll = 0, limit = 0;
     explicit Hits(PanelView& v) {
         // Only visible controls are exported, including at most 1 target per tray item.
-        v.spots.resize(64 + v.devices.tray.size() + v.devices.power.plans.size());
+        v.spots.resize(96 + v.devices.tray.size() + v.devices.power.plans.size() +
+                       v.devices.outputs.size() + 2 * v.devices.mixer.size() + v.options.size());
         data = v.spots.data();
         capacity = v.spots.size();
     }
@@ -54,7 +55,7 @@ struct Hits {
     }
 };
 static_assert(sizeof(Row) == 48 && sizeof(Snapshot) == 232 && sizeof(Counts) == 32);
-static_assert(sizeof(DockStatusLayout) == 128 && sizeof(PanelGeometry) == 56);
+static_assert(sizeof(DockStatusLayout) == 144 && sizeof(PanelGeometry) == 56);
 static_assert(std::is_trivially_copyable_v<Spot> && sizeof(Spot) == 32 && sizeof(Hits) == 48);
 
 extern "C" {
@@ -69,8 +70,7 @@ int hd_panel_tick(void*, WidgetRect*);
 void hd_panel_hit(const void*, float*, float*, Target*);
 }
 
-bool HasPixels(const TrayItem& item) {
-    const auto& image = item.image;
+bool HasPixels(const std::shared_ptr<const WidgetBitmap>& image) {
     return image && image->width && image->height && image->width <= 512 && image->height <= 512 &&
            image->pixels.size() == image->width * image->height;
 }
@@ -81,10 +81,10 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
     const auto& s = v.status;
     rows.reserve(d.tray.size() + d.wireless.networks.size() + d.paired.size() +
                  d.outputs.size() + d.mixer.size() + d.power.plans.size() + v.options.size() + v.toggles.size());
-    for (const auto& item : d.tray) {
+    if (v.page == Page::Background) for (const auto& item : d.tray) {
         Row r{item.label, nullptr, 0, 0, RowKind::Tray, 0, 0, 0};
         const auto& image = item.image;
-        if (HasPixels(item)) {
+        if (HasPixels(image)) {
             r.pixels = image->pixels.data();
             r.width = image->width;
             r.height = image->height;
@@ -92,7 +92,7 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
         rows.push_back(r);
     }
     for (const auto& net : d.wireless.networks)
-        rows.push_back({net.ssid, nullptr, 0, 0, RowKind::Network, net.signal, net.connected, net.secure});
+        rows.push_back({net.displayName.empty() ? net.ssid : net.displayName, nullptr, 0, 0, RowKind::Network, net.signal, net.connected, net.secure});
     for (const auto& device : d.paired)
         rows.push_back({device.name, nullptr, 0, 0, RowKind::Paired, device.battery.value_or(-1), device.connected, device.paired});
     for (const auto& out : d.outputs)
@@ -111,7 +111,28 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
                 static_cast<int>(PanelView::Toggles[i]), *v.toggles[i], 0});
         }
     }
-    static const std::wstring caps = L"A", english = L"EN";
+    static const std::wstring caps = L"A", english = L"EN", emptyName;
+    for (unsigned i = 0; i < v.usage.rings.size(); ++i)
+        rows.push_back({emptyName, nullptr, 0, 0, RowKind::Usage, v.usage.rings[i], v.usage.refreshing, i});
+    if (v.page == Page::Usage && v.usage.lines) {
+        for (const auto& line : *v.usage.lines) {
+            rows.push_back({line.title, nullptr, 0, 0, RowKind::Limit, line.used, 0, 0});
+            rows.push_back({line.reset, nullptr, 0, 0, RowKind::Reset, 0, 0, 0});
+        }
+    }
+    if (v.page == Page::Start) {
+        rows.reserve(rows.size() + v.start.size() + 1);
+        rows.push_back({v.search, nullptr, 0, 0, RowKind::Search, 0, v.synced, 0});
+        for (const auto& tile : v.start) {
+            Row row{tile.name, nullptr, 0, 0, tile.header ? RowKind::Group : RowKind::App, 0, tile.pinned, 0};
+            if (HasPixels(tile.image)) {
+                row.pixels = tile.image->pixels.data();
+                row.width = tile.image->width;
+                row.height = tile.image->height;
+            }
+            rows.push_back(row);
+        }
+    }
     return {v.networkName, s.date, s.time, s.imeBadge, s.capsLock ? caps : s.input.empty() ? english : s.input,
             v.message, s.batteryLabel, &v.layout,
             rows.data(), rows.size(), static_cast<unsigned>(v.page), v.theme.accent, v.theme.dark,

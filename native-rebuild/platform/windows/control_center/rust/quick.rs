@@ -37,14 +37,14 @@ pub struct Counts {
 }
 pub fn size(n: &Counts, ctx: Ctx, q: Quick) -> (f32, f32) {
     let h = match q {
+        Quick::Start => return (640., 620.),
+        Quick::Usage => 396.,
         Quick::Main => {
             let sliders = 2.0; // Reserve the display row before the worker reports brightness.
-            let rows = n.tray.div_ceil(TRAY_COLS as u32) as f32;
-            PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + 2.0 * 66.0 + 8.0 + 12.0 + if n.tray > 0 { 28.0 + rows * 42.0 + 8.0 } else { 0.0 } + 36.0
+            PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + 152.0 + 36.0
         }
         Quick::Background => PAD * 2.0 + 36.0 + (n.tray as usize).max(1).div_ceil(TRAY_COLS) as f32 * 42.0,
         Quick::Wifi | Quick::Bluetooth | Quick::Access | Quick::Project | Quick::Vpn => 440.0,
-        Quick::Tray => (PAD * 2.0 + 48.0 + (n.tray as usize).max(1) as f32 * 46.0).min(500.0),
         Quick::Sound => (PAD * 2.0 + 48.0 + 46.0 + 28.0 + n.outputs as f32 * 44.0 + 44.0 + n.sessions.max(1) as f32 * 56.).min(620.0),
         Quick::Power => PAD * 2.0 + 48.0 + if n.battery != 0 { 76.0 } else { 0.0 } + if n.mode != 0 { 28.0 + 40.0 + 12.0 } else { 0.0 } + 28.0 + n.plans as f32 * 42.0 + 44.0,
     };
@@ -54,19 +54,17 @@ pub fn size(n: &Counts, ctx: Ctx, q: Quick) -> (f32, f32) {
 pub fn draw(ui: &mut Ui, q: Quick) {
     let a = ui.p.area().inset(PAD, PAD);
     match q {
+        Quick::Start => crate::start::draw(ui),
+        Quick::Usage => crate::usage::draw(ui, a),
         Quick::Main => main(ui, a),
         Quick::Background => {
             let mut a = a;
-            tray_grid(ui, &mut a);
-        }
-        Quick::Tray => {
-            let mut a = a;
-            head(ui, &mut a, "后台应用", None);
-            let n = ui.st.tray.len();
-            if n == 0 {
+            ui.text("后台应用", a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, ui.c.dim);
+            a.cut_bottom(8.0);
+            if ui.st.tray.is_empty() {
                 ui.center("暂无后台应用", a, 13.0, 400, ui.c.dim);
             } else {
-                ui.out.body = Some((a, n as f32 * 46.0));
+                ui.out.body = Some((a, ui.st.tray.len().div_ceil(TRAY_COLS) as f32 * 42.0));
             }
         }
         Quick::Wifi => wifi(ui, a),
@@ -151,6 +149,13 @@ pub fn mode_name(m: Mode) -> &'static str {
     }
 }
 
+fn slider_row(a: &mut Rect) -> (Rect, Rect) {
+    let mut bar = a.cut_top(38.0);
+    let accessory = bar.cut_right(38.0);
+    bar.cut_right(6.0);
+    (bar, accessory)
+}
+
 fn main(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
     let n = &st.net;
@@ -196,8 +201,9 @@ fn main(ui: &mut Ui, mut a: Rect) {
     let saver = st.battery.is_some_and(|b| b.saver) || st.mode == Some(Mode::Efficiency);
     wide(ui, row[1], if saver { g::LEAF } else { g::SPEED }, "电源", plan, saver, Command::Power.at(0), Some(Command::Power.at(2)));
     a.cut_top(12.0);
-    let display = a.cut_top(38.0);
+    let (display, level) = slider_row(&mut a);
     if let Some(s) = brightness(st, ui.ctx) {
+        ui.center(&percent(s.level), level, 12.0, 600, c.dim);
         ui.slider(display, s.level, Some(g::SUN), "亮度", Command::Brightness.at(0));
     } else {
         ui.p.fill(display, 19.0, c.card);
@@ -206,14 +212,12 @@ fn main(ui: &mut Ui, mut a: Rect) {
         let text = if st.reading_brightness { "正在读取亮度…" } else { "显示器亮度不可用" };
         ui.text(text, row, 12.5, 500, c.dim);
         if !st.reading_brightness {
-            ui.right("重试", row, 12.5, 500, c.accent);
-            ui.spot(display, "重新读取亮度", 19.0, Command::RetryBrightness.at(0));
+            ui.center("重试", level, 12.5, 500, c.accent);
+            ui.spot(rect(display.x, display.y, level.right() - display.x, display.h), "重新读取亮度", 19.0, Command::RetryBrightness.at(0));
         }
     }
     a.cut_top(10.0);
-    let mut volume = a.cut_top(38.0);
-    let button = volume.cut_right(38.0);
-    volume.cut_right(6.0);
+    let (volume, button) = slider_row(&mut a);
     ui.slider(volume, if st.sound.muted { 0.0 } else { st.sound.volume }, Some(volume_glyph(st)), "音量", if st.sound.available { Command::Volume.at(0) } else { Command::AudioSettings.at(0) });
     a.cut_top(10.0);
 
@@ -222,7 +226,7 @@ fn main(ui: &mut Ui, mut a: Rect) {
     toggle.role = Role::Toggle(st.mixer);
     toggle.tip = Some(label.into());
 
-    // Use the tile area so the volume control and the tray stay under the pointer.
+    // Use the tile area so the volume control stays under the pointer.
     let mut tiles = a.cut_top(152.0);
     if st.mixer {
         ui.text(label, tiles.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
@@ -230,32 +234,10 @@ fn main(ui: &mut Ui, mut a: Rect) {
         ui.out.body = Some((tiles, session_height(st)));
     } else {
         // Smooth cross-fades the replaceable body. Keep the sliders, the
-        // tray and the footer in the stationary chrome on either page.
+        // footer in the stationary chrome on either page.
         ui.out.body = Some((tiles, tiles.h));
     }
-    if !st.tray.is_empty() {
-        tray_grid(ui, &mut a);
-    }
     footer(ui, a);
-}
-
-fn tray_grid(ui: &mut Ui, a: &mut Rect) {
-        let c = ui.c;
-        let mut heading = a.cut_top(28.0).inset(4.0, 0.0);
-        let label = "调整顺序";
-        let width = ui.p.measure(label, 13.0, 600) + 40.0;
-        ui.button(heading.cut_right(width), Some(g::REORDER), label, Command::TrayPage.at(0));
-        ui.text("后台应用", heading, 12.5, 600, c.dim);
-        if ui.st.tray.is_empty() {
-            ui.center("暂无后台应用", a.cut_top(42.0), 13.0, 400, c.dim);
-        }
-        for start in (0..ui.st.tray.len()).step_by(TRAY_COLS) {
-            let row = start..(start + TRAY_COLS).min(ui.st.tray.len());
-            for (i, r) in row.zip(a.cut_top(42.0).columns(TRAY_COLS, 0.0)) {
-                tray_icon(ui, i, r.center(38.0, 38.0));
-            }
-        }
-        a.cut_top(8.0);
 }
 
 fn footer(ui: &mut Ui, mut a: Rect) {
@@ -418,18 +400,12 @@ pub fn body(ui: &mut Ui, q: Quick) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area();
     match q {
-        Quick::Tray => {
-            for i in 0..st.tray.len() {
-                let r = a.cut_top(46.0).inset(0.0, 2.0);
-                let label = tray_label(st, i);
-                ui.p.fill(r, 13.0, c.card);
-                let target = ui.spot(r, &label, 13.0, Command::Tray.at(i));
-                target.alt = Command::Tray.at(i);
-                let mut row = r.inset(12.0, 0.0);
-                ui.p.icon(g::REORDER, row.cut_right(22.0), 14.0, c.dim);
-                ui.picture(&IconRef::Tray(i), row.cut_left(22.0).center(16.0, 16.0));
-                row.cut_left(10.0);
-                ui.text(&label, row, 13.0, 500, c.text);
+        Quick::Background => {
+            for start in (0..st.tray.len()).step_by(TRAY_COLS) {
+                let row = start..(start + TRAY_COLS).min(st.tray.len());
+                for (i, r) in row.zip(a.cut_top(42.0).columns(TRAY_COLS, 0.0)) {
+                    tray_icon(ui, i, r.center(38.0, 38.0));
+                }
             }
         }
         Quick::Wifi => {
@@ -492,6 +468,8 @@ pub fn body(ui: &mut Ui, q: Quick) {
                 }
             }
         }
+        Quick::Start => crate::start::body(ui, a),
+        Quick::Usage => crate::usage::body(ui, a),
         Quick::Main if st.mixer => sessions(ui, a),
         Quick::Main => shortcuts(ui, a),
         _ => {}

@@ -20,6 +20,7 @@ struct WifiNetwork {
     std::string ssidBytes;
     std::wstring adapterName;
     unsigned bssType = 0, authentication = 0, cipher = 0;
+    std::wstring displayName;
 };
 
 struct WifiList {
@@ -38,6 +39,13 @@ struct PairedDevice {
 // Called on the panel's MTA worker, only when the respective page is opened.
 WifiList ReadWifiNetworks();
 std::vector<PairedDevice> ReadPairedDevices();
+
+// Pure normalization helper: deduplicates WLAN rows for the same network on
+// the same adapter without merging distinct raw SSIDs, BSS types, security
+// suites, saved profiles, or adapters. Preserves connection state, saved
+// profile metadata, disconnectability, and populates displayName to distinguish
+// intentionally separate rows sharing the same display SSID.
+std::vector<WifiNetwork> NormalizeWifiNetworks(const std::vector<WifiNetwork>& raw);
 
 // SelectWifi retains the existing disconnect / saved-profile click behaviour.
 bool SelectWifi(const WifiNetwork& network);

@@ -10,6 +10,7 @@
 #include "core/calendar/calendar_date.h"
 #include "vendor/nlohmann/json.hpp"
 #include <objbase.h>
+#include <imm.h>
 #include <gdiplus.h>
 #include <algorithm>
 #include <cmath>
@@ -1677,6 +1678,61 @@ void BrowserOverlayScenario(){
         visible(false,"legacy geometry-only classification reproduces invisible above-applications island");
         apply(monitor,true,0x15070000,QUNS_BUSY);
         visible(true,"current maximized-window classification restores the same native island");
+        // Verify recovery after suppression preserves window_layer::wanted and
+        // re-asserts topmost Z-order even when WM_CANCELMODE hides the HWND first.
+        policy={};policy.foreground=browser;policy.foreignForeground=true;policy.fullscreen.push_back(monitor);
+        layer::Update(policy);Pump(40);
+        expect(!IsWindowVisible(window.Handle())&&layer::windows.at(window.Handle()).wanted,
+               "suppression hides the island without clearing window_layer wanted state");
+        policy={};policy.foreground=browser;policy.foreignForeground=true;
+        layer::Update(policy);Pump(40);
+        visible(true,"clearing suppression restores topmost island automatically via policy recovery");
+        // Simulate preemption by an ordinary window (dropped topmost) and by an
+        // overlapping foreign topmost window, while ensuring a hidden 0x0 Smooth
+        // Shell_TrayWnd proxy does not cause Z-order thrashing.
+        const HWND rivalTopmost=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,L"STATIC",
+            L"Topmost rival fixture",WS_POPUP|WS_VISIBLE,monitor.left,monitor.top,monitor.right-monitor.left,120,
+            nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+        expect(rivalTopmost!=nullptr,"create overlapping topmost rival fixture");
+        SetWindowPos(window.Handle(),HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOOWNERZORDER);
+        SetWindowPos(browser,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+        SendMessageW(window.Handle(),WM_APP+0x6e2,0,0); // ForegroundMessage
+        visible(true,"foreground event repairs lost topmost state above ordinary browser");
+        SetWindowPos(rivalTopmost,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+        SendMessageW(window.Handle(),WM_TIMER,1,0);
+        const auto aboveWindow=[&](HWND target){
+            for(HWND at=GetTopWindow(nullptr);at;at=GetWindow(at,GW_HWNDNEXT)){
+                if(at==window.Handle())return true;
+                if(at==target)return false;
+            }
+            return false;
+        };
+        expect(!aboveWindow(rivalTopmost) && aboveBrowser(),"keep the island above ordinary apps without covering newer topmost tools");
+        WNDCLASSW trayClass{};trayClass.hInstance=GetModuleHandleW(nullptr);trayClass.lpfnWndProc=DefWindowProcW;
+        trayClass.lpszClassName=L"Shell_TrayWnd";RegisterClassW(&trayClass);
+        const HWND hiddenTray=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,L"Shell_TrayWnd",
+            L"",WS_POPUP,0,0,0,0,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+        expect(hiddenTray!=nullptr,"create hidden 0x0 Smooth tray proxy fixture");
+        SetWindowPos(hiddenTray,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+        SendMessageW(window.Handle(),WM_TIMER,1,0);
+        expect(aboveBrowser()&&!aboveWindow(hiddenTray),
+               "hidden 0x0 Shell_TrayWnd proxy is ignored without Z-order ping-pong while browser stays below");
+        DestroyWindow(hiddenTray);
+        UnregisterClassW(L"Shell_TrayWnd",GetModuleHandleW(nullptr));
+        DestroyWindow(rivalTopmost);
+        // Active display (HUD) in desktop layer promotes to topmost and cleanly
+        // strips WS_EX_TOPMOST when suppressed mid-HUD.
+        display.topmost=false;
+        expect(window.SetDisplay(display),"switch back to desktop layer for transient HUD checks");window.Settle();
+        expect(!(GetWindowLongPtrW(window.Handle(),GWL_EXSTYLE)&WS_EX_TOPMOST),"desktop layer clears topmost");
+        window.ShowHud({IslandHudKind::Volume,0.5f,false,1500});window.Settle();
+        expect((GetWindowLongPtrW(window.Handle(),GWL_EXSTYLE)&WS_EX_TOPMOST)!=0&&aboveBrowser(),
+               "active HUD raises desktop-layer island above ordinary browser");
+        policy={};policy.foreground=browser;policy.foreignForeground=true;policy.fullscreen.push_back(monitor);
+        layer::Update(policy);Pump(40);
+        expect(!IsWindowVisible(window.Handle())&&!(GetWindowLongPtrW(window.Handle(),GWL_EXSTYLE)&WS_EX_TOPMOST),
+               "fullscreen suppression during transient HUD hides island and strips WS_EX_TOPMOST");
+        policy={};layer::Update(policy);Pump(40);
         expect(GetForegroundWindow()==foreground,"overlay checks never activate the island");
         window.Stop();layer::Stop();layer::contextReader={};DestroyWindow(browser);
     }
@@ -2415,6 +2471,7 @@ int main(int argc,char** argv){
     const auto name=L"LumeIslandTest-"+std::to_wstring(GetCurrentProcessId());
     HDESK desktop=CreateDesktopW(name.c_str(),nullptr,nullptr,0,GENERIC_ALL,nullptr);Check(desktop!=nullptr,"create isolated desktop");
     std::thread runner([&]{Check(SetThreadDesktop(desktop)!=FALSE,"bind isolated desktop");
+        ImmDisableIME(GetCurrentThreadId()); // Private fixture has no keyboard or text controls.
         Gdiplus::GdiplusStartupInput input;ULONG_PTR token=0;Check(Gdiplus::GdiplusStartup(&token,&input,nullptr)==Gdiplus::Ok,"PNG encoder");
         if(browserOnly)BrowserOverlayScenario();
         else if(historyOnly)CheckReminderHistory();

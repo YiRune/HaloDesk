@@ -1,0 +1,98 @@
+// Smooth 54532c4, core/src/usage.rs (Fullest, Left) and shell/src/jobs.rs.
+// Adapted for HaloDesk 2026-12-27, GPL-3.0-only. See vendor/smooth/SOURCES.md.
+#include "platform/windows/control_center/panel_feed.h"
+#include "platform/windows/control_center/panel_accent.h"
+#include "platform/windows/control_center/panel_antigravity.h"
+#include <cmath>
+#include <ctime>
+
+namespace lume::platform::windows::control_center {
+namespace {
+std::wstring ResetTime(std::int64_t seconds) {
+    std::tm time{};
+    wchar_t text[48]{};
+    if (seconds <= 0 || _localtime64_s(&time, &seconds) != 0 ||
+        !std::wcsftime(text, 48, L"%m/%d %H:%M 重置", &time)) return L"重置时间未知";
+    return text;
+}
+std::wstring Caption(const UsageWindow& window) {
+    if (!window.label.empty()) return window.provider + L" · " + window.label;
+    if (window.seconds >= 86400 && window.seconds % 86400 == 0)
+        return window.provider + L" · " + std::to_wstring(window.seconds / 86400) + L" 天";
+    if (window.seconds >= 3600)
+        return window.provider + L" · " + std::to_wstring(window.seconds / 3600) + L" 小时";
+    return window.provider;
+}
+}
+void PanelFeed::Publish() {
+    const auto now = std::time(nullptr);
+    auto list = std::make_shared<std::vector<UsageLine>>();
+    int peak = -1;
+    std::vector<std::wstring> providers;
+    summary_.rings.fill(-1);
+    for (const auto* source : {&local_, &cli_}) for (const auto& w : *source) {
+        if ((w.resetsAt > 0 && w.resetsAt <= now) || !std::isfinite(w.used)) continue;
+        const int used = static_cast<int>(std::lround(std::clamp(w.used, 0., 100.)));
+        peak = std::max(peak, used);
+        const auto it = std::find(providers.begin(), providers.end(), w.provider);
+        const auto i = static_cast<std::size_t>(it - providers.begin());
+        if (it == providers.end()) providers.push_back(w.provider);
+        if (i < summary_.rings.size()) summary_.rings[i] = std::max(summary_.rings[i], used);
+        list->push_back({Caption(w), ResetTime(w.resetsAt), used});
+    }
+    summary_.lines = std::move(list);
+    summary_.used = peak;
+}
+
+void PanelFeed::Poll(HWND owner, UINT message, bool refresh) {
+    const auto now = GetTickCount64();
+    if (refresh && now >= refreshDue_) {
+        localDue_ = cliDue_ = 0;
+    }
+    if (now < accentDue_ && now < localDue_ && now < cliDue_) return;
+    if (!backend_) backend_ = std::make_shared<Backend>(message);
+    if (now >= accentDue_) {
+        accentDue_ = now + 60000;
+        backend_->Async(owner, [this] {
+            const auto color = ReadPanelAccent();
+            return [this, color] { accent_ = color; };
+        });
+    }
+    if (now >= localDue_) {
+        localDue_ = now + 120000;
+        backend_->Async(owner, [this] {
+            std::vector<UsageWindow> local;
+            try { local = ReadUsage(); } catch (...) {}
+            return [this, data = std::move(local)]() mutable {
+                local_ = std::move(data);
+                Publish();
+            };
+        });
+    }
+    if (now >= cliDue_) {
+        cliDue_ = now + 900000;
+        refreshDue_ = now + 60000;
+        summary_.refreshing = true;
+        backend_->Async(owner, [this] {
+            std::vector<UsageWindow> cli;
+            try { cli = ReadAntigravityUsage(); } catch (...) {}
+            return [this, data = std::move(cli)]() mutable {
+                cli_ = std::move(data);
+                summary_.refreshing = false;
+                Publish();
+            };
+        });
+    }
+}
+void PanelFeed::Dispatch(UINT_PTR generation) {
+    if (backend_) backend_->Dispatch(generation);
+}
+void PanelFeed::Stop() {
+    if (backend_) backend_->Begin();
+    backend_.reset();
+    accentDue_ = localDue_ = cliDue_ = refreshDue_ = 0;
+    local_.clear();
+    cli_.clear();
+    summary_ = {};
+}
+} // namespace lume::platform::windows::control_center

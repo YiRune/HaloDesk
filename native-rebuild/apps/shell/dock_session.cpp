@@ -3,6 +3,7 @@
 #include "apps/shell/dock_session.h"
 #include "platform/windows/control_center/system_controls.h"
 #include "platform/windows/control_center/quick_panel.h"
+#include "platform/windows/control_center/panel_feed.h"
 #include "platform/windows/control_center/panel_shortcut.h"
 #include "platform/windows/control_center/panel_session_menu.h"
 #include "platform/windows/diagnostics/runtime_log.h"
@@ -54,6 +55,7 @@ namespace lume::shell {
 using namespace platform::windows;
 namespace {
 constexpr UINT OpenControlCenter = WM_APP + 0x7bd;
+constexpr UINT OpenSmoothStart = WM_APP + 0x7be, PanelFeedReady = WM_APP + 0x7bf;
 constexpr UINT IconsUpdated = WM_APP + 0x7b1, SummonedDockDismissed = WM_APP + 0x7b6;
 constexpr UINT EdgeSummonRequested = WM_APP + 0x7b7, EdgeSummonCancelled = WM_APP + 0x7b8;
 constexpr UINT SystemNotificationsUpdated = WM_APP + 0x7ba, TelemetryUpdated = WM_APP + 0x7bb;
@@ -771,6 +773,7 @@ struct DockSession::Impl {
     DockSystemTrayStatus trayStatus;
     control_center::QuickPanel quickPanel;
     control_center::PanelShortcut panelShortcut;
+    control_center::PanelFeed panelFeed;
     std::vector<DockStatusLayout> statusLayouts;
     bool focusActive = false, focusSetQuiet = false;
     bool panelTelemetry = false;
@@ -790,6 +793,10 @@ struct DockSession::Impl {
         DockWindowPorts ports{};
         ports.icon = [this](const dock::Item& item) { return Icon(item); };
         if (!options.verification) {
+            ports.openUsage = [this, slot] {
+                activeSlot = slot;
+                OpenPanel(false, DockWindow::None, control_center::Page::Usage);
+            };
             ports.statusImage = [this, slot](const DockSystemTrayStatus& status, const DockStatusLayout& layout) {
                 if (statusLayouts.size() <= slot) statusLayouts.resize(slot + 1);
                 statusLayouts[slot] = layout;
@@ -1315,6 +1322,7 @@ struct DockSession::Impl {
         value.showClock = true;
         value.showStartMenu = true;
         value.startMenuUsesLaunchpad = false;
+        value.startMenuUsesSmooth = true;
         value.launchpadEnabled = true;
         value.edge = dock::Edge::Bottom;
         value.screen = -1;
@@ -1364,7 +1372,7 @@ struct DockSession::Impl {
             {"showStatusBattery", prefs.showStatusBattery},
             {"showImeIndicator", prefs.showImeIndicator},
             {"showClock", prefs.showClock},
-            {"startMenuAction", prefs.startMenuUsesLaunchpad ? "launchpad" : "windows"},
+            {"startMenuAction", prefs.startMenuUsesLaunchpad ? "launchpad" : SmoothStart() ? "smooth" : "windows"},
             {"topmost", prefs.topmost},
             {"summonEnabled",prefs.summonEnabled}, {"summonShortcutCode",prefs.summonShortcutCode},
             {"summonMode",dock::SummonModeName(prefs.summonMode)},
@@ -1813,11 +1821,13 @@ struct DockSession::Impl {
         if (!WantsEdgeSummon()) { SyncMouseHookState(); return; }
         SyncMouseHookState(true, true);
     }
+    bool SmoothStart() const { return prefs.startMenuUsesSmooth && !prefs.startMenuUsesLaunchpad; }
     void SyncPanelShortcut() {
-        if (!helper || !ready || stopped || gameIdle || !prefs.enabled || prefs.nativeSystemPanel || options.verification) {
+        if (!helper || !ready || stopped || gameIdle || !prefs.enabled || options.verification) {
             panelShortcut.Stop();
-        } else if (!panelShortcut.Start(helper, OpenControlCenter)) {
-            diag::Log("dock", "Win+A registration failed");
+        } else if (!panelShortcut.Start(helper, prefs.nativeSystemPanel ? 0 : OpenControlCenter,
+                                       SmoothStart() ? OpenSmoothStart : 0)) {
+            diag::Log("dock", "Unable to register panel shortcuts");
         }
     }
     void UpdateLaunchpadHotkey() {
@@ -2069,6 +2079,12 @@ struct DockSession::Impl {
             lastExternalForeground = fg;
         trayStatus = ReadLiveTrayStatus(lastExternalForeground,
             (!options.verification && liveImeReady) ? &liveIme : nullptr);
+        if (helper && !options.verification && !gameIdle && !stopped) {
+            panelFeed.Poll(helper, PanelFeedReady);
+            trayStatus.usagePercent = panelFeed.Usage().used;
+            trayStatus.usageRings = panelFeed.Usage().rings;
+            trayStatus.usageAccent = panelFeed.Accent();
+        }
         const bool autoCleared = ClearVisibleAttention();
         if (attentionSources.empty() && attentionApps.empty() && attentionWindows.empty()) {
             hasUnmanagedTrayAttention = false;
@@ -2339,6 +2355,7 @@ struct DockSession::Impl {
     };
     void DestroyHelper(bool keepIcons = false) {
         panelShortcut.Stop();
+        panelFeed.Stop();
         quickPanel.Stop();
         SetFocus(false);
         pendingMenu.reset();
@@ -2482,8 +2499,14 @@ struct DockSession::Impl {
             self->PullTelemetrySnapshot();
             return 0;
         }
-        if (self && message == OpenControlCenter) {
-            if (self->prefs.nativeSystemPanel || !self->prefs.enabled) return 0;
+        if (self && message == PanelFeedReady) {
+            self->panelFeed.Dispatch(w);
+            if (self->ready && !self->stopped && !self->gameIdle) self->UpdateTrayStatus();
+            return 0;
+        }
+        if (self && (message == OpenControlCenter || message == OpenSmoothStart)) {
+            const bool start = message == OpenSmoothStart;
+            if (!self->prefs.enabled || (start ? !self->SmoothStart() : self->prefs.nativeSystemPanel)) return 0;
             if (!self->ready || self->gameIdle || self->stopped || self->options.verification) return 0;
             POINT cursor{};
             if (GetCursorPos(&cursor)) {
@@ -2491,7 +2514,8 @@ struct DockSession::Impl {
                     if (PtInRect(&self->projected[slot].bounds, cursor)) { self->activeSlot = slot; break; }
                 }
             }
-            self->OpenPanel(false, DockWindow::None);
+            if (start) self->OpenPanel(false, DockWindow::None, control_center::Page::Start);
+            else self->OpenPanel(false, DockWindow::None);
             return 0;
         }
         if (self && message == WM_TIMER && w == FocusTimer) {
@@ -2852,12 +2876,15 @@ struct DockSession::Impl {
         }
     }
     control_center::DockSnapshot PanelSnapshot() const {
-        return {trayStatus, liveNetwork.label, doNotDisturb, focusActive};
+        return {trayStatus, liveNetwork.label, doNotDisturb, focusActive, panelFeed.Usage()};
     }
     void PanelAction(control_center::Command command, int value) {
         if (stopped || !ready || gameIdle || activeSlot >= projected.size()) return;
         using Cmd = control_center::Command;
-        if (command == Cmd::Volume) {
+        if (command == Cmd::RefreshUsage) {
+            panelFeed.Poll(helper, PanelFeedReady, true);
+            UpdateTrayStatus();
+        } else if (command == Cmd::Volume) {
             if (!liveAudio.available || !telemetryState) return;
             value = std::clamp(value, 0, 100);
             {
@@ -2882,26 +2909,47 @@ struct DockSession::Impl {
             if (GetCursorPos(&point)) control_center::ShowSessionMenu(ActiveDock().Handle(), point);
         }
     }
-    void OpenPanel(bool background, std::size_t index) {
+    void OpenPanel(bool background, std::size_t index, control_center::Page entry = control_center::Page::Main) {
         if (stopped || gameIdle || !ready || options.verification || activeSlot >= projected.size()) return;
         launchpad.Hide();
         collectionPopup.Hide();
         auto& window = ActiveDock();
         const auto slot = activeSlot;
         control_center::PanelAnchor origin;
-        origin.capsule = window.StatusBounds();
+        const bool start = entry == control_center::Page::Start;
+        origin.entry = entry;
+        if (start && index == DockWindow::None) {
+            const auto it = std::find_if(items.begin(), items.end(), [](const auto& item) {
+                return item.kind == dock::Kind::StartMenu;
+            });
+            if (it != items.end()) index = static_cast<std::size_t>(it - items.begin());
+        }
+        if (!start) origin.capsule = window.StatusBounds();
         origin.bar = window.ScreenBounds();
         origin.edge = prefs.edge;
         origin.dpi = GetDpiForWindow(window.Handle());
         origin.background = background;
-        if (slot < statusLayouts.size()) origin.layout = statusLayouts[slot];
+        if (!start && slot < statusLayouts.size()) origin.layout = statusLayouts[slot];
         if (IsRectEmpty(&origin.capsule) && index < items.size()) origin.capsule = window.IconBounds(index);
         if (IsRectEmpty(&origin.capsule)) origin.capsule = origin.bar;
-        if (prefs.nativeSystemPanel) {
+        if (entry == control_center::Page::Main && prefs.nativeSystemPanel) {
             quickPanel.ToggleNative(origin);
             return;
         }
-        origin.expanded = [this, slot](bool expanded) {
+        if (start) {
+            origin.pins = prefs.startPins;
+            origin.hidden = prefs.startHiddenPins;
+            origin.savePins = [this](const auto& pins, const auto& hidden) {
+                if (applying || stopped || !ready) return false;
+                auto next = prefs;
+                next.startPins = pins;
+                next.startHiddenPins = hidden;
+                if (!Save(next)) return false;
+                prefs.startPins = std::move(next.startPins);
+                prefs.startHiddenPins = std::move(next.startHiddenPins);
+                return true;
+            };
+        } else origin.expanded = [this, slot](bool expanded) {
             if (slot < docks.size()) docks[slot]->SetStatusExpanded(expanded);
         };
         origin.order = prefs.trayOrder;
@@ -2929,7 +2977,7 @@ struct DockSession::Impl {
         if (item.attention) ClearAttentionForItem(item);
         if (item.kind != dock::Kind::Network && item.kind != dock::Kind::Volume &&
             item.kind != dock::Kind::Battery && item.kind != dock::Kind::NotificationArea &&
-            item.kind != dock::Kind::SystemTray) quickPanel.Hide();
+            item.kind != dock::Kind::SystemTray && item.kind != dock::Kind::StartMenu) quickPanel.Hide();
         if (item.kind != dock::Kind::Collection) collectionPopup.Hide();
         switch (item.kind) {
         case dock::Kind::Collection: ShowCollection(item.path.substr(11)); return;
@@ -2940,8 +2988,12 @@ struct DockSession::Impl {
         case dock::Kind::SystemTray: OpenPanel(false, index); return;
         case dock::Kind::Launchpad: ToggleLaunchpad(); return;
         case dock::Kind::StartMenu:
-            if (prefs.startMenuUsesLaunchpad && prefs.launchpadEnabled) ToggleLaunchpad();
-            else OpenWindowsStart(false);
+            if (SmoothStart()) OpenPanel(false, index, control_center::Page::Start);
+            else {
+                quickPanel.Hide();
+                if (prefs.startMenuUsesLaunchpad && prefs.launchpadEnabled) ToggleLaunchpad();
+                else OpenWindowsStart(false);
+            }
             return;
         case dock::Kind::ImeIndicator:
             if (!options.verification) {
@@ -4028,8 +4080,12 @@ struct DockSession::Impl {
             case PageCommand::DockImeIndicatorOff: next.showImeIndicator = false; break;
             case PageCommand::DockClockOn: next.showClock = true; break;
             case PageCommand::DockClockOff: next.showClock = false; break;
-            case PageCommand::DockStartMenuLaunchpad: next.startMenuUsesLaunchpad = true; break;
-            case PageCommand::DockStartMenuWindows: next.startMenuUsesLaunchpad = false; break;
+            case PageCommand::DockStartMenuLaunchpad:
+            case PageCommand::DockStartMenuWindows:
+            case PageCommand::DockStartMenuSmooth:
+                next.startMenuUsesLaunchpad = command == PageCommand::DockStartMenuLaunchpad;
+                next.startMenuUsesSmooth = command == PageCommand::DockStartMenuSmooth;
+                break;
             case PageCommand::DockTopmostOn: next.topmost = true; break;
             case PageCommand::DockTopmostOff: next.topmost = false; break;
             case PageCommand::DockSummonEnable: next.summonEnabled = true; break;

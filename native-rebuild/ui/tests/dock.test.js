@@ -90,7 +90,7 @@ test('dock state reducer tracks saving, results and errors',()=>{
   let state=reduce(initialState(),{type:'request',scope:'dock',key:'enabled',value:true});
   assert.equal(state.dockStatus,'saving');
   state=reduce(state,{type:'host',message:snapshot({enabled:true,running:true,pinned:2,result:'applied',saved:true,loadStatus:'loaded'})});
-  assert.equal(state.dockStatus,'saved');assert.deepEqual(state.dock,{screen:1,screenCount:1,enabled:true,running:true,material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,showRunning:true,runningPreview:false,showStartMenu:true,startMenuAction:'windows',launchpadEnabled:true,edge:'bottom',systemTray:false,showNotificationArea:true,nativeSystemPanel:false,showStatusNetwork:true,showStatusVolume:true,showStatusBattery:true,showImeIndicator:true,showClock:true,topmost:false,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,iconScale:100,position:50,positionMode:'center',positionOffset:0,bottomOffset:0,iconSpacing:10,launchpadScale:100,launchpadIconScale:100,launchpadTheme:'dark',pinned:2,added:0});
+  assert.equal(state.dockStatus,'saved');assert.deepEqual(state.dock,{screen:1,screenCount:1,enabled:true,running:true,material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,showRunning:true,runningPreview:false,showStartMenu:true,startMenuAction:'smooth',launchpadEnabled:true,edge:'bottom',systemTray:false,showNotificationArea:true,nativeSystemPanel:false,showStatusNetwork:true,showStatusVolume:true,showStatusBattery:true,showImeIndicator:true,showClock:true,topmost:false,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,iconScale:100,position:50,positionMode:'center',positionOffset:0,bottomOffset:0,iconSpacing:10,launchpadScale:100,launchpadIconScale:100,launchpadTheme:'dark',pinned:2,added:0});
   state=reduce(state,{type:'host',message:snapshot({error:'limit'})});
   assert.equal(state.dockStatus,'error');assert.match(dockStatus(state),/上限/);
   assert.equal(reduce(initialState(),{type:'unavailable',scope:'all'}).dockStatus,'unavailable');
@@ -186,13 +186,16 @@ test('Dock IME indicator, clock and start button action validate and render in b
   assert.equal(bridge.send('dock','showStatusNetwork',false),true);
   assert.equal(bridge.send('dock','showStatusVolume',false),true);
   assert.equal(bridge.send('dock','showStatusBattery',false),true);
+  assert.equal(initialState().dock.startMenuAction,'smooth');
+  assert.equal(reduce(initialState(),{type:'host',message:snapshot()}).dock.startMenuAction,'smooth');
+  assert.equal(bridge.send('dock','startMenuAction','smooth'),true);
   assert.equal(bridge.send('dock','startMenuAction','windows'),true);
   assert.equal(bridge.send('dock','startMenuAction','launchpad'),true);
   assert.equal(bridge.send('dock','startMenuAction','invalid'),false);
   assert.equal(bridge.send('dock','showImeIndicator','false'),false);
   assert.equal(bridge.send('dock','showStatusVolume','false'),false);
-  assert.deepEqual(sent,['v1|dock|showImeIndicator|false','v1|dock|showClock|false','v1|dock|showStatusNetwork|false','v1|dock|showStatusVolume|false','v1|dock|showStatusBattery|false','v1|dock|startMenuAction|windows','v1|dock|startMenuAction|launchpad']);
-  const message=snapshot({showImeIndicator:false,showClock:true,showStatusNetwork:false,showStatusVolume:true,showStatusBattery:false,startMenuAction:'windows',result:'applied',saved:true,loadStatus:'loaded'});
+  assert.deepEqual(sent,['v1|dock|showImeIndicator|false','v1|dock|showClock|false','v1|dock|showStatusNetwork|false','v1|dock|showStatusVolume|false','v1|dock|showStatusBattery|false','v1|dock|startMenuAction|smooth','v1|dock|startMenuAction|windows','v1|dock|startMenuAction|launchpad']);
+  const message=snapshot({showImeIndicator:false,showClock:true,showStatusNetwork:false,showStatusVolume:true,showStatusBattery:false,startMenuAction:'smooth',result:'applied',saved:true,loadStatus:'loaded'});
   assert.equal(validHostMessage(message),true);
   assert.equal(validDockState(snapshot({startMenuAction:'other'})),false);
   assert.equal(validDockState(snapshot({showImeIndicator:1})),false);
@@ -201,8 +204,12 @@ test('Dock IME indicator, clock and start button action validate and render in b
   assert.equal(validDockState(snapshot({showStatusVolume:0})),false);
   assert.equal(validDockState(snapshot({showStatusBattery:null})),false);
   const state=reduce(initialState(),{type:'host',message});
+  const hiddenStartState={...state,dock:{...state.dock,showStartMenu:false}};
   try {
-    for(const language of ['zh-CN','en']){
+    for(const [language,note] of [
+      ['zh-CN',/单按 Win 也打开新版开始菜单.*组合键不变/],
+      ['en',/Smooth also opens when you press Win alone.*Shortcuts stay the same/],
+    ]){
       setLanguage(language);
       const html=dockPage(state,'settings');
       assert.match(html,/data-action="dock-show-ime-indicator"/);
@@ -210,8 +217,17 @@ test('Dock IME indicator, clock and start button action validate and render in b
       assert.match(html,/data-action="dock-show-status-network"/);
       assert.match(html,/data-action="dock-show-status-volume"/);
       assert.match(html,/data-action="dock-show-status-battery"/);
-      assert.match(html,/data-dock-start-action="windows" aria-pressed="true"/);
+      assert.match(html,/data-dock-start-action="smooth" aria-pressed="true"/);
+      assert.match(html,/data-dock-start-action="windows" aria-pressed="false"/);
       assert.match(html,/data-dock-start-action="launchpad" aria-pressed="false"/);
+      assert.match(html,note);
+      const hiddenHtml=dockPage(hiddenStartState,'settings');
+      const row=hiddenHtml.match(/<div[^>]*data-dock-start-action-row[^>]*>/)?.[0]||'';
+      assert.ok(row && !/\shidden\b/.test(row));
+      for(const mode of ['smooth','windows','launchpad']){
+        const btn=hiddenHtml.match(new RegExp(`<button[^>]*data-dock-start-action="${mode}"[^>]*>`))?.[0]||'';
+        assert.ok(btn && !/\sdisabled\b/.test(btn));
+      }
     }
   } finally {setLanguage('zh-CN');}
 });

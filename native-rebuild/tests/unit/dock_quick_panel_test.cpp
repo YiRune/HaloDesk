@@ -43,19 +43,24 @@ void TestMotion() {
 }
 
 PanelGeometry Geometry(const PanelView& view, unsigned dpi, bool reduced = true) {
-    return {{168, 672, 216, 40}, {0, 712 - view.Height(), view.Width, view.Height()},
-            400, 720, dpi / 96.f, 1.f, 1.f, reduced ? 1u : 0u};
+    const float scale = dpi / 96.f;
+    const float width = view.PanelWidth(), height = view.Height();
+    const float hostWidth = std::max(400.f, (width + 16.f) * scale);
+    const float hostHeight = std::max(720.f, (height + 16.f) * scale);
+    return {{168, 672, 216, 40}, {0, 712 - height, width, height},
+            hostWidth, hostHeight, scale, 1.f, 1.f, reduced ? 1u : 0u};
 }
 
 void Draw(SmoothSurface& surface, PanelView& view, unsigned dpi) {
     const auto geometry = Geometry(view, dpi);
+    const float width = view.PanelWidth(), height = view.Height();
     Check(surface.Present(view, geometry), "composition render");
     WidgetRect bounds{};
-    Check(surface.Tick(bounds) >= 0 && std::abs(bounds.width - view.Width * geometry.scale) < .1f &&
-          std::abs(bounds.height - view.Height() * geometry.scale) < .1f, "unexpected panel bounds");
+    Check(surface.Tick(bounds) >= 0 && std::abs(bounds.width - width * geometry.scale) < .1f &&
+          std::abs(bounds.height - height * geometry.scale) < .1f, "unexpected panel bounds");
     for (const auto& spot : view.spots) {
         const auto& r = spot.bounds;
-        Check(r.x >= 0 && r.x + r.width <= view.Width && r.y >= 0 && r.y + r.height <= view.Height(),
+        Check(r.x >= 0 && r.x + r.width <= width && r.y >= 0 && r.y + r.height <= height,
               "target outside panel");
         Check(view.Hit(r.x + r.width / 2, r.y + r.height / 2) == spot.target, "wrong target");
         float x = r.x + r.width * .5f, y = r.y + r.height * .5f;
@@ -91,6 +96,7 @@ void TestTrayIdentity() {
 }
 
 void TestCapsule(SmoothSurface& surface) {
+    static_assert(sizeof(DockStatusLayout) == 144);
     PanelView idle;
     idle.status.audioAvailable = true;
     idle.status.audioVolume = 65;
@@ -104,10 +110,12 @@ void TestCapsule(SmoothSurface& surface) {
         layout.dpi = dpi;
         layout.width = 180;
         layout.height = 40;
+        layout.usage = {};
         layout.slots[1] = {14, 4, 17, 32};
         layout.slots[2] = {39, 4, 17, 32};
         layout.slots[5] = {64, 4, 48, 32};
         layout.slots[6] = {120, 4, 48, 32};
+        idle.usage = {};
         const auto first = surface.StatusImage(idle);
         Check(first && first->width == 180 * dpi / 96 && first->height == 40 * dpi / 96 &&
               first->pixels.front() == 0 && std::any_of(first->pixels.begin(), first->pixels.end(),
@@ -123,6 +131,23 @@ void TestCapsule(SmoothSurface& surface) {
         idle.status.networkWifi = false;
         idle.status.networkEthernet = true;
         idle.networkName = L"Virtual Ethernet";
+
+        // 144-byte DockStatusLayout optional 24 DIP AI usage slot: empty ("AI") vs 3 rings.
+        layout.width = 212;
+        layout.usage = {};
+        const auto noUsage = surface.StatusImage(idle);
+        layout.usage = {180, 8, 24, 24};
+        idle.usage.rings = {{-1, -1, -1}};
+        const auto emptyUsage = surface.StatusImage(idle);
+        Check(noUsage && emptyUsage && emptyUsage->width == 212 * dpi / 96 &&
+              emptyUsage->height == 40 * dpi / 96 && emptyUsage->pixels != noUsage->pixels,
+              "empty usage slot badge missing");
+        idle.usage.rings = {{15, 85, 96}};
+        const auto threeRings = surface.StatusImage(idle);
+        Check(threeRings && threeRings->pixels != emptyUsage->pixels &&
+              threeRings->pixels != noUsage->pixels, "usage slot 3-ring artwork missing");
+        idle.usage = {};
+        layout.usage = {};
     }
 }
 
@@ -133,7 +158,7 @@ void TestPanel() {
     Check(!panel.Toggle({}, {}, {}) && !panel.Visible(), "missing anchor");
     // This HWND is never shown or activated. The actual Rust view lays out all hit targets.
     const auto window = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TOOLWINDOW |
-        WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP, 0, 0, 800, 1440, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP, 0, 0, 1400, 1440, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     Check(window && SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA), "composition host");
     SmoothSurface surface;
     Check(surface.Attach(window), "attach Smooth compositor");
@@ -197,13 +222,12 @@ void TestPanel() {
         Draw(surface, view, dpi);
         const float mainHeight = view.Height();
         const auto* volumeBefore = view.Find({Command::Volume});
-        const auto* trayBefore = view.Find({Command::Tray, 0});
-        Check(volumeBefore && view.Find({Command::Brightness}) &&
-              view.Find({Command::Wifi}) && view.Find({Command::Bluetooth}) &&
-              trayBefore && view.Find({Command::Tray, 15}) &&
-              view.Find({Command::Tray, 16}) && view.Find({Command::TrayPage}), "main tray icons");
+        const auto* brightness = view.Find({Command::Brightness});
+        Check(volumeBefore && brightness && view.Find({Command::Wifi}) && view.Find({Command::Bluetooth}) &&
+              !view.Find({Command::Tray}), "quick controls exclude background apps");
         const auto volumeRect = volumeBefore->bounds;
-        const auto trayRect = trayBefore->bounds;
+        Check(volumeRect.x == brightness->bounds.x && volumeRect.width == brightness->bounds.width,
+              "brightness and volume share their horizontal bounds");
         for (auto cmd : {Command::Quiet, Command::Focus, Command::Appearance, Command::Screenshot,
                          Command::Picker, Command::Night, Command::Cast, Command::Accessibility})
             Check(view.Find({cmd}), "main tile page 0");
@@ -212,11 +236,9 @@ void TestPanel() {
         Check(view.ChangeTiles(1), "switch to tile page 1");
         Draw(surface, view, dpi);
         const auto* volumeAfter = view.Find({Command::Volume});
-        const auto* trayAfter = view.Find({Command::Tray, 0});
         const auto* airplane = view.Find({Command::Airplane});
-        Check(view.Height() == mainHeight && volumeAfter && trayAfter &&
-              SameRect(volumeAfter->bounds, volumeRect) && SameRect(trayAfter->bounds, trayRect),
-              "tile page switch keeps height, volume and tray bounds");
+        Check(view.Height() == mainHeight && volumeAfter && !view.Find({Command::Tray}) &&
+              SameRect(volumeAfter->bounds, volumeRect), "tile page switch keeps height and volume bounds");
         for (auto cmd : {Command::Airplane, Command::Hotspot, Command::Vpn, Command::EnergySaver,
                          Command::Nearby, Command::Captions, Command::Project, Command::Rotation})
             Check(view.Find({cmd}), "main tile page 1");
@@ -242,13 +264,11 @@ void TestPanel() {
         Check(view.Height() == mainHeight && view.Find({Command::Channel, 3}), "fourth mixer app visible");
 
         view.mixer = false;
-        view.page = Page::Tray;
         view.scroll = 0;
-        Draw(surface, view, dpi);
-        Check(view.Find({Command::Back}) && view.Find({Command::Tray}), "reorderable tray rows");
         view.page = Page::Background;
         Draw(surface, view, dpi);
-        Check(view.Find({Command::Tray, 16}) && view.Find({Command::TrayPage}), "Dock background grid");
+        Check(view.Find({Command::Tray, 0}) && view.Find({Command::Tray, 16}) &&
+              !view.Find({Command::Back}), "Dock opens the draggable grid directly");
 
         view.page = Page::Sound;
         view.scroll = 0;
@@ -289,6 +309,82 @@ void TestPanel() {
             Check(view.Find({Command::Back}) && view.Find({Command::Option, 1}), "detail option page");
         }
         view.options.clear();
+
+        // Usage page: empty, refreshing, and long scrollable quota list.
+        view.page = Page::Usage;
+        view.usage = {};
+        view.scroll = 0;
+        Draw(surface, view, dpi);
+        Check(view.PanelWidth() == PanelView::Width && view.Find({Command::RefreshUsage}) &&
+              view.scrollLimit == 0, "usage page empty state");
+        view.usage.refreshing = true;
+        Draw(surface, view, dpi);
+        Check(!view.Find({Command::RefreshUsage}), "usage page hides refresh while refreshing");
+        auto usageLines = std::make_shared<std::vector<UsageLine>>();
+        for (int i = 0; i < 12; ++i) {
+            usageLines->push_back({L"Synthetic Quota " + std::to_wstring(i),
+                                   L"重置 2026-12-28 00:00", (i * 9) % 101});
+        }
+        view.usage.lines = usageLines;
+        view.usage.rings = {{20, 85, 96}};
+        view.usage.used = 96;
+        view.usage.refreshing = false;
+        view.scroll = 0;
+        Draw(surface, view, dpi);
+        Check(view.Find({Command::RefreshUsage}) && view.scrollLimit > 0, "usage page scrollable list");
+        Check(surface.Scroll(view, view.scrollLimit), "usage page scrolls");
+        Draw(surface, view, dpi);
+        Check(view.scroll > 0, "usage page scrolled offset");
+        view.usage = {};
+        view.scroll = 0;
+
+        // Start page (640 DIP): empty, search/clear/launch, multi-category scrollable list.
+        view.page = Page::Start;
+        view.start.clear();
+        view.search.clear();
+        view.synced = false;
+        view.scroll = 0;
+        Draw(surface, view, dpi);
+        Check(view.PanelWidth() == 640.f && view.Find({Command::StartSearch}) &&
+              !view.Find({Command::ClearSearch}) && !view.Find({Command::LaunchApp}) &&
+              view.Find({Command::SessionMenu}) && view.Find({Command::Lock}) &&
+              view.Find({Command::Settings}), "start page empty state");
+
+        view.search = L"App";
+        view.start = {
+            {L"匹配结果", nullptr, true, false, 0},
+            {L"App One", icon, false, true, 0},
+        };
+        Draw(surface, view, dpi);
+        Check(view.Find({Command::StartSearch}) && view.Find({Command::ClearSearch}) &&
+              view.Find({Command::LaunchApp, 1}), "start page search clear and launch");
+
+        view.search.clear();
+        view.synced = true;
+        view.start.clear();
+        for (int group = 0; group < 3; ++group) {
+            view.start.push_back({L"分类 " + std::to_wstring(group), nullptr, true, false, 0});
+            for (int item = 0; item < 14; ++item) {
+                const std::size_t id = static_cast<std::size_t>(group * 14 + item);
+                view.start.push_back({L"App " + std::to_wstring(id), icon, false, group == 0, id});
+            }
+        }
+        view.scroll = 0;
+        Draw(surface, view, dpi);
+        Check(view.Find({Command::StartSearch}) && !view.Find({Command::ClearSearch}) &&
+              view.Find({Command::LaunchApp, 1}) && view.scrollLimit > 0,
+              "start page multi-category scrollable list");
+        const auto lastTile = static_cast<std::uint32_t>(view.start.size() - 1);
+        Check(surface.Scroll(view, view.scrollLimit), "start page scrolls");
+        Draw(surface, view, dpi);
+        Check(view.scroll > 0 && view.Find({Command::LaunchApp, lastTile}),
+              "start page last tile visible after scrolling");
+        view.start.clear();
+        view.search.clear();
+        view.synced = false;
+        view.scroll = 0;
+        view.page = Page::Bluetooth;
+
         Check(surface.Present(view, Geometry(view, dpi), true), "close to capsule");
         WidgetRect bounds{};
         Check(surface.Tick(bounds) >= 0 && bounds.width == 216.f * dpi / 96.f && bounds.height == 40.f * dpi / 96.f, "capsule bounds");

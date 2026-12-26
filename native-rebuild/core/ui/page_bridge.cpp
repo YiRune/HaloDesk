@@ -474,6 +474,7 @@ PageCommand ParsePageCommand(std::wstring_view message) noexcept {
         {L"v1|dock|showClock|false", PageCommand::DockClockOff},
         {L"v1|dock|startMenuAction|launchpad", PageCommand::DockStartMenuLaunchpad},
         {L"v1|dock|startMenuAction|windows", PageCommand::DockStartMenuWindows},
+        {L"v1|dock|startMenuAction|smooth", PageCommand::DockStartMenuSmooth},
         {L"v1|dock|showStatusNetwork|true", PageCommand::DockStatusNetworkOn},
         {L"v1|dock|showStatusNetwork|false", PageCommand::DockStatusNetworkOff},
         {L"v1|dock|showStatusVolume|true", PageCommand::DockStatusVolumeOn},

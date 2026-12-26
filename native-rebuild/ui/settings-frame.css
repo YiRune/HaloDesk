@@ -398,6 +398,34 @@ details[open] > summary.settings-group__head::after { transform: rotate(45deg); 
 .settings--sidebar:not(.settings--island) .settings-body .setting-select-options button { min-height: 34px; padding: 6px 10px; border-radius: 8px; }
 .settings--sidebar:not(.settings--island) .settings-body .setting-row > :is(label,.setting-row__label),
 .settings--sidebar:not(.settings--island) .settings-body .setting-range-head label { color: #e9ecf2; font-size: 14px; font-weight: 500; }
+.settings--sidebar:not(.settings--island) .settings-body .setting-row > :is(label,.setting-row__label) small {
+  display: block;
+  margin-top: 4px;
+  color: var(--row-muted, #8d95a5);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.45;
+  overflow-wrap: break-word;
+}
+.settings--sidebar:not(.settings--island) .settings-body [data-dock-start-action-row] {
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+}
+.settings--sidebar:not(.settings--island) .settings-body [data-dock-start-action-row] > .setting-row__label {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.settings--sidebar:not(.settings--island) .settings-body [data-dock-start-action-row] .island-appearance__segments {
+  flex: 0 1 auto;
+  max-width: 100%;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.settings--sidebar:not(.settings--island) .settings-body [data-dock-start-action-row] [data-dock-start-action] {
+  flex: 0 0 auto;
+  padding-inline: 10px;
+}
 
 /* Titled groups: a quiet caption over one panel. */
 .settings--sidebar:not(.settings--island) .settings-body .settings-group { margin-bottom: 24px; }
@@ -422,6 +450,24 @@ details[open] > summary.settings-group__head::after { transform: rotate(45deg); 
 .settings--sidebar:not(.settings--island) .settings-body .setting-row .setting-range-entry > span { min-width: 16px; }
 .settings--sidebar .settings-body .settings-details { padding: 24px var(--row-pad, 22px); border-radius: var(--panel-radius, 18px); }
 
+@media (max-width: 900px) {
+  .settings--sidebar:not(.settings--island) .settings-body [data-dock-start-action-row] {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .settings--sidebar:not(.settings--island) .settings-body [data-dock-start-action-row] > .setting-row__label {
+    flex: none;
+  }
+  .settings--sidebar:not(.settings--island) .settings-body [data-dock-start-action-row] .island-appearance__segments {
+    width: fit-content;
+    max-width: 100%;
+    justify-content: flex-start;
+  }
+  .settings--sidebar:not(.settings--island) .settings-body [data-dock-start-action-row] [data-dock-start-action] {
+    flex: 1 1 auto;
+  }
+}
 @media (max-width: 760px) {
   .settings--sidebar:not(.settings--island) .settings-body { --row-pad: 16px; --row-control: min(220px, 56%); }
 }

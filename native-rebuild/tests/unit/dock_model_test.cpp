@@ -556,6 +556,8 @@ int main() {
           lume::ui::ParsePageCommand(L"v1|dock|nativeSystemPanel|true|extra")==PageCommand::Invalid&&
           lume::ui::ParsePageCommand(L"v1|dock|startMenuAction|launchpad")==PageCommand::DockStartMenuLaunchpad&&
           lume::ui::ParsePageCommand(L"v1|dock|startMenuAction|windows")==PageCommand::DockStartMenuWindows&&
+          lume::ui::ParsePageCommand(L"v1|dock|startMenuAction|smooth")==PageCommand::DockStartMenuSmooth&&
+          lume::ui::ParsePageCommand(L"v1|dock|startMenuAction|Smooth")==PageCommand::Invalid&&
           lume::ui::ParsePageCommand(L"v1|dock|startMenuAction|other")==PageCommand::Invalid,
           "system tray, IME, clock and start button settings use exact persisted preference protocol");
 
@@ -1039,6 +1041,89 @@ int main() {
         Check(!Valid(limit, key) && !Encode(limit, encoded), "Valid and Encode reject more than MaxTrayOrder entries");
         const std::string tooMany = exactMax.substr(0, exactMax.size() - 1) + ",\"" + makeTrayKey(MaxTrayOrder) + "\"]";
         Check(!Decode(prefix + tooMany + "}", reopened, key), "Decode rejects more than MaxTrayOrder entries");
+    }
+    {
+        Check(MaxStartPins == 512 && MaxStartPinIdLength == 2048, "Start pin limits match spec");
+        Preferences defaults;
+        Check(defaults.startMenuUsesSmooth && !defaults.startMenuUsesLaunchpad &&
+              defaults.startPins.empty() && defaults.startHiddenPins.empty(),
+              "Start defaults to Smooth with empty pin and hidden lists");
+        std::string encoded;
+        Preferences reopened;
+        Check(Encode(defaults, encoded) &&
+              encoded.find("\"startMenuUsesSmooth\"") == std::string::npos &&
+              encoded.find("\"startPins\"") == std::string::npos &&
+              encoded.find("\"startHiddenPins\"") == std::string::npos,
+              "default Smooth mode and empty Start pin lists are omitted when encoded");
+
+        // Legacy configs without new keys default to Smooth; launchpad remains readable.
+        Check(Decode(R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[]})", reopened, key) &&
+              reopened.startMenuUsesSmooth && !reopened.startMenuUsesLaunchpad &&
+              reopened.startPins.empty() && reopened.startHiddenPins.empty(),
+              "legacy config without startMenuUsesSmooth defaults to Smooth");
+        Check(Decode(R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[],"startMenuUsesLaunchpad":true})",
+                     reopened, key) &&
+              reopened.startMenuUsesLaunchpad && reopened.startMenuUsesSmooth,
+              "legacy launchpad flag remains preserved alongside default smooth flag");
+
+        Preferences windowsMode;
+        windowsMode.startMenuUsesSmooth = false;
+        windowsMode.startPins = {L"Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", L"App:示例😀"};
+        windowsMode.startHiddenPins = {L"Microsoft.WindowsStore_8wekyb3d8bbwe!App"};
+        Check(Valid(windowsMode, key) && Encode(windowsMode, encoded) &&
+              encoded.find("\"startMenuUsesSmooth\":false") != std::string::npos &&
+              encoded.find("\"startPins\"") != std::string::npos &&
+              encoded.find("\"startHiddenPins\"") != std::string::npos &&
+              Decode(encoded, reopened, key) && !reopened.startMenuUsesSmooth &&
+              reopened.startPins == windowsMode.startPins &&
+              reopened.startHiddenPins == windowsMode.startHiddenPins,
+              "explicit Windows Start mode and Unicode Start pin lists round-trip");
+
+        for (const auto* badBool : {"0", "1", "\"false\"", "null", "[]", "{}"}) {
+            Check(!Decode(std::string(R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[],"startMenuUsesSmooth":)") +
+                          badBool + "}", reopened, key),
+                  "startMenuUsesSmooth rejects non-boolean values");
+        }
+
+        // Duplicate, overlapping, empty, control-char, and oversized Start pin IDs are rejected.
+        Preferences dup;
+        dup.startPins = {L"a", L"a"};
+        Check(!Valid(dup, key) && !Encode(dup, encoded), "duplicate startPins rejected");
+        Preferences overlap;
+        overlap.startPins = {L"shared.app"};
+        overlap.startHiddenPins = {L"shared.app"};
+        Check(!Valid(overlap, key) && !Encode(overlap, encoded), "overlapping startPins and startHiddenPins rejected");
+        Check(!Decode(R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[],"startPins":["x"],"startHiddenPins":["x"]})",
+                      reopened, key),
+              "Decode rejects overlapping Start pin lists");
+        for (const std::wstring badId : {std::wstring{}, std::wstring(L"a\nb"), std::wstring(L"a\x7f" L"b"),
+                                         std::wstring(MaxStartPinIdLength + 1, L'a')}) {
+            Preferences invalidId;
+            invalidId.startPins = {badId};
+            Check(!Valid(invalidId, key) && !Encode(invalidId, encoded), "invalid Start pin ID rejected");
+        }
+        Preferences exactIdLen;
+        exactIdLen.startPins = {std::wstring(MaxStartPinIdLength, L'a')};
+        Check(Valid(exactIdLen, key) && Encode(exactIdLen, encoded) &&
+              Decode(encoded, reopened, key) && reopened.startPins == exactIdLen.startPins,
+              "max-length Start pin ID round-trips");
+
+        Preferences exactCount;
+        for (std::size_t i = 0; i < MaxStartPins; ++i)
+            exactCount.startPins.push_back(L"app." + std::to_wstring(i));
+        Check(Valid(exactCount, key) && Encode(exactCount, encoded) &&
+              Decode(encoded, reopened, key) && reopened.startPins.size() == MaxStartPins,
+              "startPins accepts MaxStartPins (512) unique IDs");
+        exactCount.startPins.push_back(L"app.overflow");
+        Check(!Valid(exactCount, key) && !Encode(exactCount, encoded),
+              "startPins rejects more than MaxStartPins entries");
+        Check(!Decode(R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[],"startPins":["ok\u0007bad"]})",
+                      reopened, key) &&
+              !Decode(R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[],"startPins":[""]})",
+                      reopened, key) &&
+              !Decode(R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[],"startPins":[123]})",
+                      reopened, key),
+              "Decode rejects empty, control-char, and non-string Start pin IDs");
     }
     if (failures) return 1;
     std::cout << "dock model passed\n";

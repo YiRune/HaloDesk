@@ -30,7 +30,7 @@ $ui = Join-Path $source 'ui'
 # Positive lists only. "isolated" CTest labels alone do not rule out SendInput.
 # Check both the entry point and its arguments before admitting a new test.
 $core = @'
-dock-model dock-reflection dock-quick_panel launchpad-wheel island-notification-preferences
+panel-wireless panel-usage panel-antigravity panel-shortcut panel-start dock-model dock-reflection dock-quick_panel launchpad-wheel island-notification-preferences
 island-reminder-scheduler island-shape-mask island-almanac organizer-model organizer-interaction
 desktop-icons-policy desktop-icons-store taskbar-controller taskbar-store device-battery-model
 music-model home-screen-model settings-store json-settings-codec widget-preferences
@@ -58,7 +58,7 @@ $nativeNames = @(
     if ($Suite -in 'Quick','Native','All') { $core }
     if ($Suite -in 'Isolated','All') { $privateDesktop }
     if ($Suite -eq 'Dock') { ($core + $privateDesktop) -match '^(dock|launchpad)-' }
-    if ($Suite -eq 'Tray') { 'dock-model'; 'dock-quick_panel'; 'dock-tray_host'; 'taskbar-port'; 'page_bridge' }
+    if ($Suite -eq 'Tray') { 'panel-wireless'; 'panel-usage'; 'panel-antigravity'; 'panel-shortcut'; 'panel-start'; 'dock-model'; 'dock-quick_panel'; 'dock-tray_host'; 'taskbar-port'; 'page_bridge' }
     if ($Suite -eq 'Island') { ($core + $privateDesktop) -match '^(dynamic-)?island-' }
     if ($Suite -eq 'Pointer') { 'dock-window'; 'webview-island-release' }
 ) | ForEach-Object { "lume-$_-test" }
