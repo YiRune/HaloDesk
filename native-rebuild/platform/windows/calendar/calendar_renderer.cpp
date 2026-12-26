@@ -712,21 +712,44 @@ void DrawSquareCalendar(Canvas& c,float w,float h,const calendar::CalendarModel&
     }
 }
 }  // namespace
+struct CalendarFactories {
+    Com<IDWriteFactory> write;
+    Com<ID2D1Factory> draw;
+    Com<IWICImagingFactory> wic;
+    bool Initialize() {
+        return SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                   reinterpret_cast<IUnknown**>(write.put()))) &&
+               SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, draw.put())) &&
+               SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                   __uuidof(IWICImagingFactory), reinterpret_cast<void**>(wic.put())));
+    }
+};
+// Share Direct2D/DirectWrite/WIC factories weakly per thread (same apartment affinity
+// as WidgetCanvas) so multiple calendar instances do not retain duplicate factories.
+std::shared_ptr<CalendarFactories> AcquireCalendarFactories() {
+    thread_local std::weak_ptr<CalendarFactories> shared;
+    auto result = shared.lock();
+    if (!result) {
+        result = std::make_shared<CalendarFactories>();
+        if (!result->Initialize()) return {};
+        shared = result;
+    }
+    return result;
+}
 struct CalendarRenderer::State {
     HRESULT apartment=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
-    Com<IDWriteFactory> write; Com<ID2D1Factory> draw; Com<IWICImagingFactory> wic;
+    std::shared_ptr<CalendarFactories> factories;
     CalendarCssShadow pickerShadow;
     int shadowWidth=0,shadowHeight=0;unsigned shadowDpi=0;
-    ~State() { wic.put(); draw.put(); write.put(); if(SUCCEEDED(apartment)) CoUninitialize(); }
+    ~State() { factories.reset(); if(SUCCEEDED(apartment)) CoUninitialize(); }
 };
 CalendarRenderer::CalendarRenderer()=default;
 CalendarRenderer::~CalendarRenderer()=default;
 bool CalendarRenderer::Initialize() {
     if(state_) return true;
     auto candidate=std::make_unique<State>();
-    if(FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),reinterpret_cast<IUnknown**>(candidate->write.put())))||
-       FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,candidate->draw.put()))||
-       FAILED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,__uuidof(IWICImagingFactory),reinterpret_cast<void**>(candidate->wic.put())))) return false;
+    candidate->factories=AcquireCalendarFactories();
+    if(!candidate->factories) return false;
     state_=std::move(candidate); return true;
 }
 bool CalendarRenderer::Render(const calendar::Preferences& prefs,const calendar::CalendarModel& model,unsigned dpi,CalendarBitmap& bitmap,const CalendarRenderState& view,CalendarLayout* outputLayout,CalendarAgendaLayout* agenda) {
@@ -740,7 +763,7 @@ bool CalendarRenderer::Render(const calendar::Preferences& prefs,const calendar:
         dates.push_back(model.Selected());view.todos->PrepareDays(std::move(dates));
     }
     const auto profile=*prefs.Active(); const float w=static_cast<float>(profile.width),h=static_cast<float>(profile.height);
-    Canvas c(state_->write.get(),state_->draw.get(),state_->wic.get(),w,h,dpi); if(!c.ready) return false;
+    Canvas c(state_->factories->write.get(),state_->factories->draw.get(),state_->factories->wic.get(),w,h,dpi); if(!c.ready) return false;
     // Themes that hide the neighbouring months' days divide the grid into the
     // weeks this month has, so no empty row is left at the bottom.
     int rows=6;
@@ -772,6 +795,9 @@ bool CalendarRenderer::Render(const calendar::Preferences& prefs,const calendar:
                 state_->shadowWidth=width;state_->shadowHeight=height;state_->shadowDpi=dpi;
             }
             c.Shadow(l.picker,state_->pickerShadow,dpi);
+        }else if(!state_->pickerShadow.pixels.empty()){
+            std::vector<std::uint32_t>().swap(state_->pickerShadow.pixels);
+            state_->shadowWidth=state_->shadowHeight=0;state_->shadowDpi=0;
         }
         return c.Finish(bitmap);
     };
@@ -927,7 +953,7 @@ bool CalendarRenderer::Render(const calendar::Preferences& prefs,const calendar:
 }
 bool CalendarRenderer::RenderPicker(const calendar::Preferences& prefs,const CalendarPickerRenderState& v,float width,float height,unsigned dpi,CalendarBitmap& bitmap) {
     if(!calendar::ValidPreferences(prefs)||dpi<48||dpi>768||!Initialize()) return false;
-    Canvas c(state_->write.get(),state_->draw.get(),state_->wic.get(),width,height,dpi); if(!c.ready) return false;
+    Canvas c(state_->factories->write.get(),state_->factories->draw.get(),state_->factories->wic.get(),width,height,dpi); if(!c.ready) return false;
     const auto layout = MakeCalendarPickerLayout(width, height);
     const auto& prev = layout.previous;
     const auto& next = layout.next;

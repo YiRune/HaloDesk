@@ -35,14 +35,20 @@ struct ProcessSample {
     std::wstring commandLine;
     ResourceRole role = ResourceRole::Other;
     std::optional<std::uint64_t> workingSetBytes;
+    std::optional<std::uint64_t> privateWorkingSetBytes;
     std::optional<std::uint64_t> privateBytes;
+    std::optional<std::uint64_t> handleCount;
+    std::optional<std::uint64_t> threadCount;
     std::optional<std::uint64_t> gpuDedicatedBytes;
     std::optional<std::uint64_t> gpuSharedBytes;
 };
 
 struct ResourceGroup {
     std::optional<std::uint64_t> workingSetBytes;
+    std::optional<std::uint64_t> privateWorkingSetBytes;
     std::optional<std::uint64_t> privateBytes;
+    std::optional<std::uint64_t> handleCount;
+    std::optional<std::uint64_t> threadCount;
     std::optional<std::uint64_t> gpuDedicatedBytes;
     std::optional<std::uint64_t> gpuSharedBytes;
     std::size_t processCount = 0;

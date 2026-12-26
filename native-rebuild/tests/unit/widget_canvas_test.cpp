@@ -140,26 +140,33 @@ int main(){
         }
         Expect(lowerInk>0,"unbroken text remains visible on later wrapped lines");
 
-        for(unsigned index=0;index<12;++index){
+        for(unsigned index=0;index<72;++index){
             Expect(canvas.Begin(240,220,96),"independent wrapped cache entry begins");
             const auto text=std::to_wstring(index)+L"\n"+chinese;
             Expect(canvas.MeasureWrappedText(text,130,14.5f)>oneLine,"each distinct block has a complete measured height");
             canvas.WrappedText(text,{20,16,130,100},14.5f);
             Expect(canvas.Finish(bitmap),"distinct wrapped cache entry finishes");
         }
-        Expect(canvas.Begin(240,220,96),"wrapped layout rebuilds after bounded cache turnover");
+        Expect(canvas.Begin(240,220,96),"wrapped layout rebuilds after bounded LRU turnover");
         Expect(std::abs(canvas.MeasureWrappedText(chinese,90,14.5f)-chineseNarrow)<.001f,
                "cache turnover preserves the complete Chinese text metrics");
         canvas.WrappedText(chinese,{20,16,90,68},14.5f);
         Expect(canvas.Finish(bitmap)&&bitmap.pixels==wrapped.pixels,
                "cache turnover reproduces the same clipped wrapped pixels");
 
-        Expect(canvas.Begin(240,220,96),"single-line text after wrapped layouts");
+        for(unsigned index=0;index<220;++index){
+            Expect(canvas.Begin(240,60,96),"metric and single-line LRU turnover begins");
+            const auto label=L"Item "+std::to_wstring(index);
+            Expect(canvas.MeasureText(label,12.f)>10.f,"metric LRU returns valid width");
+            canvas.Text(label,{8,8,200,24},12.f);
+            Expect(canvas.Finish(bitmap),"single-line LRU draw finishes");
+        }
+        Expect(canvas.Begin(240,220,96),"single-line text after wrapped and LRU turnover");
         Expect(std::abs(canvas.MeasureText(original,14.5f,WidgetTextWeight::Semibold)-originalWidth)<.001f,
-               "wrapped layout alignment and wrapping cannot mutate single-line metrics");
+               "wrapped layout alignment and LRU turnover cannot mutate single-line metrics");
         canvas.Text(original,{20,10,190,28},14.5f,0xffffff,1,WidgetTextWeight::Semibold);
         Expect(canvas.Finish(bitmap)&&bitmap.pixels==singleLine.pixels,
-               "wrapped text and clipping leave existing single-line pixels unchanged");
+               "wrapped text, LRU turnover and clipping leave existing single-line pixels unchanged");
     }
     {
         WidgetCanvas canvas;WidgetBitmap frame;

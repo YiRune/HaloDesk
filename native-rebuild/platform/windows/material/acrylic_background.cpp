@@ -20,6 +20,7 @@ namespace lume::platform::windows {
 namespace {
 using Microsoft::WRL::ComPtr;
 constexpr unsigned BlurLevels = 6;
+constexpr std::uint8_t kAllBlurLevelsMask = (1u << BlurLevels) - 1u;
 constexpr int AtlasLimit = 512, PaneLimit = 384;
 constexpr std::size_t DisplayLimit = 8;
 
@@ -31,20 +32,11 @@ struct ScreenRect {
     bool Contains(double x, double y) const {
         return x >= left && x < right && y >= top && y < bottom;
     }
+    bool Intersects(const ScreenRect& other) const {
+        return left < other.right && right > other.left && top < other.bottom && bottom > other.top;
+    }
     LONG Width() const { return right - left; }
     LONG Height() const { return bottom - top; }
-};
-
-struct WallpaperAtlas {
-    ScreenRect area{};
-    int width = 0, height = 0;
-    std::array<std::vector<std::uint32_t>, BlurLevels> pixels;
-
-    std::uint32_t Pixel(unsigned level, double x, double y) const {
-        const int column = std::clamp(static_cast<int>((x - area.left) * width / area.Width()), 0, width - 1);
-        const int row = std::clamp(static_cast<int>((y - area.top) * height / area.Height()), 0, height - 1);
-        return pixels[level][static_cast<std::size_t>(row) * width + column];
-    }
 };
 
 std::uint32_t Bgr(int red, int green, int blue, int alpha = 255) {
@@ -55,6 +47,67 @@ std::uint32_t Bgr(int red, int green, int blue, int alpha = 255) {
 int Channel(std::uint32_t pixel, unsigned shift) {
     return static_cast<int>((pixel >> shift) & 255);
 }
+
+int BlurRadiusFor(int width, int height, unsigned level) {
+    return std::max(1, std::min(width, height) * static_cast<int>(level) / 90);
+}
+
+std::uint8_t BlurLevelMask(unsigned blur) {
+    if (!blur) return 0;
+    const unsigned clamped = std::min(blur, 100u);
+    const double shiftFrom = clamped * (BlurLevels - 1) / 100.0;
+    const auto low = static_cast<unsigned>(shiftFrom);
+    const auto high = std::min(low + 1, BlurLevels - 1);
+    const auto blend = static_cast<int>(std::lround((shiftFrom - low) * 100.0));
+    std::uint8_t mask = 1u;  // Retain level 0 so blur adjustments avoid disk reloads.
+    mask |= static_cast<std::uint8_t>(1u << low);
+    if (blend != 0) mask |= static_cast<std::uint8_t>(1u << high);
+    return mask;
+}
+
+struct WallpaperAtlas {
+    using Level = std::vector<std::uint32_t>;
+    ScreenRect area{};
+    int width = 0, height = 0;
+    std::array<std::shared_ptr<const Level>, BlurLevels> pixels{};
+    std::array<std::uint8_t, BlurLevels> nearestReady{};
+
+    void RefreshNearestReady() {
+        for (unsigned level = 0; level < BlurLevels; ++level) {
+            if (pixels[level]) {
+                nearestReady[level] = static_cast<std::uint8_t>(level);
+                continue;
+            }
+            std::uint8_t best = 0;
+            unsigned bestDistance = BlurLevels + 1;
+            for (unsigned candidate = 0; candidate < BlurLevels; ++candidate) {
+                if (!pixels[candidate]) continue;
+                const unsigned distance = candidate > level ? candidate - level : level - candidate;
+                if (distance < bestDistance) {
+                    bestDistance = distance;
+                    best = static_cast<std::uint8_t>(candidate);
+                }
+            }
+            nearestReady[level] = best;
+        }
+    }
+
+    std::uint8_t ReadyMask() const {
+        std::uint8_t mask = 0;
+        for (unsigned level = 0; level < BlurLevels; ++level) {
+            if (pixels[level]) mask |= static_cast<std::uint8_t>(1u << level);
+        }
+        return mask;
+    }
+
+    std::uint32_t Pixel(unsigned level, double x, double y) const {
+        const auto& buffer = pixels[nearestReady[std::min(level, BlurLevels - 1)]];
+        if (!buffer || buffer->empty()) return 0;
+        const int column = std::clamp(static_cast<int>((x - area.left) * width / area.Width()), 0, width - 1);
+        const int row = std::clamp(static_cast<int>((y - area.top) * height / area.Height()), 0, height - 1);
+        return (*buffer)[static_cast<std::size_t>(row) * width + column];
+    }
+};
 
 // Each line uses a running sum with replicated edge pixels.
 void BoxBlur(const std::vector<std::uint32_t>& source, std::vector<std::uint32_t>& target,
@@ -80,18 +133,50 @@ void BoxBlur(const std::vector<std::uint32_t>& source, std::vector<std::uint32_t
     }
 }
 
-void BuildBlurLevels(WallpaperAtlas& atlas) {
+void BuildBlurLevels(WallpaperAtlas& atlas, std::uint8_t mask = kAllBlurLevelsMask) {
     const auto& original = atlas.pixels.front();
-    std::vector<std::uint32_t> temporary(original.size());
+    if (!original || original->empty()) return;
+    std::array<int, BlurLevels> radii{};
     for (unsigned level = 1; level < BlurLevels; ++level) {
-        auto& image = atlas.pixels[level];
-        image.resize(original.size());
-        const int radius = std::max(1, std::min(atlas.width, atlas.height) * static_cast<int>(level) / 90);
-        BoxBlur(original, temporary, atlas.width, atlas.height, radius, true);
-        BoxBlur(temporary, image, atlas.width, atlas.height, radius, false);
-        BoxBlur(image, temporary, atlas.width, atlas.height, radius, true);
-        BoxBlur(temporary, image, atlas.width, atlas.height, radius, false);
+        if (atlas.pixels[level]) radii[level] = BlurRadiusFor(atlas.width, atlas.height, level);
     }
+    std::vector<std::uint32_t> temporary;
+    for (unsigned level = 1; level < BlurLevels; ++level) {
+        if (!(mask & (1u << level)) || atlas.pixels[level]) continue;
+        const int radius = BlurRadiusFor(atlas.width, atlas.height, level);
+        radii[level] = radius;
+        std::shared_ptr<const WallpaperAtlas::Level> shared;
+        for (unsigned existing = 1; existing < BlurLevels; ++existing) {
+            if (existing != level && atlas.pixels[existing] && radii[existing] == radius) {
+                shared = atlas.pixels[existing];
+                break;
+            }
+        }
+        if (shared) {
+            atlas.pixels[level] = std::move(shared);
+            continue;
+        }
+        if (temporary.empty()) temporary.resize(original->size());
+        auto image = std::make_shared<WallpaperAtlas::Level>(original->size());
+        BoxBlur(*original, temporary, atlas.width, atlas.height, radius, true);
+        BoxBlur(temporary, *image, atlas.width, atlas.height, radius, false);
+        BoxBlur(*image, temporary, atlas.width, atlas.height, radius, true);
+        BoxBlur(temporary, *image, atlas.width, atlas.height, radius, false);
+        atlas.pixels[level] = std::move(image);
+    }
+    atlas.RefreshNearestReady();
+}
+
+std::shared_ptr<const WallpaperAtlas> TrimAtlasLevels(const WallpaperAtlas& source, std::uint8_t keepMask) {
+    auto next = std::make_shared<WallpaperAtlas>();
+    next->area = source.area;
+    next->width = source.width;
+    next->height = source.height;
+    for (unsigned level = 0; level < BlurLevels; ++level) {
+        if (level == 0 || (keepMask & (1u << level))) next->pixels[level] = source.pixels[level];
+    }
+    next->RefreshNearestReady();
+    return next;
 }
 
 std::wstring WallpaperFor(IDesktopWallpaper& desktop, ScreenRect area) {
@@ -113,7 +198,7 @@ std::wstring WallpaperFor(IDesktopWallpaper& desktop, ScreenRect area) {
     return {};
 }
 
-std::shared_ptr<const WallpaperAtlas> LoadWallpaper(ScreenRect monitor) {
+std::shared_ptr<const WallpaperAtlas> LoadWallpaper(ScreenRect monitor, std::uint8_t blurMask = kAllBlurLevelsMask) {
     ComPtr<IDesktopWallpaper> desktop;
     if (FAILED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&desktop))))
         return {};
@@ -158,8 +243,7 @@ std::shared_ptr<const WallpaperAtlas> LoadWallpaper(ScreenRect monitor) {
     atlas->width = std::max(1, static_cast<int>(std::lround(monitor.Width() * reduction)));
     atlas->height = std::max(1, static_cast<int>(std::lround(monitor.Height() * reduction)));
     const std::size_t count = static_cast<std::size_t>(atlas->width) * atlas->height;
-    auto& original = atlas->pixels.front();
-    original.resize(count, letterbox);
+    auto original = std::make_shared<WallpaperAtlas::Level>(count, letterbox);
     for (int y = 0; y < atlas->height; ++y) {
         const double screenY = monitor.top + (y + .5) * monitor.Height() / atlas->height;
         double v = (screenY - top) / contentHeight;
@@ -172,10 +256,11 @@ std::shared_ptr<const WallpaperAtlas> LoadWallpaper(ScreenRect monitor) {
             if (tile) u -= std::floor(u);
             if (u < 0 || u >= 1) continue;
             const auto column = std::min(source.width - 1, static_cast<unsigned>(u * source.width));
-            original[static_cast<std::size_t>(y) * atlas->width + x] = source.pixels[row * source.width + column];
+            (*original)[static_cast<std::size_t>(y) * atlas->width + x] = source.pixels[row * source.width + column];
         }
     }
-    BuildBlurLevels(*atlas);
+    atlas->pixels.front() = std::move(original);
+    BuildBlurLevels(*atlas, blurMask);
     return atlas;
 }
 
@@ -233,6 +318,8 @@ public:
             if (found == settings_.end()) return;
             settings_.erase(found);
         }
+        PruneDeadWindowsLocked();
+        ReconcileSourcesLocked();
         for (const auto& [window, entry] : windows_)
             if (scope == entry.scope || scope == glass_scope::KindOf(entry.scope)) Repaint(window);
     }
@@ -240,7 +327,8 @@ public:
     void Forget(HWND window) {
         std::lock_guard<std::mutex> lock(mutex_);
         windows_.erase(window);
-        if (windows_.empty()) sources_.clear();
+        PruneDeadWindowsLocked();
+        ReconcileSourcesLocked();
     }
 
     AcrylicSettings Settings(std::uint32_t scope) {
@@ -256,6 +344,7 @@ public:
         ++revision_;
         ++generation_;
         monitorsValid_ = false;
+        PruneDeadWindowsLocked();
         sources_.clear();
         for (const auto& [window, entry] : windows_) Repaint(window);
     }
@@ -300,19 +389,44 @@ public:
             }
         }
         std::lock_guard<std::mutex> lock(mutex_);
-        windows_[window].scope = scope;
+        // Check for missed destruction notifications occasionally, not for
+        // every window on every animation frame.
+        const auto now = GetTickCount64();
+        const bool sweep = now - lastSweep_ >= 2000;
+        if (sweep) {
+            lastSweep_ = now;
+            PruneDeadWindowsLocked();
+        }
+        auto& win = windows_[window];
+        const ScreenRect region{clip.left, clip.top, clip.right, clip.bottom};
+        bool changed = sweep || needEnum || !win.hasClip || win.scope != scope || !(win.clip == region);
+        win.scope = scope;
+        win.clip = region;
+        win.hasClip = true;
         inputs.settings = ResolveSettings(scope);
         inputs.generation = generation_;
-        if (!inputs.settings.blur) return inputs;
+        const std::uint8_t neededMask = BlurLevelMask(inputs.settings.blur);
+        if (!neededMask) {
+            if (changed) ReconcileSourcesLocked();
+            return inputs;
+        }
         for (std::size_t i = 0; i < inputs.displayCount; ++i) {
             auto& display = inputs.displays[i];
             auto source = sources_.find(display.monitor);
             if (source == sources_.end() && sources_.size() < DisplayLimit &&
                 (worker_.joinable() || StartWorker())) {
-                source = sources_.emplace(display.monitor, Source{++ticket_}).first;
-                wake_.notify_one();
+                Source created{};
+                created.request = ++ticket_;
+                created.desiredMask = neededMask;
+                sources_.emplace(display.monitor, std::move(created));
+                changed = true;
             }
-            if (source != sources_.end()) display.image = source->second.image;
+        }
+        if (changed) ReconcileSourcesLocked();
+        inputs.generation = generation_;
+        for (std::size_t i = 0; i < inputs.displayCount; ++i) {
+            const auto source = sources_.find(inputs.displays[i].monitor);
+            if (source != sources_.end()) inputs.displays[i].image = source->second.image;
         }
         return inputs;
     }
@@ -334,6 +448,47 @@ public:
     }
 
 private:
+    void PruneDeadWindowsLocked() {
+        for (auto it = windows_.begin(); it != windows_.end();) {
+            if (!IsWindow(it->first)) it = windows_.erase(it);
+            else ++it;
+        }
+    }
+    void ReconcileSourcesLocked() {
+        bool wakeWorker = false;
+        for (auto it = sources_.begin(); it != sources_.end();) {
+            std::uint8_t mask = 0;
+            for (const auto& [hwnd, entry] : windows_) {
+                (void)hwnd;
+                if (!entry.hasClip || !entry.clip.Intersects(it->first)) continue;
+                mask |= BlurLevelMask(ResolveSettings(entry.scope).blur);
+            }
+            if (!mask) {
+                it = sources_.erase(it);
+                continue;
+            }
+            auto& source = it->second;
+            source.desiredMask = mask;
+            const std::uint8_t keepMask = static_cast<std::uint8_t>(mask | 1u);
+            if (source.image) {
+                // Keep the previous blur until its replacement is ready. Slider
+                // changes must not flash the unblurred wallpaper for one frame.
+                if ((source.builtMask & mask) == mask && (source.builtMask & ~keepMask) != 0) {
+                    source.image = TrimAtlasLevels(*source.image, keepMask);
+                    source.builtMask = source.image->ReadyMask();
+                    ++generation_;
+                }
+                const std::uint8_t missing = static_cast<std::uint8_t>(mask & ~source.builtMask);
+                if ((missing & ~source.pendingMask) != 0 && (worker_.joinable() || StartWorker())) {
+                    wakeWorker = true;
+                }
+            } else if (!source.baseRequested && !source.baseFailed && (worker_.joinable() || StartWorker())) {
+                wakeWorker = true;
+            }
+            ++it;
+        }
+        if (wakeWorker) wake_.notify_one();
+    }
     AcrylicSettings ResolveSettings(std::uint32_t scope) const {
         auto found = settings_.find(scope);
         if (found == settings_.end()) found = settings_.find(glass_scope::KindOf(scope));
@@ -341,12 +496,18 @@ private:
     }
 
     struct Source {
-        std::uint64_t request;
-        bool begun = false;
+        std::uint64_t request = 0;
+        bool baseRequested = false;
+        bool baseFailed = false;
+        std::uint8_t desiredMask = 0;
+        std::uint8_t builtMask = 0;
+        std::uint8_t pendingMask = 0;
         std::shared_ptr<const WallpaperAtlas> image;
     };
     struct Window {
         std::uint32_t scope = 0;
+        ScreenRect clip{};
+        bool hasClip = false;
         FrameKey key{};
         std::shared_ptr<const WidgetBitmap> image;
     };
@@ -361,29 +522,61 @@ private:
         std::unique_lock<std::mutex> lock(mutex_);
         for (;;) {
             auto pending = [&] {
-                return std::find_if(sources_.begin(), sources_.end(), [](const auto& pair) { return !pair.second.begun; });
+                return std::find_if(sources_.begin(), sources_.end(), [](const auto& pair) {
+                    const auto& source = pair.second;
+                    if (!source.desiredMask) return false;
+                    if (!source.image) return !source.baseRequested && !source.baseFailed;
+                    const std::uint8_t missing = static_cast<std::uint8_t>(source.desiredMask & ~source.builtMask);
+                    return (missing & ~source.pendingMask) != 0;
+                });
             };
             wake_.wait(lock, [&] { return stop_ || pending() != sources_.end(); });
             if (stop_) break;
             const auto next = pending();
-            next->second.begun = true;
             const auto rect = next->first;
             const auto ticket = next->second.request;
             const auto revision = revision_;
+            const std::uint8_t targetMask = next->second.desiredMask;
+            const auto existing = next->second.image;
+            const bool loadBase = !existing;
+            if (loadBase) next->second.baseRequested = true;
+            next->second.pendingMask |= targetMask;
             lock.unlock();
             std::shared_ptr<const WallpaperAtlas> image;
-            if (SUCCEEDED(apartment)) {
-                try { image = LoadWallpaper(rect); }
-                catch (...) {}  // A failed decorative image leaves the tinted pane usable.
+            if (loadBase) {
+                if (SUCCEEDED(apartment)) {
+                    try { image = LoadWallpaper(rect, targetMask); }
+                    catch (...) {}  // A failed decorative image leaves the tinted pane usable.
+                }
+            } else {
+                try {
+                    auto extended = std::make_shared<WallpaperAtlas>(*existing);
+                    BuildBlurLevels(*extended, targetMask);
+                    image = std::move(extended);
+                } catch (...) {}
             }
             lock.lock();
             const auto found = sources_.find(rect);
             if (revision == revision_ && found != sources_.end() && found->second.request == ticket) {
-                found->second.image = std::move(image);
-                if (found->second.image) {
+                found->second.pendingMask = 0;
+                if (image) {
+                    const std::uint8_t keepMask = static_cast<std::uint8_t>(found->second.desiredMask | 1u);
+                    if ((image->ReadyMask() & keepMask) == keepMask && (image->ReadyMask() & ~keepMask) != 0) {
+                        image = TrimAtlasLevels(*image, keepMask);
+                    }
+                    found->second.image = std::move(image);
+                    found->second.builtMask = found->second.image->ReadyMask();
                     ++generation_;
-                    for (const auto& [window, entry] : windows_) Repaint(window);
+                    for (const auto& [window, entry] : windows_) {
+                        if (entry.hasClip && entry.clip.Intersects(rect)) Repaint(window);
+                    }
+                } else if (loadBase) {
+                    found->second.baseFailed = true;
+                } else {
+                    // A failed allocation must not put the worker into a busy loop.
+                    found->second.pendingMask = targetMask;
                 }
+                if (!found->second.desiredMask) sources_.erase(found);
             }
         }
         lock.unlock();
@@ -408,6 +601,7 @@ private:
     std::map<std::uint32_t, AcrylicSettings> settings_;
     std::uint64_t revision_ = 0, generation_ = 0, ticket_ = 0;
     ULONGLONG lastInvalidation_ = 0;
+    ULONGLONG lastSweep_ = 0;
     bool stop_ = false;
 };
 
@@ -531,7 +725,7 @@ std::shared_ptr<const AcrylicPreviewBackdrop> PrepareAcrylicPreview(const Widget
         atlas->width = static_cast<int>(wallpaper.width);
         atlas->height = static_cast<int>(wallpaper.height);
         atlas->area = {0, 0, atlas->width, atlas->height};
-        atlas->pixels.front() = wallpaper.pixels;
+        atlas->pixels.front() = std::make_shared<WallpaperAtlas::Level>(wallpaper.pixels);
         BuildBlurLevels(*atlas);
         return std::make_shared<AcrylicPreviewBackdrop>(AcrylicPreviewBackdrop{std::move(atlas)});
     } catch (...) { return {}; }

@@ -6,6 +6,7 @@
 #include <tlhelp32.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cwctype>
 #include <queue>
 #include <unordered_set>
@@ -61,15 +62,24 @@ void Finalize(ResourceGroup& group) {
     if (group.processes.empty()) {
         group.coverage = Coverage::Unavailable;
         group.workingSetBytes.reset();
+        group.privateWorkingSetBytes.reset();
         group.privateBytes.reset();
+        group.handleCount.reset();
+        group.threadCount.reset();
         group.gpuDedicatedBytes.reset();
         group.gpuSharedBytes.reset();
         return;
     }
     SumOptional<std::uint64_t>(group.processes, group.workingSetBytes,
                                [](const ProcessSample& process) { return process.workingSetBytes; });
+    SumOptional<std::uint64_t>(group.processes, group.privateWorkingSetBytes,
+                               [](const ProcessSample& process) { return process.privateWorkingSetBytes; });
     SumOptional<std::uint64_t>(group.processes, group.privateBytes,
                                [](const ProcessSample& process) { return process.privateBytes; });
+    SumOptional<std::uint64_t>(group.processes, group.handleCount,
+                               [](const ProcessSample& process) { return process.handleCount; });
+    SumOptional<std::uint64_t>(group.processes, group.threadCount,
+                               [](const ProcessSample& process) { return process.threadCount; });
     SumOptional<std::uint64_t>(group.processes, group.gpuDedicatedBytes,
                                [](const ProcessSample& process) { return process.gpuDedicatedBytes; });
     SumOptional<std::uint64_t>(group.processes, group.gpuSharedBytes,
@@ -103,7 +113,10 @@ Json ProcessJson(const ProcessSample& process) {
         {"name", Utf8(process.name)},
         {"role", Utf8(ResourceRoleName(process.role))},
         {"workingSetBytes", OptionalNumber(process.workingSetBytes)},
+        {"privateWorkingSetBytes", OptionalNumber(process.privateWorkingSetBytes)},
         {"privateBytes", OptionalNumber(process.privateBytes)},
+        {"handleCount", OptionalNumber(process.handleCount)},
+        {"threadCount", OptionalNumber(process.threadCount)},
         {"gpuDedicatedBytes", OptionalNumber(process.gpuDedicatedBytes)},
         {"gpuSharedBytes", OptionalNumber(process.gpuSharedBytes)},
     };
@@ -114,7 +127,10 @@ Json GroupJson(const ResourceGroup& group) {
     for (const auto& process : group.processes) processes.push_back(ProcessJson(process));
     return Json{
         {"workingSetBytes", OptionalNumber(group.workingSetBytes)},
+        {"privateWorkingSetBytes", OptionalNumber(group.privateWorkingSetBytes)},
         {"privateBytes", OptionalNumber(group.privateBytes)},
+        {"handleCount", OptionalNumber(group.handleCount)},
+        {"threadCount", OptionalNumber(group.threadCount)},
         {"gpuDedicatedBytes", OptionalNumber(group.gpuDedicatedBytes)},
         {"gpuSharedBytes", OptionalNumber(group.gpuSharedBytes)},
         {"processCount", group.processCount},
@@ -126,6 +142,7 @@ Json GroupJson(const ResourceGroup& group) {
 struct ProcessMeta {
     DWORD pid = 0;
     DWORD parentPid = 0;
+    DWORD threadCount = 0;
     std::wstring name;
 };
 
@@ -137,31 +154,97 @@ std::vector<ProcessMeta> ProcessList() {
     entry.dwSize = sizeof(entry);
     if (Process32FirstW(snapshot, &entry)) {
         do {
-            result.push_back(ProcessMeta{entry.th32ProcessID, entry.th32ParentProcessID, entry.szExeFile});
+            result.push_back(ProcessMeta{
+                entry.th32ProcessID, entry.th32ParentProcessID, entry.cntThreads, entry.szExeFile});
         } while (Process32NextW(snapshot, &entry));
     }
     CloseHandle(snapshot);
     return result;
 }
 
+// SDK-independent layout matching PROCESS_MEMORY_COUNTERS_EX2 (Win10 22H2+/Win11).
+struct ProcessMemoryCountersEx2Compat {
+    DWORD cb;
+    DWORD PageFaultCount;
+    SIZE_T PeakWorkingSetSize;
+    SIZE_T WorkingSetSize;
+    SIZE_T QuotaPeakPagedPoolUsage;
+    SIZE_T QuotaPagedPoolUsage;
+    SIZE_T QuotaPeakNonPagedPoolUsage;
+    SIZE_T QuotaNonPagedPoolUsage;
+    SIZE_T PagefileUsage;
+    SIZE_T PeakPagefileUsage;
+    SIZE_T PrivateUsage;
+    SIZE_T PrivateWorkingSetSize;
+    ULONG64 SharedCommitUsage;
+};
+static_assert(offsetof(ProcessMemoryCountersEx2Compat, PrivateWorkingSetSize) == sizeof(PROCESS_MEMORY_COUNTERS_EX),
+              "PROCESS_MEMORY_COUNTERS_EX2 layout mismatch");
+
+std::wstring ReadProcessCommandLine(HANDLE process) {
+    struct UnicodeStringView {
+        USHORT Length;
+        USHORT MaximumLength;
+        PWSTR Buffer;
+    };
+    using NtQueryInformationProcessFn = LONG(WINAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    static const auto query = reinterpret_cast<NtQueryInformationProcessFn>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess")));
+    if (!query) return {};
+    constexpr ULONG kProcessCommandLineInformation = 60;
+    constexpr ULONG kMaxBytes = 65536;
+    ULONG needed = 0;
+    query(process, kProcessCommandLineInformation, nullptr, 0, &needed);
+    if (!needed || needed > kMaxBytes) return {};
+    std::vector<unsigned char> buffer(needed);
+    if (query(process, kProcessCommandLineInformation, buffer.data(), needed, &needed) != 0) return {};
+    if (needed < sizeof(UnicodeStringView) || needed > buffer.size()) return {};
+    const auto* value = reinterpret_cast<const UnicodeStringView*>(buffer.data());
+    if (!value->Buffer || value->Length == 0 || (value->Length % sizeof(wchar_t)) != 0) return {};
+    const auto* start = reinterpret_cast<const unsigned char*>(value->Buffer);
+    const auto* begin = buffer.data();
+    if (start < begin || static_cast<std::size_t>(start - begin) + value->Length > needed) return {};
+    return std::wstring(value->Buffer, value->Length / sizeof(wchar_t));
+}
+
 void ProcessCounters(ProcessSample& sample) {
-    const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, sample.pid);
+    const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, sample.pid);
     if (!process) return;
+    // Retain only a process role flag for WebView2. Command lines can contain private data.
+    if (Lower(sample.name) == L"msedgewebview2.exe") {
+        const auto command = Lower(ReadProcessCommandLine(process));
+        for (const auto type : {L"--type=gpu-process", L"--type=renderer", L"--type=utility", L"--type=crashpad-handler"}) {
+            if (Contains(command, type)) { sample.commandLine = type; break; }
+        }
+    }
+    DWORD handles = 0;
+    if (GetProcessHandleCount(process, &handles) != FALSE) sample.handleCount = handles;
+    ProcessMemoryCountersEx2Compat countersEx2{};
+    countersEx2.cb = sizeof(countersEx2);
+    if (GetProcessMemoryInfo(process, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&countersEx2),
+                             sizeof(countersEx2)) != FALSE) {
+        sample.privateBytes = countersEx2.PrivateUsage;
+        sample.workingSetBytes = countersEx2.WorkingSetSize;
+        sample.privateWorkingSetBytes = countersEx2.PrivateWorkingSetSize;
+        CloseHandle(process);
+        return;
+    }
     PROCESS_MEMORY_COUNTERS_EX counters{};
     counters.cb = sizeof(counters);
     const bool complete = GetProcessMemoryInfo(
         process, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)) != FALSE;
     CloseHandle(process);
     if (!complete) return;
-    sample.privateBytes=counters.PrivateUsage;
-    sample.workingSetBytes=counters.WorkingSetSize;
+    sample.privateBytes = counters.PrivateUsage;
+    sample.workingSetBytes = counters.WorkingSetSize;
 }
 }
 
 ResourceRole ClassifyProcess(std::wstring_view name, std::wstring_view commandLine) {
     const auto executable = Lower(name);
     const auto command = Lower(commandLine);
-    if (executable == L"lumeshell.exe" || executable == L"lume.exe") return ResourceRole::Shell;
+    if (executable == L"halodesk.exe" || executable == L"lumeshell.exe" || executable == L"lume.exe")
+        return ResourceRole::Shell;
     if (executable == L"lumemusichost.exe") return ResourceRole::MusicHost;
     if (executable == L"mpv.exe") return ResourceRole::Wallpaper;
     if (executable != L"msedgewebview2.exe") return ResourceRole::Other;
@@ -214,7 +297,7 @@ ResourceSnapshot SampleProcessTree(DWORD rootPid) {
         sample.pid = process.pid;
         sample.parentPid = process.parentPid;
         sample.name = process.name;
-        sample.role = ClassifyProcess(sample.name, sample.commandLine);
+        sample.threadCount = process.threadCount;
         ProcessCounters(sample);
         samples.push_back(std::move(sample));
     }

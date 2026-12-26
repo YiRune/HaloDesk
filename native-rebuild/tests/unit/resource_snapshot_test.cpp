@@ -33,6 +33,10 @@ ProcessSample Process(unsigned long pid, unsigned long parentPid, const wchar_t*
 }
 
 int main() {
+    Check(ClassifyProcess(L"HaloDesk.exe", L"") == ResourceRole::Shell,
+          "HaloDesk shell role");
+    Check(ClassifyProcess(L"LumeShell.exe", L"") == ResourceRole::Shell,
+          "legacy LumeShell role");
     Check(ClassifyProcess(L"msedgewebview2.exe", L"--type=gpu-process") ==
               ResourceRole::WebViewGpu,
           "WebView2 GPU role");
@@ -45,14 +49,29 @@ int main() {
           "wallpaper role");
 
     const std::vector<ProcessSample> samples{
-        Process(100, 0, L"LumeShell.exe", L"", 10),
+        Process(100, 0, L"HaloDesk.exe", L"", 10),
         Process(101, 100, L"msedgewebview2.exe", L"--type=browser", 20),
         Process(102, 101, L"msedgewebview2.exe", L"--type=renderer", 30),
         Process(103, 101, L"msedgewebview2.exe", L"--type=gpu-process", 40),
         Process(104, 100, L"LumeMusicHost.exe", L"", 50),
         Process(105, 100, L"mpv.exe", L"", 60),
     };
+    auto enriched = samples;
+    enriched[0].privateWorkingSetBytes = 8;
+    enriched[0].handleCount = 120;
+    enriched[0].threadCount = 12;
+    const auto enrichedSnap = Aggregate(enriched);
+    Check(enrichedSnap.shell.processCount == 1 && enrichedSnap.shell.privateWorkingSetBytes == 8 &&
+              enrichedSnap.shell.handleCount == 120 && enrichedSnap.shell.threadCount == 12,
+          "shell aggregate includes private working set, handles and threads");
+    const auto encoded = lume::shell::resources::EncodeResourceSnapshot(enrichedSnap);
+    Check(encoded.find(L"\"privateWorkingSetBytes\":8") != std::wstring::npos &&
+              encoded.find(L"\"handleCount\":120") != std::wstring::npos &&
+              encoded.find(L"\"threadCount\":12") != std::wstring::npos,
+          "encoded snapshot exposes privateWorkingSetBytes, handleCount and threadCount");
     const auto snapshot = Aggregate(samples);
+    Check(snapshot.shell.processCount == 1 && snapshot.shell.workingSetBytes == 10,
+          "HaloDesk shell group populated");
     Check(snapshot.nonWallpaper.workingSetBytes == 150,
           "non-wallpaper working set excludes mpv");
     Check(snapshot.wallpaper.workingSetBytes == 60,

@@ -55,13 +55,22 @@ struct WidgetCanvas::State {
     using Key=std::tuple<float,WidgetTextWeight,WidgetTextAlign,bool,bool,bool>;
     using MetricKey=std::tuple<std::wstring,float,WidgetTextWeight,WidgetTextAlign,bool>;
     std::map<Key,std::unique_ptr<Com<IDWriteTextFormat>>> formats;
-    std::map<MetricKey,float> metrics;
+    static constexpr std::size_t MetricCacheCap=192;
+    struct MetricEntry {
+        MetricKey key;
+        float width=0;
+    };
+    std::list<MetricEntry> metricLru;
+    std::map<MetricKey,std::list<MetricEntry>::iterator> metricIndex;
     using WrappedKey=std::tuple<std::wstring,float,float,float,WidgetTextWeight,WidgetTextAlign>;
     struct WrappedLayout {
+        WrappedKey key;
         Com<IDWriteTextLayout> layout;
         float height=0;
     };
-    std::map<WrappedKey,std::unique_ptr<WrappedLayout>> wrappedLayouts;
+    static constexpr std::size_t WrappedLayoutCacheCap=64;
+    std::list<WrappedLayout> wrappedLru;
+    std::map<WrappedKey,std::list<WrappedLayout>::iterator> wrappedIndex;
     struct SingleLineKey {
         std::wstring text;
         float width=0,height=0,size=0;
@@ -100,7 +109,7 @@ struct WidgetCanvas::State {
         Com<IDWriteTextLayout> layout;
         bool needsClip=true;
     };
-    static constexpr std::size_t SingleLineCacheCap=256;
+    static constexpr std::size_t SingleLineCacheCap=128;
     std::list<SingleLineEntry> singleLineLru;
     std::unordered_map<SingleLineKey,std::list<SingleLineEntry>::iterator,SingleLineKeyHash> singleLineIndex;
     struct ResourceVariant {
@@ -112,7 +121,7 @@ struct WidgetCanvas::State {
         std::vector<ResourceVariant> variants;
     };
     std::map<unsigned,ResourceImage> images;
-    static constexpr unsigned PreparedImageTtlFrames=12;
+    static constexpr unsigned PreparedImageTtlFrames=4;
     struct Image {
         std::shared_ptr<const WidgetBitmap> pixels;
         std::unique_ptr<Com<ID2D1Bitmap>> bitmap;
@@ -151,23 +160,36 @@ struct WidgetCanvas::State {
     const WrappedLayout* Wrapped(const std::wstring& text,float wrapWidth,float maxHeight,float size,
                                  WidgetTextWeight weight,WidgetTextAlign align){
         const WrappedKey key{text,wrapWidth,maxHeight,size,weight,align};
-        if(const auto found=wrappedLayouts.find(key);found!=wrappedLayouts.end())return found->second.get();
+        if(const auto found=wrappedIndex.find(key);found!=wrappedIndex.end()){
+            if(found->second!=wrappedLru.begin())
+                wrappedLru.splice(wrappedLru.begin(),wrappedLru,found->second);
+            return &(*found->second);
+        }
         const auto format=Format(size,weight,align,text);if(!format)return nullptr;
-        auto value=std::make_unique<WrappedLayout>();DWRITE_TEXT_METRICS textMetrics{};
+        Com<IDWriteTextLayout> layout;DWRITE_TEXT_METRICS textMetrics{};
         if(FAILED(factories->write->CreateTextLayout(text.data(),static_cast<UINT32>(text.size()),format,
-                wrapWidth,maxHeight>0?maxHeight:100000.f,value->layout.Put()))||
-           FAILED(value->layout->SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK))||
-           FAILED(value->layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)))return nullptr;
+                wrapWidth,maxHeight>0?maxHeight:100000.f,layout.Put()))||
+           FAILED(layout->SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK))||
+           FAILED(layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)))return nullptr;
         if(maxHeight>0){
             Com<IDWriteInlineObject> ellipsis;
             const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER,0,0};
             if(FAILED(factories->write->CreateEllipsisTrimmingSign(format,ellipsis.Put()))||
-               FAILED(value->layout->SetTrimming(&trimming,ellipsis.value)))return nullptr;
+               FAILED(layout->SetTrimming(&trimming,ellipsis.value)))return nullptr;
         }
-        if(FAILED(value->layout->GetMetrics(&textMetrics)))return nullptr;
-        value->height=textMetrics.height;
-        if(wrappedLayouts.size()>=256)wrappedLayouts.clear();
-        return wrappedLayouts.emplace(key,std::move(value)).first->second.get();
+        if(FAILED(layout->GetMetrics(&textMetrics)))return nullptr;
+        if(wrappedLru.size()>=WrappedLayoutCacheCap){
+            wrappedIndex.erase(wrappedLru.back().key);
+            wrappedLru.pop_back();
+        }
+        wrappedLru.emplace_front();
+        auto& entry=wrappedLru.front();
+        entry.key=key;
+        entry.layout.value=layout.value;
+        layout.value=nullptr;
+        entry.height=textMetrics.height;
+        wrappedIndex.emplace(entry.key,wrappedLru.begin());
+        return &entry;
     }
     const SingleLineEntry* SingleLine(const std::wstring& text,float maxWidth,float maxHeight,float size,
                                       WidgetTextWeight weight,WidgetTextAlign align,bool symbol=false){
@@ -391,14 +413,22 @@ float WidgetCanvas::MeasureText(const std::wstring& text,float size,bool semibol
 float WidgetCanvas::MeasureText(const std::wstring& text,float size,WidgetTextWeight weight){
     auto& s=*state_;if(!s.drawing||text.empty()||!std::isfinite(size)||size<=0)return 0;
     const auto key=State::MetricKey{text,size,weight,WidgetTextAlign::Left,ui_font::IsChinese(text)};
-    if(const auto found=s.metrics.find(key);found!=s.metrics.end())return found->second;
+    if(const auto found=s.metricIndex.find(key);found!=s.metricIndex.end()){
+        if(found->second!=s.metricLru.begin())
+            s.metricLru.splice(s.metricLru.begin(),s.metricLru,found->second);
+        return found->second->width;
+    }
     const auto format=s.Format(size,weight,WidgetTextAlign::Left,text);if(!format)return 0;
     Com<IDWriteTextLayout> layout;DWRITE_TEXT_METRICS metrics{};
     if(FAILED(s.factories->write->CreateTextLayout(text.data(),static_cast<UINT32>(text.size()),format,100000,10000,layout.Put()))||
        FAILED(layout->GetMetrics(&metrics)))return 0;
     const auto value=metrics.widthIncludingTrailingWhitespace;
-    if(s.metrics.size()>=512)s.metrics.clear();
-    s.metrics.emplace(key,value);
+    if(s.metricLru.size()>=State::MetricCacheCap){
+        s.metricIndex.erase(s.metricLru.back().key);
+        s.metricLru.pop_back();
+    }
+    s.metricLru.emplace_front(State::MetricEntry{key,value});
+    s.metricIndex.emplace(s.metricLru.front().key,s.metricLru.begin());
     return value;
 }
 float WidgetCanvas::MeasureWrappedText(const std::wstring& text,float width,float size,WidgetTextWeight weight,WidgetTextAlign align){
