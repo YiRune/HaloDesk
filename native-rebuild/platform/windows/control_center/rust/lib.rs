@@ -20,6 +20,7 @@ mod tray_grid;
 mod tray_host;
 mod tray_image;
 mod tray_menu;
+mod tray_recovery;
 mod ui;
 mod views;
 

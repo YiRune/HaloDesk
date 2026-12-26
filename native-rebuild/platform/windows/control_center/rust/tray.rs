@@ -13,7 +13,7 @@ pub(super) fn hwnd(h: isize) -> HWND { HWND(h as _) }
 fn text(s: &[u16]) -> String {
     String::from_utf16_lossy(&s[..s.iter().position(|&x| x == 0).unwrap_or(s.len())])
 }
-fn process_path(pid: u32) -> Option<String> {
+pub(super) fn process_path(pid: u32) -> Option<String> {
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut path = [0u16; 4096];
@@ -46,6 +46,11 @@ pub struct Icon {
 impl Icon {
     pub fn available(&self) -> bool {
         !self.hidden && !self.of_windows() && self.image.is_some()
+    }
+
+    // An intentional hide is complete too. Never ask the owner to undo it.
+    pub(super) fn accounted_for(&self) -> bool {
+        self.hidden || self.of_windows() || self.image.is_some()
     }
 
     /// Volume, network, battery and notifications, which Windows itself puts there.
@@ -117,8 +122,17 @@ const MODIFY: u32 = 1;
 const DELETE: u32 = 2;
 const SETVERSION: u32 = 4;
 
+impl Request {
+    // Partial changes cannot tell us the callback, version or hidden state of
+    // a missed registration. Ask the verified owner for its original ADD.
+    pub(super) fn missing_owner(&self, accepted: bool, unreadable: bool) -> Option<(isize, u32)> {
+        ((unreadable || (!accepted && matches!(self.what, MODIFY | SETVERSION))) && self.hwnd != 0
+            && (self.flags & NIF_GUID.0 == 0 || self.guid == 0)).then_some((self.hwnd, self.uid))
+    }
+}
+
 /// Apply a request. Returns whether the list changed, or `None` if there was no such icon.
-pub(super) fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixels>) -> Option<bool> {
+pub(super) fn apply(list: &mut Vec<Icon>, r: &Request, image: impl FnOnce(isize) -> Option<Pixels>) -> Option<bool> {
     let by_guid = r.flags & NIF_GUID.0 != 0 && r.guid != 0;
     let at = list.iter().position(|i| if by_guid { i.guid == r.guid } else { i.hwnd == r.hwnd && i.uid == r.uid });
     match r.what {
@@ -245,6 +259,24 @@ mod tests {
             b[8 + 24 + i * 2..][..2].copy_from_slice(&u.to_le_bytes());
         }
         b
+    }
+    #[test]
+    fn missed_add_requires_the_real_registration() {
+        let mut list = vec![];
+        let change = parse(&wire(MODIFY, 42, NIF_TIP.0, "later")).unwrap();
+        let result = apply(&mut list, &change, |_| None);
+        let key = change.missing_owner(result.is_some(), false).unwrap();
+        assert!(list.is_empty());
+        let add = parse(&wire(ADD, 42, 7, "original")).unwrap();
+        assert_eq!(add.missing_owner(true, true), Some(key));
+        crate::tray_recovery::recover([key].into_iter(), || true, |_| true, |_| true, |window| {
+            assert_eq!(window, add.hwnd);
+            apply(&mut list, &add, |_| Some(Pixels { w: 1, h: 1, bgra: vec![255; 4] }));
+        });
+        assert_eq!(list.len(), 1);
+        assert!(list[0].available());
+        assert_eq!((list[0].callback, list[0].tip.as_str()), (1234, "original"));
+        assert_eq!(change.missing_owner(true, false), None);
     }
     #[test]
     fn life_of_an_icon() {

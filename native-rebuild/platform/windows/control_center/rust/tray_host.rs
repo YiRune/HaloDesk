@@ -5,6 +5,7 @@
 use crate::tray::{self, hwnd, Icon};
 use crate::tray_image;
 use crate::tray_menu::{Action, Foreground, MenuFocus};
+use crate::tray_recovery as recovery;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::{
@@ -29,6 +30,8 @@ static ACTIVE_HOSTS: AtomicUsize = AtomicUsize::new(0);
 
 struct Shared {
     icons: Mutex<Vec<Icon>>,
+    recovery: Mutex<recovery::Pending>,
+    checking: AtomicBool,
     pending: AtomicBool,
     stopping: AtomicBool,
     done: (Mutex<bool>, Condvar),
@@ -38,6 +41,9 @@ struct Shared {
 }
 
 impl Shared {
+    fn recovery(&self) -> std::sync::MutexGuard<'_, recovery::Pending> {
+        self.recovery.lock().unwrap_or_else(|e| e.into_inner())
+    }
     fn icons(&self) -> std::sync::MutexGuard<'_, Vec<Icon>> {
         self.icons.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -128,6 +134,58 @@ unsafe fn lend_tasks(h: HWND) {
     }
 }
 
+// A late or replaced Explorer can get ahead of the proxy. Only announce a
+// shell once we are its receiver. Repair temporary gaps without broadcasting
+// a system-wide taskbar restart every time Explorer raises its bar.
+fn maintain_route(h: HWND, state: &Arc<Shared>, announced: &mut Option<HWND>, initial: bool) {
+    unsafe {
+        if !initial { lend_tasks(h); }
+        let Some(real) = explorer() else { *announced = None; return };
+        if FindWindowW(w!("Shell_TrayWnd"), None).ok() == Some(real) {
+            state.recovery().route_changed();
+            let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        if state.stopping.load(Ordering::Acquire) || FindWindowW(w!("Shell_TrayWnd"), None).ok() != Some(h) {
+            return;
+        }
+        if *announced != Some(real) {
+            let msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+            if msg != 0 && SendNotifyMessageW(HWND_BROADCAST, msg, WPARAM(0), LPARAM(0)).is_ok() {
+                *announced = Some(real);
+                state.recovery().route_changed();
+            }
+        }
+        if !initial { check_missing(state, h.0 as isize); }
+    }
+}
+
+fn check_missing(state: &Arc<Shared>, receiver: isize) {
+    if state.checking.load(Ordering::Acquire) { return; }
+    let Some((scan, direct)) = state.recovery().take(Instant::now()) else { return };
+    // Shell_NotifyIconGetRect can itself send WM_COPYDATA through this window.
+    // Never query from the host thread, UI thread or under a catalog lock.
+    state.checking.store(true, Ordering::Release);
+    let shared = state.clone();
+    let worker = thread::Builder::new().name("Tray reconciliation".into()).spawn(move || {
+        let current = || !shared.stopping.load(Ordering::Acquire)
+            && unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.ok() == Some(hwnd(receiver));
+        let msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+        if msg != 0 && current() && explorer().is_some() {
+            let hints = if scan {
+                let known = shared.icons().iter().filter(|i| i.accounted_for() && i.live())
+                    .map(|i| (i.pid, i.uid)).collect();
+                recovery::candidates(&known)
+            } else { Vec::new() };
+            recovery::recover(direct.into_iter().chain(hints), current, recovery::registered,
+                |(h, uid)| !shared.icons().iter().any(|i|
+                    i.hwnd == h && i.uid == uid && i.accounted_for() && i.live()),
+                |h| unsafe { let _ = PostMessageW(Some(hwnd(h)), msg, WPARAM(0), LPARAM(0)); });
+        }
+        shared.checking.store(false, Ordering::Release);
+    });
+    if worker.is_err() { state.checking.store(false, Ordering::Release); }
+}
+
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         let (stopping, stop_msg) = HOST.with_borrow(|state| match state.as_ref() {
@@ -162,7 +220,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     if shared.stopping.load(Ordering::Acquire) {
                         return None;
                     }
-                    let changed = tray::apply(&mut shared.icons(), &r, |i| tray_image::from_hicon(HICON(i as _)))?;
+                    let mut unreadable = false;
+                    let result = tray::apply(&mut shared.icons(), &r, |i| {
+                        let pixels = tray_image::from_hicon(HICON(i as _));
+                        unreadable = i != 0 && pixels.is_none();
+                        pixels
+                    });
+                    if let Some(owner) = r.missing_owner(result.is_some(), unreadable) { shared.recovery().owner(owner); }
+                    let changed = result?;
                     if changed { shared.changed(); }
                     Some(())
                 });
@@ -173,10 +238,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 if stopping {
                     let _ = KillTimer(Some(h), RAISE);
                     return LRESULT(0);
-                }
-                lend_tasks(h);
-                if FindWindowW(w!("Shell_TrayWnd"), None).is_ok_and(|f| f != h && Some(f) == explorer()) {
-                    let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 }
                 HOST.with_borrow(|state| {
                     if let Some(shared) = state {
@@ -230,14 +291,15 @@ fn serve(state: Arc<Shared>, ready: mpsc::Sender<(u32, isize)>) {
             let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             SetTimer(Some(h), RAISE, 2000, None);
             if ready.send((GetCurrentThreadId(), h.0 as isize)).is_ok() {
-                // Never broadcast from an isolated test desktop with no real shell.
-                if !state.stopping.load(Ordering::Acquire) && explorer().is_some() {
-                    let msg = RegisterWindowMessageW(w!("TaskbarCreated"));
-                    if msg != 0 { let _ = SendNotifyMessageW(HWND_BROADCAST, msg, WPARAM(0), LPARAM(0)); }
-                }
+                let mut announced = None;
+                maintain_route(h, &state, &mut announced, true);
                 if !state.stopping.load(Ordering::Acquire) {
                     let mut m = MSG::default();
                     while GetMessageW(&mut m, None, 0, 0).0 > 0 {
+                        if m.hwnd == h && m.message == WM_TIMER && m.wParam.0 == RAISE
+                            && !state.stopping.load(Ordering::Acquire) {
+                            maintain_route(h, &state, &mut announced, false);
+                        }
                         DispatchMessageW(&m);
                     }
                 }
@@ -265,6 +327,8 @@ pub extern "C" fn hd_tray_start(notify: isize, message: u32) -> *mut Host {
     let stop_msg = unsafe { RegisterWindowMessageW(w!("HaloDesk.TrayHost.Stop")) };
     let shared = Arc::new(Shared {
         icons: Mutex::default(),
+        recovery: Mutex::default(),
+        checking: AtomicBool::new(false),
         pending: AtomicBool::new(false),
         stopping: AtomicBool::new(false),
         done: (Mutex::new(false), Condvar::new()),
@@ -345,6 +409,7 @@ pub unsafe extern "C" fn hd_tray_read(host: &Host, ctx: *mut c_void, visit: exte
         return;
     }
     host.shared.pending.store(false, Ordering::Release);
+    host.shared.recovery().read(Instant::now());
     let icons = host.shared.icons().clone();
     for icon in icons.iter().filter(|i| i.available() && i.live()) {
         let Some(image) = &icon.image else { continue };
