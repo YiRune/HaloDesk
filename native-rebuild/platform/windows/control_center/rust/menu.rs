@@ -3,19 +3,14 @@
 use crate::{state::*, surface::Cx, ui::{g, Ui}};
 use smooth_shapes::{color::{Color, Palette}, rect, Rect};
 
-// Glass::over already blurs the tinted panel underneath. Applying the full
-// outer tint twice crushes the backdrop, especially over a dark Start page.
-pub fn stacked_palette(mut p: Palette) -> Palette {
+// Smooth's nested glass still has its own host backdrop. Its blur can see a
+// white window even over a dark panel, so bound the light coming through the
+// glass itself. Keep the reflected accent and a little of the live backdrop.
+pub fn stacked_palette(parent: Palette) -> Palette {
+    let mut p = Palette::new(true, parent.accent, 0.82);
     let (top, bottom) = p.tint;
-    // Lift the menu off the parent with reflected light, without repeating
-    // the parent's opaque gradient or compromising text and icon contrast.
-    if p.dark {
-        p.tint.0 = top.mix(p.accent, 0.10).mix(Color::WHITE, 0.28).alpha(top.a * 0.50);
-        p.tint.1 = bottom.mix(Color::WHITE, 0.085).alpha(bottom.a * 0.55);
-    } else {
-        p.tint.0 = top.mix(Color::WHITE, 0.42).alpha(top.a * 0.65);
-        p.tint.1 = bottom.alpha(bottom.a * 0.66);
-    }
+    p.tint.0 = top.mix(p.accent, 0.10).mix(Color::WHITE, 0.08).alpha(top.a);
+    p.tint.1 = bottom.mix(Color::WHITE, 0.055).alpha(bottom.a);
     p
 }
 
@@ -96,13 +91,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stacked_menu_lightens_only_the_tint() {
+    fn stacked_glass_stays_dark_and_readable_over_bright_windows() {
+        let over = |fg: Color, bg: Color| bg.mix(fg, fg.a).alpha(1.);
         for dark in [true, false] {
-            let panel = Palette::new(dark, smooth_shapes::color::rgb(0x589af0), 0.62);
-            let menu = stacked_palette(panel);
-            assert!(menu.tint.0.a < menu.tint.1.a && menu.tint.1.a < panel.tint.0.a);
-            assert!(menu.tint.0.luminance() > panel.tint.0.luminance());
-            assert_eq!(Palette { tint: panel.tint, ..menu }, panel);
+            for accent in [0x589af0, 0xffffff, 0xffdd00, 0x000000] {
+                let panel = Palette::new(dark, smooth_shapes::color::rgb(accent), 0.62);
+                let menu = stacked_palette(panel);
+                assert!(menu.dark && menu.glow == Color::WHITE.alpha(menu.glow.a));
+                assert!(menu.tint.0.a < menu.tint.1.a && menu.tint.1.a < 1.);
+                for bg in [Color::WHITE, Color::BLACK, menu.solid] {
+                    for tint in [menu.tint.0, menu.tint.1] {
+                        let glass = over(tint, bg);
+                        for fill in [glass, over(menu.glow, glass)] {
+                            assert!(menu.text.contrast(fill) >= 4.5);
+                            assert!(over(menu.dim, fill).contrast(fill) >= 3.);
+                        }
+                    }
+                }
+            }
         }
     }
 
