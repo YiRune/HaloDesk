@@ -1,0 +1,92 @@
+# HaloDesk 新功能开发交接
+
+更新于 2026-12-26。四轮清理已收尾，神灯已移除，桌面组件拖动和收纳组折叠修复已在本机部署。下一步由用户指定新功能。其余测试问题暂缓，若新功能涉及相关模块，可用下表区分历史失败与新增回归。
+
+## 新会话从哪里开始
+
+1. 先读仓库根目录的 [AGENTS.md](../AGENTS.md)，再读本文。构建环境见 [BUILDING.md](../BUILDING.md)。
+2. 主工作区为 `scylla`，新功能分支为 `YiRune/feature-next`。本地 `YiRune/chore-tech-debt-audit` 保留重构代码和交接文档。代码提交为 `ad1c064`，其父提交 `c9c4888` 是交接时的 `main`。新功能请从包含 `ad1c064` 的分支开始。
+3. 交接时 `saithe`、`albacore`、`periwinkle` 仍在各自的旧分支上，均停留在 `4bb50fe`。需要并行开发时，每个工作区从同一新基线各建独立分支，先核对本地改动。旧工作区的候选整文件可能覆盖已修复的代码。只让一个会话负责主工作区的编译、桌面测试和集成。
+
+在当前工作区根目录运行以下只读检查。最后一条命令返回 0 表示当前分支已包含重构代码。
+
+```powershell
+git status --short --branch
+git worktree list
+git log -2 --oneline
+git merge-base --is-ancestor ad1c064 HEAD
+```
+
+## 代码变动和后续维护
+
+以下路径均相对于 [native-rebuild](../native-rebuild/)。
+
+| 范围 | 交接要点 | 入口 |
+| --- | --- | --- |
+| 第一轮 | 清理旧截图、账号协议、孤立实现和重复动画计时路径 | `cmake/LayerPlatform.cmake`、`platform/windows/dock/dock_window.cpp` |
+| 第二轮 | 收拢 Dock 拖放、快照与提醒逻辑。应用统一订阅电量服务，向各组件分发结果 | `apps/shell/dock_session.cpp`、`apps/shell/desktop_application.cpp`、`apps/shell/device_battery_session.cpp` |
+| 第三轮 | 清理已撤下的页面、灵动岛剪贴板历史和文件暂存。保留通知历史与旧配置读取，任务栏桥接保留 `hidden` | `core/ui/page_bridge.cpp`、`ui/bridge.js`、`platform/windows/dynamic_island/island_window.cpp` |
+| 第四轮 | 拆分收纳与灵动岛事件处理，复用日历布局与绘制缓冲，区分设置页首次就绪和恢复显示 | `apps/shell/organizer_session.cpp`、`platform/windows/calendar/`、`platform/windows/webview_page_window.cpp` |
+| 神灯退役 | 已移除独立宿主、挂钩、共享快照、设置、协议和专属测试。保留 Windows 原生最小化与还原、DWM 预览、Dock 和启动台动画 | `core/dock/`、`platform/windows/dock/`、`ui/dock.js`、`packaging/HaloDeskSetup.iss` |
+| 组件拖动 | 快速拖动从原始按下点算位移。系统进入移动循环前可能先发 `WM_CAPTURECHANGED`，此时需保留按下点。键盘移动使用首次提议的窗口位置 | `platform/windows/widget_ui/native_widget_window.cpp`、`tests/unit/native_widget_window_test.cpp` |
+| 收纳折叠 | 启动和工作区刷新共用 `RestoredLayout`。折叠条和展开窗口只共享位置。绘制标题条时保留列表滚动位置。当前收纳组将最小高度 44 DIP 留给标题条 | `platform/windows/widget_ui/native_widget_window.cpp`、`apps/shell/organizer_session.cpp`、`tests/unit/organizer_collapse_test.cpp` |
+
+原有 Dock 层级与智能隐藏防护、键盘 Raw Input 唯一所有者、持久组件关闭拦截等约束见 [AGENTS.md](../AGENTS.md)。Dock 空白区操作和 MX302 Pro 冷启动轮询保持原状。
+
+## 验证基线
+
+| 项目 | 实际结果 |
+| --- | --- |
+| 原生 CTest | 最后一次全量为 196/210。定向复跑另有 4 项通过，随后拖动和折叠各修复 1 项。逐项取最近结果为 202/210。最后两次修复后只跑了相关测试 |
+| 拖动 | 32 轮专项、8 项相关回归通过。部署后鼠标和键盘各通过 3 轮。快速按下时指针走 66 像素，窗口位移从 20 修正为 66 像素 |
+| 折叠 | 3 轮磁盘重载、18 项相关回归和部署后复测通过。260×44 标题条可正确还原到 420×392 或 520×400 |
+| 默认前端 | 276 通过，0 失败，32 跳过 |
+| 无头 Edge | 149 通过，8 条失败记录，含父用例重复计数。涉及旧登录入口、轮播、首页标签、配额弹窗、上弹菜单和开关动画。此套检查与默认前端有重叠 |
+
+原生尚有以下 8 项未通过。编号沿用最初 45 项排查表，和 CTest 的运行序号不同。
+
+| 原编号 | 测试名称 | 最近观察 |
+| --- | --- | --- |
+| 10 | `lume-dynamic-island-test` | 两轮分别停在 CPU 数据刷新和多组件展开宽度检查 |
+| 12 | `lume-desktop-icons-session-test` | 没有等到桌面可见、非全屏且连续空闲 3 秒的前置条件 |
+| 26 | `lume-calendar-todo-editor-test` | 编辑交互已完成，退出时释放测试专用桌面失败 |
+| 29 | `lume-clock-interaction-test` | 测试仍按旧右键菜单寻找已迁入设置的控件 |
+| 31 | `lume-native-calendar-window-test` | 月份选择器连续点击结果异常，复跑时鼠标事件投递不完整 |
+| 34 | `lume-native-material-test` | 玻璃与深色背景的屏幕采样区分失败，测试进程异常退出 |
+| 36 | `lume-webview-page-window-test` | 页面已就绪，首帧和圆角取样遇到遮挡，颜色校验未通过 |
+| 37 | `lume-interface-scale-window-test` | 96 组采样中 5 组低缩放样本的布局变化超过容差，未发现横向溢出 |
+
+测试失败数不能直接换算为用户可见缺陷数。真实混合 DPI 多屏、长时间 GDI 占用、全屏游戏和托盘菜单切换仍缺少完整人工验收。
+
+## 构建和复测
+
+使用带 VS 2022 x64 开发环境的 PowerShell 7，在工作区根目录运行。各工作区使用各自的构建目录。修改头文件后按手册清理两处受影响的对象文件，或给构建命令加 `--clean-first`。修改 `ui/` 后必须重建 `LumeShell` 以刷新完整性清单。
+
+```powershell
+$build = 'build-artifacts/native-rebuild/release'
+chcp 65001
+cmake -S native-rebuild -B $build --preset windows-release
+cmake --build $build
+ctest --test-dir $build --output-on-failure -j 1
+ctest --test-dir $build -R '^lume-island-notification-receiver-test$' --repeat until-fail:3 --output-on-failure -j 1
+Push-Location native-rebuild/ui
+try { node --test tests/ } finally { Pop-Location }
+```
+
+仅复测最近两处修复可用以下命令。桌面测试期间避免操作鼠标，避免与其他图形测试同时运行。拖动日志出现 `INPUT INTERRUPTED` 表示指针脱离预设轨迹，需要在空闲时复测。
+
+```powershell
+chcp 65001
+cmake --build build-artifacts/native-rebuild/release --target lume-native-widget-window-test lume-organizer-collapse-test
+ctest --test-dir build-artifacts/native-rebuild/release -R '^lume-(native-widget-drag-release|organizer-collapse)-test$' --no-tests=error --output-on-failure -j 1
+```
+
+## 本机安装与证据
+
+2026-12-26 17:44 在本机安装了包含两处修复的 Release，已核验 `HaloDesk.exe` 的 SHA-256 为 `BBC5F93B7B7D5D875D1A2B75704BEA38F5672B9D0945DF823B5DD4C8E8D01AF2`。没有打包、推送或发布新版本。
+
+以下内容只存在于原 `scylla` 工作区的 `build-artifacts/`，Git 不会带到新工作区。
+
+- `HaloDesk-closeout.md` 记录最终部署和回归。原始日志在 `red/closeout-*.log`、`red/drag-*.log` 和 `red/fold19/`。更早的清理报告只反映当时结果。
+- `red/deployment-20261226-174406-806/` 保存折叠修复前的主程序，含拖动修复。备份不含用户配置。
+- 本机部署使用该工作区的 `deploy-v104.ps1`，需要管理员 PowerShell 7。默认预检，`-Verify` 核对安装，`-Apply` 会替换程序并重启。交接时 `D:\lume_se` 下的旧脚本仍引用另一套构建和已移除的神灯文件。部署前先确认脚本源目录和目标清单，遵守 UAC 和用户数据保护要求。
