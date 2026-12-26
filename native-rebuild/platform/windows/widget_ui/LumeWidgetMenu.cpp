@@ -7,6 +7,9 @@
 #include "platform/windows/widget_ui/direct_write_text.h"
 #include "platform/windows/widget_ui/icon_art.h"
 #include "platform/windows/widget_ui/windows_theme.h"
+#include "platform/windows/widget_ui/dock_menu_glass.h"
+#include "platform/windows/widget_ui/layered_surface.h"
+#include "platform/windows/material/smooth_launchpad.h"
 #include "vendor/nlohmann/json.hpp"
 
 #include "resource.h"
@@ -280,6 +283,9 @@ struct MaterialMenu {
 
 struct MenuState
 {
+    bool dock = false, layered = false, contrast = false;
+    lume::platform::windows::WidgetMaterialRuntime glass;
+    lume::platform::windows::LayeredSurface foreground;
 	HWND window = nullptr;
 	HWND owner = nullptr;
 	MenuKind kind = MenuKind::Root;
@@ -601,30 +607,70 @@ void DrawIcon(Gdiplus::Graphics& graphics, MenuIcon icon, float x, float y, bool
     }
     lume::platform::windows::icon_art::Draw(graphics, art, x, y, 18.0f, ink);
 }
-void DrawMenu(MenuState* state, HDC hdc)
+void DrawMenu(MenuState* state, HDC hdc, bool present = false)
 {
 	RECT client;
 	GetClientRect(state->window, &client);
-	Gdiplus::Bitmap buffer(client.right, client.bottom, PixelFormat32bppPARGB);
+    const bool layered = present && state->layered;
+    auto* pixels = layered ? static_cast<BYTE*>(state->foreground.LockTarget(client.right, client.bottom)) : nullptr;
+    Gdiplus::Bitmap buffer(client.right, client.bottom, pixels ? client.right * 4 : 0, PixelFormat32bppPARGB, pixels);
 	Gdiplus::Graphics graphics(&buffer);
 	graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
 	graphics.ScaleTransform(static_cast<Gdiplus::REAL>(state->scale),
 		static_cast<Gdiplus::REAL>(state->scale));
 
-	const auto theme = lume::platform::windows::WindowsTheme();
+	auto theme = lume::platform::windows::WindowsTheme();
 	const auto color = [](std::uint32_t rgb, BYTE alpha = 255) {
 		return Gdiplus::Color(alpha, static_cast<BYTE>((rgb >> 16) & 255),
 			static_cast<BYTE>((rgb >> 8) & 255), static_cast<BYTE>(rgb & 255));
 	};
+    std::uint32_t selectedInk = theme.foreground;
+    if (state->dock && !state->contrast) {
+        namespace glass = lume::smooth_launchpad;
+        const auto palette = glass::Dark(theme.accent);
+        theme.dark = true;
+        theme.hover = theme.divider = 0xffffff;
+        theme.foreground = 0xf6f6f8;
+        theme.secondary = 0xacacb0;
+        const bool live = pixels && state->glass.State() == lume::platform::windows::WidgetMaterialState::Ready;
+        // Keep transparent rows hit-testable. Profile 7 supplies the blur,
+        // graded rim and shadow on the click-through surface below them.
+        graphics.Clear(live ? color(0, 1) : color(palette.solid));
+        if (!live) {
+            const float w = static_cast<float>(client.right / state->scale);
+            const float h = static_cast<float>(client.bottom / state->scale);
+            const Gdiplus::PointF top(0.f, 0.f), bottom(0.f, h);
+            Gdiplus::LinearGradientBrush tint(top, bottom, color(palette.top, 158), color(palette.bottom, 179));
+            graphics.FillRectangle(&tint, 0.f, 0.f, w, h);
+            Gdiplus::LinearGradientBrush rim(top, bottom, color(0xffffff, 41), color(0xffffff, 12));
+            Gdiplus::Pen border(&rim, 1.f);
+            Gdiplus::GraphicsPath path;
+            AddRoundedRect(path, {.5f, .5f, w - 1.f, h - 1.f}, 9.5f);
+            graphics.DrawPath(&border, &path);
+        }
+    } else {
+    if (state->contrast) {
+        const auto systemInk = [](int index) {
+            const auto value = GetSysColor(index);
+            return (static_cast<unsigned>(GetRValue(value)) << 16) |
+                (static_cast<unsigned>(GetGValue(value)) << 8) | GetBValue(value);
+        };
+        theme.panel = systemInk(COLOR_MENU);
+        theme.foreground = theme.divider = systemInk(COLOR_MENUTEXT);
+        theme.secondary = systemInk(COLOR_GRAYTEXT);
+        theme.hover = systemInk(COLOR_HIGHLIGHT);
+        selectedInk = systemInk(COLOR_HIGHLIGHTTEXT);
+    }
 	Gdiplus::SolidBrush background(color(theme.panel));
 	graphics.FillRectangle(&background, Gdiplus::RectF(0.0f, 0.0f,
 		static_cast<Gdiplus::REAL>(client.right / state->scale),
 		static_cast<Gdiplus::REAL>(client.bottom / state->scale)));
+    }
 
 	lume::platform::windows::direct_write::Style textStyle;
 	textStyle.size = state->compact ? 13.0f : 14.0f;
 	textStyle.flags |= DT_END_ELLIPSIS;
-	Gdiplus::SolidBrush hoverBrush(color(theme.hover, theme.dark ? 28 : 18));
+	Gdiplus::SolidBrush hoverBrush(color(theme.hover, state->contrast ? 255 : theme.dark ? 28 : 18));
 	Gdiplus::Pen divider(color(theme.divider, theme.dark ? 42 : 32), 1.0f);
 
 	const int end = min(static_cast<int>(state->items.size()),
@@ -653,7 +699,7 @@ void DrawMenu(MenuState* state, HDC hdc)
 
 		const float iconX = rect.X + 12.0f;
 		const float iconY = rect.Y + (rect.Height - 18.0f) / 2.0f;
-		const auto ink = theme.foreground;
+		const auto ink = state->contrast && index == state->hover ? selectedInk : theme.foreground;
 		if (!item.iconPixels.empty() && item.iconWidth > 0 && item.iconHeight > 0 &&
 			item.iconPixels.size() == static_cast<std::size_t>(item.iconWidth) * item.iconHeight)
 		{
@@ -676,7 +722,7 @@ void DrawMenu(MenuState* state, HDC hdc)
 		lume::platform::windows::direct_write::Draw(graphics, item.label, textRect,
 			item.enabled ? color(ink) : color(theme.secondary), textStyle);
 
-		Gdiplus::Pen markPen(color(theme.foreground, theme.dark ? 220 : 180), 1.5f);
+		Gdiplus::Pen markPen(color(ink, state->contrast ? 255 : theme.dark ? 220 : 180), 1.5f);
 		if (item.command == 0 && item.submenu != MenuKind::Root)
 		{
 			const float arrowX = rect.GetRight() - 17.0f;
@@ -693,6 +739,15 @@ void DrawMenu(MenuState* state, HDC hdc)
 		}
 	}
 
+    if (layered) {
+        graphics.Flush(Gdiplus::FlushIntentionSync);
+        if (pixels && state->foreground.PresentLocked(state->window)) return;
+        state->layered = false;
+        state->glass.Detach();
+        SetWindowLongPtrW(state->window, GWL_EXSTYLE, GetWindowLongPtrW(state->window, GWL_EXSTYLE) & ~static_cast<LONG_PTR>(WS_EX_LAYERED));
+        InvalidateRect(state->window, nullptr, FALSE);
+        return;
+    }
 	Gdiplus::Graphics target(hdc);
 	target.SetPageUnit(Gdiplus::UnitPixel);
 	target.SetInterpolationMode(Gdiplus::InterpolationModeNearestNeighbor);
@@ -768,11 +823,14 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
 	case WM_PRINTCLIENT:
 		DrawMenu(state, reinterpret_cast<HDC>(wParam));
 		return 0;
+    case LumeMaterialStatusChangedMessage:
+        if (state->layered) InvalidateRect(window, nullptr, FALSE);
+        return 0;
 	case WM_PAINT:
 	{
 		PAINTSTRUCT paint;
 		HDC hdc = BeginPaint(window, &paint);
-		DrawMenu(state, hdc);
+		DrawMenu(state, hdc, true);
 		EndPaint(window, &paint);
 		return 0;
 	}
@@ -987,6 +1045,21 @@ UINT ShowPopup(HWND owner, POINT position, MenuKind kind,
 	state.owner = owner;
 	wchar_t ownerClass[32]{};
 	GetClassNameW(owner, ownerClass, 32);
+    // Both generic action lists and the dedicated running-app menu use
+    // this host. Inherit only through our own submenu chain.
+    HWND root = owner;
+    while (root && !wcscmp(ownerClass, kWindowClass)) {
+        root = GetWindow(root, GW_OWNER);
+        if (!GetClassNameW(root, ownerClass, 32)) break;
+    }
+    state.dock = lume::dock_menu::IsOwner(ownerClass);
+    if (state.dock) {
+        HIGHCONTRASTW hc{};
+        hc.cbSize = sizeof(hc);
+        state.contrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON);
+        state.layered = lume::dock_menu::Live(true, lume::platform::windows::WindowsTheme().transparency, state.contrast);
+    }
+    GetClassNameW(owner, ownerClass, 32);
 	state.keepOwnerFocus = lstrcmpiW(ownerClass, L"EDIT") == 0 ||
         lstrcmpiW(ownerClass, L"HaloDesk.QuickPanel") == 0;
 	state.kind = kind;
@@ -1066,7 +1139,8 @@ UINT ShowPopup(HWND owner, POINT position, MenuKind kind,
 	position.y = max(position.y, monitorInfo.rcWork.top);
 
 	state.window = CreateWindowEx(
-		WS_EX_TOOLWINDOW | WS_EX_TOPMOST | (state.keepOwnerFocus ? WS_EX_NOACTIVATE : 0),
+		WS_EX_TOOLWINDOW | WS_EX_TOPMOST | (state.keepOwnerFocus ? WS_EX_NOACTIVATE : 0) |
+            (state.layered ? WS_EX_LAYERED : 0),
 		kWindowClass,
 		L"",
 		WS_POPUP,
@@ -1086,11 +1160,23 @@ UINT ShowPopup(HWND owner, POINT position, MenuKind kind,
 	const DWM_WINDOW_CORNER_PREFERENCE corner = DWMWCP_ROUND;
 	DwmSetWindowAttribute(state.window, DWMWA_WINDOW_CORNER_PREFERENCE,
 		&corner, sizeof(corner));
-	const int backdrop = 3;
+	const int backdrop = state.dock ? 1 : 3;
 	DwmSetWindowAttribute(state.window, static_cast<DWMWINDOWATTRIBUTE>(38),
 		&backdrop, sizeof(backdrop));
+    const int diameter = Scale(&state, state.dock && !state.contrast ? 20 : 10);
 	SetWindowRgn(state.window, CreateRoundRectRgn(0, 0,
-		state.width + 1, state.height + 1, Scale(&state, 10), Scale(&state, 10)), TRUE);
+		state.width + 1, state.height + 1, diameter, diameter), TRUE);
+    if (state.layered) {
+        LumeMaterialParameters params{};
+        params.size = sizeof(params);
+        params.owner = state.window;
+        params.frosted = 1;
+        params.opticalProfile = lume::smooth_launchpad::Profile;
+        params.cornerRadius = 10.f;
+        params.lightForeground = params.reducedMotion = 1;
+        DrawMenu(&state, nullptr, true);
+        if (state.layered) state.glass.Attach(params);
+    }
 	ShowWindow(state.window, state.keepOwnerFocus ? SW_SHOWNOACTIVATE : SW_SHOWNORMAL);
 	if (!state.keepOwnerFocus) SetForegroundWindow(state.window);
 	SetCapture(state.window);
@@ -1111,6 +1197,7 @@ UINT ShowPopup(HWND owner, POINT position, MenuKind kind,
 	}
 	if (GetCapture() == state.window)
 		ReleaseCapture();
+    state.glass.Detach();
 	DestroyWindow(state.window);
     if(quit)PostQuitMessage(static_cast<int>(message.wParam));
 	return state.result;
@@ -1280,14 +1367,17 @@ UINT LumeWidgetMenu::ShowNotes(HWND owner, POINT position, bool frosted, bool lo
 
 namespace {
 UINT DockPopup(HWND owner, POINT position, bool frosted, bool none, bool startPinned,
-               bool canPin, bool canRemove, bool canCloseWindow, bool acrylicAvailable, bool acrylic)
+               bool canPin, bool canRemove, bool canCloseWindow, bool acrylicAvailable, bool acrylic,
+               bool icon = false, bool shell = false)
 {
     using M = LumeWidgetMenu;
     std::vector<MenuItem> items {
         { L"新建收纳", 40, MenuKind::Root, MenuIcon::Create },
         { L"材质设置", 0, MenuKind::Material, MenuIcon::Material },
     };
+    if (icon) items.insert(items.begin(), MenuItem{L"打开", lume::dock_menu::OpenIcon, MenuKind::Root, MenuIcon::None});
     if (canPin) items.push_back({L"固定到 Dock", 20, MenuKind::Root, MenuIcon::Pin});
+    if (shell) items.push_back({L"更多选项…", lume::dock_menu::ShellOptions, MenuKind::Root, MenuIcon::None});
     if (!startPinned) items.push_back({L"添加开始菜单", M::AddStartMenu, MenuKind::Root, MenuIcon::Create});
     items.push_back({L"", 0, MenuKind::Root, MenuIcon::None, true});
     items.push_back({L"打开设置", 11, MenuKind::Root, MenuIcon::Settings});
@@ -1296,6 +1386,12 @@ UINT DockPopup(HWND owner, POINT position, bool frosted, bool none, bool startPi
     items.push_back({L"关闭 Dock", 1, MenuKind::Root, MenuIcon::Close});
     return ShowPopup(owner, position, MenuKind::Root, 0, 0, 100, false, &items, MaterialMenu::Widget(frosted,none).WithAcrylic(acrylicAvailable, acrylic));
 }
+}
+
+UINT lume::dock_menu::ShowIcon(HWND owner, POINT position, bool frosted, bool none, bool startPinned,
+                               bool pin, bool remove, bool closeWindow, bool acrylic, bool shell)
+{
+    return DockPopup(owner, position, frosted, none, startPinned, pin, remove, closeWindow, true, acrylic, true, shell);
 }
 
 UINT LumeWidgetMenu::ShowDock(HWND owner, POINT position, bool frosted, bool none, bool startPinned, bool acrylicAvailable, bool acrylic)

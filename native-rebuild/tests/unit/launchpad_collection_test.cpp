@@ -1,4 +1,5 @@
 #include "platform/windows/dock/launchpad_window.h"
+#include "platform/windows/dock/launchpad_background.h"
 #include <objbase.h>
 #include <windowsx.h>
 #include <algorithm>
@@ -75,8 +76,49 @@ void SaveFrame(LaunchpadWindow& pad,const wchar_t* name){
     Check(static_cast<bool>(file),"retained foreground preview is written completely");
 }
 }
+void TestLaunchpadBackground() {
+    namespace glass = lume::smooth_launchpad;
+    using glass::Layer;
+    Check(glass::Select(false,false,false,true,true) == Layer::Live &&
+          glass::Select(false,false,false,true,false) == Layer::Solid &&
+          glass::Select(false,false,false,false,true) == Layer::Solid,
+          "capture loss and disabled transparency use the solid Smooth palette");
+    Check(glass::Select(true,true,false,true,false) == Layer::Clear &&
+          glass::Select(true,false,false,true,false) == Layer::Tinted &&
+          glass::Select(false,false,true,true,false) == Layer::Acrylic,
+          "plain transparency, dark translucent panels and acrylic stay distinct");
+    const auto blue = glass::Dark(0x0000ff);
+    Check(blue.top == 0x101016 && blue.bottom == 0x0b0b11 && blue.solid == 0x151519 &&
+          glass::Dark(0xff0000).top == 0x161010, "Smooth dark HSL stops retain the accent hue");
+    Check(glass::Margin(1.f) == 41 && glass::Margin(1.5f) == 61 && glass::Margin(2.f) == 81,
+          "the shadow and its vertical offset fit at each DPI");
+    WidgetCanvas canvas;
+    for (const auto dpi : {96u, 144u, 192u}) {
+        const auto render = [&](Layer layer) {
+            WidgetBitmap frame;
+            Check(canvas.Begin(128, 96, dpi), "start isolated background render");
+            PaintLaunchpadGlass(canvas, blue, {0, 0, 128, 96}, 22, layer, 1.f);
+            Check(canvas.Finish(frame) && !frame.pixels.empty(), "finish isolated background render");
+            return frame;
+        };
+        for (const auto layer : {Layer::Live, Layer::Clear}) {
+            const auto frame = render(layer);
+            Check(std::all_of(frame.pixels.begin(), frame.pixels.end(), [](auto p) { return p == 0; }),
+                  "live glass and plain transparency never bake a second background into the content");
+        }
+        const auto tinted = render(Layer::Tinted);
+        const auto alpha = [&](unsigned y) { return tinted.pixels[y * tinted.width + tinted.width / 2] >> 24; };
+        Check(!tinted.pixels.front() && !tinted.pixels.back() && alpha(0) > alpha(5) &&
+              alpha(5) < alpha(tinted.height - 6) && alpha(tinted.height - 6) < 255,
+              "rounded translucent panel has a bright upper rim and deepens toward the bottom");
+        const auto solid = render(Layer::Solid);
+        Check(!solid.pixels.front() && (solid.pixels[solid.width * solid.height / 2 + solid.width / 2] >> 24) == 255,
+              "solid fallback covers the interior without squaring the corners");
+    }
+}
 void Scenario(){
     CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+    TestLaunchpadBackground();
     std::vector<Entry> flat{{"collection:c1","收纳",true,true,"c1"}},members;
     for(int i=0;i<27;++i)flat.push_back({"C:\\Fixture\\app"+std::to_string(i)+".exe","App "+std::to_string(i),false});
     for(int i=0;i<12;++i)members.push_back({"C:\\Fixture\\member"+std::to_string(i)+".exe","Member "+std::to_string(i),false});

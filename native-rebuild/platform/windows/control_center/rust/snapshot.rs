@@ -173,7 +173,8 @@ impl Snapshot {
                 },
                 9 => st.usage.lines.push(Limit { title: name, reset: String::new(), used: row.value.clamp(0, 100) as f32 / 100. }),
                 10 => if let Some(limit) = st.usage.lines.last_mut() { limit.reset = name; },
-                11 => { st.start.query = name; st.start.synced = active; },
+                11 => st.start.query = name,
+                14 => { st.start.preedit = name; st.start.cursor = row.secondary as usize; },
                 12 | 13 => {
                     if row.kind == 12 && secondary { st.start.category = Some(st.start.tiles.len()); }
                     let old = previous.and_then(|s| s.start.tiles.get(st.start.tiles.len()));
@@ -194,7 +195,7 @@ impl Snapshot {
                 },
                 41 => { st.clock.greeting = name; st.clock.minutes = row.value; },
                 42 => st.clock.date = name,
-                43 => st.clock.summary = name,
+                43 => { st.clock.summary = name; st.clock.month = row.value; },
                 44 => st.clock.cells.push(crate::home::Cell {
                     label: name, day: row.value, current: row.active & 1 != 0, today: row.active & 2 != 0,
                     selected: row.active & 4 != 0, scheduled: row.active & 8 != 0,

@@ -67,7 +67,10 @@ pub struct Limit { pub title: String, pub reset: String, pub used: f32 }
 #[derive(Default)]
 pub struct Usage { pub rings: [Option<f32>; 3], pub refreshing: bool, pub cli_unavailable: bool, pub lines: Vec<Limit> }
 #[derive(Default)]
-pub struct Start { pub query: String, pub category: Option<usize>, pub synced: bool, pub tiles: Vec<AppTile> }
+pub struct Start {
+    pub query: String, pub preedit: String, pub cursor: usize,
+    pub category: Option<usize>, pub tiles: Vec<AppTile>,
+}
 
 pub struct State {
     pub clock: crate::home::Clock,

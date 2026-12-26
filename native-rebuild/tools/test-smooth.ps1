@@ -59,6 +59,10 @@ Get-Content "$logs/rust.log" | Select-String '^test result:' | ForEach-Object Li
 if ($Suite -ne 'Verify') {
     Invoke-SmoothCheck memory ctest @('--test-dir', $build, '--output-on-failure','-j','1',
         '-R','^lume-(acrylic-background|resource-snapshot|widget-canvas)-test$','--no-tests=error')
+    if ($Suite -in 'Dock','All') {
+        Invoke-SmoothCheck shader ctest @('--test-dir', $build, '--output-on-failure','-j','1',
+            '-R','^lume-material-shader-test$','--no-tests=error')
+    }
     Invoke-SmoothCheck $Suite pwsh @('-NoProfile','-File',"$PSScriptRoot/test-quiet.ps1",'-Suite',$Suite)
     Get-Content "$logs/$Suite.log" | Select-String '测试记录|tests passed|^ℹ (pass|skipped)' | ForEach-Object Line
 }

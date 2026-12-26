@@ -492,16 +492,19 @@ mod tests {
 
     #[test]
     fn tray_slot_matches_eight_column_grid_across_rows() {
-        let area_w = 352.0; // 384 - 2 * 16
+        let area_w = 320.0; // BACKGROUND_W (352) - 2 * 16
         let col_w = area_w / 8.0;
         let s0 = tray_slot(area_w, 0);
+        let s1 = tray_slot(area_w, 1);
         assert_eq!(s0.x, (col_w - 38.0) * 0.5);
         assert_eq!(s0.y, (42.0 - 38.0) * 0.5);
         assert_eq!((s0.w, s0.h), (38.0, 38.0));
+        assert!(s0.x >= 0.0 && s0.right() <= s1.x);
 
         let s7 = tray_slot(area_w, 7);
         let s8 = tray_slot(area_w, 8);
         assert!((s7.x - (7.0 * col_w + (col_w - 38.0) * 0.5)).abs() < 1e-4);
+        assert!(s7.right() <= area_w);
         assert_eq!(s7.y, s0.y);
         assert_eq!(s8.x, s0.x);
         assert_eq!(s8.y, s0.y + 42.0);

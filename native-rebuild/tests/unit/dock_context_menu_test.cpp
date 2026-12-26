@@ -597,25 +597,20 @@ void StartupRecoveryScenario() {
     }
     CoUninitialize();
 }
-struct NativeMenuDrive {
-    WNDPROC previous = nullptr;
-    unsigned opened = 0;
-    bool wrapped = false;
-};
-thread_local NativeMenuDrive* nativeMenu = nullptr;
-LRESULT CALLBACK InspectNativeMenu(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
-    if (message == WM_INITMENUPOPUP && nativeMenu->opened == 0) {
-        const auto menu = reinterpret_cast<HMENU>(w);
-        const auto submenu = GetSubMenu(menu, 0);
-        wchar_t label[40]{};
-        GetMenuStringW(menu, 0, label, ARRAYSIZE(label), MF_BYPOSITION);
-        ++nativeMenu->opened;
-        nativeMenu->wrapped = GetMenuItemCount(menu) == 1 && wcscmp(label, L"LumeDesktop") == 0 &&
-                              submenu && GetMenuItemCount(submenu) > 0;
+// Exercise the same Smooth menu path for the real Shell provider and its isolated substitute.
+unsigned iconMenuCount = 0;
+void CALLBACK DriveIconMenu(HWND, UINT, UINT_PTR, DWORD) {
+    const HWND popup = Find(L"LumeWidgetMenuWindow");
+    if (!popup) return;
+    if (++iconMenuCount == 1) {
+        // Open, New collection, Material, More options. Only More options may call Explorer.
+        PostMessageW(popup, WM_KEYDOWN, VK_HOME, 0);
+        for (int i = 0; i < 3; ++i) PostMessageW(popup, WM_KEYDOWN, VK_DOWN, 0);
+        PostMessageW(popup, WM_KEYDOWN, VK_RETURN, 0);
+    } else {
+        PostMessageW(popup, WM_KEYDOWN, VK_ESCAPE, 0);
     }
-    return CallWindowProcW(nativeMenu->previous, hwnd, message, w, l);
 }
-void CALLBACK DismissNativeMenu(HWND, UINT, UINT_PTR, DWORD) { EndMenu(); }
 void ShellMenuScenario() {
     using namespace lume::platform::windows;
     using lume::dock::Kind;
@@ -668,20 +663,14 @@ void ShellMenuScenario() {
         POINT expected{GET_X_LPARAM(at), GET_Y_LPARAM(at)};
         Check(ClientToScreen(session.Handle(), &expected) != FALSE, "locate Shell popup anchor");
         const HWND window = session.Handle();
-        NativeMenuDrive inspection;
-        nativeMenu = &inspection;
-        inspection.previous = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
-            window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(InspectNativeMenu)));
-        Check(inspection.previous != nullptr, "observe the native popup menu on its owner window");
-        const auto timer = SetTimer(nullptr, 0, 20, DismissNativeMenu);
-        Check(timer != 0, "start Shell menu fallback driver");
+        iconMenuCount = 0;
+        const auto timer = SetTimer(nullptr, 0, 20, DriveIconMenu);
+        Check(timer != 0, "start Smooth menu driver");
         SendMessageW(window, WM_RBUTTONUP, 0, at);
-        Pump(60);
+        Pump(100);
         KillTimer(nullptr, timer);
-        SetWindowLongPtrW(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(inspection.previous));
-        nativeMenu = nullptr;
-        Check(inspection.opened == (fallback ? 1u : 0u) && (!fallback || inspection.wrapped),
-              "when needed, the fallback opens just one LumeDesktop submenu");
+        Check(iconMenuCount == (fallback ? 2u : 1u) && !Find(L"LumeWidgetMenuWindow"),
+              "Smooth opens once and returns to the local menu only on Shell failure");
         return expected;
     };
     const auto folder = DockWindow::Slot(items, 1);

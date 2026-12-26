@@ -45,15 +45,32 @@ pub fn draw(ui: &mut Ui) {
     let mut a = ui.p.area().inset(PAD, PAD);
     let top = a.cut_top(44.);
     ui.p.fill(top, 18., c.well);
+    let search = ui.out.spots.len();
     ui.spot(top, "搜索应用", 18., Command::StartSearch.at(0));
     let mut field = top.inset(14., 0.);
     ui.p.icon('\u{E721}', field.cut_left(22.), 16., c.dim);
     field.cut_left(8.);
-    if st.start.query.is_empty() {
+    let preedit = &st.start.preedit;
+    if st.start.query.is_empty() && preedit.is_empty() {
         ui.text("搜索应用", field, 15., 400, c.dim);
     } else {
         ui.icon_button(field.cut_right(32.), '\u{E711}', "清空搜索", Command::ClearSearch.at(0));
-        ui.text(&st.start.query, field, 15., 400, c.text);
+        let width = ui.p.measure(&st.start.query, 15., 400);
+        let pending = ui.p.measure(preedit, 15., 400);
+        let before = &preedit[..cursor_byte(preedit, st.start.cursor)];
+        let caret = width + ui.p.measure(before, 15., 400);
+        let shift = (caret - field.w + 4.).max(0.);
+        let x = field.x - shift;
+        ui.p.clip(field);
+        ui.text(&st.start.query, rect(x, field.y, width + 3., field.h), 15., 400, c.text);
+        if !preedit.is_empty() {
+            ui.text(preedit, rect(x + width, field.y, pending + 3., field.h), 15., 400, c.text);
+            ui.p.fill(rect(x + width, field.cy() + 11., pending.max(1.), 1.5), 0.75, c.accent);
+            ui.p.fill(rect(x + caret, field.cy() - 9., 1.5, 19.), 0.75, c.accent);
+        }
+        ui.p.unclip();
+        // The hit snapshot exports a percentage for the IME candidate anchor.
+        ui.out.spots[search].value = (x + caret - top.x) / top.w;
     }
     a.cut_top(12.);
     let mut foot = a.cut_bottom(40.);
@@ -65,10 +82,9 @@ pub fn draw(ui: &mut Ui) {
     ] {
         ui.icon_button(foot.cut_right(40.).center(36., 36.), gl, label, cmd.at(0)).tip = Some(label.into());
     }
-    let note = if !st.message.is_empty() { &st.message }
-        else if st.start.synced { "已读取 Windows 固定项 · 在此更改仅影响 HaloDesk" }
-        else { "右键应用可在 HaloDesk 中固定或取消" };
-    ui.text(note, foot.inset(6., 0.), 12., 400, c.dim);
+    if !st.message.is_empty() {
+        ui.text(&st.message, foot.inset(6., 0.), 12., 400, c.dim);
+    }
     if st.start.tiles.is_empty() {
         let hint = if !st.start.query.is_empty() { "没有匹配的应用" }
             else if !st.message.is_empty() { &st.message } else { "暂无应用" };
@@ -77,6 +93,22 @@ pub fn draw(ui: &mut Ui) {
         a = a.inset(16., 0.);
         ui.out.body = Some((a, Layout::new(&st.start, a.w).height()));
     }
+}
+
+fn cursor_byte(text: &str, mut units: usize) -> usize {
+    for (i, ch) in text.char_indices() {
+        if units < ch.len_utf16() { return i; }
+        units -= ch.len_utf16();
+    }
+    text.len()
+}
+
+#[test]
+fn ime_cursor_respects_utf16_boundaries() {
+    let s = "拼𠮷yin";
+    assert_eq!(&s[..cursor_byte(s, 2)], "拼");
+    assert_eq!(&s[..cursor_byte(s, 3)], "拼𠮷");
+    assert_eq!(cursor_byte(s, 100), s.len());
 }
 
 fn app(ui: &mut Ui, index: usize, tile: Rect, label: bool) {

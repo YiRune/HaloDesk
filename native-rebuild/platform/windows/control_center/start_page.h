@@ -13,6 +13,8 @@ public:
     using Icons = std::vector<std::pair<std::size_t, Image>>;
     StartCatalog catalog;
     bool fetching = false;
+    static bool CommitText(PanelView& view, std::wstring_view text);
+    static RECT Available(const PanelAnchor& anchor, RECT screen);
 
     void Project(const PanelAnchor& anchor, PanelView& view) const;
     const StartApp* Resolve(const PanelView& view, std::size_t slot) const;

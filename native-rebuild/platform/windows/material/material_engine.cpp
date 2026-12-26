@@ -41,6 +41,7 @@
 #include "glass-wake.h"
 #include "glass-interaction.h"
 #include "studio-shape.h"
+#include "smooth_launchpad.h"
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -86,6 +87,7 @@ struct GlassInstance {
   // Profile 0 is the existing music/control-bar path; profile 1 is the
   // calendar component with dynamic thickness and fluid refraction.
   std::atomic<uint32_t> opticalProfile{0};
+  lume::smooth_launchpad::Palette launchpadPalette{}; // Immutable after attachment.
   std::thread worker;
   unsigned retirementSlot=lume_glass::CaptureRetirementQueue::Invalid;
   winrt::handle workerExited{CreateEventW(nullptr,TRUE,FALSE,nullptr)};
@@ -186,7 +188,8 @@ bool UsesStudioShader(const GlassInstance* glass) {
 // A rectangular or island liquid lens has its shadow around it, on a wider
 // click-through surface. An annulus keeps its exact window region and has none.
 bool HasWideSurface(const GlassInstance* glass) {
-  return UsesStudioShader(glass) && glass->innerRadius.load(std::memory_order_relaxed) <= 0;
+  return (UsesStudioShader(glass) || glass->opticalProfile == lume::smooth_launchpad::Profile)
+      && glass->innerRadius.load(std::memory_order_relaxed) <= 0;
 }
 
 // Settings by LumeMaterialParameters::studioScope; a scope without an entry
@@ -204,6 +207,8 @@ LumeStudioSettings StudioSettings(const GlassInstance* glass) {
 // reaches (lume_studio_shape::ShadowReach), 24 px for everything else. The
 // window region, swap chain, scissor and capture all follow it.
 int SurfaceExtent(const GlassInstance* glass) {
+  if (glass->opticalProfile == lume::smooth_launchpad::Profile)
+    return lume::smooth_launchpad::Margin(GetDpiForWindow(glass->owner) / 96.f);
   if (!HasWideSurface(glass)) return 24;
   const float reach = lume_studio_shape::ShadowReach(StudioSettings(glass));
   return (std::max)(24, static_cast<int>(std::ceil(reach * GetDpiForWindow(glass->owner) / 96.0f)) + 2);
@@ -557,7 +562,21 @@ bool DrawLens(GlassInstance* glass, ID3D11DeviceContext* context, const OutputCa
   values.readability[0] = glass->readabilityEnabled ? 1.0f : 0.0f;
     values.readability[1] = glass->lightForeground ? 1.0f : 0.0f;
   }
-  if (glass->frosted && !glass->panelSurface) {
+  const auto requestedProfile=glass->opticalProfile.load(std::memory_order_relaxed);
+  if (requestedProfile == lume::smooth_launchpad::Profile && !disc) {
+    values.effect[2] = -(std::max)(.001f, glass->cornerRadius.load(std::memory_order_relaxed) * dpi);
+    // A static glass uses neither contact nor movement constants. Supply
+    // Smooth's two gradient stops and its missing-backdrop colour instead.
+    const auto stop = [](float* out, uint32_t color, float alpha) {
+      out[0] = ((color >> 16) & 255u) / 255.f;
+      out[1] = ((color >> 8) & 255u) / 255.f;
+      out[2] = (color & 255u) / 255.f;
+      out[3] = alpha;
+    };
+    stop(values.interaction, glass->launchpadPalette.top, lume::smooth_launchpad::TintTop);
+    stop(values.motion, glass->launchpadPalette.bottom, lume::smooth_launchpad::TintBottom);
+    stop(values.readability, glass->launchpadPalette.solid, lume::smooth_launchpad::RimTop);
+  } else if (glass->frosted && !glass->panelSurface) {
     // 磨砂玻璃 has no motion; its shader reads its three controls here. The
     // overlays of a liquid glass and the frosted panel of the update notice
     // (frosted 2) leave them zero and keep the earlier frost.
@@ -568,8 +587,9 @@ bool DrawLens(GlassInstance* glass, ID3D11DeviceContext* context, const OutputCa
     values.motion[3] = 1.0f;
   }
   values.optical[0] = disc ? 0 : glass->innerRadius.load(std::memory_order_relaxed) * dpi;
-  const auto requestedProfile=glass->opticalProfile.load(std::memory_order_relaxed);
-  const auto profile=requestedProfile==6 && (disc || glass->frosted) ? 1u : requestedProfile;
+  const bool standardOverlay = (requestedProfile==6 && (disc || glass->frosted)) ||
+      (requestedProfile==lume::smooth_launchpad::Profile && disc);
+  const auto profile = standardOverlay ? 1u : requestedProfile;
   // A negative shader marker keeps island geometry independent of Dock optics.
   values.optical[1] = profile==5?-(1.f+glass->islandShape.load(std::memory_order_relaxed)):static_cast<float>(profile);
   values.optical[2] = profile==5||profile==6?1.f:values.optical[1] > 2.5f ? 0.55f : values.optical[1] > 1.5f ? 0.92f : values.optical[1] > 0.5f ? 1.0f : 0.0f;
@@ -1678,7 +1698,8 @@ bool Valid(const LumeMaterialParameters* p) {
               p->size==LumeMaterialParametersV5Size || p->size==LumeMaterialParametersV6Size ||
               p->size==((LumeMaterialParametersV6Size+7)&~7u) || p->size==LumeMaterialParametersV7Size ||
               p->size==LumeMaterialParametersV8Size || p->size==sizeof(*p))
-      && p->owner && IsWindow(p->owner) && p->opticalProfile<=6 && p->panelCount<=8
+      && p->owner && IsWindow(p->owner) && p->panelCount<=8
+      && (p->opticalProfile<=6 || (p->opticalProfile==lume::smooth_launchpad::Profile && p->frosted==1))
       && (p->size==LumeMaterialParametersV1Size || (std::isfinite(p->cornerRadius) && p->cornerRadius>=0))
       && (p->size<LumeMaterialParametersV3Size || !p->sceneAnchor || IsWindow(p->sceneAnchor))
       && (p->size<LumeMaterialParametersV4Size || p->bottomInset<=4096)
@@ -1858,6 +1879,12 @@ extern "C" __declspec(dllexport) LumeMaterialHandle __cdecl LumeMaterialAttach(c
     struct Reservation {unsigned slot;bool transferred=false;~Reservation(){if(!transferred)WorkerRetirement().Abandon(slot);}} reservation{slot};
     g->retirementSlot=slot;
     g->owner=p->owner;
+    if (p->opticalProfile == lume::smooth_launchpad::Profile) {
+      DWORD accent = 0;
+      BOOL opaque = FALSE;
+      g->launchpadPalette = lume::smooth_launchpad::Dark(
+          SUCCEEDED(DwmGetColorizationColor(&accent, &opaque)) ? accent : 0x0a84ffu);
+    }
     wchar_t ownerClass[64]{};
     if (GetClassNameW(p->owner, ownerClass, ARRAYSIZE(ownerClass))) {
       g->neutralOuterShadow=wcscmp(ownerClass,lume::window_ids::DockBarClass)==0;

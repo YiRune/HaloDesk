@@ -241,7 +241,7 @@ void TestPanelOrder(NOTIFYICONDATAW first, NOTIFYICONDATAW second, WindowInbox& 
     PanelView view;
     view.page = Page::Background;
     view.devices.tray.resize(2);
-    const PanelGeometry geometry{{0, 0, 216, 40}, {0, 0, view.Width, view.Height()}, 800, 1440, 1, 1, 1, 1};
+    const PanelGeometry geometry{{0, 0, 216, 40}, {0, 0, view.PanelWidth(), view.Height()}, 800, 1440, 1, 1, 1, 1};
     const bool rendered = host && SetLayeredWindowAttributes(host, 0, 255, LWA_ALPHA) &&
         layout.Attach(host) && layout.Present(view, geometry);
     const auto* left = view.Find({Command::Tray, 0});
@@ -252,7 +252,7 @@ void TestPanelOrder(NOTIFYICONDATAW first, NOTIFYICONDATAW second, WindowInbox& 
     if (!rendered || !left || !right) return;
     auto point = [&](const Spot* spot) {
         const auto r = spot->bounds;
-        return MAKELPARAM(std::lround((r.x + r.width * .5f) * client.right / view.Width),
+        return MAKELPARAM(std::lround((r.x + r.width * .5f) * client.right / view.PanelWidth()),
                           std::lround((r.y + r.height * .5f) * client.bottom / view.Height()));
     };
     const auto from = point(left), to = point(right);

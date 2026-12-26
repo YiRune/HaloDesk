@@ -76,6 +76,8 @@ Copyright (c) 2026 Smooth contributors. HaloDesk 于 2026-12-26 接入以下 Rus
 | `platform/windows/dynamic_island/island_window.cpp`（L213、L1056） | `crates/shell/src/surface.rs`、`crates/compose/src/glass.rs`、`crates/shell/src/views/{bar,home}.rs` | `GPL-3.0-only`；采样曲线与媒体 HUD 适配。 |
 | `platform/windows/dock/dock_sources.cpp` | `crates/platform/src/net.rs` | `GPL-3.0-only`，按当前 Windows Internet 连接配置读取网络类型与信号。 |
 
+启动台、收纳和 Dock 自绘菜单使用的 `platform/windows/material/smooth_launchpad.h` 与 `materials/frosted-glass.h` 参考 `crates/shapes/src/color.rs` 的深色调色板及 `crates/compose/src/glass.rs` 的边缘和阴影。两处上游来源均为 `MIT OR Apache-2.0`，本地适配到现有材质渲染通道。
+
 ## 4. 随附许可文本
 
 - 上游根 `Cargo.toml`（`54532c464760170e32c128003fa35e560bff170e`）声明 `license = "GPL-3.0-only"`（`smooth-shell` 与 `smooth-platform` 均使用 `license.workspace = true`），许可文本位于 [LICENSE-GPL-3.0](LICENSE-GPL-3.0)。

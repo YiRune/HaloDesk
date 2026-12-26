@@ -7,6 +7,7 @@ use crate::state::*;
 use crate::ui::*;
 use crate::tray_grid::{tray_slot, TRAY_COLS, TRAY_ICON_SIZE};
 const W: f32 = 384.0;
+pub(super) const BACKGROUND_W: f32 = 352.0;
 const PAD: f32 = 16.0;
 
 pub(super) fn tray_label_for(item: &Tray) -> String {
@@ -49,7 +50,7 @@ pub fn size(n: &Counts, ctx: Ctx, q: Quick) -> (f32, f32) {
             let sliders = 2.0; // Reserve the display row before the worker reports brightness.
             PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + 152.0 + 36.0
         }
-        Quick::Background => PAD * 2.0 + 36.0 + (n.tray as usize).max(1).div_ceil(TRAY_COLS) as f32 * 42.0,
+        Quick::Background => return (BACKGROUND_W, (PAD * 2.0 + 36.0 + (n.tray as usize).max(1).div_ceil(TRAY_COLS) as f32 * 42.0).min(ctx.h - 24.0)),
         Quick::Wifi | Quick::Bluetooth | Quick::Access | Quick::Project | Quick::Vpn => 440.0,
         Quick::Sound => (PAD * 2.0 + 48.0 + 46.0 + 28.0 + n.outputs as f32 * 44.0 + 44.0 + n.sessions.max(1) as f32 * 56.).min(620.0),
         Quick::Power => PAD * 2.0 + 48.0 + if n.battery != 0 { 76.0 } else { 0.0 } + if n.mode != 0 { 28.0 + 40.0 + 12.0 } else { 0.0 } + 28.0 + n.plans as f32 * 42.0 + 44.0,

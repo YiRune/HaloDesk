@@ -4,6 +4,8 @@
 // retained glass timeline, native EDIT, paged grid and four Dock edges.
 #include "core/ui/smooth_motion.h"
 #include "platform/windows/material/acrylic_background.h"
+#include "platform/windows/dock/launchpad_background.h"
+#include "platform/windows/widget_ui/windows_theme.h"
 #include "platform/windows/dock/launchpad_window.h"
 #include "platform/windows/dock/dock_popup_bounds.h"
 #include "platform/windows/widget_ui/window_layer_policy.h"
@@ -30,6 +32,7 @@
 #include <cstdio>
 
 namespace lume::platform::windows {
+namespace pad_glass = lume::smooth_launchpad;
 namespace {
 constexpr const wchar_t* ClassName = lume::window_ids::LaunchpadClass;
 // The dragged item's own layered window, as the Dock's icon reorder uses.
@@ -578,6 +581,30 @@ struct LaunchpadWindow::Impl {
     float ghostSize = 0;
     bool ghostPlaced = false;
     WidgetMaterialRuntime material;
+    WindowsThemeColors glassTheme;
+    pad_glass::Palette palette = pad_glass::Dark(glassTheme.accent);
+    pad_glass::Layer paintedLayer = pad_glass::Layer::Clear;
+    bool LiveGlass() const { return !transparent && !acrylic && glassTheme.transparency; }
+    pad_glass::Layer Backdrop() const {
+        // During the invisible capture hold prepare the foreground without a
+        // baked-in fallback. The compositor will take this very bitmap over.
+        return pad_glass::Select(transparent, plainTransparent, acrylic, glassTheme.transparency,
+                                !started || (LiveGlass() && material.State() == WidgetMaterialState::Ready));
+    }
+    bool ReadGlassTheme() {
+        const auto theme = WindowsTheme();
+        const bool changed = theme.accent != glassTheme.accent || theme.transparency != glassTheme.transparency;
+        glassTheme = theme;
+        palette = pad_glass::Dark(theme.accent);
+        if ((changed || !LiveGlass()) && material.State() != WidgetMaterialState::Detached) {
+            stage = stageForeground = stageHandoff = closeStage = pendingClose = false;
+            timeline.clear();
+            timelineSprings.clear();
+            material.Detach();
+            lastMaterial = {};
+        }
+        return changed;
+    }
     LumeMaterialParameters lastMaterial{};
     LumeMaterialPanel flatPanels[8]{};
     unsigned flatPanelCount = 0;
@@ -1204,7 +1231,7 @@ struct LaunchpadWindow::Impl {
         frosted = nextFrosted;
         transparent = nextTransparent;
         acrylic = nextAcrylic;
-        if ((transparent || acrylic) && material.State() != WidgetMaterialState::Detached) material.Detach();
+        ReadGlassTheme();
         dockEdge = edge;
         BOOL animate = TRUE;
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
@@ -1245,7 +1272,7 @@ struct LaunchpadWindow::Impl {
         // A warm material starts on the next frame. Cold capture gets a bounded
         // readiness window, with no compulsory three-frame/90ms delay.
         holdUntil = AnimationSeconds() + .12;
-        started = reducedMotion || prepareOnly || transparent || acrylic;
+        started = reducedMotion || prepareOnly || !LiveGlass();
         // With warm glass the stage starts now, during the invisible hold, so its
         // one-off set-up (content upload, buffers, sampled scene) never costs a
         // frame of the visible motion.
@@ -1505,6 +1532,7 @@ struct LaunchpadWindow::Impl {
                 stageForeground = stageHandoff = false;
             }
             if (stage) BuildTimeline(false);
+            else if (LiveGlass() && paintedLayer != Backdrop()) Paint();
         }
         presenceMoving = presence.Step(true, dt, reducedMotion);
         bool moving = presenceMoving;
@@ -1562,7 +1590,8 @@ struct LaunchpadWindow::Impl {
         const auto R = [this](const WidgetRect& r) { return MapCollectionRect(r); };
         const auto layout = CurrentLayout();
         const bool translucentBackdrop = transparent && !acrylic && !plainTransparent;
-        if(acrylic){
+        paintedLayer = Backdrop();
+        if (paintedLayer == pad_glass::Layer::Acrylic) {
             const POINT origin{final.left,final.top};
             PaintAcrylic(*canvas,window,glass_scope::Dock,{0,0,width,height},Radius(),&origin);
         }
@@ -1570,18 +1599,15 @@ struct LaunchpadWindow::Impl {
             const float blur = std::clamp(collectionExpand.value, 0.f, 1.f);
             if (collectionSharp) canvas->ImageFrame(collectionSharp, {0, 0, width, height}, 1 - blur);
             if (collectionBackground) canvas->ImageFrame(collectionBackground, {0, 0, width, height}, blur);
-            else canvas->Rounded({0, 0, width, height}, Radius(), 0x07111f, .72f);
+            else canvas->Rounded({0, 0, width, height}, Radius(), palette.solid, .72f);
             canvas->Rounded({0, 0, width, height}, Radius(), 0x000000, .34f * blur);
         }
         const bool expanding = collectionView && !compact;
         const auto panel = expanding ? CollectionPanel() : WidgetRect{0, 0, width, height};
         const float panelRadius = expanding ? PillHeight / 2 + (Radius() - PillHeight / 2) *
             std::clamp(collectionExpand.value, 0.f, 1.f) : Radius();
-        if (translucentBackdrop) {
-            canvas->Rounded(panel, panelRadius, 0x10141c, 0.62f);
-            if (panel.width > 1.f && panel.height > 1.f)
-                canvas->StrokeRounded(Inset(panel, .5f, .5f),
-                                      std::max(0.f, panelRadius - 0.5f), 0xffffff, 0.14f, 1.f);
+        if (paintedLayer != pad_glass::Layer::Live && paintedLayer != pad_glass::Layer::Clear) {
+            PaintLaunchpadGlass(*canvas, palette, panel, panelRadius, paintedLayer, 1.f);
         } else {
             const float accent = expanding && !plainTransparent ? .14f * (1.f - std::min(1.f, collectionExpand.value)) : 0.f;
             canvas->Rounded(panel, panelRadius, 0xffffff, 1.f / 255 + accent);
@@ -1889,8 +1915,8 @@ struct LaunchpadWindow::Impl {
             // Use bilinear resampling (highQuality=false) during open/close scale motion
             // and copy only the live frame rect (size.cx x size.cy) directly into animationSurface.
             if (!animationCanvas->Begin(width * MaxSpread, height * MaxSpread, dpi)) return false;
-            if ((transparent && !plainTransparent) || acrylic)
-                animationCanvas->Rounded({0, 0, frameWidth, frameHeight}, live.cornerRadius, 0x10141c, .62f * (1.f - live.contentOpacity));
+            PaintLaunchpadGlass(*animationCanvas, palette, {0, 0, frameWidth, frameHeight}, live.cornerRadius,
+                                paintedLayer, 1.f - live.contentOpacity);
             if (!animationCanvas->ImageFrame(animationSource, {offsetX, offsetY, width * s, height * s},
                                              live.contentOpacity, false)) return false;
             const unsigned surfW = animationCanvas->SurfaceWidth(), surfH = animationCanvas->SurfaceHeight();
@@ -1906,7 +1932,7 @@ struct LaunchpadWindow::Impl {
             }
             if (!surface.Compose(window, origin, size, {}, opacity)) return false;
         }
-        if (transparent || acrylic) {
+        if (!LiveGlass()) {
             if (material.State() != WidgetMaterialState::Detached) material.Detach();
             lastMaterial = {};
             return true;
@@ -1915,25 +1941,16 @@ struct LaunchpadWindow::Impl {
         std::memset(&p, 0, sizeof(p));
         p.size = sizeof(p);
         p.owner = window;
-        p.frosted = frosted;
-        p.studioScope = lume::platform::windows::glass_scope::Dock; // Part of the Dock: one glass with it.
-        // Frosted: exactly the desktop widgets' material profile, so the
-        // launchpad and the widgets cannot drift apart. Liquid glass ignores
-        // the profile.
-        p.opticalProfile = frosted ? 1 : 3;
+        p.frosted = 1;
+        p.opticalProfile = pad_glass::Profile;
         p.lightForeground = 1;
         p.cornerRadius = live.cornerRadius;
         p.reducedMotion = reducedMotion;
         p.opacityEnabled = 1;
         p.opacity = preparing ? 0.f : alpha;
-        // The glass itself does not move while an item is dragged, and the
-        // pointer's contact point would make the engine re-render refraction on
-        // every gap update. Keep the last material for the gesture -- except
-        // when the glass also draws the content: then the grid moving apart must
-        // reach it, so only the contact point stays put.
+        // No pointer-driven refraction. Only the compositor drawing the grid
+        // needs updates while the insertion gap moves.
         if (dragged >= 0 && !glassContent) return true;
-        if (dragged >= 0) { p.contactX = lastMaterial.contactX; p.contactY = lastMaterial.contactY; }
-        else MaterialContact(window, frameWidth, frameHeight, dpi, p.contactX, p.contactY);
         const auto layout = CurrentLayout();
         const auto& q = layout.search;
         const auto& a = layout.add;
@@ -3027,6 +3044,21 @@ struct LaunchpadWindow::Impl {
             if (self->visible) { self->Hide(); self->Finish(); }
             return 0;
         case WM_CLOSE: self->Hide(); return 0;
+        case WM_DWMCOLORIZATIONCOLORCHANGED:
+        case WM_SETTINGCHANGE:
+            if (self->visible && !self->closing && self->ReadGlassTheme()) self->Paint();
+            break;
+        case LumeMaterialStatusChangedMessage:
+            if (self->visible && !self->closing && self->LiveGlass() && self->started &&
+                self->paintedLayer != self->Backdrop()) {
+                if (self->material.State() != WidgetMaterialState::Ready) {
+                    self->stage = self->stageForeground = self->stageHandoff = false;
+                    self->timeline.clear();
+                    self->timelineSprings.clear();
+                }
+                self->Paint();
+            }
+            return 0;
         case LumeAcrylicChangedMessage:
             if(self->acrylic&&self->visible)self->Paint();
             return 0;

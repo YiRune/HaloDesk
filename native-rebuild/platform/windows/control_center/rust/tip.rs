@@ -198,4 +198,19 @@ mod tests {
         let below = rect(60.0, 247.0, 118.0, 30.0);
         assert_eq!(tip_anchor_point(false, from, below), (119.0, 247.0));
     }
+
+    #[test]
+    fn tip_stays_in_bounds_for_narrowed_background_panel() {
+        let panel_w = crate::quick::BACKGROUND_W;
+        assert!(panel_w < 384.0);
+        let pad = 16.0;
+        let area_w = panel_w - pad * 2.0;
+        let ctx = Ctx { apps: 0, monitor: 0, w: 1280.0, h: 720.0 };
+        for i in 0..crate::tray_grid::TRAY_COLS {
+            let slot = crate::tray_grid::tray_slot(area_w, i);
+            assert!(slot.x >= 0.0 && slot.right() <= area_w);
+            let placed = above(true, ctx, slot.offset(pad + 900.0, 500.0), (160.0, 30.0), TIP_GAP);
+            assert!(placed.x >= MARGIN && placed.right() <= ctx.w - MARGIN);
+        }
+    }
 }

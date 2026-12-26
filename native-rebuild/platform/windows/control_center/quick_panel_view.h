@@ -74,11 +74,14 @@ struct PanelView {
     ClockPage clock;
     UsageSummary usage;
     std::wstring search, category;
+    // Uncommitted IME input is displayed separately and never sent to the app index.
+    std::wstring preedit;
+    unsigned preeditCursor = 0;
     std::vector<StartTile> start;
     PanelMenu menu;
     bool HasPopup() const { return menu.Open() || !category.empty(); }
     bool synced = false;
-    float PanelWidth() const { return page == Page::Start ? 640.f : page == Page::Clock ? 456.f : Width; }
+    float PanelWidth() const { return page == Page::Start ? 640.f : page == Page::Clock ? 456.f : page == Page::Background ? BackgroundWidth : Width; }
     DockSystemTrayStatus status;
     DockStatusLayout layout;
     bool quiet = false, focus = false, mixer = false, reading = false;
@@ -115,10 +118,12 @@ struct PanelView {
     Target hovered, pressed;
     std::wstring message;
     static constexpr float Width = 384.f;
+    static constexpr float BackgroundWidth = 352.f;
     static constexpr std::size_t Columns = 8;
     float Height() const;
     std::vector<Spot> spots;
     const Spot* Find(Target target) const;
+    bool MenuDivider(float x, float y) const;
     Target Hit(float x, float y) const;
     Target CategoryFocus(Target from, WPARAM key, bool shift) const;
     std::uint32_t Place(Target target) const;
@@ -146,6 +151,7 @@ public:
     bool Scroll(PanelView& view, float delta);
     bool Focus(PanelView& view, Target target);
     void Input(Feedback op, std::uint32_t place = 0, float x = 0, float y = 0);
+    bool ShowTip(const PanelView& view, Target target);
     int Tick(WidgetRect& bounds);
     Target Hit(float& x, float& y) const;
 private:

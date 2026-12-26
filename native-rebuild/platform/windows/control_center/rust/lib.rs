@@ -192,18 +192,23 @@ impl Host {
         let at = decode(code);
         match op {
             0 => {
-                if s.focus.take().is_some() { page.focus(&cx, &top.what, None)?; }
+                let had_focus = s.focus.take().is_some();
+                if had_focus { page.focus(&cx, &top.what, None)?; }
                 if x > 0.0 {
-                    if let Some(p) = at.filter(|p| s.hover == Some(*p)) {
-                        if let (Some(spot), Some(from)) = (page.spot(p), page.place(p)) {
-                            if let Some(text) = spot.tip.as_ref().filter(|t| !t.is_empty()) {
-                                let tip_cx = Cx {
-                                    ctx: Ctx { apps: 0, monitor: 0, w: s.overlay.0 / s.scale, h: s.overlay.1 / s.scale },
-                                    ..cx
-                                };
-                                let from = from.offset(top.rect.x, top.rect.y);
-                                s.tip.show(&tip_cx, &self.root, &s.style, s.overlay, s.bottom, p, from, text.clone())?;
+                    if let Some(p) = at.filter(|p| s.hover == Some(*p) || (s.hover.is_none() && s.pressed.is_none() && !had_focus)) {
+                        let text = page.spot(p).and_then(|spot| spot.tip.as_ref().filter(|t| !t.is_empty()).cloned());
+                        let from = page.place(p);
+                        if let (Some(text), Some(from)) = (text, from) {
+                            if s.hover != Some(p) {
+                                page.hover(&cx, Some(p))?;
+                                s.hover = Some(p);
                             }
+                            let tip_cx = Cx {
+                                ctx: Ctx { apps: 0, monitor: 0, w: s.overlay.0 / s.scale, h: s.overlay.1 / s.scale },
+                                ..cx
+                            };
+                            let from = from.offset(top.rect.x, top.rect.y);
+                            s.tip.show(&tip_cx, &self.root, &s.style, s.overlay, s.bottom, p, from, text)?;
                         }
                     }
                 } else {

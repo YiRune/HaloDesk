@@ -13,7 +13,7 @@ struct Text {
 };
 enum class RowKind : unsigned {
     Tray, Network, Paired, Output, Session, Plan, Option, Toggle, Usage, Limit, Reset, Search, Group, App,
-    PowerMenu = 20, AppMenu,
+    Preedit, PowerMenu = 20, AppMenu,
     Calendar = 40, Greeting, LongDate, Summary, Cell, Task, TaskTime, Notes, Sender, Subject, Body, Timestamp,
     Track, Artist, Timer, QuickTile = 70
 };
@@ -150,7 +150,7 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
             static_cast<unsigned>(clock.weekStart));
         add(RowKind::Greeting, clock.greeting, clock.minutes);
         add(RowKind::LongDate, clock.date);
-        add(RowKind::Summary, clock.summary);
+        add(RowKind::Summary, clock.summary, clock.selected.year * 12 + clock.selected.month - 1);
         add(RowKind::Timer, emptyName, clock.remaining, clock.timerTotal);
         const auto& track = clock.track;
         if (!track.id.empty()) {
@@ -185,7 +185,9 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
     }
     if (v.page == Page::Start) {
         rows.reserve(rows.size() + v.start.size() + 2);
-        rows.push_back({v.search, nullptr, 0, 0, RowKind::Search, 0, v.synced, 0});
+        rows.push_back({v.search, nullptr, 0, 0, RowKind::Search, 0, 0, 0});
+        if (!v.preedit.empty())
+            rows.push_back({v.preedit, nullptr, 0, 0, RowKind::Preedit, 0, 0, v.preeditCursor});
         for (const auto& tile : v.start) {
             const bool selected = tile.header && &tile != &v.start.front() && v.search.empty() &&
                                   !v.category.empty() && tile.name == v.category;
@@ -256,6 +258,11 @@ bool SmoothSurface::Present(PanelView& v, const PanelGeometry& geometry, bool cl
 }
 void SmoothSurface::Input(Feedback op, std::uint32_t place, float x, float y) {
     if (host_) hd_panel_input(host_, op, place, x, y, nullptr);
+}
+bool SmoothSurface::ShowTip(const PanelView& v, Target target) {
+    if (!host_) return false;
+    const auto place = v.Place(target);
+    return place && SUCCEEDED(hd_panel_input(host_, Feedback::Hover, place, 1.f, 0.f, nullptr));
 }
 bool SmoothSurface::Focus(PanelView& v, Target t) {
     if (!host_) return false;
@@ -354,6 +361,17 @@ int Spot::Percentage(float x) const {
 const Spot* PanelView::Find(Target target) const {
     for (const auto& spot : spots) if (spot.target == target) return &spot;
     return nullptr;
+}
+bool PanelView::MenuDivider(float x, float y) const {
+    // Keep the last highlight across a separator. Hit-testing for clicks
+    // stays empty in the gap, including between power actions.
+    if (!menu.Open()) return false;
+    for (std::size_t i = 1; i < spots.size(); ++i) {
+        const auto& a = spots[i - 1].bounds;
+        const auto& b = spots[i].bounds;
+        if (y >= a.y + a.height && y < b.y && x >= b.x && x < b.x + b.width) return true;
+    }
+    return false;
 }
 Target PanelView::CategoryFocus(Target from, WPARAM key, bool shift) const {
     if (menu.Open() || category.empty()) return {};

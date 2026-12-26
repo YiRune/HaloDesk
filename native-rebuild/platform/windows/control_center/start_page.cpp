@@ -11,6 +11,28 @@ bool Matches(const std::wstring& value, const std::wstring& query) {
 }
 }
 
+RECT StartPage::Available(const PanelAnchor& anchor, RECT screen) {
+    auto room = screen;
+    const auto& icon = anchor.capsule;
+    const auto& bar = IsRectEmpty(&anchor.bar) ? icon : anchor.bar;
+    switch (anchor.edge) {
+    case dock::Edge::Bottom: room.bottom = std::min({room.bottom, icon.top, bar.top}); break;
+    case dock::Edge::Top: room.top = std::max({room.top, icon.bottom, bar.bottom}); break;
+    case dock::Edge::Left: room.left = std::max({room.left, icon.right, bar.right}); break;
+    case dock::Edge::Right: room.right = std::min({room.right, icon.left, bar.left}); break;
+    }
+    return room.right - room.left >= 180 && room.bottom - room.top >= 215 ? room : screen;
+}
+
+bool StartPage::CommitText(PanelView& view, std::wstring_view text) {
+    if (view.page != Page::Start || view.HasPopup() || view.search.size() >= 128) return false;
+    auto n = std::min(text.size(), 128 - view.search.size());
+    if (n && IS_HIGH_SURROGATE(text[n - 1])) --n;
+    if (!n) return false;
+    view.search.append(text.data(), n);
+    return true;
+}
+
 void StartPage::Project(const PanelAnchor& anchor, PanelView& view) const {
     // A pending frame must never dispatch old hit indices against a new catalog or query.
     view.spots.clear();

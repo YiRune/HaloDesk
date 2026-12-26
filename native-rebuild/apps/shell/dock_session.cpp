@@ -19,6 +19,7 @@
 #include "platform/windows/organizer/organizer_drop_target.h"
 #include "platform/windows/organizer/organizer_text.h"
 #include "platform/windows/widget_ui/LumeWidgetMenu.h"
+#include "platform/windows/widget_ui/dock_menu_glass.h"
 #include "platform/windows/widget_ui/gdiplus_runtime.h"
 #include "platform/windows/widget_ui/window_layer_policy.h"
 #include "vendor/nlohmann/json.hpp"
@@ -3408,23 +3409,31 @@ struct DockSession::Impl {
         }
         ApplyDockMenuCommand(command, item);
     }
-    void LocalIconMenu(PendingMenu menu) {
-        if (stopped || !ready || !UseMenuOwner(menu.owner)) return;
-        const auto root = CreatePopupMenu();
-        if (!root) return;
-        constexpr UINT base = 0x8100;
-        UINT command = 0;
+    bool LocalIconMenu(PendingMenu menu, bool shell = false) {
+        if (stopped || !ready || !UseMenuOwner(menu.owner)) return false;
+        const auto has = [&](MenuAction a) { return (menu.options.actions & DockShellMenuBit(a)) != 0; };
+        menu.options.actions |= DockShellMenuBit(MenuAction::Open);
+        const bool collection = menu.item.kind == dock::Kind::Collection;
+        UINT command;
         {
             MenuHoverGuard guard(this);
-            if (AppendDockShellMenu(root, menu.options, base)) {
-                SetForegroundWindow(menu.owner);
-                command = TrackPopupMenuEx(root, TPM_RETURNCMD | TPM_RIGHTBUTTON, menu.point.x, menu.point.y, menu.owner, nullptr);
-                if (IsWindow(menu.owner)) PostMessageW(menu.owner, WM_NULL, 0, 0);
-            }
+            command = Menu([&] {
+                if (collection) return LumeWidgetMenu::ShowItems(menu.owner, menu.point, {
+                    {L"打开", dock_menu::OpenIcon}, {L"重命名收纳", 41}, {L"删除收纳", 42}},
+                    true, LumeWidgetMenu::Scope::Application);
+                return dock_menu::ShowIcon(menu.owner, menu.point, prefs.frosted, prefs.transparent,
+                    prefs.showStartMenu, has(MenuAction::Pin), has(MenuAction::Unpin),
+                    has(MenuAction::CloseWindow), prefs.acrylic, shell);
+            });
         }
-        DestroyMenu(root);
-        if (command >= base && command <= base + static_cast<UINT>(MenuAction::Reveal))
-            ExecuteIconMenu(menu, static_cast<MenuAction>(command - base));
+        if (!command || stopped || !ready || !UseMenuOwner(menu.owner)) return false;
+        if (command == dock_menu::ShellOptions) return shell;
+        if (command == dock_menu::OpenIcon) ExecuteIconMenu(menu, MenuAction::Open);
+        else if (collection) {
+            if (command == 41) ExecuteIconMenu(menu, MenuAction::RenameCollection);
+            if (command == 42) ExecuteIconMenu(menu, MenuAction::DeleteCollection);
+        } else ApplyDockMenuCommand(command, menu.item);
+        return false;
     }
     void FinishDockShellMenu(UINT_PTR token, MenuAction action) {
         if (!pendingMenu || pendingMenu->token != token) return;
@@ -3736,6 +3745,8 @@ struct DockSession::Impl {
             if (++nextMenuToken == 0) ++nextMenuToken;
             PendingMenu menu{nextMenuToken, owner, point, *item, IconMenuOptions(*item, !path.empty())};
             if (!path.empty() && helper) {
+                // Keep Explorer extensions available via the native secondary menu.
+                if (!LocalIconMenu(menu, true)) return;
                 pendingMenu = menu;
                 ActiveDock().SetContextMenuOpen(true);
                 const auto submit = options.shellContextMenu ? options.shellContextMenu : ShowDockShellContextMenu;

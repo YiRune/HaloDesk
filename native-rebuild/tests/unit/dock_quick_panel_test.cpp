@@ -89,6 +89,10 @@ void TestPowerMenu(SmoothSurface& surface, PanelView& view, unsigned dpi) {
     for (const auto cmd : {Command::SessionLock, Command::SessionSleep, Command::SessionSignOut,
                            Command::SessionRestart, Command::SessionShutDown})
         Check(view.Find({cmd}) && view.Find({cmd})->bounds.height == 34.f, "Smooth power menu rows");
+    const auto& signout = view.Find({Command::SessionSignOut})->bounds;
+    const float divider = signout.y + signout.height + 4.f;
+    Check(view.MenuDivider(signout.x + 15, divider) && view.Hit(signout.x + 15, divider).command == Command::Empty,
+          "hover crosses power divider without creating an actionable row");
     float x = button.x + button.width * .5f, y = button.y + button.height * .5f;
     Check(surface.Hit(x, y).command == Command::DismissPopup, "repeat click on power can only dismiss");
     Check(surface.Focus(view, {Command::SessionLock}), "keyboard can focus the power menu");
@@ -383,6 +387,8 @@ void TestTrayDragMotion(SmoothSurface& surface, PanelView view) {
 void TestTrayTip(SmoothSurface& surface, PanelView view) {
     view.page = Page::Background;
     view.scroll = 0;
+    Check(view.PanelWidth() == PanelView::BackgroundWidth && PanelView::BackgroundWidth < PanelView::Width,
+          "background panel width is narrowed");
     WidgetRect bounds{};
     for (const unsigned dpi : {96u, 144u, 192u}) {
         const auto animated = Geometry(view, dpi, false);
@@ -391,12 +397,23 @@ void TestTrayTip(SmoothSurface& surface, PanelView view) {
         const auto* s0 = view.Find({Command::Tray, 0});
         const auto* s1 = view.Find({Command::Tray, 1});
         Check(s0 && s1 && s0->place != 0 && s1->place != 0, "tray tip slots");
-        const auto p0 = s0->place, p1 = s1->place;
+        const auto p1 = s1->place;
         const auto s1Bounds = s1->bounds;
+        const Spot* prev = nullptr;
+        for (const auto& spot : view.spots) {
+            if (spot.target.command != Command::Tray) continue;
+            Check(spot.bounds.x >= 0.f && spot.bounds.x + spot.bounds.width <= view.PanelWidth(),
+                  "tray slot stays within narrowed background panel");
+            if (prev && std::abs(prev->bounds.y - spot.bounds.y) < 1.f) {
+                Check(prev->bounds.x + prev->bounds.width <= spot.bounds.x,
+                      "adjacent tray slots do not overlap");
+            }
+            prev = &spot;
+        }
 
-        // Show tip after rest delay via Feedback::Hover(place, 1.f, 0.f).
-        surface.Input(Feedback::Hover, p0);
-        surface.Input(Feedback::Hover, p0, 1.f, 0.f);
+        // Show tip even when Present cleared prior hover state (regression for dropped stationary hover).
+        Check(surface.ShowTip(view, {Command::Tray, 0}), "tray tip show without prior hover");
+        Check(!surface.ShowTip(view, {Command::Empty, 0}), "empty target cannot show tray tip");
         Check(surface.Tick(bounds) >= 0, "tray tip show tick");
 
         // Moving to another icon hides the previous tip with pop-out animation and stops when idle.
@@ -406,7 +423,7 @@ void TestTrayTip(SmoothSurface& surface, PanelView view) {
         Check(surface.Tick(bounds) == 0, "tray tip hide stops when idle");
 
         // Starting a drag hides the tip cleanly.
-        surface.Input(Feedback::Hover, p1, 1.f, 0.f);
+        Check(surface.ShowTip(view, {Command::Tray, 1}), "tray tip show before drag");
         surface.Input(Feedback::TrayDrag, p1, s1Bounds.x + 19.f, s1Bounds.y + 19.f);
         surface.Input(Feedback::TrayDrag, 0);
         Check(surface.Present(view, animated), "tray tip drag reset present");
@@ -739,6 +756,13 @@ void TestPanel() {
               view.Find({Command::SessionMenu}) && view.Find({Command::Lock}) &&
               view.Find({Command::Settings}), "start page empty state");
 
+        view.preedit = L"zhong'wen";
+        view.preeditCursor = 5;
+        Draw(surface, view, dpi);
+        const auto* search = view.Find({Command::StartSearch});
+        Check(search && search->value > 8 && search->value < 100 && view.search.empty() &&
+              view.Find({Command::ClearSearch}), "inline IME preedit without changing committed search");
+        view.preedit.clear();
         view.search = L"App";
         view.start = {
             {L"匹配结果", nullptr, true, false, 0},

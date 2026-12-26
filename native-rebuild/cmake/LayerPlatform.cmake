@@ -148,6 +148,7 @@ add_library(lume-widget-material STATIC platform/windows/material/widget_materia
 target_include_directories(lume-widget-material PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(lume-widget-material PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 lume_enable_native_warnings(lume-widget-material)
+target_link_libraries(lume-widget-ui PRIVATE lume-widget-material)
 
 add_library(lume-widget-window STATIC platform/windows/widget_ui/native_widget_window.cpp)
 target_include_directories(lume-widget-window PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

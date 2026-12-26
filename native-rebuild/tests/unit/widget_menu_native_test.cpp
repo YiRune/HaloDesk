@@ -1,4 +1,5 @@
 #include "platform/windows/widget_ui/LumeWidgetMenu.h"
+#include "platform/windows/widget_ui/dock_menu_glass.h"
 #include "core/clock/clock_types.h"
 
 #include <windows.h>
@@ -60,6 +61,12 @@ HWND Owner()
 
 int main()
 {
+    using namespace lume::dock_menu;
+    if (!IsOwner(lume::window_ids::DockIconsClass) || !IsOwner(lume::window_ids::DockBarClass) ||
+        !IsOwner(lume::window_ids::CollectionPopupClass) || !IsOwner(lume::window_ids::LaunchpadClass) ||
+        IsOwner(L"STATIC") || IsOwner(L"HaloDesk.QuickPanel") || IsOwner(L"#32768") ||
+        Live(true,true,true) || Live(true,false,false) || Live(false,true,false) || !Live(true,true,false))
+        return 1;
 	const HWND owner = Owner();
 	if (!owner)
 	{

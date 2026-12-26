@@ -546,6 +546,20 @@ void TestIconBatchDedupLimitAndEviction() {
 }  // namespace
 
 int main() {
+    PanelView ime;
+    ime.page = Page::Start;
+    Check(StartPage::CommitText(ime, L"中文") && ime.search == L"中文", "commit an entire IME result once");
+    ime.search.assign(127, L'a');
+    Check(!StartPage::CommitText(ime, L"𠮷") && ime.search.size() == 127, "UTF-16 capacity boundary");
+    PanelAnchor anchor;
+    anchor.capsule = {-800, 980, -760, 1020};
+    anchor.bar = {-1400, 975, -300, 1030};
+    const RECT screen{-1920, 0, 0, 1080};
+    Check(StartPage::Available(anchor, screen).bottom == 975, "Start clears the Dock on a negative-origin display");
+    anchor.edge = lume::dock::Edge::Top;
+    anchor.capsule = {-800, 15, -760, 65};
+    anchor.bar = {-1400, 12, -300, 60};
+    Check(StartPage::Available(anchor, screen).top == 65, "top Dock opens inward past magnified icon");
     TestShortcutIdentity();
     TestEmptyAndOrder();
     TestUnpinRestoreAndSameNameIdentity();

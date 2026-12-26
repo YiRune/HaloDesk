@@ -53,6 +53,8 @@ struct QuickPanel::Impl {
     bool suppressPopupChar = false;
     Target categoryFocus, menuFocus;
     HIMC defaultIme = nullptr;
+    bool composing = false;
+    wchar_t highSurrogate = 0;
     PanelAnchor anchor;
     Action perform;
     SmoothSurface surface;
@@ -128,6 +130,7 @@ struct QuickPanel::Impl {
         return true;
     }
     void Hide() {
+        CancelComposition();
         if (anchor.notifications) anchor.notifications->ShowDetails(false);
         const bool restore = visible;
         secret.reset();
@@ -165,6 +168,7 @@ struct QuickPanel::Impl {
     }
     void Close(bool deactivated = false) {
         if (!open) return;
+        CancelComposition();
         if (anchor.notifications) anchor.notifications->ShowDetails(false);
         CancelTip();
         EndTrayMenu();
@@ -230,8 +234,10 @@ struct QuickPanel::Impl {
         if (visible && geometry.panel.height == h && geometry.panel.width == w &&
             geometry.width == roomX && geometry.height == roomY) return true;
         if (roomX < 180 || roomY < 215 || h <= 0) return false;
-        dpi = std::min({ownerDpi(), static_cast<unsigned>(roomX * 96.f / (w + 2.f * Margin)),
-                        static_cast<unsigned>(roomY * 96.f / (h + 2.f * Margin))});
+        const bool atIcon = view.page == Page::Start;
+        const RECT space = atIcon ? StartPage::Available(anchor, screen) : screen;
+        dpi = std::min({ownerDpi(), static_cast<unsigned>((space.right - space.left) * 96.f / (w + 2.f * Margin)),
+                        static_cast<unsigned>((space.bottom - space.top) * 96.f / (h + 2.f * Margin))});
         if (!dpi) return false;
         const float scale = dpi / 96.f;
         auto px = [=](float d) { return static_cast<LONG>(std::lround(d * scale)); };
@@ -252,8 +258,10 @@ struct QuickPanel::Impl {
             const LONG first = origin + px(Margin);
             return std::clamp(desired, first, std::max(first, origin + length - px(Margin) - px(extent)));
         };
-        const LONG x = fit(screen.left, roomX, w, a.left, a.right, ax, horizontal);
-        const LONG y = fit(screen.top, roomY, h, a.top, a.bottom, ay, !horizontal);
+        // The Start icon keeps its own centre. Only the status capsule grows
+        // toward the free side of the Dock.
+        const LONG x = fit(space.left, space.right - space.left, w, a.left, a.right, ax, !atIcon && horizontal);
+        const LONG y = fit(space.top, space.bottom - space.top, h, a.top, a.bottom, ay, !atIcon && !horizontal);
         const RECT next{x, y, x + px(w), y + px(h)};
         geometry = {{(a.left - screen.left)/scale, (a.top - screen.top)/scale,
                      (a.right - a.left)/scale, (a.bottom - a.top)/scale},
@@ -727,6 +735,7 @@ struct QuickPanel::Impl {
         Invalidate();
     }
     void RefreshPopup(Target focus = {}) {
+        if (view.HasPopup()) CancelComposition();
         ResetInteraction();
         if (view.page == Page::Start) ImmAssociateContext(hwnd, view.HasPopup() ? nullptr : defaultIme);
         // Commit the new top layer and its hit map before another pointer or key can arrive.
@@ -843,6 +852,51 @@ struct QuickPanel::Impl {
             };
         });
     }
+    bool SearchActive() const { return open && view.page == Page::Start && !view.HasPopup(); }
+    void CancelComposition() {
+        highSurrogate = 0;
+        if (!std::exchange(composing, false) && view.preedit.empty()) return;
+        view.preedit.clear();
+        if (hwnd) if (const auto imc = ImmGetContext(hwnd)) {
+            ImmNotifyIME(imc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            ImmReleaseContext(hwnd, imc);
+        }
+    }
+    void PositionCandidates() {
+        const auto* field = view.Find({Cmd::StartSearch});
+        if (!field) return;
+        const auto& box = field->bounds;
+        const auto px = [&](float dip) { return static_cast<LONG>(std::lround(dip * dpi / 96.f)); };
+        const LONG x = px(box.x + (field->value ? box.width * field->value / 100.f : 44.f));
+        CANDIDATEFORM form{0, CFS_EXCLUDE, {x, px(box.y + box.height)},
+            {px(box.x), px(box.y), px(box.x + box.width), px(box.y + box.height)}};
+        if (const auto imc = ImmGetContext(hwnd)) {
+            ImmSetCandidateWindow(imc, &form);
+            ImmReleaseContext(hwnd, imc);
+        }
+    }
+    bool Compose(LPARAM flags) {
+        const auto imc = ImmGetContext(hwnd);
+        if (!imc) return false;
+        const auto read = [imc](DWORD field) {
+            wchar_t buffer[256]{};
+            const LONG bytes = ImmGetCompositionStringW(imc, field, buffer, sizeof(buffer));
+            return bytes <= 0 ? std::wstring{} :
+                std::wstring(buffer, std::min<std::size_t>(bytes / sizeof(wchar_t), std::size(buffer)));
+        };
+        std::wstring result;
+        if (flags & GCS_RESULTSTR) result = read(GCS_RESULTSTR);
+        if (flags & GCS_COMPSTR) view.preedit = read(GCS_COMPSTR);
+        else if ((flags & GCS_RESULTSTR) || !flags) view.preedit.clear();
+        const LONG at = ImmGetCompositionStringW(imc, GCS_CURSORPOS, nullptr, 0);
+        ImmReleaseContext(hwnd, imc);
+        composing = !view.preedit.empty();
+        view.preeditCursor = at < 0 ? static_cast<unsigned>(view.preedit.size()) : static_cast<unsigned>(at);
+        // Consume the result once; DefWindowProc would otherwise synthesize WM_IME_CHAR as well.
+        if (StartPage::CommitText(view, result)) ProjectStart();
+        else Invalidate();
+        return true;
+    }
     void SearchChar(wchar_t ch) {
         if (!open || view.HasPopup() || (ch < L' ' && ch != L'\b') || ch == 127) return;
         if (ch == L'\b') {
@@ -850,9 +904,11 @@ struct QuickPanel::Impl {
             if (IS_LOW_SURROGATE(view.search.back())) view.search.pop_back();
             if (!view.search.empty()) view.search.pop_back();
         } else {
-            if (view.search.size() >= 128) return;
-            view.search.push_back(ch);
-            if (IS_HIGH_SURROGATE(ch)) return;
+            if (IS_HIGH_SURROGATE(ch)) { highSurrogate = ch; return; }
+            const wchar_t pair[] = {std::exchange(highSurrogate, wchar_t{}), ch};
+            if (IS_LOW_SURROGATE(ch) && !pair[0]) return;
+            if (!StartPage::CommitText(view, IS_LOW_SURROGATE(ch) ?
+                std::wstring_view(pair, 2) : std::wstring_view(&ch, 1))) return;
         }
         ProjectStart();
     }
@@ -928,6 +984,7 @@ struct QuickPanel::Impl {
         queued = false;
         if (!open) return true;
         if ((!arranged && !Layout()) || !open || !surface.Present(view, geometry)) return false;
+        if (composing && SearchActive()) PositionCandidates();
         LoadIcons();
         if (keyFocus.command != Cmd::Empty) surface.Input(Feedback::Focus, view.Place(keyFocus));
         else if (view.hovered.command != Cmd::Empty) surface.Input(Feedback::Hover, view.Place(view.hovered));
@@ -938,6 +995,7 @@ struct QuickPanel::Impl {
     }
     void SettleMotion() {
         KillTimer(hwnd, Settle);
+        const bool wasEntering = entering;
         entering = false;
         if (!visible) return;
         WidgetRect current;
@@ -945,6 +1003,10 @@ struct QuickPanel::Impl {
         if (moving < 0) { Hide(); return; }
         if (!open && (!moving || AnimationSeconds() - changedAt > .65)) { Hide(); return; }
         if (moving) SetTimer(hwnd, Settle, open ? 260 : 45, nullptr);
+        if (wasEntering && open && ShowsTray() && GetCapture() != hwnd && !trackingMenu) {
+            POINT cursor{};
+            if (GetCursorPos(&cursor) && PtInRect(&destination, cursor)) Pointer(WM_MOUSEMOVE, cursor);
+        }
     }
     void Slider(Target t, int next) {
         next = std::clamp(next, 0, 100);
@@ -1072,6 +1134,7 @@ struct QuickPanel::Impl {
             return;
         }
         const auto launch = [this](const wchar_t* uri) { Hide(); OpenPage(uri); };
+        if (command == Cmd::Settings && view.page == Page::Start) { launch(L"ms-settings:"); return; }
         switch (command) {
         case Cmd::SessionMenu: OpenMenu(t, point); return;
         case Cmd::OpenCategory: case Cmd::CategoryTitle:
@@ -1090,7 +1153,7 @@ struct QuickPanel::Impl {
         case Cmd::SessionSleep: case Cmd::SessionSignOut: case Cmd::SessionRestart: case Cmd::SessionShutDown:
             return; // Never forward stale submenu actions to the Dock.
         case Cmd::StartSearch: keyFocus = {}; SetFocus(hwnd); return;
-        case Cmd::ClearSearch: view.search.clear(); ProjectStart(); return;
+        case Cmd::ClearSearch: CancelComposition(); view.search.clear(); ProjectStart(); return;
         case Cmd::RefreshUsage:
             view.message.clear();
             if (call) call(command, 0);
@@ -1215,6 +1278,7 @@ struct QuickPanel::Impl {
             if (sliding) {
                 if (const auto* spot = view.Find(view.pressed)) Slider(view.pressed, spot->Percentage(x));
             }
+            if (hit.command == Cmd::Empty && view.MenuDivider(x, y)) return;
             if (!drag.Started() && !(view.hovered == hit)) {
                 view.hovered = hit;
                 surface.Input(Feedback::Hover, view.Place(hit));
@@ -1418,9 +1482,9 @@ struct QuickPanel::Impl {
                 KillTimer(window, TrayTip);
                 if (self->open && self->visible && self->ShowsTray() && !self->drag.Started() &&
                     !self->trackingMenu && GetCapture() != window && self->view.hovered.command == Cmd::Tray) {
-                    if (const auto place = self->view.Place(self->view.hovered)) {
-                        self->surface.Input(Feedback::Hover, place, 1.f, 0.f);
+                    if (self->surface.ShowTip(self->view, self->view.hovered)) {
                         self->tipShown = true;
+                        SetTimer(window, Settle, self->reduced ? 1 : 260, nullptr);
                     }
                 }
                 return 0;
@@ -1546,6 +1610,23 @@ struct QuickPanel::Impl {
             }
             return 0;
         }
+        case WM_IME_SETCONTEXT:
+            if (self->view.page == Page::Start && w) l &= ~static_cast<LPARAM>(ISC_SHOWUICOMPOSITIONWINDOW);
+            break;
+        case WM_IME_STARTCOMPOSITION:
+            if (!self->SearchActive()) break;
+            self->composing = true;
+            self->PositionCandidates();
+            return 0;
+        case WM_IME_COMPOSITION:
+            if (self->SearchActive() && self->Compose(l)) return 0;
+            break;
+        case WM_IME_ENDCOMPOSITION:
+            if (!self->SearchActive()) break;
+            self->composing = false;
+            self->view.preedit.clear();
+            self->Invalidate();
+            return 0;
         case WM_CHAR:
             if (self->suppressPopupChar && (w == VK_BACK || w == VK_SPACE)) {
                 self->suppressPopupChar = false;
@@ -1557,7 +1638,9 @@ struct QuickPanel::Impl {
         case WM_SYSKEYDOWN:
             if (self->view.page != Page::Start || w != VK_F10 || GetKeyState(VK_SHIFT) >= 0) break;
             [[fallthrough]];
-        case WM_KEYDOWN: self->Key(w, (l & (1LL << 30)) != 0); return 0;
+        case WM_KEYDOWN:
+            if (self->composing && self->SearchActive()) break;
+            self->Key(w, (l & (1LL << 30)) != 0); return 0;
         case WM_NCHITTEST:
             // Transparent space for the shadow and spring must not intercept Dock clicks.
             if (!self->open || !self->visible || !PtInRect(&self->destination, {GET_X_LPARAM(l), GET_Y_LPARAM(l)}))

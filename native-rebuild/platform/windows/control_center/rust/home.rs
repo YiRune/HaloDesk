@@ -19,7 +19,7 @@ pub struct Track {
 #[derive(Default)]
 pub struct Clock {
     pub greeting: String, pub date: String, pub title: String, pub summary: String,
-    pub level: i32, pub week_start: usize, pub expanded: bool, pub agenda: bool, pub writable: bool,
+    pub level: i32, pub month: i32, pub week_start: usize, pub expanded: bool, pub agenda: bool, pub writable: bool,
     pub cells: Vec<Cell>, pub tasks: Vec<Task>, pub notes: Vec<Note>, pub access: i32,
     pub track: Option<Track>, pub minutes: i32, pub remaining: i32, pub total: u32,
 }
@@ -209,7 +209,12 @@ fn calendar(ui: &mut Ui, mut a: Rect) {
     ui.button(head.cut_right(66.).inset(4., 3.), None, "今天", Cmd::CalendarToday.at(0));
     ui.text(&h.title, head.inset(6., 0.), 15., 600, c.text);
     ui.spot(head, "切换年月视图", 10., Cmd::CalendarZoom.at(0));
-    if !h.expanded { return; }
+    if h.expanded { ui.out.calendar = Some(a); }
+}
+
+pub fn grid(ui: &mut Ui) {
+    let (h, c) = (&ui.st.clock, ui.c);
+    let mut a = ui.p.area();
     let summary = a.cut_bottom(24.);
     ui.text(&h.summary, summary.inset(6., 0.), 12., 400, c.dim);
     let month = h.level == 0;

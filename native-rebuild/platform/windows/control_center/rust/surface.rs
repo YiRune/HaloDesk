@@ -6,7 +6,7 @@ use crate::state::{Command, Quick, State, What};
 use crate::tray_grid::TrayGrid;
 use crate::ui::{Ctx, Out, Spot, Ui};
 use crate::views;
-use smooth_compose::glass::{fade, zoom};
+use smooth_compose::glass::{fade, go, zoom};
 use smooth_compose::parts::{glide, soft_edges, Frame};
 use smooth_compose::play;
 use smooth_compose::{Gfx, Glass, GlassStyle, Layer, Shape};
@@ -185,6 +185,34 @@ impl Body {
     }
 }
 
+// Only the replaceable region moves. Keep headings, sliders and the notification
+// scroll position still, and let the compositor run without per-frame painting.
+fn turn(cx: &Cx, axis: &HSTRING, direction: i32, incoming: &impl Interface, outgoing: &impl Interface) -> Result<()> {
+    let spring = cx.motion.feedback();
+    if direction == 0 || spring.is_none() { return Ok(()); }
+    let distance = direction.signum() as f32 * 42. * cx.scale;
+    go(incoming, axis, Some(distance), 0., spring, Duration::ZERO)?;
+    go(outgoing, axis, None, -distance, spring, Duration::ZERO)
+}
+
+struct CalendarGrid {
+    clip: ContainerVisual,
+    layer: Layer,
+    level: i32,
+    page: i32,
+}
+
+fn calendar_index(level: i32, month: i32) -> i32 {
+    match level { 0 => month, 1 => month / 12, _ => month / 120 }
+}
+
+#[test]
+fn calendar_moves_only_when_visible_grid_changes() {
+    assert_eq!(calendar_index(0, 2027 * 12) - calendar_index(0, 2026 * 12 + 11), 1);
+    assert_eq!(calendar_index(1, 2027 * 12), calendar_index(1, 2027 * 12 + 8));
+    assert_eq!(calendar_index(2, 2030 * 12) - calendar_index(2, 2029 * 12), 1);
+}
+
 /// One content of the glass. Another panel is a new page fading in; another list under the
 /// same chrome keeps this page and cross-fades only the list.
 pub struct Page {
@@ -193,6 +221,8 @@ pub struct Page {
     chrome: Layer,
     size: Rect,
     body: Option<Body>,
+    calendar: Option<CalendarGrid>,
+    tile_page: Option<u32>,
     tray: Option<TrayGrid>,
     hover: Option<Frame>,
     ring: Option<Frame>,
@@ -216,6 +246,8 @@ impl Page {
             chrome,
             size: Rect::default(),
             body: None,
+            calendar: None,
+            tile_page: None,
             tray: None,
             hover: None,
             ring: None,
@@ -236,6 +268,54 @@ impl Page {
         let out = cx.motion.content_out();
         fade(&old.clip, None, 0.0, out, Duration::ZERO)?;
         self.gone.push((self.root.clone(), old.clip.cast()?, Instant::now() + out));
+        Ok(())
+    }
+
+    fn paint_calendar(&mut self, cx: &Cx) -> Result<()> {
+        let Some(area) = self.out.calendar else {
+            if let Some(old) = self.calendar.take() { self.drop_part(&old.clip); }
+            return Ok(());
+        };
+        let clock = &cx.st.clock;
+        let level = clock.level;
+        let page = calendar_index(level, clock.month);
+        let animating = cx.motion.feedback().is_some();
+        let mut grid = match self.calendar.take() {
+            Some(grid) => grid,
+            None => {
+                let clip = cx.gfx.compositor.CreateContainerVisual()?;
+                clip.SetClip(&cx.gfx.compositor.CreateInsetClip()?)?;
+                self.root.Children()?.InsertAtBottom(&clip)?;
+                let layer = cx.gfx.layer()?;
+                clip.Children()?.InsertAtTop(&layer.visual)?;
+                CalendarGrid { clip, layer, page, level }
+            }
+        };
+        let a = px(area, cx.scale);
+        grid.clip.SetOffset(Vector3 { X: a.x, Y: a.y, Z: 0. })?;
+        grid.clip.SetSize(Vector2 { X: a.w, Y: a.h })?;
+        if animating && (grid.page != page || grid.level != level) {
+            let next = cx.gfx.layer()?;
+            grid.clip.Children()?.InsertAtTop(&next.visual)?;
+            let old = std::mem::replace(&mut grid.layer, next);
+            let direction = if grid.level != level { level - grid.level } else { page - grid.page };
+            turn(cx, h!("Offset.Y"), direction, &grid.layer.visual, &old.visual)?;
+            let out = cx.motion.content_out();
+            fade(&grid.layer.visual, Some(0.), 1., cx.motion.content_in(), Duration::ZERO)?;
+            fade(&old.visual, None, 0., out, Duration::ZERO)?;
+            self.gone.push((grid.clip.clone(), old.visual.cast()?, Instant::now() + out));
+        }
+        grid.page = page;
+        grid.level = level;
+        let mut spots = Vec::new();
+        grid.layer.paint(area.w, area.h, cx.scale, |p| {
+            let mut ui = Ui::new(p, cx.st, cx.ctx);
+            crate::home::grid(&mut ui);
+            spots = ui.out.spots;
+        })?;
+        for spot in &mut spots { spot.r = spot.r.offset(area.x, area.y); }
+        self.out.spots.extend(spots);
+        self.calendar = Some(grid);
         Ok(())
     }
 
@@ -267,6 +347,11 @@ impl Page {
             out = ui.out;
         })?;
         self.out = out;
+        self.paint_calendar(cx)?;
+        let last_tile = self.tile_page.take();
+        if *w == What::Quick(Quick::Main) && !cx.st.mixer {
+            self.tile_page = Some(cx.st.tile_page);
+        }
         self.parts(cx)?;
         match self.out.body {
             Some((area, total)) => {
@@ -278,6 +363,9 @@ impl Page {
                         b.scroll = 0.0;
                         fade(&b.clip, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
                         if let Some(old) = was {
+                            if let (Some(prev), Some(next)) = (last_tile, self.tile_page) {
+                                turn(cx, h!("Offset.X"), next as i32 - prev as i32, &b.scroller, &old.scroller)?;
+                            }
                             self.retire(cx, old)?;
                         }
                     } else if let Some(old) = was {

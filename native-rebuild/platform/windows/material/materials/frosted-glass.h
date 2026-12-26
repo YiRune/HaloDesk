@@ -129,6 +129,41 @@ float annularPixelCoverage(float2 p, float innerRadius, float outerRadius, float
   }
   return coverage / 64.0;
 }
+// Smooth 54532c4 compose/glass.rs, shadow_pixels and Glass::style. Evaluate
+// the same distance field on the existing animated lens instead of allocating
+// another overlay, nine-grid surface or full-size CPU blur.
+float4 launchpadGlass(float2 screenPoint, float2 p, float dpi, float inside, float mask) {
+  float reach = round(34.0 * dpi);
+  float d = roundedDistance(p - float2(0, round(reach * 0.18)), lensSize * 0.5,
+      min(-effect.z, min(lensSize.x, lensSize.y) * 0.5));
+  float wide = 1.0 - saturate(d / reach + 0.12);
+  float tight = 1.0 - saturate(d / (reach * 0.22));
+  float shadow = saturate(wide * wide * wide * 0.62 + tight * tight * 0.30);
+  [branch] if (mask <= 0.0) return float4(0, 0, 0, shadow);
+
+  // Mips already belong to the shared captured scene. A separable binomial
+  // stencil on a coarse mip keeps large panels at 16 filtered reads per pixel.
+  float stride = 16.0 * dpi;
+  float level = log2(stride);
+  float4 sum = 0.0;
+  static const float kernel[4] = {0.125, 0.375, 0.375, 0.125};
+  [unroll] for (int y = 0; y < 4; ++y) {
+    [unroll] for (int x = 0; x < 4; ++x) {
+      float2 tap = screenPoint + (float2(x, y) - 1.5) * stride;
+      sum += desktopTexture.SampleLevel(linearClamp, sampleUv(tap), level) * kernel[x] * kernel[y];
+    }
+  }
+  float3 rgb = sum.rgb / max(sum.a, 0.0001);
+  float luma = dot(rgb, float3(0.213, 0.715, 0.072));
+  float3 behind = lerp(readability.rgb, saturate(luma + 1.55 * (rgb - luma)), saturate(sum.a));
+  float t = saturate(p.y / max(lensSize.y, 1.0) + 0.5);
+  float4 tint = lerp(interaction, motion, t);
+  float3 color = lerp(behind, tint.rgb, tint.a);
+  float rim = saturate(dpi + 0.5 - inside) * readability.w * lerp(1.0, 0.30, t);
+  color = lerp(color, float3(1.0, 1.0, 1.0), rim);
+  return float4(color * mask, mask + shadow * (1.0 - mask));
+}
+
 float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
   float2 screenPoint = surfaceOrigin + uv * surfaceSize;
   float2 p = screenPoint - lensOrigin - lensSize * 0.5;
@@ -156,6 +191,8 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
   }
   float mask = roundedPixelCoverage(p, effect.z < 0.0 ? lensSize * 0.5 : float2(radius, radius),
       effect.z < 0.0 ? min(-effect.z, radius) : radius, -inside);
+  [branch] if (pane && optical.y == 7.0)
+    return launchpadGlass(screenPoint, p, dpi, inside, mask);
   if(optical.y<-.5) {
     float2 islandPoint=p+lensSize*.5;
     float shoulder=min(10*dpi,lensSize.y*.25),bottomRadius=min(28*dpi,lensSize.y*.25);
