@@ -459,7 +459,7 @@ export function createDiagnosticsRecorder({
 }
 
 export function buildDiagnosticReport({
-  version = "2.1.2",
+  version = "2.2.0",
   language = "zh-CN",
   view = "",
   events = [],

@@ -5,78 +5,68 @@ import { escapeHTML as h } from "./dom.js";
 import { t } from "./localization.js";
 import { HALODESK_LOGO, hdIcon } from "./halodesk-icons.js";
 
-export const WHATS_NEW_VERSION = "2.1.1";
+export const WHATS_NEW_VERSION = "2.2.0";
 const STORAGE_KEY = "halodesk.seenWhatsNewVersion";
 
 const RELEASES = [
   {
-    version: "v2.1.1",
+    version: "v2.2.0",
     badge: () => t("本次更新", "Latest"),
-    title: () => t("桌面交互再升级", "Desktop Interaction Upgrades"),
-    items: [
-      {
-        icon: "organizer",
-        title: () => t("收纳盒 F2 原地改名", "Organizer F2 Inline Rename"),
-        desc: () => t("在桌面图标收纳盒选中任意文件、文件夹或快捷方式，按 F2 即可直接在原位重命名。", "Press F2 on any selected file, folder, or shortcut in the desktop organizer to rename inline."),
-      },
-      {
-        icon: "dock",
-        title: () => t("应用界面置顶与游戏防误触", "Topmost Launchpad & Game Guard"),
-        desc: () => t("应用界面与 Dock 保持同级置顶；全屏、最大化窗口及游戏期间自动禁用快捷键唤起。", "Launchpad stays above windows; shortcut activation pauses during fullscreen, maximized windows, and games."),
-      },
-      {
-        icon: "taskbar",
-        title: () => t("状态岛互斥快切 & 管理员权限保留", "Fast Tray Switching & Persistent Admin"),
-        desc: () => t("系统托盘与控制中心互切自动快速收起另一方；安装与在线自动更新自动保留管理员权限。", "Tray overflow and Quick Settings switch cleanly without overlap; admin elevation persists across updates."),
-      },
-    ],
-  },
-  {
-    version: "v2.1.0",
-    badge: () => t("功能大更新", "Feature Update"),
-    title: () => t("高刷流畅、内存瘦身与原生生产力", "240Hz Smoothness, Lean Memory & Productivity"),
-    items: [
-      {
-        icon: "performance",
-        title: () => t("240Hz 高刷同步 & 内存显存大幅瘦身", "240Hz Pacing & Major Memory Reduction"),
-        desc: () => t("全链路接入 VBlank 高刷帧率同步，按需释放隐藏任务栏核心与缓冲，大幅降低空闲内存与显存占用。", "Unified VBlank frame pacing with on-demand buffer/core release for dramatically lower idle RAM & VRAM."),
-      },
-      {
-        icon: "search",
-        title: () => t("Launchpad 即时命令启动器（Alt+Space）", "Launchpad Instant Launcher (Alt+Space)"),
-        desc: () => t("支持方向键导航、已开窗口快速切换、纯本地实时计算器与 > 系统快捷命令。", "Keyboard navigation, open-window switching, built-in calculator, and > quick system commands."),
-      },
-      {
-        icon: "dynamicIsland",
-        title: () => t("灵动岛专注番茄钟 & 实时状态胶囊", "Island Pomodoro & Live HUD Capsules"),
-        desc: () => t("展开态新增 5/15/25/45 分钟番茄钟，支持音量、静音与大小写/数字键实时胶囊提示。", "Expanded Pomodoro presets plus event-driven volume, mute, CapsLock, and NumLock HUD capsules."),
-      },
-      {
-        icon: "settings",
-        title: () => t("性能降耗策略与 .zip 配置一键备份", "Power Profiles & .zip Config Backup"),
-        desc: () => t("新增游戏白名单、电池/省电自动降耗、全局快捷键自定义，以及本地配置 .zip 一键导出与恢复。", "Game whitelist, battery/power-saver throttling, custom global hotkeys, and one-click .zip backup/restore."),
-      },
-    ],
-  },
-  {
-    version: "v2.0.0",
-    badge: () => t("架构焕新", "Major Release"),
-    title: () => t("双主题工作台、悬浮状态胶囊与智能隐藏", "Dual-Theme Studio, Status Capsule & Smart Hide"),
+    title: () => t("Smooth 桌面面板与交互更新", "Smooth Desktop Panels & Controls"),
     items: [
       {
         icon: "overview",
-        title: () => t("全新双主题设置工作台", "New Dual-Theme Settings Studio"),
-        desc: () => t("曜石深色 / 雾白浅色 / 跟随系统三态切换，扁平化单页管理全部桌面美化与组件。", "Obsidian Dark, Mist Light, and System themes with a streamlined flat layout."),
+        title: () => t("Smooth 开始菜单与分类", "Smooth Start & Categories"),
+        desc: () =>
+          t(
+            "单按 Win 搜索应用，点分类标题展开小窗。在这里调整固定项不会改动 Windows。",
+            "Press Win to search for apps. Click a category to expand it. Changes to pinned apps stay in HaloDesk."
+          ),
       },
       {
-        icon: "dock",
-        title: () => t("Dock 悬浮状态胶囊 & 智能自动隐藏", "Floating Status Capsule & Smart Auto-Hide"),
-        desc: () => t("集成原生系统托盘、原生控制中心、输入法指示与时钟；窗口遮挡 Dock 时自动隐藏，贴底边随时唤出。", "Native tray, Quick Settings, IME indicator, and clock; auto-hides when overlapped and reveals at the edge."),
+        icon: "settings",
+        title: () => t("Win+A 控制中心与按钮换位", "Win+A Control Center & Tile Reordering"),
+        desc: () =>
+          t(
+            "按 Win+A 管理网络、蓝牙、音量与亮度。拖动快捷按钮，悬停在分页点上可跨页换位。",
+            "Press Win+A to manage Wi-Fi, Bluetooth, audio, and brightness. Drag a tile over a page dot to move it between pages."
+          ),
       },
       {
-        icon: "deviceBattery",
-        title: () => t("在线自动更新 & 外设电量扩展", "Auto-Update & Wireless Battery"),
-        desc: () => t("支持 GitHub Releases 一键检测与 SHA-256 校验升级，新增名龙星球 MX302 Pro 等无线外设电量显示。", "Built-in GitHub Releases updater with SHA-256 verification and expanded wireless peripheral battery support."),
+        icon: "clock",
+        title: () => t("点时间看日历、通知与媒体", "Clock Flyout for Calendar, Alerts & Media"),
+        desc: () =>
+          t(
+            "点击时间打开月历，滚动切换月份。这里也能查看通知、管理待办和控制音乐。",
+            "Click the clock and scroll to change months, check notifications, manage tasks, or control music. Right-click the clock for a shortcut to Windows Notification Center."
+          ),
+      },
+      {
+        icon: "taskbar",
+        title: () => t("后台应用拖动与悬停提示", "Background Apps Drag & Hover Tips"),
+        desc: () =>
+          t(
+            "打开后台应用，拖动托盘图标即可排序。悬停查看提示，右键打开应用菜单。",
+            "Open Background Apps from the status capsule to view tray icons in a grid, drag to reorder them, hover for tooltips, and right-click for app menus."
+          ),
+      },
+      {
+        icon: "performance",
+        title: () => t("AI 剩余额度环", "AI Usage Rings"),
+        desc: () =>
+          t(
+            "额度环位于输入法与时间之间。点击查看各服务的剩余额度、重置时间或手动刷新。",
+            "Check remaining AI quota rings between the IME indicator and clock, and click to view reset times or refresh manually."
+          ),
+      },
+      {
+        icon: "beauty",
+        title: () => t("动画弹性与 Smooth 材质", "Animation Bounce & Smooth Glass"),
+        desc: () =>
+          t(
+            "在「Dock栏美化 → 显示 → 动画弹性」选择无、小或大，调节弹窗的回弹幅度。",
+            "Launchpad, Dock groups, and menus share Smooth glass. Choose None, Low, or High for animation bounce under Dock → Display."
+          ),
       },
     ],
   },
@@ -151,7 +141,7 @@ export function openWhatsNew() {
           <span class="hd-whats-new__logo">${HALODESK_LOGO}</span>
           <div>
             <h2 id="hd-whats-new-title">${h(t(`欢迎升级到 HaloDesk ${WHATS_NEW_VERSION}`, `Welcome to HaloDesk ${WHATS_NEW_VERSION}`))}</h2>
-            <p>${h(t("以下是 v2.0.0 以来为你带来的全新功能与体验升级", "Here is what is new since v2.0.0"))}</p>
+            <p>${h(t("启用 Dock 后，试试这些新入口和快捷操作。", "Enable the Dock to try these new shortcuts and controls."))}</p>
           </div>
         </div>
         <button type="button" class="hd-whats-new__close" data-whats-new-close aria-label="${h(t("关闭", "Close"))}">×</button>

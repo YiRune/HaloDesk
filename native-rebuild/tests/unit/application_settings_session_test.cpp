@@ -50,7 +50,8 @@ struct Transport final : IUpdateTransport {
         if (throwOnFetch) throw std::runtime_error("transport failure");
         if (offline) return {{}, "update-offline"};
         if (current) return {R"({"version":"1.0.1"})", {}};
-        return {R"({"version":"2.2.0","downloadUrl":"https://lumedesktop.com/electron.exe"})", {}};
+        return {std::string(R"({"version":")") + CurrentVersion +
+                R"(.1","downloadUrl":"https://lumedesktop.com/electron.exe"})", {}};
     }
 };
 template<class Predicate> bool Pump(Predicate done) {

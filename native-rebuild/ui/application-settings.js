@@ -86,7 +86,7 @@ const text = {
     hotkeyReset: "默认",
     "hotkey-invalid": "快捷键格式无效，请使用修饰键加普通按键（如 Alt+Space）。",
     version: "版本",
-    aboutSubtitle: "轻量本地桌面美化工作台（开源、零账号、零弹窗、零后台推送）",
+    aboutSubtitle: "本地优先的 Windows 桌面美化工作台。感谢 fursonek 和 Smooth 贡献者开源面板与动效代码。",
     whatsNewBtn: "查看更新亮点",
     updateHeading: "在线更新",
     updateSafeNote: "从 GitHub Releases 安全下载并校验 SHA-256，更新后完整保留你的全部设置与待办数据。",
@@ -190,7 +190,7 @@ const text = {
     hotkeyReset: "Reset",
     "hotkey-invalid": "Invalid shortcut format. Use a modifier plus a key (e.g. Alt+Space).",
     version: "Version",
-    aboutSubtitle: "Lightweight local Windows desktop suite (open-source, no login, no popups, no cloud feeds)",
+    aboutSubtitle: "A local-first Windows desktop suite. Thanks to fursonek and the Smooth contributors for sharing their panel and animation code.",
     whatsNewBtn: "What's New",
     updateHeading: "Software Update",
     updateSafeNote: "Downloaded from GitHub Releases with SHA-256 verification. All your settings and tasks are preserved across updates.",
@@ -409,7 +409,7 @@ export function mountApplicationSettings(host, { bridge, theme = null, changePag
     </div></div></div>
     <div class="application-settings__panel application-settings__about" data-settings-panel="about" hidden>
     <div class="application-settings__brand"><div class="application-settings__logo">${HALODESK_LOGO}</div><div class="application-settings__brand-name">HaloDesk</div>
-    <div class="application-settings__version"><span data-settings-text="version"></span> 2.1.2</div>
+    <div class="application-settings__version"><span data-settings-text="version"></span> 2.2.0</div>
     <p class="application-settings__description" data-settings-text="aboutSubtitle"></p>
     <div class="hd-about-pills"><span>AGPL-3.0</span><span>Local-first</span><span>240Hz Ready</span><button type="button" class="hd-about-whats-new-btn" data-open-whats-new data-settings-text="whatsNewBtn"></button></div></div>
     <div class="application-settings__field hd-update-card" data-update-card>
@@ -597,7 +597,7 @@ export function mountApplicationSettings(host, { bridge, theme = null, changePag
     const updProgress = $("[data-update-progress]");
     const updBar = $("[data-update-progress-bar]");
     if (updStatusEl && updBtn && updProgress && updBar) {
-      const fmt = (tpl) => (tpl || "").replace("{version}", upd.version || "2.1.2").replace("{progress}", String(upd.progress ?? 0));
+      const fmt = (tpl) => (tpl || "").replace("{version}", upd.version || "2.2.0").replace("{progress}", String(upd.progress ?? 0));
       let statusText = t.updateIdle;
       let btnLabel = t.updateCheck;
       let btnAction = "checkUpdate";

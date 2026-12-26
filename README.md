@@ -31,9 +31,9 @@
 <br />
 
 <p>
-  <a href="https://github.com/YiRune/HaloDesk/releases/latest"><b>⬇️ 立即下载 v2.1.2</b></a>
+  <a href="https://github.com/YiRune/HaloDesk/releases/latest"><b>⬇️ 立即下载 v2.2.0</b></a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="RELEASE-NOTES-v2.1.2.md"><b>🚀 发行说明</b></a>
+  <a href="RELEASE-NOTES-v2.2.0.md"><b>🚀 发行说明</b></a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="CHANGELOG.md"><b>📝 更新日志</b></a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
@@ -47,8 +47,8 @@
 <table>
 <tr>
 <td align="center" width="12.5%"><img src="native-rebuild/ui/assets/dock/launchpad.png" width="36" height="36" alt="Launchpad" /><br /><sub><b>启动台</b></sub></td>
-<td align="center" width="12.5%"><img src="native-rebuild/ui/assets/dock/control-center.png" width="36" height="36" alt="Control Center" /><br /><sub><b>原生控制中心</b></sub></td>
-<td align="center" width="12.5%"><img src="native-rebuild/ui/assets/dock/system-tray.png" width="36" height="36" alt="System Tray" /><br /><sub><b>静默托盘</b></sub></td>
+<td align="center" width="12.5%"><img src="native-rebuild/ui/assets/dock/control-center.png" width="36" height="36" alt="Control Center" /><br /><sub><b>控制中心</b></sub></td>
+<td align="center" width="12.5%"><img src="native-rebuild/ui/assets/dock/system-tray.png" width="36" height="36" alt="System Tray" /><br /><sub><b>后台应用</b></sub></td>
 <td align="center" width="12.5%"><img src="native-rebuild/ui/assets/icons/island-expanded/clock.png" width="36" height="36" alt="Clock" /><br /><sub><b>时钟日期</b></sub></td>
 <td align="center" width="12.5%"><img src="native-rebuild/ui/assets/icons/island-expanded/calendar-weather.png" width="36" height="36" alt="Weather" /><br /><sub><b>天气日历</b></sub></td>
 <td align="center" width="12.5%"><img src="native-rebuild/ui/assets/icons/island-expanded/music.png" width="36" height="36" alt="Music" /><br /><sub><b>媒体歌词</b></sub></td>
@@ -61,6 +61,31 @@
 
 ---
 
+## ✨ v2.2.0 · 从 Dock 打开 Smooth 面板
+
+启用 Dock 后，按一下 **Win** 搜索应用，按 **Win+A** 调节网络、音量或亮度。日历、通知和音乐控制都从时间入口打开。
+
+| 入口 | 可以试试 |
+| --- | --- |
+| 开始 | 点分类标题展开应用。Windows 固定项会同步到 HaloDesk，在这里固定或取消固定不会改动系统列表。 |
+| 控制中心 | 拖动快捷按钮换位，拖到分页圆点上可以跨页移动。 |
+| 时间 | 滚轮切换月份，查看通知和待办，控制正在播放的音乐。 |
+| 后台应用 | 悬停查看提示，拖动托盘图标排序。顺序只在 HaloDesk 面板内生效。 |
+| AI 额度环 | 有可用额度数据时，点击输入法和时间之间的圆环查看剩余额度与重置时间。 |
+
+在「桌面美化 → Dock栏美化 → 显示」里，可以调整动画弹性、选择开始按钮的行为，也可以切回 Windows 原生托盘和控制中心。
+
+<details>
+<summary>预览更新后首次打开设置时的引导</summary>
+
+![HaloDesk 2.2.0 更新引导，含六项新功能和操作入口](docs/assets/whats-new-2.2.0.png)
+
+关闭后可在「设置 → 关于 → 查看更新亮点」里再次打开。
+
+</details>
+
+> **感谢 [fursonek](https://github.com/fursonek) 和 [Smooth](https://github.com/fursonek/smooth) 的贡献者。** HaloDesk 移植了 Smooth 的面板、玻璃合成和动效代码。下方的[引用说明](#smooth-source)列出了上游版本、具体模块和本地改动。
+
 ## 🖼️ 实机预览
 
 <div align="center">
@@ -71,7 +96,7 @@
 <br /><br />
 
 <img src="docs/assets/screenshot-dock-status.png" alt="Dock 与右侧悬浮状态胶囊实机效果" width="100%" />
-<br /><sub><b>🧲 Dock 与悬浮状态胶囊（实机）</b> — 实时倒影、双层高对比分隔线、原生 <code>^</code> 托盘、快捷控制块、输入法与时钟通知中心</sub>
+<br /><sub><b>🧲 Dock 与悬浮状态胶囊</b> — 图中为 Windows 原生托盘模式，设置中可选</sub>
 
 <br /><br />
 
@@ -122,53 +147,6 @@
 
 ---
 
-## 🎉 v2.0.0 重磅亮点
-
-<table>
-<tr>
-<td width="33.3%" valign="top">
-
-#### 🎨 双主题工作台
-全新 **曜石深色 / 雾白浅色 / 跟随系统** 三态设置界面，左侧常驻导航、扁平化单页布局，完成 **108 场景** 无头 WCAG 2.1 AA 对比度巡检清零。
-
-</td>
-<td width="33.3%" valign="top">
-
-#### 🏝️ 悬浮状态胶囊
-Dock 右侧独立悬浮胶囊，随系统浅/深色自适应；集合原生 `^` 托盘、`[Wi-Fi + 音量 + 电池]` 快捷块、无底色中英/大写指示与时钟通知中心。
-
-</td>
-<td width="33.3%" valign="top">
-
-#### 🪟 原生控制中心 & 静默托盘
-直呼 Windows 原生 `ControlCenterWindow` 并精准贴合悬浮岛正上方；微信/QQ 零闪现 `SilentOverflowCloak` 隐身唤醒，完整保留原生悬停预览。
-
-</td>
-</tr>
-<tr>
-<td width="33.3%" valign="top">
-
-#### 🧠 智能自动隐藏
-仅参考最前前台窗口判定遮挡，底边置顶唤出、移开约 `180ms` 自动收回；兼容 8K 高回报率鼠标回弹容差，完美区分全屏游戏与最大化应用。
-
-</td>
-<td width="33.3%" valign="top">
-
-#### 🛡️ `ExitGuard` 守护恢复
-`HaloDeskIconHost.exe` 零 CPU 阻塞守护：强杀或异常崩溃后 **`0.8s` 内自动恢复** 桌面图标、主副屏原生任务栏、自动隐藏状态与溢出窗。
-
-</td>
-<td width="33.3%" valign="top">
-
-#### 🔄 在线更新（无损升级）
-手动触发检查 GitHub Releases 最新版，受限白名单 HTTPS 跳转 + 流式 SHA-256 校验，静默覆盖升级，**100% 保留配置与待办**。
-
-</td>
-</tr>
-</table>
-
----
-
 ## 🚀 核心功能全景
 
 ### 🧲 Dock 与右侧悬浮状态胶囊
@@ -205,7 +183,7 @@ Dock 右侧独立悬浮胶囊，随系统浅/深色自适应；集合原生 `^` 
 
 - **媒体与歌词**：SMTC 媒体控制 + 外置播放器实时歌词同步，按需启停零空转
 - **消息与托盘联动**：QQ / 微信与系统通知聚合；忽略/删历史或点 `^` 精准清除对应托盘红点；点击 Dock 微信/QQ 走隐身 UIA 唤醒，彻底告别弹托盘和多开登录框
-- **效率小工具**：剪贴板与文件暂存、番茄计时、无线外设实时电量卡片、天气与系统状态速览
+- **效率小工具** 支持番茄计时、无线外设电量卡片、天气与系统状态速览。
 
 </td>
 </tr>
@@ -280,6 +258,7 @@ Dock 右侧独立悬浮胶囊，随系统浅/深色自适应；集合原生 `^` 
 
 <p align="center">
   <img src="https://img.shields.io/badge/C%2B%2B17-00599C?style=flat-square&logo=cplusplus&logoColor=white" alt="C++17" />
+  <img src="https://img.shields.io/badge/Rust-1.90-CE422B?style=flat-square&logo=rust" alt="Rust 1.90" />
   <img src="https://img.shields.io/badge/Win32_API-0078D4?style=flat-square&logo=windows&logoColor=white" alt="Win32" />
   <img src="https://img.shields.io/badge/Direct2D_%2F_DirectWrite-512BD4?style=flat-square" alt="Direct2D" />
   <img src="https://img.shields.io/badge/DXGI_VBlank-76B900?style=flat-square" alt="DXGI" />
@@ -297,19 +276,18 @@ Dock 右侧独立悬浮胶囊，随系统浅/深色自适应；集合原生 `^` 
 | :--- | :--- |
 | **操作系统** | Windows 10 / 11 x64 |
 | **依赖运行时** | Microsoft Edge WebView2 Runtime（Windows 11 默认内置） |
-| **最新安装包** | **`HaloDesk-Setup-2.0.0.exe`** · `28.48 MB` |
-| **SHA-256** | `EA9BE96A57E9F9402A714B94DF65E71F132DB009D5EB8A7DA425688A5B03D027` |
+| **最新安装包** | [HaloDesk-Setup-2.2.0.exe](https://github.com/YiRune/HaloDesk/releases/download/v2.2.0/HaloDesk-Setup-2.2.0.exe) · 28.76 MiB |
+| **SHA-256** | `964F4D871BDDF24F9CA0D4F4B0CFA9970562C08544F63B66DF4B432E0F6CEEDB` |
 
-1. 前往 [**Releases**](https://github.com/YiRune/HaloDesk/releases/latest) 下载 `HaloDesk-Setup-2.1.2.exe`
-2. 校验 SHA-256：`EA9BE96A57E9F9402A714B94DF65E71F132DB009D5EB8A7DA425688A5B03D027`
-3. 直接运行安装程序即可——**覆盖升级 100% 保留 `.json` 偏好、多屏布局、`Data\` 待办数据与日志**
-4. **从 Lume SE / Lume 迁移**：首次运行自动只读复制 `%LOCALAPPDATA%\LumeSE`（或 `\Lume`）至 `%LOCALAPPDATA%\HaloDesk`，原目录不动
+1. 已安装 HaloDesk 的用户可在「设置 → 关于 → 检查更新」里在线升级。
+2. 手动安装可从 [Releases](https://github.com/YiRune/HaloDesk/releases/latest) 下载安装包，在下载目录运行 `Get-FileHash .\HaloDesk-Setup-2.2.0.exe -Algorithm SHA256`，核对上表后再运行安装程序。
+3. 覆盖升级保留现有偏好和待办数据。首次从 Lume SE 或 Lume 迁移时会复制旧配置，原目录不动。
 
 ---
 
 ## 🔨 从源码构建
 
-依赖：Windows 10/11 x64 · Visual Studio 2022 Build Tools（MSVC x64）· CMake ≥ 3.25 · Ninja · Inno Setup 6
+使用 Windows 10/11 x64、Visual Studio 2022 Build Tools（MSVC x64）、CMake ≥ 3.25、Ninja 和 Inno Setup 6。CMake 会为 Smooth 模块查找或下载 Rust 1.90 工具链。
 
 ```powershell
 # 1. 在 VS 2022 x64 Native Tools 环境中配置并编译 Release
@@ -317,8 +295,8 @@ chcp 65001
 cmake -S native-rebuild -B build-artifacts/native-rebuild/release --preset windows-release
 cmake --build build-artifacts/native-rebuild/release --target LumeShell LumeIconHost LumeSetupShutdown lume-material-dll
 
-# 2. 打包生成安装程序（输出至 release\HaloDesk-Setup-2.1.2.exe）
-pwsh -NoProfile -ExecutionPolicy Bypass -File native-rebuild/tools/build-installer.ps1 -Version 2.1.2
+# 2. 打包生成安装程序（输出至 release\HaloDesk-Setup-2.2.0.exe）
+pwsh -NoProfile -ExecutionPolicy Bypass -File native-rebuild/tools/build-installer.ps1 -Version 2.2.0
 ```
 
 详细依赖与测试命令见 [**BUILDING.md**](BUILDING.md)。
@@ -330,7 +308,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File native-rebuild/tools/build-install
 <details>
 <summary><b>🖱️ 点击 Dock 上的微信 / QQ 会把系统托盘弹出来吗？</b></summary>
 
-不会。`v2.0.0` 使用 `SilentOverflowCloak` 在完全隐身状态下完成原生 UIA 唤醒并即时关闭溢出窗，全程零闪现；手动点击 `^` 依然保留完整悬停消息预览和原生右键菜单。
+默认使用 Smooth 托盘时，可以从「后台应用」直接操作托盘图标。右键图标会打开应用自己的菜单。切换到 Windows 原生模式后，托盘和控制中心都由系统接管。
 
 </details>
 
@@ -365,6 +343,18 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File native-rebuild/tools/build-install
 ---
 
 ## 📄 许可协议、来源与致谢
+
+<a id="smooth-source"></a>
+
+### Smooth 的代码引用与适配
+
+感谢 **[fursonek/smooth](https://github.com/fursonek/smooth)** 将 Windows 桌面面板和动画实现开源。HaloDesk 从 [Smooth v0.5.0 的提交 `54532c4`](https://github.com/fursonek/smooth/commit/54532c464760170e32c128003fa35e560bff170e) 引入了以下代码。
+
+- **合成与动画**　保留上游 [`smooth-compose`、`smooth-motion`、`smooth-shapes`](native-rebuild/vendor/smooth/crates) 三个 Rust 库，用于玻璃合成、弹簧动画、几何和配色。上游许可为 MIT 或 Apache-2.0。
+- **面板和系统托盘**　移植了上游 `shell`、`core` 和 `platform` 的部分 GPL-3.0-only 代码，涉及开始菜单、控制中心、时间与通知页、托盘、额度信息和 Dock 动效。
+- **HaloDesk 适配**　通过 [Win32 宿主与 Rust 界面](native-rebuild/platform/windows/control_center) 接入现有 Dock，增加中文输入、Windows 固定项读取、快捷按钮跨页排序、待办联动和原生面板切换。
+
+各文件的上游路径、修改范围及许可见[移植清单](native-rebuild/vendor/smooth/SOURCES.md)、[GPL-3.0 原文](native-rebuild/vendor/smooth/LICENSE-GPL-3.0)和 [MIT 原文](native-rebuild/vendor/smooth/LICENSE-MIT)。
 
 <details>
 <summary><b>📊 与上游 Lumedesktop v1.1.7 的精简对比（点击展开）</b></summary>

@@ -2,7 +2,7 @@
 param(
     [string]$BuildDir = '',
     [string]$OutputDir = '',
-    [string]$Version = '2.1.2',
+    [string]$Version = '2.2.0',
     [string]$IsccPath = ''
 )
 
@@ -72,6 +72,9 @@ foreach ($f in $requiredFiles) {
 $licenseCopies = @(
     @{ Src = Join-Path $repoRoot 'LICENSE'; Dst = Join-Path $stageDir 'LICENSE' },
     @{ Src = Join-Path $repoRoot 'THIRD-PARTY.md'; Dst = Join-Path $stageDir 'THIRD-PARTY.md' },
+    @{ Src = Join-Path $repoRoot 'native-rebuild\vendor\smooth\LICENSE-GPL-3.0'; Dst = Join-Path $stageDir 'Smooth-GPL-3.0.txt' },
+    @{ Src = Join-Path $repoRoot 'native-rebuild\vendor\smooth\LICENSE-MIT'; Dst = Join-Path $stageDir 'Smooth-MIT.txt' },
+    @{ Src = Join-Path $repoRoot 'native-rebuild\vendor\smooth\SOURCES.md'; Dst = Join-Path $stageDir 'Smooth-SOURCES.md' },
     @{ Src = Join-Path $repoRoot 'native-rebuild\vendor\wireless-battery\LICENSE'; Dst = Join-Path $stageDir 'WirelessBattery-LICENSE.txt' }
 )
 foreach ($item in $licenseCopies) {

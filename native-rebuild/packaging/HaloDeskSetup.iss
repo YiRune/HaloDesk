@@ -5,7 +5,7 @@
 #error OutputDir must be supplied by build-installer.ps1
 #endif
 #ifndef AppVersion
-#define AppVersion "2.1.2"
+#define AppVersion "2.2.0"
 #endif
 #ifndef OutputBaseFilename
 #define OutputBaseFilename "HaloDesk-Setup-" + AppVersion
@@ -78,6 +78,9 @@ Source: "{#SourceDir}\WebView2-NOTICE.txt"; DestDir: "{app}"; Flags: ignoreversi
 Source: "{#SourceDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\THIRD-PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\WirelessBattery-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\Smooth-GPL-3.0.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\Smooth-MIT.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\Smooth-SOURCES.md"; DestDir: "{app}"; Flags: ignoreversion
 #if DirExists(SourceDir + "\Assets")
 Source: "{#SourceDir}\Assets\*"; DestDir: "{app}\Assets"; Flags: ignoreversion recursesubdirs createallsubdirs
 #endif

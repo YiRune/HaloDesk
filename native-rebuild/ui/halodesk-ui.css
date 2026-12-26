@@ -2804,7 +2804,7 @@ button:focus-visible {
   display: flex;
   align-items: flex-start;
   gap: 12px;
-  padding: 12px 14px;
+  padding: 10px 14px;
   border: 1px solid var(--hd-line);
   border-radius: 14px;
   background: var(--hd-control);

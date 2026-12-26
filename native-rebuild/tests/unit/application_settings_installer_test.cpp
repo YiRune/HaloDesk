@@ -12,7 +12,13 @@ using lume::ui::ApplicationSettingsAction;
 namespace windows = lume::platform::windows;
 namespace {
 void Check(bool value, const char* why) { if (!value) throw std::runtime_error(why); }
-const std::string manifest = R"({"version":"2.2.0","runtime":"native-win32","channel":"standalone","downloadUrl":"https://github.com/YiRune/HaloDesk/releases/download/v2.2.0/HaloDesk-Setup-2.2.0.exe","sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","size":3})";
+const std::string nextVersion = std::string(CurrentVersion) + ".1";
+const std::string manifest = nlohmann::json{
+    {"version", nextVersion}, {"runtime", NativeRuntime}, {"channel", NativeChannel},
+    {"downloadUrl", "https://github.com/YiRune/HaloDesk/releases/download/v" + nextVersion +
+                    "/HaloDesk-Setup-" + nextVersion + ".exe"},
+    {"sha256", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}, {"size", 3}
+}.dump();
 struct File final : IPreferencesFile {
     FileRead Read() override { return {ReadStatus::Loaded, EncodePreferences({"en", true, false})}; }
     bool WriteAtomically(const std::string&) override { return true; }
