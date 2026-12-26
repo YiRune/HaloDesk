@@ -137,6 +137,10 @@ struct QuickPanel::Impl {
         entering = pendingStartIcons = false;
         if (!std::exchange(open, false)) return;
         if (anchor.startGestures) anchor.startGestures->Closed();
+        // Start and the temporary Dock reveal retreat together. The input
+        // HWND remains visible until the composited exit animation settles.
+        if (anchor.entry == Page::Start && anchor.expanded)
+            std::exchange(anchor.expanded, {})(false);
         CancelComposition();
         if (view.page == Page::Start && hwnd) ImmAssociateContext(hwnd, nullptr);
     }
@@ -1002,7 +1006,7 @@ struct QuickPanel::Impl {
         SetForegroundWindow(hwnd);
         if (!open) return true;
         if (!IsWindowVisible(hwnd) || !IsWindowVisible(visual)) { Hide(); return true; }
-        if (!resume && anchor.expanded) anchor.expanded(true);
+        if ((!resume || page == Page::Start) && anchor.expanded) anchor.expanded(true);
         if (page == Page::Main) Fetch();
         else if (page == Page::Start) LoadStart();
         return true;

@@ -46,7 +46,7 @@ def check_reveal(pid):
         raise ct.WinError(ct.get_last_error())
     monitor = user.MonitorFromPoint(cursor, 2)
 
-    def visible():
+    def visible(positions=None):
         classes = set()
 
         @ct.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
@@ -56,6 +56,10 @@ def check_reveal(pid):
                 user.GetClassNameW(hwnd, name, len(name))
                 if name.value == PANEL or user.MonitorFromWindow(hwnd, 2) == monitor:
                     classes.add(name.value)
+                    if positions is not None and name.value in DOCK:
+                        bounds = wt.RECT()
+                        if user.GetWindowRect(hwnd, ct.byref(bounds)):
+                            positions[name.value] = (bounds.left, bounds.top)
             return True
 
         user.EnumWindows(visit, 0)
@@ -67,18 +71,37 @@ def check_reveal(pid):
 
     if visible() & (DOCK | {PANEL, "LumeDockLaunchpad", "LumeWidgetMenuWindow"}):
         raise RuntimeError("Start with the Dock hidden and all HaloDesk popups closed")
+    closing = None
     toggle()
     try:
         wait_until(lambda: PANEL in visible(), "Start did not open")
         wait_until(lambda: DOCK <= visible(), "The full Dock pair did not appear")
         time.sleep(.85)  # Longer than the smart-hide dwell and leave delay.
-        if not (DOCK | {PANEL}).issubset(visible()):
+        resting = {}
+        if not (DOCK | {PANEL}).issubset(visible(resting)):
             raise RuntimeError("Dock or Start disappeared while Start was open")
     finally:
         if PANEL in visible():
+            closing = time.monotonic()
             toggle()
-    wait_until(lambda: PANEL not in visible(), "Second shortcut did not close Start")
+    if closing is None:
+        raise RuntimeError("Start lost focus before the second shortcut")
+    moved = panel_hidden = None
+    while moved is None or panel_hidden is None:
+        now = {}
+        classes = visible(now)
+        elapsed = time.monotonic() - closing
+        if moved is None and now != resting:
+            moved = elapsed
+        if panel_hidden is None and PANEL not in classes:
+            panel_hidden = elapsed
+        if elapsed > 3:
+            raise RuntimeError("Start or Dock did not retreat after the second shortcut")
+        time.sleep(.008)
     wait_until(lambda: DOCK.isdisjoint(visible()), "Dock did not return to smart hide")
+    print(f"First Dock movement {moved * 1000:.0f} ms, Start hidden {panel_hidden * 1000:.0f} ms")
+    if moved > panel_hidden + .05:
+        raise RuntimeError("Dock waited for the Start animation to finish")
     print("PASS hidden Dock -> Start and both Dock layers -> hidden Dock")
 
 

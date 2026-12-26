@@ -1910,6 +1910,11 @@ struct DockSession::Impl {
         }
         return PtInRect(&zone, cursor) != FALSE;
     }
+    bool DockInteractionActive() const {
+        return docks[summonedSlot]->BusyInteracting() || pendingMenu.has_value() || launchpad.Visible() ||
+               collectionPopup.Visible() || control_center::IsQuickSettingsOpen() ||
+               control_center::IsTrayOverflowOpen() || IsTransientTopmostMenu(GetForegroundWindow());
+    }
     void PollSmartHide() {
         if (!smartSummoned || !summoned || summonedSlot >= docks.size()) {
             StopSmartHidePoll();
@@ -1919,11 +1924,7 @@ struct DockSession::Impl {
             EndSummon();
             return;
         }
-        if (docks[summonedSlot]->BusyInteracting() || pendingMenu.has_value() || launchpad.Visible() ||
-            collectionPopup.Visible() || quickPanel.Visible() ||
-            control_center::IsQuickSettingsOpen() ||
-            control_center::IsTrayOverflowOpen() ||
-            IsTransientTopmostMenu(GetForegroundWindow())) {
+        if (quickPanel.Visible() || DockInteractionActive()) {
             smartLeaveAt = 0;
             return;
         }
@@ -3007,6 +3008,24 @@ struct DockSession::Impl {
         if (start) {
             origin.startGestures = panelShortcut.Gestures();
             origin.startPress = startPress;
+            if (revealOnOpen) {
+                origin.expanded = [this, slot, raised = false](bool expanded) mutable {
+                    if (slot >= projected.size() || slot >= docks.size() || stopped) return;
+                    if (expanded) {
+                        if (summoned && summonedSlot == slot && docks[slot]->IsTemporarilySummoned()) return;
+                        if (summoned) EndSummon();
+                        RaiseDock(slot, false, true);
+                        raised = summoned && smartSummoned && summonedSlot == slot;
+                    } else if (raised && summoned && smartSummoned && summonedSlot == slot) {
+                        // Start owns this reveal. Hand it to normal hover tracking
+                        // only if the user is still interacting with the Dock.
+                        POINT cursor{};
+                        if (GetCursorPos(&cursor) && !quickPanel.Contains(cursor) &&
+                            (CursorNearSummonedDock(cursor) || DockInteractionActive())) return;
+                        EndSummon();
+                    }
+                };
+            }
             origin.pins = prefs.startPins;
             origin.hidden = prefs.startHiddenPins;
             origin.savePins = [this](const auto& pins, const auto& hidden) {
@@ -3047,13 +3066,6 @@ struct DockSession::Impl {
             activeSlot = slot;
             PanelAction(command, value);
         });
-        if (handled && revealOnOpen && panelShortcut.Gestures()->Current() &&
-            slot < projected.size() && (!summoned || summonedSlot != slot || !window.IsTemporarilySummoned())) {
-            // Reuse the edge reveal's full Dock pair, fullscreen protection and
-            // exit policy. PollSmartHide holds the pair until the panel closes.
-            if (summoned) EndSummon();
-            RaiseDock(slot, false, true);
-        }
         if (handled) SyncTelemetryOptions(true);
         else diag::Log("dock", "Unable to present Smooth control center");
     }
