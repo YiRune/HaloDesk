@@ -2975,6 +2975,10 @@ struct DockSession::Impl {
         const auto slot = activeSlot;
         control_center::PanelAnchor origin;
         const bool start = entry == control_center::Page::Start;
+        // Only a fresh keyboard invocation owns a temporary reveal. A second
+        // Win release or a stale press must never summon a hidden Dock.
+        const bool revealOnOpen = start && index == DockWindow::None && !startPress &&
+            !panelShortcut.Gestures()->Current() && (window.IsAutoHidden() || window.IsObscured());
         origin.entry = entry;
         if (entry == control_center::Page::Clock) {
             origin.notifications = &systemNotifications;
@@ -3043,6 +3047,13 @@ struct DockSession::Impl {
             activeSlot = slot;
             PanelAction(command, value);
         });
+        if (handled && revealOnOpen && panelShortcut.Gestures()->Current() &&
+            slot < projected.size() && (!summoned || summonedSlot != slot || !window.IsTemporarilySummoned())) {
+            // Reuse the edge reveal's full Dock pair, fullscreen protection and
+            // exit policy. PollSmartHide holds the pair until the panel closes.
+            if (summoned) EndSummon();
+            RaiseDock(slot, false, true);
+        }
         if (handled) SyncTelemetryOptions(true);
         else diag::Log("dock", "Unable to present Smooth control center");
     }

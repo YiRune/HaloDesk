@@ -1044,10 +1044,13 @@ struct DockWindow::Impl {
         UpdateOverlayOrigin();
         return carrying;
     }
-    RECT DockSpan() const {
-        auto r = ScreenRect(Physical({barLeft, Headroom, barWidth > 0 ? barWidth : RestWidth(), BarHeight}));
+    RECT RestScreenRect(WidgetRect slot) const {
+        auto r = ScreenRect(Physical(slot));
         OffsetRect(&r, baseOverlayOrigin.x - overlayOrigin.x, baseOverlayOrigin.y - overlayOrigin.y);
         return r;
+    }
+    RECT DockSpan() const {
+        return RestScreenRect({barLeft, Headroom, barWidth > 0 ? barWidth : RestWidth(), BarHeight});
     }
     void SyncRestBounds() {
         desktopLayer.SetRestBounds(DockSpan());
@@ -3659,6 +3662,12 @@ std::wstring DockWindow::PreviewCaption(std::uint64_t window) const {
 RECT DockWindow::IconBounds(std::size_t index) const {
     auto& s = *impl_;
     if (index >= s.items.size() || s.layoutX.size() != s.items.size()) return {};
+    // A keyboard popup can arrive while both surfaces are still off-screen.
+    // Anchor to the destination, excluding the outgoing wave and its offset.
+    if (IsAutoHidden() && !StatusZoneItem(s.items[index].kind)) {
+        return s.RestScreenRect({s.barLeft + s.layoutX[index], Headroom + BarHeight - IconBottom - IconSize,
+                                 s.SlotWidth(index), IconSize});
+    }
     return s.ScreenRect(s.IconRect(index));
 }
 bool DockWindow::DragHover(POINT screen) {
