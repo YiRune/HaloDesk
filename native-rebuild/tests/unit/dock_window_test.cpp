@@ -49,8 +49,8 @@ void SmoothMotion() {
     dock_motion::Carrier local, distant;
     local.Snap(false);
     distant.Snap(false);
-    const float first = local.Carry(1., true, -12.f, 0.f, 0.f, 600.f);
-    const float last = distant.Carry(1., true, 80.f, 600.f, 0.f, 600.f);
+    const float first = local.Carry(1., true, -12.f, 0.f, 0.f, 2);
+    const float last = distant.Carry(1., true, 80.f, 600.f, 0.f, 2);
     Check(first == 0.f && std::abs(last - .075f) < .0001f, "motion starts at the pointer");
     local.Sample(1.04);
     distant.Sample(1.04);
@@ -58,12 +58,23 @@ void SmoothMotion() {
           "the far island holds its hidden transform through its delay");
     Check(!local.Sample(2.) && !distant.Sample(2.) && local.scale == 1.f && distant.opacity == 1.f,
           "arrival settles to exact rest without idle frames");
-    Check(local.Carry(2., false, -12.f, 0.f, 0.f, 600.f) > 0.f &&
-          distant.Carry(2., false, 80.f, 600.f, 0.f, 600.f) == 0.f, "the furthest island retreats first");
-    distant.Sample(2.05);
+    for (int level = 0; level <= 2; ++level) {
+        local.Snap(true);
+        distant.Snap(true);
+        const float nearDelay = local.Carry(2., false, -12.f, 0.f, 0.f, level);
+        const float farDelay = distant.Carry(2., false, 80.f, 2400.f, 0.f, level);
+        Check(nearDelay == 0.f && farDelay == 0.f, "both Dock lenses retreat on the same frame");
+        for (int frame = 1; frame <= 12; ++frame) {
+            const double now = 2. + frame / 240.;
+            local.Sample(now);
+            distant.Sample(now);
+            Check(local.opacity == distant.opacity && local.y == distant.y && local.scale == distant.scale,
+                  "pointer distance cannot desynchronize the shared glass fade");
+        }
+    }
     const auto before = distant.down.At(2.05);
     const float opacity = distant.opacity;
-    distant.Carry(2.05, true, 80.f, 600.f, 0.f, 600.f);
+    distant.Carry(2.05, true, 80.f, 600.f, 0.f, 2);
     const auto after = distant.down.At(2.05);
     Check(before.value == after.value && before.velocity == after.velocity && distant.opacity == opacity,
           "reversing a retreat preserves position, opacity and velocity");
