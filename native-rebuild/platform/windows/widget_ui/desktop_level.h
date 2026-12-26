@@ -157,9 +157,7 @@ inline bool OwnDesktopInteraction(HWND window) {
             if(window_layer::ResidentDesktop(found->second))return true;
             if(found->second.owner){window=found->second.owner;continue;}
         }
-        if(IsDesktopWidget(window))return true;
-        wchar_t name[64]{};
-        if (GetClassNameW(window, name, 64) && wcscmp(name, lume::window_ids::LaunchpadClass) == 0) return true;
+        if (IsDesktopWidget(window) || lume::window_ids::IsDockPanel(window)) return true;
         const HWND surfaceOwner=SurfaceOwner(window);
         window=surfaceOwner?surfaceOwner:GetWindow(window,GW_OWNER);
     }

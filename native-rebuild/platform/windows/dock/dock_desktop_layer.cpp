@@ -12,15 +12,12 @@ thread_local std::vector<DockDesktopLayer*> watchers;
 bool OwnOverlay(HWND window) {
     // Do not exempt the whole process: Lume's management/music window must
     // cover the Dock just like a browser or game. Only desktop surfaces and
-    // the launchpad's own window family are part of the Dock interaction.
+    // Dock panel window families are part of the Dock interaction.
     for (unsigned depth = 0; window && depth < 16; ++depth) {
         DWORD pid = 0;
         GetWindowThreadProcessId(window, &pid);
         if (pid != GetCurrentProcessId()) return false;
-        if (desktop_level::IsDesktopWidget(window)) return true;
-        wchar_t name[64]{};
-        if (GetClassNameW(window, name, 64) && (wcscmp(name, lume::window_ids::LaunchpadClass) == 0 ||
-            wcscmp(name, lume::window_ids::CollectionPopupClass) == 0)) return true;
+        if (desktop_level::IsDesktopWidget(window) || lume::window_ids::IsDockPanel(window)) return true;
         if (const HWND owner = desktop_level::SurfaceOwner(window)) window = owner;
         else window = GetWindow(window, GW_OWNER);
     }

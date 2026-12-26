@@ -47,6 +47,7 @@ inline constexpr wchar_t DockIconsClass[] = L"LumeNativeDesktopDock";
 inline constexpr wchar_t DockBarClass[] = L"LumeNativeDesktopDockBar";
 inline constexpr wchar_t LaunchpadClass[] = L"LumeDockLaunchpad";
 inline constexpr wchar_t CollectionPopupClass[] = L"LumeDockCollectionPopup";
+inline constexpr wchar_t QuickPanelClass[] = L"HaloDesk.QuickPanel";
 inline constexpr wchar_t WidgetMenuClass[] = L"LumeWidgetMenuWindow";
 inline constexpr wchar_t ManagerClass[] = L"LumeOriginalPageWindow";
 inline constexpr wchar_t TrayClass[] = L"LumeNativeApplicationTray";
@@ -72,6 +73,14 @@ inline bool HasDesktopClassPrefix(const wchar_t* name) {
 inline bool IsClass(HWND window, const wchar_t* name) {
     wchar_t actual[64]{};
     return GetClassNameW(window, actual, 64) && wcscmp(actual, name) == 0;
+}
+// These independent popup roots may take focus without leaving Show Desktop.
+// Callers check the process before following a popup's owner chain.
+inline bool IsDockPanel(HWND window) {
+    wchar_t name[64]{};
+    return GetClassNameW(window, name, 64) &&
+           (!wcscmp(name, LaunchpadClass) || !wcscmp(name, CollectionPopupClass) ||
+            !wcscmp(name, QuickPanelClass));
 }
 
 }  // namespace lume::window_ids

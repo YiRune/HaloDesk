@@ -5,6 +5,7 @@
 #include "platform/windows/control_center/system_controls.h"
 #include "platform/windows/dock/dock_sources.h"
 #include "platform/windows/dock/dock_spring.h"
+#include "platform/windows/lume_window_ids.h"
 #include "platform/windows/widget_ui/window_layer_policy.h"
 #include "platform/windows/control_center/panel_picker.h"
 #include "platform/windows/control_center/start_page.h"
@@ -21,7 +22,7 @@
 namespace lume::platform::windows::control_center {
 namespace {
 constexpr UINT Frame = WM_APP + 0x71a, Results = WM_APP + 0x71b, TrayChanged = WM_APP + 0x71c;
-constexpr wchar_t ClassName[] = L"HaloDesk.QuickPanel";
+constexpr auto ClassName = lume::window_ids::QuickPanelClass;
 constexpr UINT_PTR RefreshWifi = 0x287, Settle = 0x288, TrayRefresh = 0x289, TrayScroll = 0x28a;
 constexpr UINT_PTR TrayMenu = 0x28b, TrayTip = 0x28c;
 constexpr UINT TrayTipDelayMs = 150, TrayTipSwitchMs = 65;

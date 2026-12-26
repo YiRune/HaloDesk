@@ -512,7 +512,7 @@ int Scenario() {
     BelowApplication(dock, app, "topmost application never makes Dock topmost");
     ShowWindow(app, SW_HIDE);
 
-    HWND launchpad = Window(L"LumeDockLaunchpad", info.rcWork);
+    HWND launchpad = Window(lume::window_ids::LaunchpadClass, info.rcWork);
     SetWindowPos(launchpad, HWND_TOP, 0, 0, 0, 0, flags | SWP_SHOWWINDOW);
     HWND search = Window(L"LumeProbeLaunchpadSearch", {0, 0, 200, 40}, WS_POPUP | WS_VISIBLE, launchpad);
     Check(dock.Show(items, true), "show during launchpad interaction");
@@ -525,14 +525,27 @@ int Scenario() {
     Check(desktop_level::Above(host, browser) && desktop_level::Above(dock.BarHandle(), host),
           "raised desktop covers browser and keeps Dock above it");
     SetWindowPos(launchpad, HWND_TOP, 0, 0, 0, 0, flags);
-    for (const HWND launchpadForeground : {launchpad, search}) {
-        desktop_level::Watcher::ForegroundChanged(launchpadForeground);
+    // Show Desktop can leave an unminimized browser below Explorer. Every
+    // page of the status island and Start share this unowned popup pair.
+    HWND panel = Window(lume::window_ids::QuickPanelClass, info.rcWork);
+    HWND visual = Window(lume::window_ids::QuickPanelClass, info.rcWork, WS_POPUP, panel);
+    HWND collection = Window(lume::window_ids::CollectionPopupClass, info.rcWork);
+    HWND menu = Window(lume::window_ids::WidgetMenuClass, {0,0,200,160}, WS_POPUP, panel);
+    for (const HWND popup : {panel, visual, collection, menu})
+        SetWindowPos(popup, HWND_TOPMOST, 0, 0, 0, 0, flags | SWP_SHOWWINDOW);
+    for (const HWND popup : {launchpad, search, panel, visual, menu, collection}) {
+        desktop_level::Watcher::ForegroundChanged(popup);
         SendMessageW(dock.Handle(), DockDesktopLayer::Message, 0, 0);
-        Check(desktop_level::Above(dock.Handle(), dock.BarHandle()) && desktop_level::Above(dock.BarHandle(), host),
-              "launchpad and its search keep both Dock layers above the raised desktop");
+        Check(desktop_level::DesktopForeground(host) && desktop_level::Above(host, browser) &&
+              desktop_level::Above(dock.Handle(), dock.BarHandle()) && desktop_level::Above(dock.BarHandle(), host),
+              "Dock and widget desktop policy survive Show Desktop followed by a Dock panel or its owned menu");
     }
     SetWindowPos(browser, HWND_TOP, 0, 0, 0, 0, flags);
     desktop_level::Watcher::ForegroundChanged(browser);
+    Check(!desktop_level::IsDesktopInteractionForeground(panel, host) &&
+          !desktop_level::IsDesktopInteractionForeground(menu, host),
+          "opening a Dock popup above an application cannot start Show Desktop");
+    DestroyWindow(menu); DestroyWindow(visual); DestroyWindow(panel); DestroyWindow(collection);
     SendMessageW(dock.Handle(), DockDesktopLayer::Message, 0, 0);
     BelowApplication(dock, browser, "returning to a browser restores the normal Dock ceiling");
     DestroyWindow(search); DestroyWindow(launchpad);
