@@ -28,11 +28,14 @@ struct DockSpring {
 // Ported 2026-12-26 from Smooth 54532c4, crates/shell/src/{overlay,surface}.rs
 // and crates/compose/src/{play,glass}.rs. Smooth contributors, GPL-3.0-only.
 namespace dock_motion {
-// The Dock travels much further than a menu fades. Keep the glass and
-// artwork visible through the first half of the downward movement.
-inline constexpr float RetreatDuration = .220f;
+// Match the outgoing motion to the same distance-dependent entry spring.
+// Critical damping keeps a disappearing island from bouncing back on screen.
+inline constexpr smooth::Spring Travel(bool show, float nearFactor, int bounce = 2) {
+    return smooth::WithBounce(smooth::Emerge(nearFactor), show ? bounce : 0);
+}
+// Keep the glass visible during travel instead of front-loading the fade.
 inline float RetreatFade(float elapsed) {
-    const float t = std::clamp(elapsed / RetreatDuration, 0.f, 1.f);
+    const float t = std::clamp(elapsed / smooth::Popover, 0.f, 1.f);
     return t * t * (3.f - 2.f * t);
 }
 // Dock is also built in the C++17 configuration.
@@ -64,7 +67,7 @@ struct Carrier {
     // Distances are measured to each island's nearest edge, in Dock DIPs.
     float Carry(double now, bool show, float pull, float distance, float first, float last) {
         const float nearFactor = std::max(0.f, 1.f - distance / 600.f);
-        const auto spring = show ? smooth::Emerge(nearFactor) : smooth::Retreat;
+        const auto spring = Travel(show, nearFactor);
         const bool stowed = opacity == 0.f;
         const bool resting = along.Settled(now) && down.Settled(now) && zoom.Settled(now);
         const float delay = show ? (stowed ? smooth::Wave(distance - first) : 0.f)
@@ -90,7 +93,7 @@ struct Carrier {
         const float elapsed = static_cast<float>(now - start);
         if (!entering) {
             opacity = Mix(from, 0.f, RetreatFade(elapsed));
-            return elapsed < RetreatDuration;
+            return elapsed < smooth::Popover;
         }
         opacity = Mix(from, 1.f, Ease(elapsed / smooth::ContentOut));
         return elapsed < smooth::ContentOut || !along.Settled(now) || !down.Settled(now) || !zoom.Settled(now);
