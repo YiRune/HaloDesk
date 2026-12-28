@@ -90,7 +90,7 @@ test('dock state reducer tracks saving, results and errors',()=>{
   let state=reduce(initialState(),{type:'request',scope:'dock',key:'enabled',value:true});
   assert.equal(state.dockStatus,'saving');
   state=reduce(state,{type:'host',message:snapshot({enabled:true,running:true,pinned:2,result:'applied',saved:true,loadStatus:'loaded'})});
-  assert.equal(state.dockStatus,'saved');assert.deepEqual(state.dock,{screen:1,screenCount:1,enabled:true,running:true,material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,showRunning:true,runningPreview:false,showStartMenu:true,startMenuAction:'smooth',bounce:1,launchpadEnabled:true,edge:'bottom',systemTray:false,showNotificationArea:true,nativeSystemPanel:false,showStatusNetwork:true,showStatusVolume:true,showStatusBattery:true,showImeIndicator:true,showClock:true,topmost:false,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,iconScale:100,position:50,positionMode:'center',positionOffset:0,bottomOffset:0,iconSpacing:10,launchpadScale:100,launchpadIconScale:100,launchpadTheme:'dark',pinned:2,added:0});
+  assert.equal(state.dockStatus,'saved');assert.deepEqual(state.dock,{screen:1,screenCount:1,enabled:true,running:true,material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,showRunning:true,runningPreview:false,showStartMenu:true,startMenuAction:'smooth',bounce:1,launchpadEnabled:true,edge:'bottom',systemTray:false,showNotificationArea:true,nativeSystemPanel:false,nativeSystemTray:false,showStatusNetwork:true,showStatusVolume:true,showStatusBattery:true,showImeIndicator:true,showClock:true,topmost:false,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,iconScale:100,position:50,positionMode:'center',positionOffset:0,bottomOffset:0,iconSpacing:10,launchpadScale:100,launchpadIconScale:100,launchpadTheme:'dark',pinned:2,added:0});
   state=reduce(state,{type:'host',message:snapshot({error:'limit'})});
   assert.equal(state.dockStatus,'error');assert.match(dockStatus(state),/上限/);
   assert.equal(reduce(initialState(),{type:'unavailable',scope:'all'}).dockStatus,'unavailable');
@@ -161,8 +161,8 @@ test('Dock nativeSystemPanel defaults off, validates booleans, and renders bilin
   assert.equal(state.dock.nativeSystemPanel,true);
   try {
     for(const [language,label,desc] of [
-      ['zh-CN','使用 Windows 原生托盘和控制中心',/Win\+A.*后台应用/],
-      ['en','Use Windows native tray and Control Center',/Win\+A.*background apps/],
+      ['zh-CN','使用 Windows 原生控制中心',/使用 Windows 原生系统托盘.*Win\+A/],
+      ['en','Use Windows Quick Settings',/Use Windows system tray.*Win\+A/],
     ]){
       setLanguage(language);
       const markup=dockPage(state,'settings');
@@ -177,6 +177,30 @@ test('Dock nativeSystemPanel defaults off, validates booleans, and renders bilin
   assert.equal(bridge.send('dock','nativeSystemPanel',false),true);
   assert.equal(bridge.send('dock','nativeSystemPanel','true'),false);
   assert.deepEqual(sent,['v1|dock|nativeSystemPanel|true','v1|dock|nativeSystemPanel|false']);
+});
+
+test('tray and control center support all four provider combinations and old hosts',()=>{
+  const sent=[],bridge=createBridge({postMessage:value=>sent.push(value)});
+  for(const panel of [false,true]){
+    const legacy=reduce(initialState(),{type:'host',message:snapshot({nativeSystemPanel:panel})});
+    assert.equal(legacy.dock.nativeSystemTray,panel);
+    for(const tray of [false,true]){
+      const message=snapshot({nativeSystemTray:tray,nativeSystemPanel:panel});
+      assert.equal(validHostMessage(message),true);
+      const state=reduce(initialState(),{type:'host',message});
+      const markup=dockPage(state,'settings');
+      for(const [action,expected] of [['nativeSystemTray',tray],['nativeSystemPanel',panel]]){
+        assert.equal(state.dock[action],expected);
+        const button=markup.match(new RegExp('<button[^>]*data-action="'+action+'"[^>]*>'))?.[0]||'';
+        assert.ok(button.includes('aria-checked="'+expected+'"'));
+      }
+    }
+  }
+  assert.equal(validHostMessage(snapshot({nativeSystemTray:'true'})),false);
+  assert.equal(bridge.send('dock','nativeSystemTray',true),true);
+  assert.equal(bridge.send('dock','nativeSystemTray',false),true);
+  assert.equal(bridge.send('dock','nativeSystemTray',1),false);
+  assert.deepEqual(sent,['v1|dock|nativeSystemTray|true','v1|dock|nativeSystemTray|false']);
 });
 
 test('Dock IME indicator, clock and start button action validate and render in both languages',()=>{

@@ -28,6 +28,8 @@ foreach(kind controller store runtime session payload frameworks port visibility
   add_test(NAME ${target} COMMAND ${target})
   set_tests_properties(${target} PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
 endforeach()
+add_test(NAME lume-taskbar-early-shutdown-test COMMAND lume-taskbar-runtime-test --early-shutdown-only)
+set_tests_properties(lume-taskbar-early-shutdown-test PROPERTIES RUN_SERIAL TRUE TIMEOUT 10)
 add_test(NAME lume-taskbar-pinned-payload-test COMMAND lume-taskbar-payload-test
   "${lume_taskbar_source}")
 set_tests_properties(lume-taskbar-pinned-payload-test PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)

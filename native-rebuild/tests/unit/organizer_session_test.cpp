@@ -556,6 +556,43 @@ void LargeIconRequests(organizer::Collection collection){
     cache.Stop();
     Expect(OrganizerIconCache::ActiveWorkers()==0,"fake-loader viewport test releases its finite worker");
 }
+int ColdIcons(){
+    using namespace platform::windows;
+    const auto directory=UniqueTestDirectory(std::filesystem::temp_directory_path(),"lume-organizer-cold-");
+    struct Cleanup{std::filesystem::path directory;~Cleanup(){std::error_code error;std::filesystem::remove_all(directory,error);}}cleanup{directory};
+    wchar_t windows[MAX_PATH]{};
+    Expect(GetWindowsDirectoryW(windows,MAX_PATH)!=0,"find Windows for a local shortcut target");
+    const auto target=std::wstring(windows)+L"\\explorer.exe";
+    const auto early=directory/L"early.lnk",late=directory/L"late.lnk";
+    WriteShortcut(early,target);
+    auto seed=organizer::Defaults();auto& collection=seed.collections.front();
+    collection.enabled=true;collection.mode=organizer::Mode::Expanded;
+    collection.items={
+        {"00000000-0000-4000-8000-100000000001",early.u8string(),"early",organizer::ItemKind::Shortcut},
+        {"00000000-0000-4000-8000-100000000002",late.u8string(),"late",organizer::ItemKind::Shortcut}
+    };
+    Files files;Expect(organizer::Encode(seed,files.data["cold.json"]),"persist cold icon group");
+    shell::OrganizerSession session(GetModuleHandleW(nullptr),"cold.json",{},[]{},&files,
+        [](HWND,const std::wstring&){Expect(false,"no application should launch during recovery");return false;});
+    Expect(session.Restore()&&session.Running(),"restore cold organizer");
+    WaitForIconBatch();
+    auto& cache=SharedOrganizerIconCache();
+    const auto first=cache.Find(early.wstring());
+    Expect(first&&!cache.Find(late.wstring())&&cache.NextRetryDelayMs(session.Handle()),
+        "only the late shortcut is missing and retryable");
+    WriteShortcut(late,target);
+    // Only dispatch ordinary window messages. Do not force a refresh or poke the cache.
+    const auto deadline=GetTickCount64()+12000;
+    while(!cache.Find(late.wstring())&&GetTickCount64()<deadline){
+        Pump();MsgWaitForMultipleObjects(0,nullptr,FALSE,15,QS_ALLINPUT);
+    }
+    WaitForIconBatch();
+    Expect(cache.Find(early.wstring())==first&&cache.Find(late.wstring())&&!cache.NextRetryDelayMs(session.Handle()),
+        "late shortcut recovers without disturbing the ready icon or waiting for user interaction");
+    session.Shutdown();
+    std::cout<<"PASS late shortcut recovered on a private desktop without opening either application\n";
+    return 0;
+}
 int LargeCollection(){
     using namespace platform::windows;
     const auto directory=UniqueTestDirectory(std::filesystem::temp_directory_path(),"lume-organizer-large-");
@@ -1094,10 +1131,15 @@ int main(int argc,char** argv){
             Expect(SUCCEEDED(OleInitialize(nullptr)),"isolated export-image OLE");result=ExportDragImage();OleUninitialize();});
         run.join();CloseDesktop(desktop);return result;
     }
-    if(argc==2&&std::string(argv[1])=="--display-restore"){
+    if(argc==2&&(std::string(argv[1])=="--display-restore"||std::string(argv[1])=="--cold-icons")){
         const auto name=L"LumeOrganizerDisplayRestore-"+std::to_wstring(GetCurrentProcessId());
         const auto desktop=CreateDesktopW(name.c_str(),nullptr,nullptr,0,GENERIC_ALL,nullptr);Expect(desktop!=nullptr,"create isolated organizer desktop");
-        int result=1;std::thread run([&]{Expect(SetThreadDesktop(desktop)!=FALSE,"bind non-input organizer desktop");Expect(SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)),"isolated organizer COM");result=DisplayPreferencesRegression();CoUninitialize();});
+        int result=1;std::thread run([&]{
+            Expect(SetThreadDesktop(desktop)!=FALSE,"bind non-input organizer desktop");
+            Expect(SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)),"isolated organizer COM");
+            result=std::string(argv[1])=="--cold-icons"?ColdIcons():DisplayPreferencesRegression();
+            CoUninitialize();
+        });
         run.join();CloseDesktop(desktop);return result;
     }
     Expect(SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)),"COM");

@@ -101,13 +101,24 @@ pub fn draw(ui: &mut Ui) {
         (g::LOCK, "锁定", Command::Lock),
         (g::SETTINGS, "设置", Command::Settings),
     ] {
-        ui.icon_button(foot.cut_right(40.).center(36., 36.), gl, label, cmd.at(0)).tip = Some(label.into());
+        let spot = ui.icon_button(foot.cut_right(40.).center(36., 36.), gl, label, cmd.at(0));
+        spot.tip = Some(spot.label.clone());
     }
+    let switch = foot.cut_left(150.).center(146., 36.);
+    ui.p.fill(switch, 12., c.well);
+    let mut label = switch.inset(10., 0.);
+    ui.p.icon('\u{E782}', label.cut_left(22.), 15., c.text);
+    ui.center("打开原生开始", label, 14., 500, c.text);
+    ui.spot(switch, "打开原生开始", 12., Command::WindowsStart.at(0)).tip =
+        Some("仅本次打开 Windows 开始菜单，下次仍使用 Smooth".into());
     if !st.message.is_empty() {
         ui.text(&st.message, foot.inset(6., 0.), 12., 400, c.dim);
+    } else if st.start.looking_for_files && !st.start.tiles.is_empty() {
+        ui.text("正在搜索文件…", foot.inset(6., 0.), 12., 400, c.dim);
     }
     if st.start.tiles.is_empty() {
-        let hint = if !st.start.query.is_empty() { "没有匹配的应用或文件" }
+        let hint = if st.start.looking_for_files { "正在搜索文件…" }
+            else if !st.start.query.is_empty() { "没有匹配的应用或文件" }
             else if !st.message.is_empty() { &st.message } else { "暂无应用" };
         ui.center(hint, a, 14., 500, c.dim);
     } else {

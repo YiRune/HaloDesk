@@ -122,7 +122,7 @@ bool MatchesInstance(const std::wstring& text, const std::wstring& prefix) noexc
 
 struct MonitorRouting {
     DISPLAYCONFIG_PATH_TARGET_INFO target{};
-    std::wstring instance;
+    std::wstring instance, friendly;
     bool singleInternal = false;
 
     bool SameTarget(const MonitorRouting& other) const {
@@ -173,6 +173,7 @@ std::optional<MonitorRouting> ResolveMonitorRouting(HMONITOR monitor) {
         DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, routing.target);
     if (DisplayConfigGetDeviceInfo(&name.header) != ERROR_SUCCESS) return {};
     routing.instance = InstancePrefixFromDevicePath(name.monitorDevicePath);
+    routing.friendly = name.monitorFriendlyDeviceName;
     if (routing.instance.empty()) return {};
     routing.singleInternal = internalCount == 1;
     return routing;
@@ -490,8 +491,11 @@ std::optional<int> DdcBrightness(const DdcApi& api, HMONITOR monitor, Binding& b
         PHYSICAL_MONITOR* physical;
         ~Guard() { driver.closeAll(1, physical); }
     } guard{api, &panel};
+    // Dxva2 supplies an opaque identifier. Some drivers use zero for the
+    // first physical display. A successful enumeration followed by a valid
+    // range read identifies a usable channel, even for that display.
     const HANDLE handle = panel.hPhysicalMonitor;
-    if (!handle || handle == INVALID_HANDLE_VALUE) return {};
+    if (handle == INVALID_HANDLE_VALUE) return {};
 
     DWORD lo = 0, current = 0, hi = 0;
     DWORD caps = 0, temperatures = 0;
@@ -561,6 +565,34 @@ std::optional<int> TransferBrightness(HMONITOR monitor, Binding& binding, std::o
 }
 
 }  // namespace
+
+std::vector<BrightnessDisplay> BrightnessDisplays(HMONITOR preferred) {
+    std::vector<HMONITOR> monitors;
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR handle, HDC, LPRECT, LPARAM context) -> BOOL {
+        reinterpret_cast<std::vector<HMONITOR>*>(context)->push_back(handle);
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&monitors));
+    std::vector<BrightnessDisplay> displays;
+    for (const auto monitor : monitors) {
+        const auto route = ResolveMonitorRouting(monitor);
+        if (!route) continue; // A cloned/ambiguous output cannot be safely addressed.
+        const bool internal = IsBuiltInTechnology(route->target.outputTechnology);
+        std::wstring label = internal ? L"内置显示器" : L"外接显示器";
+        if (!route->friendly.empty()) label += L" · " + route->friendly;
+        displays.push_back({monitor, std::move(label), internal});
+    }
+    const auto priority = [preferred](const auto& d) {
+        return d.internal ? 0 : d.monitor == preferred ? 1 : 2;
+    };
+    std::stable_sort(displays.begin(), displays.end(), [&](const auto& a, const auto& b) {
+        return priority(a) < priority(b);
+    });
+    if (displays.size() > 1) {
+        for (std::size_t i = 0; i < displays.size(); ++i)
+            displays[i].name = std::to_wstring(i + 1) + L"  " + displays[i].name;
+    }
+    return displays;
+}
 
 std::optional<int> ScreenBrightness(HMONITOR monitor, std::optional<int> set) {
     if (!monitor) return {};

@@ -196,8 +196,10 @@ struct DesktopIconsRuntime::Impl {
         desktops = std::move(next);
         if ((different || (hooks.empty() && !desktops.empty())) && !WatchTargets()) return false;
         for (auto& desktop : desktops) {
-            // Only apply a persisted manual state when the target is first attached.
-            if (!desktop.touched && !Apply(desktop, desktop.policy.Attached(ObserveDesktopIcons(desktop.target))))
+            // Only apply a persisted manual state immediately on initial startup
+            // or after the retry cooldown expires; Refresh() enforces it on later scans.
+            if (!desktop.touched && (!running || GetTickCount64() >= retryAfter) &&
+                !Apply(desktop, desktop.policy.Attached(ObserveDesktopIcons(desktop.target))))
                 return false;
         }
         Refresh();
@@ -212,12 +214,19 @@ struct DesktopIconsRuntime::Impl {
             if (now >= retryAfter) {
                 const auto change = desktop.policy.Tick(observation);
                 if (change != Change::None) {
-                    Apply(desktop, change);
+                    const bool applied = Apply(desktop, change);
                     observation = ObserveDesktopIcons(desktop.target);
+                    if (applied && observation.available &&
+                        observation.visible != desktop_icons::MakesVisible(change)) {
+                        if (!Cancelled()) error = DesktopIconsError::Visibility;
+                        retryAfter = std::max(retryAfter, GetTickCount64() + 1000);
+                    }
                 }
             }
             if (const auto delay = desktop.policy.NextWake(observation))
                 due = std::min(due, std::max(now + *delay, retryAfter));
+            else if (desktop.policy.Attached(observation) == Change::HideManually)
+                due = std::min(due, retryAfter > now ? retryAfter : now + 1000);
         }
         Publish();
     }

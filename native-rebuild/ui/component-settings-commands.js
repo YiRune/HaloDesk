@@ -1,6 +1,7 @@
 import {t} from './localization.js';
 import {searchWeatherCities,selectWeatherLocation} from './weather.js';
 import {isGeoWeatherCity} from './weather-location.js';
+import {taskbarHidingBlockedByTransparency,taskbarResetBlockedByTransparency} from './system-feature-state.js';
 
 const selects={
   'clock-style':['clock','style'],'clock-material':['clock','material'],
@@ -42,6 +43,7 @@ const toggles={
   'dock-system-tray':['dock','systemTray','systemTray'],
   'dock-show-notification-area':['dock','showNotificationArea','showNotificationArea'],
   nativeSystemPanel:['dock','nativeSystemPanel','nativeSystemPanel'],
+  nativeSystemTray:['dock','nativeSystemTray','nativeSystemTray'],
   'dock-show-status-network':['dock','showStatusNetwork','showStatusNetwork'],
   'dock-show-status-volume':['dock','showStatusVolume','showStatusVolume'],
   'dock-show-status-battery':['dock','showStatusBattery','showStatusBattery'],
@@ -58,9 +60,12 @@ const resets=new Map(['calendar','performance','deviceBattery','spectrum','today
 // busy guard; the bridge remains authoritative for wire validation and ranges.
 // resetGlass(scope): a page's restore-defaults also restores that component's
 // liquid glass settings, which are kept apart from its other preferences.
-export function createComponentSettingsCommands({getState,request,send,showNotice,resetGlass}) {
+export function createComponentSettingsCommands({getState,request,send,showNotice,resetGlass,onTaskbarHidingBlocked}) {
   return {
     select(id,value) {
+      if(id==='taskbar-hide-behavior'&&taskbarHidingBlockedByTransparency(getState())){
+        onTaskbarHidingBlocked?.();return true;
+      }
       if(Object.hasOwn(selects,id)){request(...selects[id],value);return true;}
       if(Object.hasOwn(dockRanges,id)){request('dock',dockRanges[id],Number(value));return true;}
       if(id==='dynamicIsland-layer') {
@@ -72,9 +77,18 @@ export function createComponentSettingsCommands({getState,request,send,showNotic
     action(action) {
       const state=getState();
       if(Object.hasOwn(toggles,action)){
+        if(action==='taskbar-autoHide'&&taskbarHidingBlockedByTransparency(state)){
+          onTaskbarHidingBlocked?.();return true;
+        }
         const [scope,key,property]=toggles[action];request(scope,key,!state[scope][property]);return true;
       }
-      if(resets.has(action)){const scope=resets.get(action);request(scope,'reset');resetGlass?.(scope);return true;}
+      if(resets.has(action)){
+        const scope=resets.get(action);
+        if(scope==='taskbar'&&taskbarResetBlockedByTransparency(state)){
+          onTaskbarHidingBlocked?.();return true;
+        }
+        request(scope,'reset');resetGlass?.(scope);return true;
+      }
       if(action==='reset'){request('clock','reset');resetGlass?.('clock');return true;}
       if(action==='calendar-panelColor'||action==='calendar-textColor'||action==='calendar-highlightColor'){
         request('calendar',action.slice('calendar-'.length));return true;

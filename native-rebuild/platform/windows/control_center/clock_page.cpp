@@ -4,6 +4,8 @@
 #include "platform/windows/organizer/organizer_text.h"
 #include "core/calendar/lunar_calendar.h"
 #include <algorithm>
+#include <limits>
+#include <optional>
 
 namespace lume::platform::windows::control_center {
 namespace {
@@ -18,6 +20,49 @@ std::wstring LunarLabel(const calendar::LunarDetails& l) {
 Date InMonth(Date original, int year, int month) {
     return {year, month, std::min(original.day, calendar::DaysInMonth(year, month))};
 }
+std::optional<int> ParseClockMinute(const std::wstring& text) noexcept {
+    if (text.size() != 5 || text[2] != L':') return std::nullopt;
+    const auto digit = [](wchar_t ch) noexcept { return ch >= L'0' && ch <= L'9'; };
+    if (!digit(text[0]) || !digit(text[1]) || !digit(text[3]) || !digit(text[4])) return std::nullopt;
+    const int hour = (text[0] - L'0') * 10 + (text[1] - L'0');
+    const int minute = (text[3] - L'0') * 10 + (text[4] - L'0');
+    if (hour > 23 || minute > 59) return std::nullopt;
+    return hour * 60 + minute;
+}
+std::wstring FormatCountdown(int diff) {
+    if (diff <= 0) return L"现在";
+    if (diff < 60) return L"还有 " + std::to_wstring(diff) + L" 分钟";
+    const int hours = diff / 60;
+    const int minutes = diff % 60;
+    std::wstring text = L"还有 " + std::to_wstring(hours) + L" 小时";
+    if (minutes > 0) text += L" " + std::to_wstring(minutes) + L" 分钟";
+    return text;
+}
+// Keep original task order while selecting the earliest remaining timed todo for today.
+bool RefreshUpcoming(const std::vector<IslandTodo>& tasks, bool isToday, int clockMinute,
+                     std::wstring& upcoming, int& upcomingIndex) {
+    std::wstring nextText;
+    int nextIndex = -1;
+    if (isToday && clockMinute >= 0) {
+        int bestMinute = std::numeric_limits<int>::max();
+        const auto limit = static_cast<std::size_t>(std::numeric_limits<int>::max());
+        for (std::size_t i = 0; i < tasks.size() && i <= limit; ++i) {
+            const auto& task = tasks[i];
+            if (task.completed) continue;
+            const auto taskMinute = ParseClockMinute(task.time);
+            if (!taskMinute || *taskMinute < clockMinute) continue;
+            if (*taskMinute < bestMinute) {
+                bestMinute = *taskMinute;
+                nextIndex = static_cast<int>(i);
+            }
+        }
+        if (nextIndex >= 0) nextText = FormatCountdown(bestMinute - clockMinute);
+    }
+    if (nextText == upcoming && nextIndex == upcomingIndex) return false;
+    upcoming = std::move(nextText);
+    upcomingIndex = nextIndex;
+    return true;
+}
 }
 void ClockPage::Open(const IslandTodoSource& source) {
     *this = {};
@@ -31,10 +76,20 @@ void ClockPage::Open(const IslandTodoSource& source) {
 bool ClockPage::UpdateTime(const SYSTEMTIME& now, const IslandTodoSource& source) {
     const auto text = now.wHour < 6 ? L"夜深了" : now.wHour < 12 ? L"上午好" :
         now.wHour < 14 ? L"中午好" : now.wHour < 18 ? L"下午好" : L"晚上好";
-    const bool changed = greeting != text;
+    bool changed = greeting != text;
     if (changed) greeting = text;
     const Date day{now.wYear, now.wMonth, now.wDay};
-    if (today == day || !calendar::IsValidDate(day)) return changed;
+    if (!calendar::IsValidDate(day)) return changed;
+    const int minute = now.wHour < 24 && now.wMinute < 60
+        ? static_cast<int>(now.wHour) * 60 + static_cast<int>(now.wMinute) : -1;
+    if (today == day) {
+        if (minute != clockMinute) {
+            clockMinute = minute;
+            if (RefreshUpcoming(tasks, selected == today, clockMinute, upcoming, upcomingIndex)) changed = true;
+        }
+        return changed;
+    }
+    clockMinute = minute;
     if (selected == today) selected = day;
     today = day;
     date = std::to_wstring(day.year) + L"年" + DayText(day);
@@ -50,6 +105,7 @@ void ClockPage::Refresh(const IslandTodoSource& source) {
     if (!lunar.festivals.empty() || !lunar.solarTerm.empty()) summary += L"   " + LunarLabel(lunar);
     tasks.clear();
     if (source.forDay && (!source.hasTodos || source.hasTodos(d))) tasks = source.forDay(d);
+    RefreshUpcoming(tasks, d == today, clockMinute, upcoming, upcomingIndex);
     writable = source.edit && (!source.writable || source.writable());
     cells.clear();
     if (level == Level::Days) {

@@ -139,6 +139,10 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     pub fn icon_button(&mut self, r: Rect, glyph: char, label: &str, act: Act) -> &mut Spot {
         self.p.icon(glyph, r, 15.0, self.c.dim);
+        if act.command == Command::SessionMenu && self.st.update_pending {
+            self.p.fill(rect(r.right() - 11., r.y + 3., 8., 8.), 4., smooth_shapes::color::rgb(0xf58b19));
+            return self.spot(r, "电源 · Windows 更新待完成", r.h / 2., act);
+        }
         self.spot(r, label, r.h / 2.0, act)
     }
     pub fn button(&mut self, r: Rect, glyph: Option<char>, label: &str, act: Act) -> &mut Spot {
@@ -179,6 +183,14 @@ impl<'a, 'p> Ui<'a, 'p> {
         if let Some(gl) = glyph {
             self.p.icon(gl, rect(r.x, r.y, r.h, r.h), (r.h * 0.44).min(17.0), self.c.on_accent);
         }
+        if self.st.adjusting == slide.command as u32 && matches!(slide.command, Command::Brightness | Command::Volume) {
+            let badge = rect(r.right() - 59.0, r.cy() - 13.0, 52.0, 26.0);
+            self.p.fill(badge, 13.0, self.c.raised);
+            let value = if slide.command == Command::Volume && self.st.sound.muted {
+                "已静音".to_string()
+            } else { crate::bar::percent(v) };
+            self.center(&value, badge, 13.0, 600, self.c.text);
+        }
         let s = self.spot(r, label, q, slide);
         s.role = Role::Slider;
         s.glow = None;
@@ -209,7 +221,7 @@ impl<'a, 'p> Ui<'a, 'p> {
             },
             IconRef::Tray(index) => match &self.st.tray[*index].image {
                 Some(b) => self.p.image_fit(b, r, 1.0),
-                None => letter(self.p, &self.c, &self.st.tray[*index].tip, r),
+                None => tray_fallback(self.p, &self.c, &self.st.tray[*index].tip, r),
             },
         }
     }
@@ -219,6 +231,30 @@ impl<'a, 'p> Ui<'a, 'p> {
         self.center(title, rect(a.x, a.y + 32.0, a.w, 20.0), 13.0, 600, self.c.dim);
         self.center(sub, rect(a.x, a.y + 52.0, a.w, 18.0), 12.0, 400, self.c.faint);
     }
+}
+
+// Explorer can expose the system Bluetooth button through UI Automation
+// without any corresponding NotifyIconSettings artwork.
+fn bluetooth_label(name: &str) -> bool {
+    let name = name.trim();
+    name.starts_with("蓝牙") || name.starts_with("藍牙") ||
+        name.get(..9).is_some_and(|prefix| prefix.eq_ignore_ascii_case("bluetooth"))
+}
+pub fn tray_fallback(p: &Painter, c: &Palette, name: &str, r: Rect) {
+    if bluetooth_label(name) {
+        p.fill(r, r.h * 0.5, smooth_shapes::color::rgb(0x0067c0));
+        p.icon(g::BLUETOOTH, r, r.h * 0.76, Color::WHITE);
+    } else {
+        letter(p, c, name, r);
+    }
+}
+
+#[test]
+fn missing_bluetooth_artwork_uses_the_system_symbol() {
+    for label in ["蓝牙设备", "藍牙裝置", "Bluetooth Devices", " bluetooth "] {
+        assert!(bluetooth_label(label));
+    }
+    assert!(!bluetooth_label("蓝色应用"));
 }
 
 pub fn letter(p: &Painter, c: &Palette, name: &str, r: Rect) {

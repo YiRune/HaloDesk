@@ -332,6 +332,45 @@ void CheckSquidwardPresentation(layer::Context& policy) {
     Check(IslandWindows().empty() && voiceStarts == 6 && voiceStops == 6,
         "shutdown leaves no mirrored windows or outstanding voice leases");
 }
+void CheckUsageResetNotice() {
+    Files files;
+    shell::IslandReminderTick context;
+    context.localDay = 20000;
+    context.minuteOfDay = 12 * 60;
+    unsigned opened = 0;
+    shell::DynamicIslandSessionOptions options;
+    options.preferencesPath = "usage-island.json";
+    options.notificationContext = [&] { return context; };
+    options.monotonicMillis = [&] { return context.nowMs; };
+    options.notificationAllowed = [&] { return !context.locked; };
+    options.openUsage = [&] { ++opened; };
+    const std::string path = "usage-island-reminder-history.json";
+    shell::DynamicIslandSession session(GetModuleHandleW(nullptr), options, &files);
+    Check(session.Restore(), "restore the usage reminder test session");
+    session.NotifyUsageReset({L"Disabled"});
+    session.HandlePage(PageCommand::IslandEnable);
+    session.HandlePage(PageCommand::IslandAutoHideOff);
+    context.locked = true;
+    session.NotifyUsageReset({L"Locked"});
+    context.locked = false;
+    session.SetDoNotDisturb(true);
+    session.NotifyUsageReset({L"Quiet"});
+    session.SetDoNotDisturb(false);
+    session.PollNotifications();
+    Check(!files.Exists(path), "disabled, locked and quiet usage reminders are never replayed");
+    session.NotifyUsageReset({L"Codex", L"Antigravity"});
+    session.PollNotifications();
+    Check(files.Exists(path), "the island presents the queued usage reminder");
+    if (files.Exists(path)) {
+        const auto history = Json::parse(files.values.at(path))["entries"];
+        Check(history.size() == 1 && history[0]["kind"] == "usage-reset" &&
+            history[0]["body"].get<std::string>().find("Codex") != std::string::npos,
+            "simultaneous resets produce one usage history row");
+        Pump(200);
+        ClickMiddle(session.Handle());
+        Check(opened == 1, "clicking the usage notice opens the usage panel once");
+    }
+}
 void CheckReminderHistory() {
     Files files;
     shell::IslandReminderTick context;
@@ -590,6 +629,7 @@ void Scenario() {
     Check(defaultVoiceCalls == 0, "ordinary care, weather and default work reminders never request voice playback");
     CheckSquidwardPresentation(policy);
     CheckNotificationDispatcher();
+    CheckUsageResetNotice();
     CheckReminderHistory();
     layer::Stop(); layer::contextReader = {}; CoUninitialize();
 }

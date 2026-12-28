@@ -125,7 +125,7 @@ impl Body {
                 kids.InsertAtBottom(&l.visual)?;
             }
         }
-        if *w == What::Quick(Quick::Main) && !cx.st.mixer {
+        if *w == What::Quick(Quick::Main) && !cx.st.mixer && !cx.st.displays {
             self.shortcuts.sync(cx, &self.out.spots, &self.scroller, &self.hover.visual.cast()?)?;
         }
         match self.out.ring {
@@ -363,7 +363,7 @@ impl Page {
         self.out = out;
         self.paint_calendar(cx)?;
         let last_tile = self.tile_page.take();
-        if *w == What::Quick(Quick::Main) && !cx.st.mixer {
+        if *w == What::Quick(Quick::Main) && !cx.st.mixer && !cx.st.displays {
             self.tile_page = Some(cx.st.tile_page);
         }
         self.parts(cx)?;

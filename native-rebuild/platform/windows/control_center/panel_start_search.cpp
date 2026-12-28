@@ -33,8 +33,8 @@ namespace {
 using Microsoft::WRL::ComPtr;
 constexpr int kIconSide = 96;
 constexpr std::size_t kMaxTokens = 8;
-constexpr std::size_t kMaxScanEntries = 1500;
-constexpr int kMaxScanDepth = 2;
+constexpr std::size_t kMaxScanEntries = 4096; // per known folder
+constexpr int kMaxScanDepth = 5;
 
 struct ShellString {
     PWSTR value = nullptr;
@@ -529,38 +529,49 @@ std::wstring KnownPath(REFKNOWNFOLDERID folder) {
     return path.value;
 }
 
-std::wstring EscapeSearchLike(std::wstring_view input) {
-    std::wstring escaped;
-    escaped.reserve(input.size() + 8);
-    for (const wchar_t ch : input) {
-        if (ch < L' ') continue;
-        switch (ch) {
-            case L'\'':
-                escaped.append(L"''");
-                break;
-            case L'%':
-                escaped.append(L"[%]");
-                break;
-            case L'_':
-                escaped.append(L"[_]");
-                break;
-            case L'[':
-                escaped.append(L"[[]");
-                break;
-            default:
-                escaped.push_back(ch);
-                break;
-        }
+struct FileQuery {
+    std::vector<std::wstring> tokens;
+    explicit FileQuery(std::wstring_view text) {
+        for (auto part : SplitTokens(text)) tokens.push_back(NormalizeLower(part));
     }
-    return escaped;
+    int Score(std::wstring_view name) const {
+        const auto normalized = NormalizeLower(name);
+        int total = 0;
+        for (const auto& token : tokens) {
+            const auto pos = normalized.find(token);
+            if (pos == std::wstring::npos) {
+                if (!IsAsciiOnly(token) || !std::any_of(name.begin(), name.end(), IsCjk)) return 0;
+                const auto score = ScoreTokenAgainstCandidate(token, name, normalized);
+                if (!score) return 0;
+                total += score;
+            } else if (!pos) {
+                total += token == normalized ? 1500 : token == ExtractFileStem(normalized) ? 1300 : 1000;
+            } else total += IsWordBoundary(name, pos) ? 750 : 550;
+        }
+        return total;
+    }
+    std::wstring Predicate() const {
+        // Use the filename word index, not a leading-wildcard LIKE + full
+        // date sort. Recheck all punctuation and the extension on the leaf.
+        std::wstring where;
+        for (const auto& token : tokens) {
+            const auto word = [](wchar_t ch) { return IsCharAlphaNumericW(ch) || IsCjk(ch); };
+            const auto at = std::find_if(token.begin(), token.end(), word);
+            if (at == token.end()) continue;
+            const auto end = std::find_if_not(at, token.end(), word);
+            where += L" AND CONTAINS(System.FileName, '\"" + std::wstring(at, end) + L"*\"')";
+        }
+        return where;
+    }
+};
+
+bool Searchable(std::wstring_view path) {
+    return !HasBlockedExtension(path, {L".lnk", L".ini", L".tmp", L".dll"});
 }
 
-void QuerySystemIndex(std::wstring_view trimmedQuery,
-                      std::size_t maxResults,
-                      std::unordered_set<std::wstring>& seen,
-                      std::vector<StartFileResult>& results) {
-    const std::wstring escaped = EscapeSearchLike(trimmedQuery);
-    if (escaped.empty()) return;
+void QuerySystemIndex(const FileQuery& query, FileSearchCancel stop, std::vector<StartFileResult>& results) {
+    const auto predicate = query.Predicate();
+    if (predicate.empty() || stop.Cancelled()) return;
 
     CLSID clsid{};
     if (FAILED(CLSIDFromProgID(L"Search.CollatorDSO", &clsid))) return;
@@ -594,13 +605,9 @@ void QuerySystemIndex(std::wstring_view trimmedQuery,
     ComPtr<ICommandText> commandText;
     if (FAILED(commandUnknown.As(&commandText)) || !commandText) return;
 
-    const std::size_t topLimit = std::min<std::size_t>(std::max<std::size_t>(maxResults * 3, maxResults), 150);
-    std::wstring sql = L"SELECT TOP ";
-    sql.append(std::to_wstring(topLimit));
-    sql.append(L" System.ItemPathDisplay, System.ItemNameDisplay FROM SystemIndex "
-               L"WHERE SCOPE='file:' AND System.ItemNameDisplay LIKE '%");
-    sql.append(escaped);
-    sql.append(L"%' ORDER BY System.DateModified DESC");
+    const std::wstring sql = L"SELECT TOP 128 System.ItemPathDisplay FROM SystemIndex "
+                             L"WHERE SCOPE='file:'" + predicate;
+    if (stop.Cancelled()) return;
 
     if (FAILED(commandText->SetCommandText(DBGUID_DEFAULT, sql.c_str()))) return;
 
@@ -616,12 +623,10 @@ void QuerySystemIndex(std::wstring_view trimmedQuery,
 
     struct SearchRow {
         DBSTATUS pathStatus;
-        DBSTATUS nameStatus;
         wchar_t path[520];
-        wchar_t name[260];
     };
 
-    std::array<DBBINDING, 2> bindings{};
+    std::array<DBBINDING, 1> bindings{};
     bindings[0].iOrdinal = 1;
     bindings[0].obValue = offsetof(SearchRow, path);
     bindings[0].obStatus = offsetof(SearchRow, pathStatus);
@@ -631,18 +636,9 @@ void QuerySystemIndex(std::wstring_view trimmedQuery,
     bindings[0].cbMaxLen = sizeof(SearchRow::path);
     bindings[0].wType = DBTYPE_WSTR;
 
-    bindings[1].iOrdinal = 2;
-    bindings[1].obValue = offsetof(SearchRow, name);
-    bindings[1].obStatus = offsetof(SearchRow, nameStatus);
-    bindings[1].dwPart = DBPART_VALUE | DBPART_STATUS;
-    bindings[1].dwMemOwner = DBMEMOWNER_CLIENTOWNED;
-    bindings[1].eParamIO = DBPARAMIO_NOTPARAM;
-    bindings[1].cbMaxLen = sizeof(SearchRow::name);
-    bindings[1].wType = DBTYPE_WSTR;
-
     HACCESSOR hAccessor = DB_NULL_HACCESSOR;
-    DBBINDSTATUS bindStatus[2]{};
-    if (FAILED(accessor->CreateAccessor(DBACCESSOR_ROWDATA, 2, bindings.data(),
+    DBBINDSTATUS bindStatus[1]{};
+    if (FAILED(accessor->CreateAccessor(DBACCESSOR_ROWDATA, 1, bindings.data(),
                                         sizeof(SearchRow), &hAccessor, bindStatus))) {
         return;
     }
@@ -655,7 +651,7 @@ void QuerySystemIndex(std::wstring_view trimmedQuery,
     } accessorGuard{accessor.Get(), hAccessor};
 
     constexpr DBROWCOUNT kBatch = 32;
-    while (results.size() < maxResults) {
+    while (!stop.Cancelled()) {
         DBCOUNTITEM rowsObtained = 0;
         HROW* rawRows = nullptr;
         const HRESULT hr = rowset->GetNextRows(DB_NULL_HCHAPTER, 0, kBatch, &rowsObtained, &rawRows);
@@ -672,124 +668,56 @@ void QuerySystemIndex(std::wstring_view trimmedQuery,
         } rowsGuard{rowset.Get(), rowsObtained, rawRows};
 
         if (FAILED(hr) || rowsObtained == 0) break;
-        for (DBCOUNTITEM i = 0; i < rowsObtained && results.size() < maxResults; ++i) {
+        for (DBCOUNTITEM i = 0; i < rowsObtained && !stop.Cancelled(); ++i) {
             SearchRow row{};
             if (FAILED(rowset->GetData(rawRows[i], hAccessor, &row))) continue;
             if (row.pathStatus != DBSTATUS_S_OK) continue;
             row.path[ARRAYSIZE(row.path) - 1] = L'\0';
-            row.name[ARRAYSIZE(row.name) - 1] = L'\0';
             std::wstring path(row.path);
-            if (HasBlockedExtension(path, {L".lnk", L".exe", L".dll", L".tmp"})) continue;
-            if (!LocalPath(path, false, true)) continue;
-            std::wstring key = NormalizeLower(path);
-            if (!seen.insert(std::move(key)).second) continue;
-            std::wstring displayName = (row.nameStatus == DBSTATUS_S_OK && row.name[0] != L'\0')
-                                           ? std::wstring(row.name)
-                                           : std::wstring(ExtractFileName(path));
-            results.push_back({L"start:file-search:" + path, std::move(displayName), std::move(path)});
+            const auto leaf = ExtractFileName(path);
+            const int score = query.Score(leaf);
+            if (!score || !Searchable(path) || !LocalPath(path, false, true)) continue;
+            results.push_back({L"start:file-search:" + path, std::wstring(leaf), std::move(path), score});
         }
         if (hr == DB_S_ENDOFROWSET) break;
     }
 }
 
-void ScanFallbackFolders(std::wstring_view trimmedQuery,
-                         std::size_t maxResults,
-                         std::unordered_set<std::wstring>& seen,
-                         std::vector<StartFileResult>& results) {
-    struct ScanDir {
-        std::wstring path;
-        int depth = 0;
-    };
-    struct Candidate {
-        int score = 0;
-        std::wstring name;
-        std::wstring path;
-    };
-
+void ScanFolder(const FileQuery& query, const std::wstring& root, FileSearchCancel stop,
+                std::vector<StartFileResult>& results) {
+    struct ScanDir { std::wstring path; int depth; };
     std::queue<ScanDir> queue;
-    std::unordered_set<std::wstring> seenDirs;
-    const KNOWNFOLDERID folders[] = {
-        FOLDERID_Desktop,
-        FOLDERID_Documents,
-        FOLDERID_Downloads,
-        FOLDERID_Pictures,
-    };
-    for (const auto& folderId : folders) {
-        std::wstring root = KnownPath(folderId);
-        if (root.empty()) continue;
-        if (root.size() > 3 && root.back() == L'\\') root.pop_back();
-        if (!LocalPath(root, true)) continue;
-        if (seenDirs.insert(NormalizeLower(root)).second) {
-            queue.push({std::move(root), 0});
-        }
-    }
-
-    std::vector<Candidate> candidates;
+    queue.push({root, 0});
     std::size_t visited = 0;
-    while (!queue.empty() && visited < kMaxScanEntries) {
-        ScanDir current = std::move(queue.front());
+    while (!queue.empty() && visited < kMaxScanEntries && !stop.Cancelled()) {
+        auto current = std::move(queue.front());
         queue.pop();
-
         WIN32_FIND_DATAW data{};
         const std::wstring pattern = current.path + L"\\*";
-        HANDLE rawFind = FindFirstFileW(pattern.c_str(), &data);
-        if (rawFind == INVALID_HANDLE_VALUE) continue;
         struct FindGuard {
-            HANDLE handle = INVALID_HANDLE_VALUE;
-            ~FindGuard() {
-                if (handle != INVALID_HANDLE_VALUE) FindClose(handle);
-            }
-        } findGuard{rawFind};
-
+            HANDLE handle;
+            ~FindGuard() { if (handle != INVALID_HANDLE_VALUE) FindClose(handle); }
+        } find{FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &data, FindExSearchNameMatch,
+                                nullptr, FIND_FIRST_EX_LARGE_FETCH)};
+        if (find.handle == INVALID_HANDLE_VALUE) continue;
         do {
-            if (std::wcscmp(data.cFileName, L".") == 0 || std::wcscmp(data.cFileName, L"..") == 0) {
-                continue;
-            }
-            ++visited;
-            if (visited > kMaxScanEntries) break;
-
-            constexpr DWORD kSkipAttrs = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM |
-                                         FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE |
-                                         FILE_ATTRIBUTE_DEVICE;
-            if (data.dwFileAttributes & kSkipAttrs) continue;
-
-            std::wstring fullPath = current.path;
-            if (fullPath.back() != L'\\') fullPath.push_back(L'\\');
-            fullPath.append(data.cFileName);
-            if (fullPath.size() >= MAX_PATH) continue;
-
+            if (++visited > kMaxScanEntries || stop.Cancelled()) break;
+            constexpr DWORD skip = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM |
+                FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_DEVICE;
+            const std::wstring_view name(data.cFileName);
+            if ((data.dwFileAttributes & skip) || name == L"." || name == L"..") continue;
+            if (current.path.size() + 1 + name.size() >= MAX_PATH) continue;
             if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                if (current.depth < kMaxScanDepth && seenDirs.insert(NormalizeLower(fullPath)).second) {
-                    queue.push({std::move(fullPath), current.depth + 1});
-                }
+                if (current.depth < kMaxScanDepth)
+                    queue.push({current.path + L"\\" + data.cFileName, current.depth + 1});
                 continue;
             }
-
-            if (HasBlockedExtension(fullPath, {L".lnk", L".ini", L".tmp"})) continue;
-            const int score = ScoreStartAppMatch(trimmedQuery, data.cFileName, L"", fullPath, L"");
-            if (score > 0) {
-                candidates.push_back({score, data.cFileName, std::move(fullPath)});
-            }
-        } while (FindNextFileW(rawFind, &data));
-    }
-
-    std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
-        if (a.score != b.score) return a.score > b.score;
-        if (a.name.size() != b.name.size()) return a.name.size() < b.name.size();
-        const int cmp = CompareStringEx(LOCALE_NAME_USER_DEFAULT, NORM_IGNORECASE | SORT_DIGITSASNUMBERS,
-                                        a.name.c_str(), -1, b.name.c_str(), -1, nullptr, nullptr, 0);
-        if (cmp == CSTR_LESS_THAN || cmp == CSTR_GREATER_THAN) return cmp == CSTR_LESS_THAN;
-        return a.path < b.path;
-    });
-
-    for (auto& candidate : candidates) {
-        if (results.size() >= maxResults) break;
-        if (!LocalPath(candidate.path, false, true)) continue;
-        std::wstring key = NormalizeLower(candidate.path);
-        if (!seen.insert(std::move(key)).second) continue;
-        results.push_back({L"start:file-search:" + candidate.path,
-                           std::move(candidate.name),
-                           std::move(candidate.path)});
+            if (!Searchable(name)) continue;
+            const int score = query.Score(name);
+            if (!score) continue;
+            auto path = current.path + L"\\" + data.cFileName;
+            results.push_back({L"start:file-search:" + path, data.cFileName, std::move(path), score});
+        } while (FindNextFileW(find.handle, &data));
     }
 }
 
@@ -906,21 +834,62 @@ int ScoreStartAppMatch(std::wstring_view query, std::wstring_view name,
     return totalScore;
 }
 
-std::vector<StartFileResult> SearchStartFiles(std::wstring_view query, std::size_t maxResults) {
-    const std::wstring_view trimmed = TrimView(query);
-    if (trimmed.empty() || maxResults == 0) return {};
-
-    std::vector<StartFileResult> results;
-    results.reserve(std::min<std::size_t>(maxResults, 64));
+void MergeStartFiles(std::vector<StartFileResult>& files, std::vector<StartFileResult> incoming) {
     std::unordered_set<std::wstring> seen;
+    for (const auto& file : files) seen.insert(NormalizeLower(file.path));
+    for (auto& file : incoming)
+        if (seen.insert(NormalizeLower(file.path)).second) files.push_back(std::move(file));
+    const auto better = [](const auto& a, const auto& b) {
+        if (a.score != b.score) return a.score > b.score;
+        if (a.name.size() != b.name.size()) return a.name.size() < b.name.size();
+        return a.path < b.path;
+    };
+    const auto limit = std::min(MaxStartFiles, files.size());
+    std::partial_sort(files.begin(), files.begin() + limit, files.end(), better);
+    files.resize(limit);
+}
 
-    ComScope com(COINIT_MULTITHREADED);
-    if (com.ok) {
-        QuerySystemIndex(trimmed, maxResults, seen, results);
+std::vector<StartFileResult> SearchStartFolders(std::wstring_view query,
+        const std::vector<std::wstring>& roots, FileSearchCancel stop) {
+    const FileQuery match(TrimView(query));
+    if (match.tokens.empty()) return {};
+    std::vector<StartFileResult> results;
+    std::unordered_set<std::wstring> seen;
+    for (auto root : roots) {
+        if (stop.Cancelled()) return {};
+        if (root.size() > 3 && root.back() == L'\\') root.pop_back();
+        if (root.size() <= 3 || !seen.insert(NormalizeLower(root)).second || !LocalPath(root, true)) continue;
+        // Bound each root separately. A full Documents folder cannot starve Downloads.
+        std::vector<StartFileResult> candidates;
+        ScanFolder(match, root, stop, candidates);
+        MergeStartFiles(results, std::move(candidates));
     }
+    results.erase(std::remove_if(results.begin(), results.end(), [](const auto& row) {
+        return !LocalPath(row.path, false, true);
+    }), results.end());
+    return results;
+}
 
-    if (results.size() < maxResults) {
-        ScanFallbackFolders(trimmed, maxResults, seen, results);
+std::vector<StartFileResult> SearchStartFiles(std::wstring_view query, FileSource source, FileSearchCancel stop) {
+    auto text = TrimView(query);
+    if (text.size() >= 2 && text.front() == L'"' && text.back() == L'"') text = text.substr(1, text.size()-2);
+    if (text.empty() || stop.Cancelled()) return {};
+    if (text.size() > 2 && text[1] == L':') {
+        std::wstring path(text);
+        if (source == FileSource::Index || !Searchable(path) || !LocalPath(path, false, true)) return {};
+        return {{L"start:file-search:" + path, std::wstring(ExtractFileName(path)), path, 1500}};
+    }
+    ComScope com;
+    if (source == FileSource::Folders) {
+        return SearchStartFolders(text, {KnownPath(FOLDERID_Desktop), KnownPath(FOLDERID_Downloads),
+            KnownPath(FOLDERID_Documents), KnownPath(FOLDERID_Pictures), KnownPath(FOLDERID_Videos),
+            KnownPath(FOLDERID_Music), KnownPath(FOLDERID_PublicDesktop)}, stop);
+    }
+    std::vector<StartFileResult> results;
+    if (com.ok) {
+        std::vector<StartFileResult> rows;
+        QuerySystemIndex(FileQuery(text), stop, rows);
+        MergeStartFiles(results, std::move(rows));
     }
     return results;
 }

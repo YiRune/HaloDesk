@@ -94,11 +94,11 @@ template<class Handler> bool VisitRadios(Handler visit) {
 }
 }  // namespace
 
-void ReadAudioDevices(Devices& devices) {
+void ReadAudioDevices(Devices& devices, bool mixer) {
     devices.outputs = ReadAudioOutputs();
     devices.output.clear();
     devices.mixer.clear();
-    AudioSessions(&devices, {}, 0);
+    if (mixer) AudioSessions(&devices, {}, 0);
 }
 bool SetChannelVolume(const std::wstring& id, int value) { return AudioSessions(nullptr, id, value); }
 bool SetChannelMute(const std::wstring& id, bool mute) { return AudioSessions(nullptr, id, 0, mute); }

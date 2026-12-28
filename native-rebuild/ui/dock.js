@@ -81,13 +81,14 @@ export function validDockState(message) {
   const keys=['version','type','enabled','running','material','reflection','systemTray',
     'iconScale','position','bottomOffset','iconSpacing','pinned','added',
     'materialStatus','loadStatus','error','result','saved'];
-  const optional=['screen','screenCount','screenNames','reflectionRatio','reflectionTransparency','showRunning','runningPreview','showStartMenu','startMenuAction','bounce','launchpadEnabled','edge','showNotificationArea','nativeSystemPanel','showStatusNetwork','showStatusVolume','showStatusBattery','showImeIndicator','showClock','topmost','summonEnabled','summonMode','summonShortcutCode','summonHotkeyRegistered','visibleItems','layersVisible','missingIcons','iconCachePaths','launchpadScale','launchpadIconScale','launchpadMaximized','launchpadTheme','launchpadRemoved','positionMode','positionOffset'];
+  const optional=['screen','screenCount','screenNames','reflectionRatio','reflectionTransparency','showRunning','runningPreview','showStartMenu','startMenuAction','bounce','launchpadEnabled','edge','showNotificationArea','nativeSystemPanel','nativeSystemTray','showStatusNetwork','showStatusVolume','showStatusBattery','showImeIndicator','showClock','topmost','summonEnabled','summonMode','summonShortcutCode','summonHotkeyRegistered','visibleItems','layersVisible','missingIcons','iconCachePaths','launchpadScale','launchpadIconScale','launchpadMaximized','launchpadTheme','launchpadRemoved','positionMode','positionOffset'];
   return !!message&&typeof message==='object'&&!Array.isArray(message)&&
     keys.every(key=>Object.hasOwn(message,key))&&Object.keys(message).every(key=>keys.includes(key)||optional.includes(key))&&
     message.version===1&&message.type==='dock-state'&&
     ['enabled','running','saved','reflection','systemTray'].every(key=>typeof message[key]==='boolean')&&
     (!Object.hasOwn(message,'showNotificationArea')||typeof message.showNotificationArea==='boolean')&&
     (!Object.hasOwn(message,'nativeSystemPanel')||typeof message.nativeSystemPanel==='boolean')&&
+    (!Object.hasOwn(message,'nativeSystemTray')||typeof message.nativeSystemTray==='boolean')&&
     (!Object.hasOwn(message,'showStatusNetwork')||typeof message.showStatusNetwork==='boolean')&&
     (!Object.hasOwn(message,'showStatusVolume')||typeof message.showStatusVolume==='boolean')&&
     (!Object.hasOwn(message,'showStatusBattery')||typeof message.showStatusBattery==='boolean')&&
@@ -296,7 +297,8 @@ export function dockPage(state,tab='dock') {
       `<button type="button" data-dock-running-preview="${preview}" aria-pressed="${preview===(state.dock.runningPreview??false)}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div></div>`+
     (systemTrayAvailable?`<div class="setting-row"><label>${t('控制中心入口','Control Center')}</label>${toggle(state.dock.systemTray,t('控制中心入口','Control Center'),'dock-system-tray',disabled)}</div>`:'')+
     `<div class="setting-row"><label>${t('后台应用','Background apps')}</label>${toggle(state.dock.showNotificationArea??true,t('后台应用','Background apps'),'dock-show-notification-area',disabled)}</div>`+
-    `<div class="setting-row"><label>${t('使用 Windows 原生托盘和控制中心','Use Windows native tray and Control Center')}<br><small>${t('同时切换 Win+A 控制中心和后台应用为 Windows 原生面板','Switch both Win+A Control Center and background apps to Windows native panels')}</small></label>${toggle(state.dock.nativeSystemPanel??false,t('使用 Windows 原生托盘和控制中心','Use Windows native tray and Control Center'),'nativeSystemPanel',disabled)}</div>`+
+    `<div class="setting-row"><label>${t('使用 Windows 原生系统托盘','Use Windows system tray')}<br><small>${t('点击 Dock 上的箭头，用 Windows 查看后台应用图标','Open background app icons in Windows from the Dock arrow')}</small></label>${toggle(state.dock.nativeSystemTray??false,t('使用 Windows 原生系统托盘','Use Windows system tray'),'nativeSystemTray',disabled)}</div>`+
+    `<div class="setting-row"><label>${t('使用 Windows 原生控制中心','Use Windows Quick Settings')}<br><small>${t('按 Win+A 或点击网络、音量和电池图标，打开 Windows 快速设置','Press Win+A or select network, volume or battery to open Windows Quick Settings')}</small></label>${toggle(state.dock.nativeSystemPanel??false,t('使用 Windows 原生控制中心','Use Windows Quick Settings'),'nativeSystemPanel',disabled)}</div>`+
     `<div class="setting-row"><label>${t('状态栏网络（Wi-Fi/以太网）','Status network (Wi-Fi/Ethernet)')}</label>${toggle(state.dock.showStatusNetwork??true,t('状态栏网络','Status network'),'dock-show-status-network',disabled)}</div>`+
     `<div class="setting-row"><label>${t('状态栏音量（滚轮调节）','Status volume (scroll wheel)')}</label>${toggle(state.dock.showStatusVolume??true,t('状态栏音量','Status volume'),'dock-show-status-volume',disabled)}</div>`+
     `<div class="setting-row"><label>${t('状态栏电池百分比','Status battery')}</label>${toggle(state.dock.showStatusBattery??true,t('状态栏电池百分比','Status battery'),'dock-show-status-battery',disabled)}</div>`+
@@ -430,8 +432,8 @@ export function syncDockControls(root,state) {
     button.classList.toggle('checked',shown);
     button.setAttribute('aria-checked',String(shown));syncSettingsControlBusy(button,disabled);
   });
-  root.querySelectorAll('[data-action="nativeSystemPanel"]').forEach(button=>{
-    const enabled=state.dock.nativeSystemPanel??false;
+  root.querySelectorAll('[data-action="nativeSystemPanel"],[data-action="nativeSystemTray"]').forEach(button=>{
+    const enabled=state.dock[button.dataset.action]??false;
     button.classList.toggle('checked',enabled);
     button.setAttribute('aria-checked',String(enabled));syncSettingsControlBusy(button,disabled);
   });

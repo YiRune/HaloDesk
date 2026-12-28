@@ -37,6 +37,7 @@ pub struct Snapshot {
     connected: u32, wireless: u32, bars: u32, blocked: u32,
     wifi: i32, bluetooth: i32, brightness: i32, mode: i32,
     battery: i32, ac: u32, charging: u32, saver: u32, tile_page: u32, reading_brightness: u32, password_length: i32,
+    displays: u32, adjusting: u32,
 }
 
 #[repr(C)]
@@ -62,7 +63,7 @@ pub struct Geometry {
     pub capsule: Bounds, pub panel: Bounds, pub width: f32, pub height: f32,
     pub scale: f32, pub ax: f32, pub ay: f32, pub reduced: u32, pub bounce: u32,
 }
-const _: () = assert!(size_of::<Row>() == 48 && size_of::<Snapshot>() == 232 && size_of::<StatusLayout>() == 144 && size_of::<Geometry>() == 60);
+const _: () = assert!(size_of::<Row>() == 48 && size_of::<Snapshot>() == 240 && size_of::<StatusLayout>() == 144 && size_of::<Geometry>() == 60);
 
 fn toggle(value: i32) -> Option<bool> { (value >= 0).then_some(value != 0) }
 
@@ -98,7 +99,7 @@ impl Snapshot {
         let mut st = State {
             clock: crate::home::Clock::default(),
             quick_tiles: Vec::new(),
-            menu: None,
+            menu: None, update_pending: false, tray_summary: String::new(),
             tile_page: self.tile_page.min(1), reading_brightness: self.reading_brightness != 0,
             password_length: (self.password_length >= 0).then_some(self.password_length.min(64) as usize),
             usage: Usage::default(), start: Start::default(), page: self.page(),
@@ -123,6 +124,7 @@ impl Snapshot {
                 2 => Some(Mode::Performance), _ => None,
             },
             mixer: self.mixer != 0, quiet: self.quiet != 0, focus: self.focus != 0,
+            displays: self.displays != 0, display_names: Vec::new(), adjusting: self.adjusting,
             date: self.date.read(), time: self.time.read(), ime: self.ime.read(), input: self.input.read(),
             battery_time: self.battery_time.read(),
             // SAFETY: C++ borrows the layout from the PanelView only for this call.
@@ -145,7 +147,7 @@ impl Snapshot {
                         else { s.tray.get(st.tray.len()) }
                     });
                     let image = row.image(prev.and_then(|i| i.image.as_ref()));
-                    st.tray.push(Tray { id, tip: name, image });
+                    st.tray.push(Tray { id, tip: name, image, alert: row.value != 0 });
                 }
                 1 => st.net.networks.push(Network {
                     ssid: name, signal: row.value.clamp(0,100) as u32, secure: secondary, connected: active,
@@ -173,8 +175,9 @@ impl Snapshot {
                 },
                 9 => st.usage.lines.push(Limit { title: name, reset: String::new(), used: row.value.clamp(0, 100) as f32 / 100. }),
                 10 => if let Some(limit) = st.usage.lines.last_mut() { limit.reset = name; },
-                11 => st.start.query = name,
+                11 => { st.start.query = name; st.start.looking_for_files = active; },
                 14 => { st.start.preedit = name; st.start.cursor = row.secondary as usize; },
+                15 => st.display_names.push((name, active)),
                 12 | 13 => {
                     if row.kind == 12 && secondary { st.start.category = Some(st.start.tiles.len()); }
                     let old = previous.and_then(|s| s.start.tiles.get(st.start.tiles.len()));
@@ -184,6 +187,8 @@ impl Snapshot {
                 },
                 70 => st.quick_tiles.push((row.value as u32, row.secondary, row.active)),
                 20 => st.menu = Some((Menu::Power, row.active as f32, row.secondary as f32)),
+                22 => st.update_pending = true,
+                23 => st.tray_summary = name,
                 21 if st.start.tiles.get(row.value as usize).is_some_and(|t| !t.header) =>
                     st.menu = Some((Menu::App(row.value as usize), row.active as f32, row.secondary as f32)),
                 40 => {
@@ -217,11 +222,13 @@ impl Snapshot {
                         _ => None
                     };
                     st.clock.track = Some(crate::home::Track { title: name, artist: String::new(), cover, tint,
+                        can_open: row.active & 8 != 0,
                         playing: row.active & 1 != 0, prev: row.active & 2 != 0, next: row.active & 4 != 0,
                         position: row.value, duration: row.secondary as i32 });
                 },
                 53 => if let Some(t) = st.clock.track.as_mut() { t.artist = name; },
                 54 => { st.clock.remaining = row.value; st.clock.total = row.active; },
+                55 if row.value >= 0 => st.clock.upcoming = Some((row.value as usize, name)),
                 _ => {}
             }
         }
@@ -268,6 +275,7 @@ mod tests {
             wifi: -1, bluetooth: -1, brightness: -1, mode: -1,
             battery: -1, ac: 0, charging: 0, saver: 0, tile_page: 0,
             reading_brightness: 0, password_length: -1,
+            displays: 0, adjusting: 0,
         };
         let r1 = [make_row(&tip_a, &px_a, id_a), make_row(&tip_b, &px_b, id_b)];
         let s1 = make_snap(&r1).read(None);

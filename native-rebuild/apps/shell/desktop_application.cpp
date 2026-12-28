@@ -21,6 +21,7 @@
 #include "apps/shell/weather_session.h"
 #include "platform/windows/weather/weather_view.h"
 #include "apps/shell/organizer_session.h"
+#include "platform/windows/dock/dock_sources.h"
 #include "apps/shell/desktop_icons_session.h"
 #include "apps/shell/taskbar_session.h"
 #include "core/settings/json_settings_codec.h"
@@ -252,7 +253,7 @@ struct DesktopApplication::State {
     MediaTrack ClockTrack() {
         MediaTrack track;
         if(exiting||options.verification)return track;
-        const auto media=systemMedia.Snapshot(&track.controls);
+        const auto media=systemMedia.Snapshot(&track.controls,&track.canOpen,MusicWidgetOnDesktop());
         if(!media||!media->available)return {};
         track.session=media->session;
         track.id=media->id;
@@ -265,6 +266,13 @@ struct DesktopApplication::State {
             track.position=static_cast<int>(std::clamp(media->position,0.,media->duration));
         }
         return track;
+    }
+    bool OpenMediaSource(const MediaTrack& track) {
+        if(exiting||options.verification||track.id.empty()||!track.session)return false;
+        const auto target=systemMedia.ResolveSource(track,MusicWidgetOnDesktop());
+        if(target.isSelf){Open(ManagerPage::MusicDesktop);return true;}
+        if(target.window!=0)return dock_sources::FocusWindow(target.window);
+        return false;
     }
     std::optional<NowPlaying> NowPlayingCover() {
         const auto media=systemMedia.Snapshot();
@@ -315,6 +323,7 @@ struct DesktopApplication::State {
         }
         value.openSettings=[this]{Open(ManagerPage::DynamicIsland);};
         value.openUpdateSettings=[this]{Open(ManagerPage::About);};
+        value.openUsage=[this]{if(!exiting)dock.OpenUsage();};
         value.openReminderSettings=[this]{
             if(exiting)return;
             islandSettingsSection="notifications";
@@ -353,9 +362,10 @@ struct DesktopApplication::State {
         value.onBatteryAlertsChanged=[this](const device_battery::AlertOptions& alerts){
             if(wirelessBattery)wirelessBattery->SetAlertOptions(alerts);
         };
-        value.onAttention=[this](const std::string& source,std::uint32_t pid){
-            if(!exiting)dock.NotifyAttention(source,pid);
+        value.onAttention=[this](const std::string& source,std::uint32_t pid,std::wstring preview){
+            if(!exiting)dock.NotifyAttention(source,pid,std::move(preview));
         };
+        value.forgetTrayPreviews=[this]{if(!exiting)dock.ForgetTrayPreviews();};
         value.onAttentionCleared=[this](const std::string& source){
             if(!exiting)dock.ClearAttentionSource(source);
         };
@@ -491,10 +501,29 @@ struct DesktopApplication::State {
                 value.media.control=[this](const MediaTrack& track,MediaButton button){
                     if(!exiting&&!this->options.verification)systemMedia.Transport(track,button);
                 };
+                value.media.open=[this](const MediaTrack& track){
+                    return !exiting&&!this->options.verification&&OpenMediaSource(track);
+                };
                 value.openTrayApp=[this](std::string_view source){return !exiting&&dynamicIsland.OpenNotificationApp(source);};
+                value.onUsageReset=[this](const auto& captions){if(!exiting)dynamicIsland.NotifyUsageReset(captions);};
                 value.toggleSystemTaskbar=[this]{
                     if(exiting)return;
                     auto prefs=taskbar.Preferences();
+                    if(!lume::taskbar::CanChangeTaskbarHiding(prefs)){
+                        if(!this->options.verification){
+                            static thread_local bool showingPrompt=false;
+                            if(showingPrompt)return;
+                            struct Guard{bool& f;~Guard(){f=false;}} guard{showingPrompt};
+                            showingPrompt=true;
+                            const bool en=applicationSettings.Preferences().language=="en";
+                            MessageBoxW(nullptr,
+                                en?L"Turn off \"Taskbar transparency\" before changing taskbar hiding settings."
+                                  :L"请先关闭「任务栏透明化」，再更改任务栏隐藏设置。",
+                                en?L"Cannot change hiding settings":L"无法更改隐藏设置",
+                                MB_OK|MB_ICONINFORMATION|MB_SETFOREGROUND);
+                        }
+                        return;
+                    }
                     if(!prefs.enabled){prefs.enabled=true;prefs.autoHideTaskbar=true;}
                     else prefs.autoHideTaskbar=!prefs.autoHideTaskbar;
                     taskbar.Apply(prefs);
@@ -1236,6 +1265,10 @@ struct DesktopApplication::State {
         }
         else if(const auto iconsMessage=desktopIcons.HandlePage(command)){Post(*iconsMessage);Wake();}
         else if(const auto next=ui::TaskbarPreferencesForPage(command,taskbar.Preferences())) {
+            if(command==ui::PageCommand::TaskbarReset &&
+               lume::taskbar::TaskbarResetBlockedByTransparency(taskbar.Preferences())){
+                Post(taskbar.State());Wake();return;
+            }
             taskbar.Apply(*next);Post(taskbar.State());Wake();
         }
     }

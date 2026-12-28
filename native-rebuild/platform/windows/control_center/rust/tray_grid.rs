@@ -5,7 +5,7 @@
 //! lands back on its final slot when released; once settled, ticking stops.
 use crate::state::Tray;
 use crate::surface::{px, Cx};
-use crate::ui::letter;
+use crate::ui::tray_fallback;
 use smooth_compose::glass::{fade, go, scale, ui_color};
 use smooth_compose::parts::glide;
 use smooth_compose::{Bitmap, Layer};
@@ -81,12 +81,20 @@ pub fn needs_repaint(
     }
 }
 
-fn paint_icon(p: &mut smooth_compose::Painter, pal: &smooth_shapes::color::Palette, tip: &str, image: Option<&Rc<Bitmap>>) {
+pub fn badge(p: &smooth_compose::Painter, pal: &smooth_shapes::color::Palette, icon: Rect) {
+    let x = icon.right() - 1.;
+    let y = icon.y + 1.;
+    p.fill(rect(x - 5., y - 5., 10., 10.), 5., pal.solid);
+    p.fill(rect(x - 3.75, y - 3.75, 7.5, 7.5), 3.75, smooth_shapes::color::rgb(0xff4047));
+}
+
+fn paint_icon(p: &mut smooth_compose::Painter, pal: &smooth_shapes::color::Palette, tip: &str, item: &Tray) {
     let icon_rect = rect(0.0, 0.0, TRAY_CELL_SIZE, TRAY_CELL_SIZE).center(TRAY_ICON_SIZE, TRAY_ICON_SIZE);
-    match image {
+    match &item.image {
         Some(b) => p.image_fit(b, icon_rect, 1.0),
-        None => letter(p, pal, tip, icon_rect),
+        None => tray_fallback(p, pal, tip, icon_rect),
     }
+    if item.alert { badge(p, pal, icon_rect); }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -172,6 +180,7 @@ impl DragTracker {
 struct TrayVisual {
     layer: Layer,
     tip: String,
+    alert: bool,
     image: Option<Rc<Bitmap>>,
     dark: bool,
     scale: f32,
@@ -299,7 +308,7 @@ impl TrayGrid {
         let icon = cx.gfx.layer()?;
         let tip = crate::quick::tray_label_for(item);
         icon.paint(TRAY_CELL_SIZE, TRAY_CELL_SIZE, k, |p| {
-            paint_icon(p, &pal, &tip, item.image.as_ref());
+            paint_icon(p, &pal, &tip, item);
         })?;
 
         root.Children()?.InsertAtTop(&bg.visual)?;
@@ -375,9 +384,9 @@ impl TrayGrid {
 
             if let Some(entry) = self.items.get_mut(&item.id) {
                 let same_style = entry.dark == pal.dark && (entry.scale - k).abs() < 1e-3 && !entry.layer.stale();
-                if needs_repaint(&entry.tip, &tip, entry.image.as_ref(), item.image.as_ref(), same_style) {
+                if entry.alert != item.alert || needs_repaint(&entry.tip, &tip, entry.image.as_ref(), item.image.as_ref(), same_style) {
                     entry.layer.paint(TRAY_CELL_SIZE, TRAY_CELL_SIZE, k, |p| {
-                        paint_icon(p, &pal, &tip, item.image.as_ref());
+                        paint_icon(p, &pal, &tip, item);
                     })?;
                     entry.layer.visual.SetCenterPoint(Vector3 {
                         X: cell_px.0 * 0.5,
@@ -385,6 +394,7 @@ impl TrayGrid {
                         Z: 0.0,
                     })?;
                     entry.tip = tip;
+                    entry.alert = item.alert;
                     entry.image = item.image.clone();
                     entry.dark = pal.dark;
                     entry.scale = k;
@@ -401,7 +411,7 @@ impl TrayGrid {
             } else {
                 let layer = cx.gfx.layer()?;
                 layer.paint(TRAY_CELL_SIZE, TRAY_CELL_SIZE, k, |p| {
-                    paint_icon(p, &pal, &tip, item.image.as_ref());
+                    paint_icon(p, &pal, &tip, item);
                 })?;
                 layer.visual.SetCenterPoint(Vector3 {
                     X: cell_px.0 * 0.5,
@@ -416,6 +426,7 @@ impl TrayGrid {
                 self.items.insert(
                     item.id,
                     TrayVisual {
+                        alert: item.alert,
                         layer,
                         tip,
                         image: item.image.clone(),

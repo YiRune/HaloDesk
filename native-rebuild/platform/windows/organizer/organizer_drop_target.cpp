@@ -610,13 +610,22 @@ bool ShellShortcut::Save() const {
         // that may already be referenced by another collection or Dock.
         return false;
     }
+    if (GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES || GetLastError() != ERROR_FILE_NOT_FOUND)
+        return false;
     return SUCCEEDED(link->SetIDList(id)) && SUCCEEDED(persist->Save(file.c_str(), TRUE));
 }
 }
 
 std::optional<std::string> ShellLocationShortcut(const std::wstring& parsingName) {
     ShellShortcut shortcut;
-    if (!shortcut.Resolve(parsingName) || !shortcut.Save()) return std::nullopt;
+    if (!shortcut.Resolve(parsingName)) return std::nullopt;
+    const auto stem = shortcut.file.substr(0, shortcut.file.size() - 4);
+    for (unsigned n = 2; !shortcut.Save(); ++n) {
+        // Same display name, different AppsFolder identities. Preserve the first link.
+        if (parsingName.rfind(L"shell:AppsFolder\\", 0) != 0 || n > 32 ||
+            GetFileAttributesW(shortcut.file.c_str()) == INVALID_FILE_ATTRIBUTES) return std::nullopt;
+        shortcut.file = stem + L" (" + std::to_wstring(n) + L").lnk";
+    }
     std::vector<std::string> out;
     if (!Utf8Path(shortcut.file.c_str(), shortcut.file.size(), &out) || out.empty()) return std::nullopt;
     return out.front();

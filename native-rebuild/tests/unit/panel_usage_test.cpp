@@ -1,4 +1,5 @@
 #include "platform/windows/control_center/panel_usage.h"
+#include "platform/windows/control_center/panel_feed.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -106,7 +107,26 @@ void TestClaudeStatusLimits() {
 }
 }  // namespace
 
+void TestResetReminders() {
+    using namespace lume::platform::windows::control_center;
+    UsageResets reminders;
+    const UsageWindow codex{L"Codex", {}, 80, 150, 18000};
+    reminders.Observe({codex, codex, {L"Old", {}, 75, 60}, {L"Unused", {}, 0, 150},
+                       {L"Codex", {}, 88, 190, 604800}, {L"Antigravity", L"Group", 10, 150, 18000}}, 100);
+    reminders.Observe({}, 125);
+    Expect(reminders.TakeDue(149).empty(), "no startup or early reminder");
+    reminders.Observe({{L"Codex", {}, 50, 300, 18000}}, 151);
+    const auto due = reminders.TakeDue(151);
+    Expect(due.size() == 2 && due.front().provider == L"Codex" && due.back().provider == L"Antigravity",
+           "deduplicate and combine due services even across refresh and provider failure");
+    reminders.Observe({codex, {L"Codex", {}, 88, 215, 604800}}, 152);
+    Expect(reminders.TakeDue(190).empty(), "ignore stale data and follow a rescheduled window");
+    Expect(reminders.TakeDue(215).size() == 1 && reminders.TakeDue(215).empty(), "each period fires once");
+    Expect(reminders.TakeDue(900).empty(), "no stale reminders on resume");
+}
+
 int main() {
+    TestResetReminders();
     TestCodexRateLimits();
     TestT3UsageLimits();
     TestClaudeStatusLimits();

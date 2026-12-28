@@ -12,6 +12,8 @@ struct DockSnapshot {
     UsageSummary usage{};
     int remaining = 0;  // seconds, negative while paused
     unsigned timerTotal = 0;
+    bool updatePending = false;
+    TrayNotices trayNotices;
 };
 struct PanelAnchor {
     RECT capsule{}, bar{};
@@ -39,11 +41,17 @@ struct PanelAnchor {
     std::shared_ptr<StartGestures> startGestures;
     WPARAM startPress = 0;
     unsigned bounce = 1;
+    std::function<void(std::uint64_t)> dismissTrayNotice;
+    // Sample only when returning the capsule. Keep open panel hit targets fixed.
+    std::function<RECT()> returnCapsule;
+    // An isolated desktop can supply its own hit test without moving the system pointer.
+    std::function<HWND(POINT&)> trayPointerWindow;
 };
 class QuickPanel {
 public:
     using Action = std::function<void(Command, int value)>;
-    bool StartTray();
+    bool StartTray(std::function<void(const TrayItem&)> attention = {},
+                   std::function<void(const std::vector<std::wstring>&)> programs = {});
     void StopTray();
     void ToggleNative(const PanelAnchor&);
     std::shared_ptr<const WidgetBitmap> StatusImage(const DockSystemTrayStatus&, const DockStatusLayout&);
@@ -53,6 +61,7 @@ public:
     void Update(const DockSnapshot&);
     bool Visible() const;
     bool Contains(POINT) const;
+    bool IsTrayPopup(HWND window) const;
     bool DismissToStatus(HWND owner);
     void Hide();
     void Stop();

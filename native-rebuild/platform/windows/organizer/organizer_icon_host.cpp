@@ -85,10 +85,18 @@ bool ShellImage(IWICImagingFactory* factory,const wchar_t* path,Message& message
     return SUCCEEDED(factory->CreateBitmapFromHBITMAP(bitmap.value,nullptr,
         WICBitmapUseAlpha,straightAlpha.Put()))&&CopyPixels(factory,straightAlpha.value,message);
 }
-bool ResourceIcon(IWICImagingFactory* factory,const wchar_t* path,int index,Message& message,bool localOnly=false) {
-    wchar_t expanded[MaxPath]{};
+bool ExpandIconPath(const wchar_t* path,wchar_t (&expanded)[MaxPath]) {
     const auto length=ExpandEnvironmentStringsW(path,expanded,static_cast<DWORD>(MaxPath));
     if(!length||length>MaxPath)return false;
+    if(length>=3&&expanded[0]==L'"'&&expanded[length-2]==L'"'){
+        std::wmemmove(expanded,expanded+1,length-3);
+        expanded[length-3]=0;
+    }
+    return *expanded!=0;
+}
+bool ResourceIcon(IWICImagingFactory* factory,const wchar_t* path,int index,Message& message,bool localOnly=false) {
+    wchar_t expanded[MaxPath]{};
+    if(!ExpandIconPath(path,expanded))return false;
     if(localOnly) {
         if(expanded[1]!=L':'||(expanded[2]!=L'\\'&&expanded[2]!=L'/'))return false;
         const wchar_t root[]{expanded[0],L':',L'\\',L'\0'};
@@ -203,14 +211,16 @@ bool ExtractImage(IWICImagingFactory* factory,Message& message) {
             IID_PPV_ARGS(shortcut.Put())))&&
            SUCCEEDED(shortcut->QueryInterface(IID_PPV_ARGS(file.Put())))&&
            SUCCEEDED(file->Load(message.path,STGM_READ))) {
-            wchar_t target[MaxPath]{};int index=0;
-            const bool hasTarget=SUCCEEDED(shortcut->GetPath(target,static_cast<int>(MaxPath),nullptr,SLGP_RAWPATH))&&*target;
+            wchar_t raw[MaxPath]{},target[MaxPath]{};int index=0;
+            const bool hasTarget=SUCCEEDED(shortcut->GetPath(raw,static_cast<int>(MaxPath),nullptr,SLGP_RAWPATH))&&
+                *raw&&ExpandIconPath(raw,target);
             wchar_t icon[MaxPath]{};
             const bool hasCustom=SUCCEEDED(shortcut->GetIconLocation(icon,static_cast<int>(MaxPath),&index))&&*icon;
             // The Shell image list can wrap undersized app icons in a faint
             // square. Read the actual resource, retaining custom icon indices.
             if(hasCustom&&ResourceIcon(factory,icon,index,message))return true;
-            if(!hasCustom&&hasTarget&&NativeAppIcon(target)&&ResourceIcon(factory,target,0,message))return true;
+            if(hasTarget&&NativeAppIcon(target)&&(ResourceIcon(factory,target,0,message,true)||
+                PackagedAppIcon(factory,target,message)))return true;
             if(ShellImage(factory,message.path,message))return true;
             return hasTarget&&(ShellImage(factory,target,message)||ResourceIcon(factory,target,0,message));
         }

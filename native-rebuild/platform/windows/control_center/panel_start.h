@@ -16,6 +16,9 @@ struct StartApp {
     int pin = -1;              // Zero-based Windows Start order, -1 when not matched.
     bool canRunAsAdmin = false;
     bool canOpenLocation = false;
+    const std::wstring& DockTarget() const {
+        return filePath.empty() ? shellPath : filePath;
+    }
 };
 
 struct StartCatalog {

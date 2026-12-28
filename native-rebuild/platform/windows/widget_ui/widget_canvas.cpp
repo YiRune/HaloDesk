@@ -609,31 +609,37 @@ bool WidgetCanvas::ImageBitmap(std::shared_ptr<const WidgetBitmap> pixels,Widget
         s.preparedImages.erase(found);
         found=s.preparedImages.end();
     }
+    // The cache budget limits retention, not how many visible icons one
+    // frame can draw. Keep overflow bitmaps only for their draw call.
+    constexpr std::size_t capacity=128;
+    std::unique_ptr<Com<ID2D1Bitmap>> transient;
     if(found==s.preparedImages.end()){
-        if(s.preparedImages.size()>=128){
+        if(s.preparedImages.size()>=capacity){
             auto victim=s.preparedImages.end();
             for(auto it=s.preparedImages.begin();it!=s.preparedImages.end();++it){
                 if(!it->second.used&&(victim==s.preparedImages.end()||it->second.ttl<victim->second.ttl))
                     victim=it;
             }
-            if(victim==s.preparedImages.end())return false;
-            s.preparedImages.erase(victim);
+            if(victim!=s.preparedImages.end())s.preparedImages.erase(victim);
         }
         auto image=std::make_unique<Com<ID2D1Bitmap>>();
         const auto props=D2D1::BitmapProperties(
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED),96,96);
         if(FAILED(s.target->CreateBitmap(D2D1::SizeU(pixels->width,pixels->height),pixels->pixels.data(),
             pixels->width*4,props,image->Put())))return false;
-        State::Image entry;
-        entry.weakPixels=pixels;
-        entry.bitmap=std::move(image);
-        entry.ttl=State::PreparedImageTtlFrames;
-        entry.used=true;
-        found=s.preparedImages.emplace(key,std::move(entry)).first;
+        if(s.preparedImages.size()<capacity){
+            State::Image entry;
+            entry.weakPixels=pixels;
+            entry.bitmap=std::move(image);
+            found=s.preparedImages.emplace(key,std::move(entry)).first;
+        }else transient=std::move(image);
     }
-    found->second.used=true;
-    found->second.ttl=State::PreparedImageTtlFrames;
-    const auto size=found->second.bitmap->value->GetSize();
+    if(!transient){
+        found->second.used=true;
+        found->second.ttl=State::PreparedImageTtlFrames;
+    }
+    auto* bitmap=transient?transient->value:found->second.bitmap->value;
+    const auto size=bitmap->GetSize();
     const float scale=std::min(bounds.width/size.width,bounds.height/size.height);
     const float width=size.width*scale,height=size.height*scale;
     bounds.x+=(bounds.width-width)/2;bounds.y+=(bounds.height-height)/2;
@@ -643,7 +649,7 @@ bool WidgetCanvas::ImageBitmap(std::shared_ptr<const WidgetBitmap> pixels,Widget
         Com<ID2D1BitmapBrush> imageBrush;
         const auto brushProperties=D2D1::BrushProperties(alpha,
             D2D1::Matrix3x2F::Scale(scale,scale)*D2D1::Matrix3x2F::Translation(bounds.x,bounds.y));
-        if(SUCCEEDED(s.target->CreateBitmapBrush(found->second.bitmap->value,D2D1::BitmapBrushProperties(),brushProperties,imageBrush.Put()))){
+        if(SUCCEEDED(s.target->CreateBitmapBrush(bitmap,D2D1::BitmapBrushProperties(),brushProperties,imageBrush.Put()))){
             radius=std::min(radius,std::min(width,height)/2);
             s.target->FillRoundedRectangle(D2D1::RoundedRect(destination,radius,radius),imageBrush.value);
             return true;
@@ -656,8 +662,8 @@ bool WidgetCanvas::ImageBitmap(std::shared_ptr<const WidgetBitmap> pixels,Widget
     const float physicalH=height*static_cast<float>(s.dpi)/96.f;
     const bool exactPixelSize=std::abs(physicalW-size.width)<.75f&&std::abs(physicalH-size.height)<.75f;
     if(highQuality&&!exactPixelSize&&s.context.value)
-        s.context->DrawBitmap(found->second.bitmap->value,&destination,alpha,D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,nullptr,nullptr);
-    else s.target->DrawBitmap(found->second.bitmap->value,destination,alpha,D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        s.context->DrawBitmap(bitmap,&destination,alpha,D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,nullptr,nullptr);
+    else s.target->DrawBitmap(bitmap,destination,alpha,D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     return true;
 }
 bool WidgetCanvas::ImageFrame(std::shared_ptr<const WidgetBitmap> pixels,WidgetRect bounds,float opacity,bool highQuality){

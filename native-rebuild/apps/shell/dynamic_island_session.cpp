@@ -41,6 +41,7 @@ struct HistorySourceName {
     const wchar_t* english;
 };
 constexpr HistorySourceName HistorySources[] = {
+    {"usage-reset", L"AI 额度", L"AI usage"},
     {"update", L"更新提醒", L"Update"},
     {"todo", L"待办提醒", L"To-do"},
     {"pomodoro", L"番茄钟", L"Pomodoro"},
@@ -306,6 +307,7 @@ struct DynamicIslandSession::Impl {
         }
         std::function<void()> launch;
         if (kind == "update") launch = options.openUpdateSettings;
+        else if (kind == "usage-reset") launch = options.openUsage;
         else if (kind == "todo") launch = options.todos.openCalendar;
         else if (kind == "pomodoro") launch = options.openPomodoroSettings;
         else if (kind == "countdown") launch = options.openCountdownSettings;
@@ -741,6 +743,8 @@ struct DynamicIslandSession::Impl {
     void SyncNotifications(bool enabled,bool clear=false){
         notificationsEnabled=enabled;
         const auto& p=notificationPreferences.Snapshot();
+        if ((!enabled || !p.messagePreview || !p.messagesQQ || clear) && options.forgetTrayPreviews)
+            options.forgetTrayPreviews();
         const bool batteryAlerts=p.batteryLowEnabled||p.batteryFullEnabled||p.batteryConnectEnabled;
         SyncNotificationWake(enabled&&(p.messagesQQ||p.messagesWeChat||batteryAlerts||(p.offWorkEnabled&&p.offWorkStyle=="squidward")));
         notificationReceiver.Configure({enabled,p.messagesQQ,p.messagesWeChat,p.messagePreview,p.messageCooldownSeconds});
@@ -791,9 +795,17 @@ struct DynamicIslandSession::Impl {
         for(auto& message:notificationReceiver.Drain()){
             if(message.source=="qq"?!p.messagesQQ:!p.messagesWeChat)continue;
             const auto source=message.source;
+            if (options.onAttention) {
+                std::wstring preview;
+                if (p.messagePreview && !tick.locked && !doNotDisturb) {
+                    preview = message.title;
+                    if (!preview.empty() && !message.body.empty()) preview += L" · ";
+                    preview += message.body;
+                }
+                options.onAttention(source, message.processId, std::move(preview));
+            }
             if(IsNotificationAppVisibleOnScreen(source,message.processId))continue;
             diag::Log("island-notifications","received source="+source);
-            if(options.onAttention)options.onAttention(source,message.processId);
             if(message.title.empty())message.title=source=="qq"?(english?L"QQ notification":L"QQ 通知"):(english?L"WeChat alert":L"微信提醒");
             if(message.body.empty())message.body=source=="qq"?(receiverState.qq=="attention"?(english?L"QQ needs your attention. Click to open.":L"QQ 请求你的注意，轻点打开应用"):(english?L"New notification. Click to open QQ.":L"有新通知，轻点打开 QQ")):(english?L"WeChat needs your attention. Click to open.":L"微信请求你的注意，轻点打开应用");
             IslandNotification notice{std::move(message.id),std::move(message.title),std::move(message.body),
@@ -801,9 +813,7 @@ struct DynamicIslandSession::Impl {
                     if(options.onAttentionCleared)options.onAttentionCleared(source);
                     notificationReceiver.OpenApp(source);
                 },source,source};
-            notice.dismiss=[this,source]{
-                if(options.onAttentionCleared)options.onAttentionCleared(source);
-            };
+            // Closing a transient island banner does not acknowledge the app.
             QueueNotification(std::move(notice));
         }
         {
@@ -867,7 +877,10 @@ struct DynamicIslandSession::Impl {
             diag::Log("island-notifications","expired type="+pendingNotifications.front().notice.icon);
             pendingNotifications.pop_front();
         }
-        if(tick.locked)ClearNotifications();
+        if(tick.locked) {
+            ClearNotifications();
+            if (options.forgetTrayPreviews) options.forgetTrayPreviews();
+        }
         else if(!pendingNotifications.empty()){
             const auto& nextIcon=pendingNotifications.front().notice.icon;
             if((nextIcon=="qq"||nextIcon=="wechat")&&IsNotificationAppVisibleOnScreen(nextIcon)){
@@ -1401,6 +1414,19 @@ void DynamicIslandSession::RecordPomodoroReminder(pomodoro::Phase phase) {
 }
 bool DynamicIslandSession::UpdateRemindersEnabled() const {
     return !impl_->stopped && impl_->notificationsEnabled && impl_->notificationPreferences.Snapshot().updateEnabled;
+}
+void DynamicIslandSession::NotifyUsageReset(const std::vector<std::wstring>& captions) {
+    if (captions.empty() || impl_->stopped || !impl_->notificationsEnabled ||
+        impl_->doNotDisturb || impl_->NotificationContext().locked) return;
+    std::wstring body = captions.front();
+    if (captions.size() > 1) {
+        const auto count = std::to_wstring(captions.size());
+        body += impl_->english ? L" · " + count + L" limits" : L" 等 " + count + L" 项";
+    }
+    IslandNotification notice{"usage-reset-" + std::to_string(impl_->Now()),
+        impl_->english ? L"AI quota reset time" : L"AI 额度重置时间已到",
+        std::move(body), impl_->options.openUsage, "usage-reset", "usage-reset"};
+    impl_->QueueNotification(std::move(notice));
 }
 bool DynamicIslandSession::ShowUpdateNotice(const std::string& version) {
     if (!UpdateRemindersEnabled() || version.empty() || version.size() > 80 || impl_->NotificationContext().locked) return false;

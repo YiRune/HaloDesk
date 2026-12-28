@@ -641,6 +641,46 @@ int Scenario() {
         if (window.handle == reinterpret_cast<std::uint64_t>(app)) executable = window.executable;
     Check(!executable.empty() && dock_sources::ProgramWindowsFor(executable).size() == 1,
           "preview provider enumerates the external program window");
+    Check(dock_sources::LaunchedForeground(executable, app) == app &&
+          !dock_sources::LaunchedForeground(executable, manager),
+          "pending launch identifies its external task without the running snapshot");
+    Check(dock_sources::ActivateProgram(executable, app) && IsIconic(app),
+          "a foreground task minimizes on the first application click");
+    Check(dock_sources::ActivateProgram(executable, manager) && !IsIconic(app),
+          "a background task restores on click");
+    const HWND dialog = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"Modal", WS_POPUP | WS_VISIBLE,
+        0, 0, 80, 80, app, nullptr, GetModuleHandleW(nullptr), nullptr);
+    Check(dialog && GetWindow(dialog, GW_OWNER) == app &&
+          dock_sources::LaunchedForeground(executable, dialog) == app &&
+          dock_sources::ActivateProgram(executable, dialog) && IsIconic(app),
+          "a foreground app-owned dialog minimizes its task instead of focusing it again");
+    if (dialog) DestroyWindow(dialog);
+    ShowWindow(app, SW_RESTORE);
+    {
+        Child sibling(L"--application", DesktopName());
+        Check(WaitFor([&] { return dock_sources::ProgramWindowsFor(executable).size() == 2; }),
+              "two task windows share one program");
+        const auto group = dock_sources::ProgramWindowsFor(executable);
+        const auto other = reinterpret_cast<HWND>(group[0].handle) == app ?
+            reinterpret_cast<HWND>(group[1].handle) : reinterpret_cast<HWND>(group[0].handle);
+        Check(dock_sources::ActivateProgram(executable, app) && IsIconic(app) && IsIconic(other),
+              "a foreground program click minimizes every task in the group");
+        Check(dock_sources::FocusWindow(reinterpret_cast<std::uint64_t>(other)) && IsIconic(app) && !IsIconic(other),
+              "a hover preview still restores only its selected window");
+        Check(dock_sources::ActivateProgram(executable, other) && !IsIconic(app) && !IsIconic(other),
+              "a mixed group is shown together even when one member is foreground");
+        Check(dock_sources::ActivateProgram(executable, other) && IsIconic(app) && IsIconic(other),
+              "the next click minimizes the entire group from either member");
+        Check(dock_sources::ActivateProgram(executable, manager) && !IsIconic(app) && !IsIconic(other) &&
+              !IsIconic(manager), "a background program restores all its windows and leaves other tasks alone");
+        ShowWindow(other, SW_MAXIMIZE);
+        Check(IsZoomed(other) && dock_sources::ActivateProgram(executable, app) && IsIconic(other) && IsIconic(app),
+              "a maximized sibling joins group minimize");
+        Check(dock_sources::FocusWindow(reinterpret_cast<std::uint64_t>(app)) &&
+              dock_sources::ActivateProgram(executable, app, true) && IsZoomed(other) && !IsIconic(app),
+              "a pin restores its maximized sibling without losing the original placement");
+    }
+    ShowWindow(app, SW_RESTORE);
     Check(dock_sources::CloseProgram(executable), "close-window posts WM_CLOSE to the external application");
     Check(WaitForSingleObject(external.process.hProcess, 1500) == WAIT_OBJECT_0, "fixture exits cleanly");
     Check(true,"cleanup browser");DestroyWindow(browser);

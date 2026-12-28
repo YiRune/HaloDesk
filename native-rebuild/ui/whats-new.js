@@ -5,41 +5,54 @@ import { escapeHTML as h } from "./dom.js";
 import { t } from "./localization.js";
 import { HALODESK_LOGO, hdIcon } from "./halodesk-icons.js";
 
-export const WHATS_NEW_VERSION = "2.3.0";
+export const WHATS_NEW_VERSION = "2.4.0";
 const STORAGE_KEY = "halodesk.seenWhatsNewVersion";
 
 const RELEASES = [
   {
-    version: "v2.3.0",
-    badge: () => t("本次更新", "Latest"),
-    title: () => t("开始菜单智能搜索与完整右键体验", "Smarter Start Search & Richer Context Menu"),
+    version: "v2.4.0",
+    badge: () => t("新版本", "New"),
+    title: () => t("托盘、窗口分组与任务栏体验升级", "Smoother tray, grouped windows, and taskbar controls"),
     items: [
       {
-        icon: "overview",
-        title: () => t("应用智能搜索与中文拼音检索", "Smart App Search & Pinyin Matching"),
-        desc: () =>
-          t(
-            "开始菜单支持按应用英文名、空格多词、首字母缩写及中文拼音首字母快速查找，并按相关度优先排序。",
-            "Search apps by executable name, multi-word keywords, acronyms, or Chinese Pinyin initials with relevance ranking."
-          ),
-      },
-      {
         icon: "taskbar",
-        title: () => t("内置本地文件搜索", "Built-in Local File Search"),
-        desc: () =>
-          t(
-            "在开始菜单输入关键词即可同步检索本地文件，结果按「应用」与「文件」两组平铺展示，点击直接打开。",
-            "Find local files right from the Start search bar alongside apps, grouped cleanly into Apps and Files sections."
-          ),
+        title: () => t("托盘与控制中心分开选", "Separate tray & Quick Settings"),
+        desc: () => t(
+          "在 Dock 设置中可分别选择 Windows 原生托盘或控制中心，四种组合自由搭配。系统托盘对齐展开箭头，切换时自动沿用旧设置。",
+          "Pick Windows native tray and Quick Settings independently in Dock settings across four combinations. The native tray aligns to the chevron and keeps your prior choice."
+        ),
       },
       {
-        icon: "settings",
-        title: () => t("开始菜单完整右键菜单", "Full Start Context Menu"),
-        desc: () =>
-          t(
-            "右键应用可直接以管理员身份运行、固定或取消固定到 Dock、打开文件位置、卸载，或点击「更多选项…」在不关闭开始界面的情况下呼出系统原生右键菜单。",
-            "Right-click Start apps to run as administrator, pin or unpin from Dock, open file location, uninstall, or open native Shell options without closing Start."
-          ),
+        icon: "dock",
+        title: () => t("Dock 整组收放窗口", "Group window toggle"),
+        desc: () => t(
+          "当前台窗口属于本组且全部已还原时，点一下图标即可整组最小化；在后台或仍有最小化窗口时一键全部前移并还原。悬停预览和滚轮仍按单窗操作。",
+          "Click an icon to minimize the whole group when it is active and restored, or bring all windows back together. Hover previews and wheel actions stay per-window."
+        ),
+      },
+      {
+        icon: "organizer",
+        title: () => t("收纳补图与应用页预取", "Faster icons & app pages"),
+        desc: () => t(
+          "图标收纳冷启动补图更及时，启动器应用页会按你的保存顺序预取首页和下一页，打开和翻页都更顺手。",
+          "Icon organizer refreshes missing icons faster on cold start, and the app launcher prefetches the first and next pages in your saved order."
+        ),
+      },
+      {
+        icon: "dynamicIsland",
+        title: () => t("任务栏切换提醒更清晰", "Clearer taskbar prompts"),
+        desc: () => t(
+          "透明化开启时切换隐藏方式会先弹出提醒并保留原设置，不会误保存；成功发出操作后会显示当前正在执行的步骤。",
+          "Changing hiding while transparency is on shows a prompt without saving over your choice, and displays the step currently in progress after a change is sent."
+        ),
+      },
+      {
+        icon: "shield",
+        title: () => t("快捷唤醒后台 QQ", "Quick QQ wake"),
+        desc: () => t(
+          "从灵动岛或 Dock 固定区点一下即可直接唤起已登录在后台的 QQ 主窗口，无需先展开系统托盘。",
+          "Click QQ from the Dynamic Island or pinned Dock to bring its main window forward directly without opening the system tray."
+        ),
       },
     ],
   },

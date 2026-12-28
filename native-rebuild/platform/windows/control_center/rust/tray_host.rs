@@ -16,13 +16,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_MAPPED, PAGE_READWRITE};
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows::Win32::UI::Shell::{SHLockShared, SHUnlockShared, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETTASKBARPOS};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const FORWARD_TIMEOUT_MS: u32 = 500;
 const STOPPING_FORWARD_TIMEOUT_MS: u32 = 150;
+const START_TASKBAR: u32 = 0x574;
 const STOP_WAIT: Duration = Duration::from_millis(1200);
 const RAISE: usize = 1;
 
@@ -30,6 +34,9 @@ static ACTIVE_HOSTS: AtomicUsize = AtomicUsize::new(0);
 
 struct Shared {
     icons: Mutex<Vec<Icon>>,
+    anchor: Mutex<Option<tray::Anchor>>,
+    anchor_probe: Mutex<recovery::AnchorProbe>,
+    restart: Mutex<recovery::Restart>,
     recovery: Mutex<recovery::Pending>,
     checking: AtomicBool,
     pending: AtomicBool,
@@ -44,6 +51,15 @@ impl Shared {
     fn recovery(&self) -> std::sync::MutexGuard<'_, recovery::Pending> {
         self.recovery.lock().unwrap_or_else(|e| e.into_inner())
     }
+    fn restart(&self) -> std::sync::MutexGuard<'_, recovery::Restart> {
+        self.restart.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn anchor(&self) -> std::sync::MutexGuard<'_, Option<tray::Anchor>> {
+        self.anchor.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn anchor_probe(&self) -> std::sync::MutexGuard<'_, recovery::AnchorProbe> {
+        self.anchor_probe.lock().unwrap_or_else(|e| e.into_inner())
+    }
     fn icons(&self) -> std::sync::MutexGuard<'_, Vec<Icon>> {
         self.icons.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -55,6 +71,14 @@ impl Shared {
             && unsafe { PostMessageW(Some(hwnd(self.notify)), self.message, WPARAM(0), LPARAM(0)) }.is_err()
         {
             self.pending.store(false, Ordering::Release);
+        }
+    }
+    fn programs_changed(&self) {
+        if self.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        unsafe {
+            let _ = PostMessageW(Some(hwnd(self.notify)), self.message, WPARAM(0), LPARAM(1));
         }
     }
     fn signal_done(&self) {
@@ -106,6 +130,80 @@ fn explorer() -> Option<HWND> {
     }
 }
 
+// A taskbar and an icon have different geometry. Some owners cache the
+// first Shell_TrayWnd's bounds long before the first hover. Keep our own
+// invisible receiver aligned with Explorer, independent of icon callbacks.
+fn taskbar_rect(bar: HWND) -> Option<RECT> {
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(bar, &mut r).ok()?; }
+    (r.right > r.left && r.bottom > r.top).then_some(r)
+}
+
+fn sync_taskbar_rect(receiver: HWND, bar: HWND) {
+    let Some(r) = taskbar_rect(bar) else { return };
+    if taskbar_rect(receiver) == Some(r) { return; }
+    unsafe {
+        let _ = SetWindowPos(receiver, None, r.left, r.top, r.right - r.left, r.bottom - r.top,
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
+    }
+}
+
+// ABM_GETTASKBARPOS uses a reply block addressed to the process that owns
+// the first taskbar. Relaying the packet to a different process can return
+// TRUE without ever filling rc. Other appbar messages pass through.
+fn receiver_position_query(bytes: &[u8], receiver: u32) -> bool {
+    bytes.len() == 64 && bytes[0..4] == 40u32.to_le_bytes()
+        && bytes[40..44] == ABM_GETTASKBARPOS.to_le_bytes()
+        && bytes[56..60] == receiver.to_le_bytes()
+}
+
+fn bar_edge(r: RECT, screen: RECT) -> u32 {
+    let dx = i64::from(r.left) + i64::from(r.right) - i64::from(screen.left) - i64::from(screen.right);
+    let dy = i64::from(r.top) + i64::from(r.bottom) - i64::from(screen.top) - i64::from(screen.bottom);
+    if r.right - r.left >= r.bottom - r.top {
+        if dy < 0 { ABE_TOP } else { ABE_BOTTOM }
+    } else if dx < 0 { ABE_LEFT } else { ABE_RIGHT }
+}
+
+// The x64 Shell uses a packed 40-byte APPBARDATA in this IPC, not the
+// native pointer-sized struct. Only a cross-process Shell atom is supported.
+// Never dereference an address from WM_COPYDATA, or open a foreign process.
+fn write_bar_reply(bytes: &[u8], r: RECT, edge: u32) -> bool {
+    let pid = unsafe { GetCurrentProcessId() };
+    if !receiver_position_query(bytes, pid) { return false; }
+    let atom = u64::from_le_bytes(bytes[48..56].try_into().unwrap());
+    if !(0xc000..=0xffff).contains(&atom) { return false; }
+    unsafe {
+        let ptr = SHLockShared(HANDLE(atom as *mut c_void), pid);
+        if ptr.is_null() { return false; }
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        let size = std::mem::size_of_val(&info);
+        let valid = VirtualQuery(Some(ptr), &mut info, size) == size
+            && info.Type == MEM_MAPPED && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
+            && (ptr as usize).checked_sub(info.BaseAddress as usize)
+                .is_some_and(|offset| info.RegionSize.saturating_sub(offset) >= 40)
+            && std::ptr::read_unaligned(ptr.cast::<[u8; 40]>()) == bytes[..40];
+        if valid {
+            // Only uEdge and rc in the matching Shell reply. The sender
+            // owns the block and releases it after the synchronous call.
+            let fields = [edge as i32, r.left, r.top, r.right, r.bottom];
+            std::ptr::write_unaligned(ptr.cast::<u8>().add(12).cast::<[i32; 5]>(), fields);
+        }
+        let _ = SHUnlockShared(ptr);
+        valid
+    }
+}
+
+fn reply_taskbar_position(bytes: &[u8]) -> bool {
+    let Some(r) = explorer().and_then(taskbar_rect) else { return false; };
+    let mut screen = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe {
+        let monitor = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+        if !GetMonitorInfoW(monitor, &mut screen).as_bool() { return false; }
+    }
+    write_bar_reply(bytes, r, bar_edge(r, screen.rcMonitor))
+}
+
 fn forward_timeout(m: u32, w: WPARAM, l: LPARAM, timeout_ms: u32) -> LRESULT {
     let Some(h) = explorer() else { return LRESULT(0) };
     let mut out = 0usize;
@@ -137,10 +235,41 @@ unsafe fn lend_tasks(h: HWND) {
 // A late or replaced Explorer can get ahead of the proxy. Only announce a
 // shell once we are its receiver. Repair temporary gaps without broadcasting
 // a system-wide taskbar restart every time Explorer raises its bar.
+fn window_pid(h: isize) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd(h), Some(&mut pid)) };
+    pid
+}
+
 fn maintain_route(h: HWND, state: &Arc<Shared>, announced: &mut Option<HWND>, initial: bool) {
     unsafe {
         if !initial { lend_tasks(h); }
-        let Some(real) = explorer() else { *announced = None; return };
+        let real = explorer();
+        let in_front = FindWindowW(w!("Shell_TrayWnd"), None).ok() == Some(h);
+        if !initial && !state.stopping.load(Ordering::Acquire) {
+            let bar = real.map_or(0, |e| e.0 as isize);
+            let ask = {
+                let icons = state.icons();
+                state.restart().tick(
+                    bar,
+                    in_front,
+                    |guid, owner_hwnd, uid| {
+                        icons.iter().any(|i| i.matches(guid, owner_hwnd, uid) && i.accounted_for() && i.live())
+                    },
+                    window_pid,
+                )
+            };
+            if !ask.is_empty() && !state.stopping.load(Ordering::Acquire) {
+                let msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+                if msg != 0 {
+                    for owner in ask {
+                        let _ = PostMessageW(Some(hwnd(owner)), msg, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        }
+        let Some(real) = real else { *announced = None; return };
+        sync_taskbar_rect(h, real);
         if FindWindowW(w!("Shell_TrayWnd"), None).ok() == Some(real) {
             state.recovery().route_changed();
             let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -176,7 +305,14 @@ fn check_missing(state: &Arc<Shared>, receiver: isize) {
                     .map(|i| (i.pid, i.uid)).collect();
                 recovery::candidates(&known)
             } else { Vec::new() };
-            recovery::recover(direct.into_iter().chain(hints), current, recovery::registered,
+            let registered = |key: recovery::Key| {
+                shared.anchor_probe().begin(key);
+                let ok = recovery::registered(key);
+                let self_hit = shared.anchor_probe().finish(key);
+                // Ignore only when our own cached anchor answered this exact key's query.
+                ok && !self_hit
+            };
+            recovery::recover(direct.into_iter().chain(hints), current, registered,
                 |(h, uid)| !shared.icons().iter().any(|i|
                     i.hwnd == h && i.uid == uid && i.accounted_for() && i.live()),
                 |h| unsafe { let _ = PostMessageW(Some(hwnd(h)), msg, WPARAM(0), LPARAM(0)); });
@@ -184,6 +320,17 @@ fn check_missing(state: &Arc<Shared>, receiver: isize) {
         shared.checking.store(false, Ordering::Release);
     });
     if worker.is_err() { state.checking.store(false, Ordering::Release); }
+}
+
+fn program_members(icons: &[Icon]) -> Vec<(u32, String)> {
+    let mut members: Vec<(u32, String)> = icons
+        .iter()
+        .filter(|i| !i.of_windows() && i.pid != 0 && !i.path.is_empty())
+        .map(|i| (i.pid, i.path.clone()))
+        .collect();
+    members.sort();
+    members.dedup();
+    members
 }
 
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -201,6 +348,33 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         match m {
             WM_COPYDATA if l.0 != 0 => {
                 let c = &*(l.0 as *const COPYDATASTRUCT);
+                if c.dwData == 0 && c.cbData == 64 && !c.lpData.is_null() {
+                    let bytes = std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize);
+                    if receiver_position_query(bytes, GetCurrentProcessId()) {
+                        return LRESULT(reply_taskbar_position(bytes) as isize);
+                    }
+                }
+                if c.dwData == 3 && !stopping && !c.lpData.is_null() && c.cbData >= 40 && c.cbData <= 4096 {
+                    let bytes = std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize);
+                    let hit = HOST.with_borrow(|state| {
+                        let shared = state.as_ref()?;
+                        if shared.stopping.load(Ordering::Acquire) {
+                            return None;
+                        }
+                        let (result, hit_key) = {
+                            let icons = shared.icons();
+                            let anchor = shared.anchor();
+                            let a = anchor.as_ref()?;
+                            let result = tray::whereabouts(bytes, a, &icons)?;
+                            (result, (a.hwnd, a.uid))
+                        };
+                        shared.anchor_probe().record_hit(hit_key);
+                        Some(result)
+                    });
+                    if let Some(at) = hit {
+                        return LRESULT(at);
+                    }
+                }
                 if c.dwData != 1 || c.lpData.is_null() || c.cbData > 4096 {
                     return forward_timeout(
                         m, w, l, if stopping { STOPPING_FORWARD_TIMEOUT_MS } else { FORWARD_TIMEOUT_MS },
@@ -221,12 +395,35 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                         return None;
                     }
                     let mut unreadable = false;
-                    let result = tray::apply(&mut shared.icons(), &r, |i| {
-                        let pixels = tray_image::from_hicon(HICON(i as _));
-                        unreadable = i != 0 && pixels.is_none();
-                        pixels
-                    });
+                    let mut removed_icon = None;
+                    let (result, programs_changed) = {
+                        let mut icons = shared.icons();
+                        let before_programs = r.may_change_programs(&icons).then(|| program_members(&icons));
+                        let result = tray::apply(&mut icons, &r, |i| {
+                            let pixels = tray_image::from_hicon(HICON(i as _));
+                            unreadable = i != 0 && pixels.is_none();
+                            pixels
+                        }, |icon| {
+                            // Inventory updates coalesce until the next panel read.
+                            // Attention must still reach the Dock while it is closed.
+                            if icon.live() {
+                                let _ = PostMessageW(Some(hwnd(shared.notify)), shared.message,
+                                    WPARAM(icon.pid as usize), LPARAM(icon.token as isize));
+                            }
+                        }, |removed| {
+                            removed_icon = Some((removed.guid(), removed.hwnd, removed.uid, removed.available()));
+                        });
+                        let mut anchor = shared.anchor();
+                        if anchor.as_ref().is_some_and(|a| !icons.iter().any(|i| a.matches_icon(i))) {
+                            *anchor = None;
+                        }
+                        (result, before_programs.is_some_and(|before| before != program_members(&icons)))
+                    };
+                    if let Some((guid, owner_hwnd, uid, available)) = removed_icon {
+                        shared.restart().remember(guid, owner_hwnd, uid, available, window_pid);
+                    }
                     if let Some(owner) = r.missing_owner(result.is_some(), unreadable) { shared.recovery().owner(owner); }
+                    if programs_changed { shared.programs_changed(); }
                     let changed = result?;
                     if changed { shared.changed(); }
                     Some(())
@@ -244,10 +441,23 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                         if shared.stopping.load(Ordering::Acquire) {
                             return;
                         }
-                        let mut icons = shared.icons();
-                        let n = icons.len();
-                        icons.retain(Icon::live);
-                        if n != icons.len() { shared.changed(); }
+                        let (changed, programs_changed) = {
+                            let mut icons = shared.icons();
+                            let n = icons.len();
+                            let mut lost = Vec::new();
+                            icons.retain(|icon| {
+                                let live = icon.live();
+                                if !live && !icon.of_windows() && !icon.path.is_empty() { lost.push(icon.pid); }
+                                live
+                            });
+                            let mut anchor = shared.anchor();
+                            if anchor.as_ref().is_some_and(|a| !icons.iter().any(|i| a.matches_icon(i))) {
+                                *anchor = None;
+                            }
+                            (n != icons.len(), lost.iter().any(|pid| !icons.iter().any(|i| i.pid == *pid && !i.of_windows())))
+                        };
+                        if programs_changed { shared.programs_changed(); }
+                        if changed { shared.changed(); }
                     }
                 });
                 LRESULT(0)
@@ -257,6 +467,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 let _ = KillTimer(Some(h), RAISE);
                 let _ = RemovePropW(h, w!("TaskbandHWND"));
                 PostQuitMessage(0);
+                LRESULT(0)
+            }
+            // Explorer sends 0x574 while starting its taskbar; forwarding it synchronously
+            // causes Explorer to re-enter startup inside our send. Post it instead.
+            WM_USER..=0xbfff if m == START_TASKBAR => {
+                if let Some(real) = explorer() {
+                    let _ = PostMessageW(Some(real), m, w, l);
+                }
                 LRESULT(0)
             }
             // Registered broadcasts (including TaskbarCreated) already reach
@@ -284,10 +502,14 @@ fn serve(state: Arc<Shared>, ready: mpsc::Sender<(u32, isize)>) {
         let _class = ClassGuard { instance: hi, class };
         HOST.set(Some(state.clone()));
         let flags = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-        if let Ok(h) = CreateWindowExW(flags, class, None, WS_POPUP, 0, 0, 0, 0, None, None, Some(hi.into()), None) {
+        let initial = explorer().and_then(taskbar_rect).unwrap_or_default();
+        if let Ok(h) = CreateWindowExW(flags, class, None, WS_POPUP,
+            initial.left, initial.top, initial.right - initial.left, initial.bottom - initial.top,
+            None, None, Some(hi.into()), None) {
             let _ = CreateWindowExW(Default::default(), w!("Static"), None, WS_CHILD, 0, 0, 0, 0, Some(h), None, Some(hi.into()), None);
             let _ = ChangeWindowMessageFilterEx(h, WM_COPYDATA, MSGFLT_ALLOW, None);
             lend_tasks(h);
+            state.restart().set_bar(explorer().map_or(0, |e| e.0 as isize));
             let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             SetTimer(Some(h), RAISE, 2000, None);
             if ready.send((GetCurrentThreadId(), h.0 as isize)).is_ok() {
@@ -327,6 +549,9 @@ pub extern "C" fn hd_tray_start(notify: isize, message: u32) -> *mut Host {
     let stop_msg = unsafe { RegisterWindowMessageW(w!("HaloDesk.TrayHost.Stop")) };
     let shared = Arc::new(Shared {
         icons: Mutex::default(),
+        anchor: Mutex::default(),
+        anchor_probe: Mutex::default(),
+        restart: Mutex::default(),
         recovery: Mutex::default(),
         checking: AtomicBool::new(false),
         pending: AtomicBool::new(false),
@@ -356,6 +581,9 @@ pub unsafe extern "C" fn hd_tray_stop(host: *mut Host) {
     let host = Box::from_raw(host);
     host.shared.stopping.store(true, Ordering::Release);
     host.shared.pending.store(false, Ordering::Release);
+    *host.shared.anchor() = None;
+    host.shared.anchor_probe().clear();
+    host.shared.restart().set_bar(0);
     // Prefer a posted window message over PostThreadMessageW(WM_QUIT), which can
     // be dropped during modal/reentrant dispatches. Fall back to WM_QUIT only if
     // the stop message could not be posted.
@@ -400,8 +628,43 @@ pub struct Row {
     pixels: *const u8,
     width: u32,
     height: u32,
+    pid: u32,
 }
-const _: () = assert!(size_of::<Row>() == 72);
+const _: () = assert!(size_of::<Row>() == 80);
+
+// A posted notification carries no borrowed strings. Resolve the token again
+// to discard stale alerts, without reading/copying the entire icon inventory.
+#[no_mangle]
+pub extern "C" fn hd_tray_describe(host: &Host, token: u64, ctx: *mut c_void, visit: extern "C" fn(*mut c_void, &Row)) {
+    let icon = host.shared.icons().iter().find(|i| i.token == token && i.available()).cloned();
+    let Some(icon) = icon.filter(|i| i.live()) else { return };
+    let tip: Vec<_> = icon.tip.encode_utf16().collect();
+    let path: Vec<_> = icon.path.encode_utf16().collect();
+    visit(ctx, &Row {
+        token, pid: icon.pid, tip: (&tip).into(), path: (&path).into(),
+        key: Text { data: std::ptr::null(), len: 0 }, pixels: std::ptr::null(), width: 0, height: 0,
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn hd_tray_programs(host: &Host, ctx: *mut c_void, visit: extern "C" fn(*mut c_void, *const u16, usize)) {
+    if host.shared.stopping.load(Ordering::Acquire) {
+        return;
+    }
+    let candidates: Vec<(isize, u32, String)> = host
+        .shared
+        .icons()
+        .iter()
+        .filter(|i| !i.of_windows() && i.pid != 0 && !i.path.is_empty())
+        .map(|i| (i.hwnd, i.pid, i.path.clone()))
+        .collect();
+    for (owner_hwnd, pid, path) in candidates {
+        if pid == window_pid(owner_hwnd) {
+            let wide: Vec<u16> = path.encode_utf16().collect();
+            visit(ctx, wide.as_ptr(), wide.len());
+        }
+    }
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn hd_tray_read(host: &Host, ctx: *mut c_void, visit: extern "C" fn(*mut c_void, &Row)) {
@@ -418,8 +681,55 @@ pub unsafe extern "C" fn hd_tray_read(host: &Host, ctx: *mut c_void, visit: exte
         let path: Vec<_> = icon.path.encode_utf16().collect();
         visit(ctx, &Row {
             token: icon.token, tip: (&tip).into(), key: (&key).into(), path: (&path).into(),
-            pixels: image.bgra.as_ptr(), width: image.w, height: image.h,
+            pixels: image.bgra.as_ptr(), width: image.w, height: image.h, pid: icon.pid,
         });
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn hd_tray_set_anchor(host: &Host, token: u64, left: i32, top: i32, right: i32, bottom: i32) {
+    if host.shared.stopping.load(Ordering::Acquire) {
+        return;
+    }
+    let icons = host.shared.icons();
+    let next = icons.iter()
+        .find(|i| i.token == token && i.available())
+        .filter(|i| i.live())
+        .and_then(|i| tray::Anchor::new(i, left, top, right, bottom));
+    *host.shared.anchor() = next;
+}
+
+#[no_mangle]
+pub extern "C" fn hd_tray_clear_anchor(host: &Host) {
+    *host.shared.anchor() = None;
+}
+
+#[no_mangle]
+pub extern "C" fn hd_tray_hover(host: &Host, token: u64, action: u32, x: i32, y: i32) -> bool {
+    if host.shared.stopping.load(Ordering::Acquire) { return false; }
+    let item = host.shared.icons().iter()
+        .find(|i| i.token == token && (action == 2 || i.available())).cloned();
+    item.is_some_and(|icon| tray::hover(&icon, action, x, y))
+}
+
+#[no_mangle]
+pub extern "C" fn hd_tray_wake_qq(host: &Host, preferred: u32, x: i32, y: i32) -> u32 {
+    // qq_wake::Result. Only cross-process callbacks are allowed while the
+    // list is locked: SendNotifyMessage cannot synchronously re-enter us.
+    if host.shared.stopping.load(Ordering::Acquire) { return 0; }
+    let icons = host.shared.icons();
+    let current = unsafe { GetCurrentProcessId() };
+    let target = tray::qq_registration(&icons, preferred, |i| {
+        i.pid != current && i.live() && tray::process_path(i.pid).as_deref() == Some(i.path.as_str())
+    });
+    match target {
+        Err(()) => 2,
+        Ok(Some(icon)) if !host.shared.stopping.load(Ordering::Acquire) => {
+            // A partial click may already have opened QQ. DeliveryFailed
+            // must not look like Missing and trigger an Explorer retry.
+            if tray::qq_click(icon, x, y) { 1 } else { 3 }
+        }
+        _ => 0,
     }
 }
 
@@ -447,6 +757,115 @@ pub extern "C" fn hd_tray_invoke(host: &Host, token: u64, action: u32, x: i32, y
 #[derive(Clone, Copy)]
 struct Menu { window: isize, pid: u32, focus: MenuFocus }
 thread_local!(static MENU: Cell<Option<Menu>> = const { Cell::new(None) });
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn distinguish_position_from_state_and_foreign_appbar_requests() {
+        let mut b = [0u8; 64];
+        b[0] = 40;
+        b[40] = 5;
+        b[56..60].copy_from_slice(&1256u32.to_le_bytes());
+        assert!(receiver_position_query(&b, 1256));
+        assert!(!receiver_position_query(&b, 8));
+        assert!(!receiver_position_query(&b[..60], 1256));
+        for msg in [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12] {
+            b[40] = msg;
+            assert!(!receiver_position_query(&b, 1256));
+        }
+    }
+
+    #[test]
+    fn taskbar_edges_use_the_display_origin() {
+        let screen = RECT { left: -1600, top: -900, right: 0, bottom: 0 };
+        assert_eq!(bar_edge(RECT { bottom: -860, ..screen }, screen), ABE_TOP);
+        assert_eq!(bar_edge(RECT { top: -40, ..screen }, screen), ABE_BOTTOM);
+        assert_eq!(bar_edge(RECT { right: -1560, ..screen }, screen), ABE_LEFT);
+        assert_eq!(bar_edge(RECT { left: -40, ..screen }, screen), ABE_RIGHT);
+    }
+
+    #[test]
+    fn shell_position_round_trip() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use windows::Win32::UI::Shell::{SHAllocShared, SHFreeShared};
+        const CHILD: &str = "HALODESK_APPBAR_FIXTURE";
+        let r = RECT { left: -1600, top: -40, right: 0, bottom: 0 };
+        if std::env::var_os(CHILD).is_some() {
+            let mut bytes = [0u8; 64];
+            std::io::stdin().read_exact(&mut bytes).unwrap();
+            let mut bad = bytes;
+            bad[24] ^= 1;
+            assert!(!write_bar_reply(&bad, r, ABE_BOTTOM));
+            bad = bytes;
+            bad[55] = 1;
+            assert!(!write_bar_reply(&bad, r, ABE_BOTTOM));
+            assert!(write_bar_reply(&bytes, r, ABE_BOTTOM));
+            println!("REPLY_READY");
+            std::io::stdout().flush().unwrap();
+            let _ = std::io::stdin().read(&mut [0u8; 1]);
+            return;
+        }
+        // SHAllocShared uses the target process for the reply. A same-process
+        // test would use a pointer and would not exercise the cross-process ABI.
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--nocapture", "--exact", "tray_host::placement_tests::shell_position_round_trip"])
+            .creation_flags(0x08000000).env(CHILD, "1")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let pid = child.id();
+        let mut b = [0u8; 64];
+        b[0] = 40;
+        b[12] = 8;
+        b[16] = 7;
+        b[32] = 42;
+        b[40] = ABM_GETTASKBARPOS as u8;
+        b[56..60].copy_from_slice(&pid.to_le_bytes());
+        unsafe {
+            let data = SHAllocShared(Some(b.as_ptr().cast()), 40, pid);
+            assert!(!data.is_invalid());
+            b[48..56].copy_from_slice(&(data.0 as u64).to_le_bytes());
+            let mut input = child.stdin.take().unwrap();
+            input.write_all(&b).unwrap();
+            let mut output = BufReader::new(child.stdout.take().unwrap());
+            let ready = output.by_ref().lines().any(|line| line.unwrap().contains("REPLY_READY"));
+            let ptr = SHLockShared(data, pid);
+            assert!(!ptr.is_null());
+            let reply = std::ptr::read_unaligned(ptr.cast::<[i32; 10]>());
+            SHUnlockShared(ptr).unwrap();
+            SHFreeShared(data, pid).unwrap();
+            drop(input);
+            assert!(child.wait().unwrap().success() && ready);
+            assert_eq!(reply, [40, 0, 0, ABE_BOTTOM as i32, -1600, -40, 0, 0, 42, 0]);
+        }
+    }
+
+    #[test]
+    fn hidden_receiver_mirrors_bar_and_survives_temporary_empty_layout() {
+        unsafe {
+            let window = |x, y, w, h| CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Static"), None, WS_POPUP,
+                x, y, w, h, None, None, None, None).unwrap();
+            let bar = window(-1600, -40, 1600, 40);
+            let receiver = window(0, 0, 0, 0);
+            sync_taskbar_rect(receiver, bar);
+            assert_eq!(taskbar_rect(receiver), taskbar_rect(bar));
+            assert_eq!(taskbar_rect(receiver).unwrap().left, -1600);
+            SetWindowPos(bar, None, 100, 50, 32, 900, SWP_NOACTIVATE | SWP_NOZORDER).unwrap();
+            sync_taskbar_rect(receiver, bar);
+            let last = taskbar_rect(receiver).unwrap();
+            assert_eq!(last, taskbar_rect(bar).unwrap());
+            SetWindowPos(bar, None, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOZORDER).unwrap();
+            sync_taskbar_rect(receiver, bar);
+            assert_eq!(Some(last), taskbar_rect(receiver));
+            assert!(!IsWindowVisible(receiver).as_bool());
+            DestroyWindow(receiver).unwrap();
+            DestroyWindow(bar).unwrap();
+        }
+    }
+}
 
 #[no_mangle]
 pub extern "C" fn hd_tray_menu_step(input: isize, settled: bool) -> u32 {

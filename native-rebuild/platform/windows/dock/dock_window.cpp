@@ -571,6 +571,9 @@ struct DockWindow::Impl {
     float statusStart = 0.f, usageStart = 0.f;
     bool usagePlaced = false;
     bool statusExpanded = false;
+    float expandedStatusPx = 0;
+    std::size_t clickedApp = None;
+    float clickedCenterPx = 0;
     bool usageHover = false, usagePressed = false;
     float stageOffset = 0;
     StatusType statusType;
@@ -950,8 +953,34 @@ struct DockWindow::Impl {
         }
         return q;
     }
-    // The bar stays centred; magnified icons widen it evenly on both sides.
-    void Anchor() { barLeft = std::clamp(anchor.value, 0.f, std::max(0.f, overlayWidth - barWidth)); }
+    // While the panel owns the capsule, grow the app strip away from it.
+    // Position() can change both the layer origin and scale on an item change.
+    bool HoldingStatus() const { return statusExpanded && statusFirst != None; }
+    void HoldApp(std::size_t index) {
+        clickedApp = None;
+        if (index >= items.size() || hiding || contextMenuOpen) return;
+        const auto kind = items[index].kind;
+        if (kind != dock::Kind::Pinned && kind != dock::Kind::Running &&
+            kind != dock::Kind::Window && kind != dock::Kind::Lume) return;
+        clickedApp = index;
+        clickedCenterPx = Px(AlongOrigin() + MidX(ItemRect(index)));
+        TrackLeave();
+    }
+    void Anchor() {
+        const float end = std::max(0.f, overlayWidth - barWidth);
+        if (HoldingStatus()) {
+            const float left = expandedStatusPx * 96.f / dpi - AlongOrigin() - statusStart;
+            anchor = {std::clamp(left, 0.f, end), 0};
+        } else if (clickedApp != None) {
+            // Keep the visible slot and hit test together. The width changes
+            // both during magnification and while a new neighbour grows in.
+            const auto& m = MotionOf(clickedApp);
+            const float center = Visual(clickedApp) + SlotWidth(clickedApp, m.scale.value) * .5f;
+            const float left = clickedCenterPx * 96.f / dpi - AlongOrigin() - center;
+            anchor = {std::clamp(left, 0.f, end), 0};
+        }
+        barLeft = std::clamp(anchor.value, 0.f, end);
+    }
     float Visual(std::size_t i) { return layoutX[i] + MotionOf(i).offset.value; }
     // Changes the display order while keeping every icon where it is on screen.
     void Reorder(std::vector<std::size_t> next) {
@@ -1055,6 +1084,7 @@ struct DockWindow::Impl {
         desktopLayer.SetRestBounds(DockSpan());
     }
     void BeginHideAnimation(bool restoreAfter) {
+        clickedApp = None;
         pendingRestore = pendingRestore || restoreAfter;
         if (hiding) {
             if (!clock.Running()) Animate();
@@ -1221,6 +1251,7 @@ struct DockWindow::Impl {
         if (desktopLayer.Covered() == wasCovered) return;
         if (desktopLayer.Covered()) {
             // Fullscreen protection or smart auto-hide: release the glass too.
+            clickedApp = None;
             hiding = false;
             pendingRestore = false;
             SnapDock(false);
@@ -1256,6 +1287,19 @@ struct DockWindow::Impl {
         if (!horizontalPositionChanged && layoutX.size() == items.size())
             for (std::size_t i = 0; i < items.size(); ++i) screen[Key(items[i])] = barLeft + oldOrigin + Visual(i);
         const float oldLeft = barLeft + oldOrigin;
+        const auto previousOrigin = overlayOrigin;
+        const auto previousDpi = dpi;
+        const bool holdingPress = clickedApp != None && pressed == clickedApp && GetCapture() == icons;
+        if (clickedApp != None) {
+            // Rebind by the same identity used for motion and activation, not
+            // by a slot that may now belong to another running window.
+            const auto key = Key(items[clickedApp]);
+            clickedApp = None;
+            if (!horizontalPositionChanged && look.iconScale == nextLook.iconScale) {
+                const auto found = std::find_if(next.begin(), next.end(), [&](const auto& item) { return Key(item) == key; });
+                if (found != next.end()) clickedApp = static_cast<std::size_t>(found - next.begin());
+            }
+        }
         const bool hadItemAttention = std::any_of(items.begin(), items.end(), [](const dock::Item& it) { return it.attention; });
         items = std::move(next);
         const bool nowItemAttention = std::any_of(items.begin(), items.end(), [](const dock::Item& it) { return it.attention; });
@@ -1281,7 +1325,8 @@ struct DockWindow::Impl {
         desktopLayer.SetSmartHide(look.topmost);
         const float previousPointerX = pointerX, previousPointerY = pointerY;
         const bool hadPointer = hovering && previousPointerX > -1e8f && previousPointerY > -1e8f;
-        pressed = hover = None;
+        pressed = holdingPress ? clickedApp : None;
+        hover = None;
         ResetUsageState(true);
         bloom = {};
         HidePreview();
@@ -1305,12 +1350,17 @@ struct DockWindow::Impl {
             return false;
         }
         const float newOrigin = AlongOrigin();
+        if (pressed != None) {
+            pressPoint.x += previousOrigin.x - overlayOrigin.x;
+            pressPoint.y += previousOrigin.y - overlayOrigin.y;
+        }
         anchor = {visible && !horizontalPositionChanged ? oldLeft - newOrigin : RestAnchor(), 0};
         order = RestOrder();
         Layout();
         if (!visible || horizontalPositionChanged) { anchor = {RestAnchor(), 0}; barLeft = RestAnchor(); }
         SyncRestBounds();
         for (std::size_t i = 0; i < items.size(); ++i) {
+            if (i == clickedApp) continue; // Anchor already preserved its screen centre.
             const auto found = screen.find(Key(items[i]));
             if (found != screen.end()) motion[Key(items[i])].offset.value = found->second - (barLeft + newOrigin + layoutX[i]);
         }
@@ -1324,7 +1374,10 @@ struct DockWindow::Impl {
         // A settings/material refresh can happen while the pointer remains
         // over the Dock. Re-hit-test immediately so the transition never
         // paints one frame with a stale hover target.
-        RefreshPointer(hadPointer ? previousPointerX : -1e9f, hadPointer ? previousPointerY : -1e9f);
+        if (clickedApp != None && hadPointer) {
+            // The HWND still has its old origin until Paint presents the new layer.
+            Pointer((previousPointerX + oldOrigin) * previousDpi / dpi - newOrigin, previousPointerY * previousDpi / dpi);
+        } else RefreshPointer(hadPointer ? previousPointerX : -1e9f, hadPointer ? previousPointerY : -1e9f);
         if (!Paint()) {
             // A transient D2D/layered-window failure must not leave a
             // logically-running but unrendered Dock that future refreshes
@@ -1346,6 +1399,8 @@ struct DockWindow::Impl {
         statusExpanded = expanded;
         if (statusFirst == None || !visible) return;
         if (expanded) {
+            clickedApp = None;
+            expandedStatusPx = Px(AlongOrigin() + barLeft + statusStart);
             const auto inStatus = [&](std::size_t i) { return i < items.size() && StatusZoneItem(items[i].kind); };
             if (inStatus(hover)) { hover = None; hovering = false; }
             if (inStatus(middlePressed)) middlePressed = None;
@@ -1358,9 +1413,10 @@ struct DockWindow::Impl {
             for (const auto i : order)
                 if (inStatus(i)) MotionOf(i).highlight = {};
         }
-        // Switch the layered pixels and the secondary material lens together.
-        // Keep layout and StatusFrame live for the compositor's return anchor.
+        // Hand the pixels back at the original location, then release the
+        // existing layout spring from that exact position.
         Paint();
+        if (!expanded && anchor.value != RestAnchor()) Animate();
     }
     void SetTrayStatus(const DockSystemTrayStatus& next) {
         if (trayStatus.time == next.time && trayStatus.date == next.date &&
@@ -1493,8 +1549,11 @@ struct DockWindow::Impl {
         if (hadAttention && !reducedMotion && visible && !desktopLayer.Covered() && now < attentionPulseUntil) moving = true;
         moving |= gap.Step(gapSlot == None ? 0.f : 1.f, dt, SlideOmega, SlideZeta, .002f, reducedMotion);
         Layout();
-        moving |= anchor.Step(RestAnchor(), dt, SlideOmega, SlideZeta, .05f, reducedMotion);
-        Anchor();
+        if (!HoldingStatus() && clickedApp == None) {
+            moving |= anchor.Step(RestAnchor(), dt, SlideOmega, SlideZeta, .05f, reducedMotion);
+            Anchor();
+        }
+        if (!moving && !hovering && dragged == None && gapSlot == None) SyncRestBounds();
         // A stationary pointer can still meet a different sprite as the wave
         // passes underneath it. Do not restart the preview dwell on each frame.
         if (wasCarrying && pointerKnown && !hiding && !contextMenuOpen && dragged == None) {
@@ -2664,7 +2723,7 @@ struct DockWindow::Impl {
         std::wstring rawLabel;
         if (items[i].kind == dock::Kind::NotificationArea) {
             rawLabel = (trayStatus.trayHasAttention && !trayStatus.trayAttentionTooltip.empty())
-                ? (trayStatus.trayAttentionTooltip + L" · 系统托盘")
+                ? trayStatus.trayAttentionTooltip
                 : L"系统托盘";
         } else if (QuickClusterItem(items[i].kind)) {
             // Concise Quick Settings tooltip focused on the hovered indicator.
@@ -2703,7 +2762,8 @@ struct DockWindow::Impl {
             if (items[i].progress >= 0.f && items[i].progress <= 1.f)
                 rawLabel += L" · " + std::to_wstring(static_cast<int>(std::lround(items[i].progress * 100.f))) + L"%";
         }
-        const float maxHorizontalText = items[i].kind == dock::Kind::Battery ? 380.f : 260.f;
+        const float maxHorizontalText = items[i].kind == dock::Kind::Battery ||
+            items[i].kind == dock::Kind::NotificationArea ? 380.f : 260.f;
         const float textSpace = Vertical() ? (look.edge == dock::Edge::Left ? SurfaceDepth - icon.x - icon.width : icon.x) - 28 : maxHorizontalText;
         const auto text = FitText(*iconCanvas, std::move(rawLabel), std::max(24.f, textSpace), 12);
         const float width = iconCanvas->MeasureText(text, 12) + 20, height = 24;
@@ -2780,7 +2840,28 @@ struct DockWindow::Impl {
         if (fallbackX > -1e8f && fallbackY > -1e8f) Pointer(fallbackX, fallbackY);
         else Leave();
     }
+    void TrackLeave() {
+        if (trackingLeave) return;
+        TRACKMOUSEEVENT track{sizeof(TRACKMOUSEEVENT), TME_LEAVE, icons, 0};
+        trackingLeave = TrackMouseEvent(&track) != FALSE;
+    }
+    bool RestoreHoverUnderPointer() {
+        POINT at{};
+        if (!visible || hiding || contextMenuOpen || dragged != None || !icons ||
+            !GetCursorPos(&at) || WindowFromPoint(at) != icons) return false;
+        RefreshPointer();
+        if (hovering) TrackLeave();
+        return true;
+    }
+    void PointerLeft() {
+        trackingLeave = false;
+        if (dragged != None) return;
+        // TME_LEAVE is queued. A popup may already have relinquished the
+        // pointer by the time it arrives. Don't start a spurious shrink.
+        if (!RestoreHoverUnderPointer()) Leave();
+    }
     void Leave() {
+        if (clickedApp != None) { clickedApp = None; Animate(); }
         pointerKnown = false;
         if (contextMenuOpen) return;
         if (previewIndex != None && dragged == None) {
@@ -2797,6 +2878,7 @@ struct DockWindow::Impl {
         if (contextMenuOpen == open) return;
         contextMenuOpen = open;
         if (open) {
+            clickedApp = None;
             HidePreview();
         } else {
             RefreshPointer();
@@ -2849,6 +2931,7 @@ struct DockWindow::Impl {
         return dragX - grabOffset * scale + IconSize * scale / 2;
     }
     void BeginDrag() {
+        clickedApp = None;
         dragged = pressed;
         pinningRunning = false;
         const float scale = motion[Key(items[dragged])].scale.value;
@@ -2959,6 +3042,7 @@ struct DockWindow::Impl {
         if (hasPending) Show(std::move(pending), pendingLook);
     }
     void DragOver(const OrganizerDropFeedback& feedback) {
+        clickedApp = None;
         if (!visible) return;
         if (feedback.phase == OrganizerDropFeedback::Phase::Leave || !feedback.supported) {
             gapSlot = None;
@@ -3054,6 +3138,7 @@ struct DockWindow::Impl {
         statusStart = usageStart = 0.f;
         usagePlaced = false;
         statusExpanded = false;
+        clickedApp = None;
         ResetUsageState(false);
         statusType = {};
         statusArt = {};
@@ -3257,15 +3342,21 @@ struct DockWindow::Impl {
             self->animating = false;
             if(self->dragged!=None)self->EndDrag(false);
             self->HidePreview();self->HideGhost();
-            if (!self->contextMenuOpen) { self->hovering=false; self->hover=None; }
             self->dropCollection.clear();self->gapSlot=None;self->SetDropHover({});
             self->RequestPaint();
             self->pressed = self->middlePressed = None;
             self->ResetUsageState(false);
             self->bloom = {};
+            if (!self->contextMenuOpen && !self->RestoreHoverUnderPointer()) {
+                self->clickedApp = None;
+                self->hovering = false;
+                self->hover = None;
+            }
             self->Animate();
             return 0;
         case FrameMessage: {
+            // Leave room for one queued refresh if Paint crosses a VBlank.
+            // Releasing at frame end would skip every other tick just over budget.
             self->clock.Consumed();
             if (!self->visible) { self->animating = false; self->clock.Pause(); return 0; }
             const bool moving = self->Step();
@@ -3311,22 +3402,17 @@ struct DockWindow::Impl {
                 if (self->dragged != None) self->Drag(x, y);
             }
             self->Pointer(x, y);
-            if (!self->trackingLeave) {
-                TRACKMOUSEEVENT track{};
-                track.cbSize = sizeof(track);
-                track.dwFlags = TME_LEAVE;
-                track.hwndTrack = hwnd;
-                self->trackingLeave = TrackMouseEvent(&track) != FALSE;
-            }
+            if (self->pressed == None && self->hover != self->clickedApp) self->clickedApp = None;
+            self->TrackLeave();
             return 0;
         }
         case WM_MOUSELEAVE:
-            self->trackingLeave = false;
-            if (self->dragged == None) self->Leave();
+            self->PointerLeft();
             return 0;
         case WM_LBUTTONDOWN: {
             const float x = self->Dip(l, false), y = self->Dip(l, true);
             if (!self->ExpandedAt(x, y) && self->HitUsage(x, y)) {
+                self->clickedApp = None;
                 self->pressed = None;
                 self->usagePressed = true;
                 self->HidePreview();
@@ -3336,6 +3422,7 @@ struct DockWindow::Impl {
             }
             self->usagePressed = false;
             const auto hit = self->HitAt(x, y);
+            self->HoldApp(hit);
             self->pressed = hit;
             self->HidePreview();
             self->pressPoint = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
@@ -3453,6 +3540,7 @@ struct DockWindow::Impl {
         }
         case WM_DISPLAYCHANGE:
         case WM_DPICHANGED:
+            self->clock.InvalidateDisplay();
             if (self->visible) {
                 if (self->ports.workAreaChanged) {
                     self->ports.workAreaChanged();

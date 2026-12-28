@@ -131,9 +131,138 @@ async function withApp(scope,id,exercise) {
     }
 }
 
+test('taskbar transparency blocks hiding changes with a localized prompt until transparency is confirmed off',{skip:!jsdomPath},async()=>{
+  await withApp('taskbar','transparency-prompt',async({dom,receive,commands,find,click})=>{
+    const msg=(fields={})=>({...hostMessage('taskbar',true,{revision:5}),
+      transparentTaskbar:true,autoHideTaskbar:true,hideBehavior:'auto-hide',
+      effectStatus:'applied',taskbarType:'xaml',stage:'background-applied',
+      hideApplied:true,effectiveAutoHide:true,fullyHidden:false,...fields});
+    receive(msg());
+    receive({version:1,type:'navigate',page:'taskbar'});
+    const autoHide=()=>find('[data-action="taskbar-autoHide"]');
+    const transparent=()=>find('[data-action="taskbar-transparent"]');
+    const trigger=()=>find('#taskbar-hide-behavior');
+    const prompt=()=>dom.window.document.querySelector('[data-taskbar-transparency-prompt]');
+    const status=()=>find('.status').textContent;
+
+    // Auto-hide toggle is reachable (not disabled) and opens the modal without sending a request.
+    assert.equal(autoHide().disabled,false);
+    assert.equal(autoHide().getAttribute('data-blocked-by-transparency'),'true');
+    assert.equal(trigger().disabled,false);
+    assert.equal(trigger().getAttribute('data-blocked-by-transparency'),'true');
+    const beforeBlocked=commands.length;
+    autoHide().focus();
+    autoHide().click();
+    assert.equal(commands.length,beforeBlocked,'blocked auto-hide must not send any command');
+    assert.equal(autoHide().getAttribute('aria-checked'),'true','original toggle value is unchanged');
+    assert.notEqual(autoHide().getAttribute('aria-busy'),'true','blocked click does not enter saving');
+    assert.ok(prompt(),'prompt dialog opens');
+    assert.match(prompt().textContent,/请先关闭「任务栏透明化」，再更改任务栏隐藏设置。/);
+    assert.equal(dom.window.document.querySelectorAll('[data-taskbar-transparency-prompt]').length,1);
+    assert.equal(dom.window.document.activeElement,prompt().querySelector('[data-taskbar-prompt-confirm]'));
+
+    // Duplicate click while open does not stack modals.
+    autoHide().click();
+    assert.equal(dom.window.document.querySelectorAll('[data-taskbar-transparency-prompt]').length,1);
+
+    // Esc closes the prompt and restores focus to the auto-hide toggle.
+    dom.window.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+    assert.equal(prompt(),null);
+    assert.equal(dom.window.document.activeElement,autoHide());
+
+    // Clicking hide-behavior dropdown opens the prompt and keeps the listbox closed.
+    trigger().focus();
+    trigger().click();
+    assert.equal(commands.length,beforeBlocked);
+    assert.equal(trigger().nextElementSibling.hidden,true);
+    assert.equal(trigger().getAttribute('aria-expanded'),'false');
+    assert.equal(trigger().querySelector('span').textContent,'自动隐藏');
+    assert.ok(prompt());
+    prompt().querySelector('[data-taskbar-prompt-confirm]').click();
+    assert.equal(prompt(),null);
+    assert.equal(dom.window.document.activeElement,trigger());
+
+    // Keyboard activation (ArrowDown / Enter) on hide-behavior also triggers the prompt.
+    trigger().dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true,cancelable:true}));
+    assert.equal(commands.length,beforeBlocked);
+    assert.equal(trigger().nextElementSibling.hidden,true);
+    assert.ok(prompt());
+    prompt().querySelector('.hd-whats-new__close').click();
+    assert.equal(prompt(),null);
+    assert.equal(dom.window.document.activeElement,trigger());
+
+    // Resetting while enabled + transparent + auto-hide is also blocked with the same prompt.
+    const resetButton=()=>find('[data-action="taskbar-reset"]');
+    assert.equal(resetButton().getAttribute('data-blocked-by-transparency'),'true');
+    resetButton().focus();
+    resetButton().click();
+    assert.equal(commands.length,beforeBlocked,'blocked reset must not send any command');
+    assert.equal(autoHide().getAttribute('aria-checked'),'true','blocked reset keeps original hiding value');
+    assert.ok(prompt(),'reset prompt dialog opens');
+    assert.match(prompt().textContent,/请先关闭「任务栏透明化」，再更改任务栏隐藏设置。/);
+    dom.window.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+    assert.equal(prompt(),null);
+    assert.equal(dom.window.document.activeElement,resetButton());
+
+    // Turning transparency off shows progress; saving/failed off does not unlock hiding.
+    click('[data-action="taskbar-transparent"]');
+    assert.equal(commands.at(-1),'v1|taskbar|transparent|false');
+    assert.match(status(),/正在关闭任务栏透明化/);
+    assert.doesNotMatch(status(),/重新开启隐藏/);
+    assert.equal(autoHide().getAttribute('aria-disabled'),'true');
+    const afterOffRequest=commands.length;
+    autoHide().click();
+    assert.equal(commands.length,afterOffRequest,'no duplicate or bypassed hide request while saving');
+    receive(msg({revision:6,transparentTaskbar:true,error:'save',effectStatus:'failed'}));
+    assert.match(status(),/保存失败/);
+    assert.equal(autoHide().getAttribute('data-blocked-by-transparency'),'true','failed off keeps hiding blocked');
+    const afterFail=commands.length;
+    autoHide().click();
+    assert.equal(commands.length,afterFail);
+    assert.ok(prompt(),'still blocked after failed transparency off');
+    prompt().querySelector('[data-taskbar-prompt-confirm]').click();
+
+    // Once transparency off is confirmed, both hiding behaviors work normally.
+    click('[data-action="taskbar-transparent"]');
+    assert.equal(commands.at(-1),'v1|taskbar|transparent|false');
+    receive(msg({revision:7,transparentTaskbar:false,effectStatus:'inactive',taskbarType:'unknown'}));
+    assert.equal(autoHide().getAttribute('data-blocked-by-transparency'),null);
+    assert.equal(trigger().getAttribute('data-blocked-by-transparency'),null);
+    click('#taskbar-hide-behavior');
+    assert.equal(trigger().nextElementSibling.hidden,false);
+    click('[data-select-owner="taskbar-hide-behavior"][data-select-value="fully-hidden"]');
+    assert.equal(commands.at(-1),'v1|taskbar|hideBehavior|fully-hidden');
+    assert.equal(prompt(),null);
+    receive(msg({revision:8,transparentTaskbar:false,hideBehavior:'fully-hidden',effectStatus:'inactive',taskbarType:'hidden',fullyHidden:true}));
+    click('[data-action="taskbar-autoHide"]');
+    assert.equal(commands.at(-1),'v1|taskbar|autoHide|false');
+    assert.equal(prompt(),null);
+    // Late mismatched settled snapshot must not falsely claim applied.
+    receive(msg({revision:9,transparentTaskbar:false,autoHideTaskbar:true,hideBehavior:'fully-hidden',effectStatus:'inactive',taskbarType:'hidden',fullyHidden:true}));
+    assert.doesNotMatch(status(),/任务栏设置已应用/);
+
+    // Resetting while transparency is off and hiding is active keeps transparency off and explains why.
+    click('[data-action="taskbar-reset"]');
+    assert.equal(commands.at(-1),'v1|taskbar|reset');
+    assert.equal(transparent().getAttribute('aria-checked'),'false','reset pending does not silently re-enable transparency');
+    assert.match(status(),/暂不开启透明化/);
+    receive(msg({revision:10,transparentTaskbar:false,autoHideTaskbar:false,hideBehavior:'auto-hide',effectStatus:'inactive',taskbarType:'unknown',hideApplied:false,effectiveAutoHide:false,fullyHidden:false}));
+    assert.equal(transparent().getAttribute('aria-checked'),'false');
+    assert.match(status(),/任务栏透明化保持关闭/);
+
+    // Resetting again when hiding is already default is not blocked even if transparency is on.
+    click('[data-action="taskbar-transparent"]');
+    receive(msg({revision:11,transparentTaskbar:true,autoHideTaskbar:false,hideBehavior:'auto-hide',effectStatus:'applied',taskbarType:'xaml',hideApplied:false,effectiveAutoHide:false,fullyHidden:false}));
+    assert.equal(resetButton().getAttribute('data-blocked-by-transparency'),null);
+    click('[data-action="taskbar-reset"]');
+    assert.equal(commands.at(-1),'v1|taskbar|reset');
+    assert.equal(prompt(),null);
+  });
+});
+
 test('taskbar hiding behavior follows the switch, sends exact commands and preserves confirmation and focus',{skip:!jsdomPath},async()=>{
   await withApp('taskbar','hide-behavior',async({dom,receive,commands,find,click})=>{
-    const message=(fields={})=>({...hostMessage('taskbar',true,{revision:1}),autoHideTaskbar:true,...fields});
+    const message=(fields={})=>({...hostMessage('taskbar',true,{revision:1}),transparentTaskbar:false,autoHideTaskbar:true,...fields});
     receive(message({autoHideTaskbar:false}));
     receive({version:1,type:'navigate',page:'taskbar'});
     const row=find('[data-taskbar-hide-behavior]');
@@ -252,7 +381,7 @@ for(const [scope,,controls] of components) {
 
 const fixtureCases=[
   ['icons','desktop_icons_manager_test.cpp',[['enabled',true],['delay',9],['restoreOnInput',false]]],
-  ['taskbar','desktop_taskbar_test.cpp',[['enabled',true],['autoHide',true],['transparent',false],['hideBehavior','fully-hidden'],['hideBehavior','auto-hide'],['autoHide',false]]],
+  ['taskbar','desktop_taskbar_test.cpp',[['enabled',true],['transparent',false],['autoHide',true],['hideBehavior','fully-hidden'],['hideBehavior','auto-hide'],['autoHide',false]]],
   ['almanac','desktop_almanac_test.cpp',[['enabled',true],['material','liquid-glass']]],
   ['performance','desktop_performance_test.cpp',[['enabled',true],['material','liquid-glass']]],
   ['organizer','desktop_organizer_test.cpp',[['enabled',true],['iconScale',73],['material','liquid-glass']]],

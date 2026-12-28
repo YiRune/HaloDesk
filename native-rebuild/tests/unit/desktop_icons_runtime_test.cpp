@@ -334,6 +334,63 @@ int main() {
     }
     Check(WithinBaseline(finalResources,recoveryBaseline),
           "repeated start, rescan and stop return process resources to the matched baseline");
+    {
+        struct HideGuard {
+            std::atomic_bool reject{false};
+            std::atomic_uint rejected{0};
+        } hideGuard;
+        const auto hideProc = [](HWND hwnd, UINT message, WPARAM w, LPARAM l,
+                                 UINT_PTR, DWORD_PTR data) -> LRESULT {
+            auto& guard = *reinterpret_cast<HideGuard*>(data);
+            if (message == WM_WINDOWPOSCHANGING && guard.reject && l) {
+                auto* pos = reinterpret_cast<WINDOWPOS*>(l);
+                if (pos->flags & SWP_HIDEWINDOW) {
+                    pos->flags &= ~SWP_HIDEWINDOW;
+                    ++guard.rejected;
+                }
+            }
+            return DefSubclassProc(hwnd, message, w, l);
+        };
+        Check(WithPump([&] { return runtime.Start(preferences, callbacks); }),
+              "start before same-handle external show regression");
+        Check(!IsWindowVisible(list) && !runtime.Snapshot().scheduled,
+              "manual hide starts hidden and timer-free");
+        ShowWindow(list, SW_SHOW);
+        Check(PumpUntil([&] { return !IsWindowVisible(list); }),
+              "external show on the same desktop handle is re-hidden by event");
+        // The UI can see SW_HIDE before the worker has acknowledged it. Finish
+        // that request before the next scenario deliberately rejects a new hide.
+        Check(WithPump([&] { return runtime.Configure(preferences); }),
+              "first visibility acknowledgement finishes before testing rejection");
+        const auto recovered = runtime.Snapshot();
+        Check(recovered.preferences.manuallyHidden && !recovered.scheduled &&
+              recovered.error == DesktopIconsError::None && recovered.eventHooks == 1,
+              "same-handle re-hide preserves manual state and clears schedule");
+        Check(SetWindowSubclass(list, hideProc, 1, reinterpret_cast<DWORD_PTR>(&hideGuard)) != FALSE,
+              "install private hide rejection subclass");
+        hideGuard.reject = true;
+        ShowWindow(list, SW_SHOW);
+        Check(PumpUntil([&] {
+            return hideGuard.rejected.load()>0 && runtime.Snapshot().error == DesktopIconsError::Visibility;
+        }),
+              "failed re-hide reports visibility error");
+        const auto failed = runtime.Snapshot();
+        Check(IsWindowVisible(list) && failed.scheduled && failed.preferences.manuallyHidden,
+              "failed re-hide keeps retry scheduled without dropping manual state");
+        const auto rejectedAfterFailure = hideGuard.rejected.load();
+        Check(rejectedAfterFailure >= 1, "private hide rejection intercepted the hide request");
+        PumpUntil([] { return false; }, 250);
+        Check(hideGuard.rejected.load() == rejectedAfterFailure,
+              "failed re-hide backs off instead of busy-looping");
+        hideGuard.reject = false;
+        Check(PumpUntil([&] {
+            const auto state = runtime.Snapshot();
+            return !IsWindowVisible(list) && state.error == DesktopIconsError::None && !state.scheduled;
+        }), "re-hide retries after backoff and clears error without another event");
+        RemoveWindowSubclass(list, hideProc, 1);
+        Check(WithPump([&] { return runtime.Stop(); }) && IsWindowVisible(list),
+              "stop after same-handle re-hide restores desktop");
+    }
     preferences.manuallyHidden = false;
     Check(WithPump([&] { return runtime.Start(preferences, callbacks); }), "restart after conflict disappears");
     DestroyWindow(shell);

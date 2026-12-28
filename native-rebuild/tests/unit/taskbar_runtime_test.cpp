@@ -1,5 +1,6 @@
 #include "platform/windows/taskbar/taskbar_runtime.h"
 #include "platform/windows/taskbar/taskbar_core_process.h"
+#include "platform/windows/taskbar/explorer_taskbar.h"
 #include "vendor/nlohmann/json.hpp"
 #include <windows.h>
 #include <psapi.h>
@@ -19,6 +20,12 @@ using namespace lume::taskbar;
 using namespace lume::platform::windows;
 namespace {
 void Check(bool ok, const char* what) { if (!ok) { std::cerr << "FAIL: " << what << '\n'; std::exit(1); } }
+// Match the core reader even when a tray receiver owns the first Shell_TrayWnd.
+DWORD FixtureExplorerPid() {
+    DWORD pid = 0;
+    if (const auto bar = FindExplorerTaskbar()) GetWindowThreadProcessId(bar, &pid);
+    return pid;
+}
 struct CrashFixtureState {
     DWORD child = 0, createdLow = 0, createdHigh = 0, memberAtCreation = 0;
 };
@@ -418,7 +425,7 @@ LRESULT CALLBACK CoreFixtureWindow(HWND window, UINT message, WPARAM w, LPARAM l
     if (message == WM_TIMER && w == 1) { DestroyWindow(window); return 0; }
     if (message == WM_TIMER && w == 2) { PostQuitMessage(9); return 0; }
     if (message == WM_TIMER && w == 3 && fixture && !fixture->statusFile.empty()) {
-        DWORD explorer = 0; GetWindowThreadProcessId(FindWindowW(L"Shell_TrayWnd", nullptr), &explorer);
+        const DWORD explorer = FixtureExplorerPid();
         ++fixture->proofTicks;
         const bool applied = fixture->proofTicks >= 4 && explorer;
         const auto temporary = std::filesystem::path(fixture->statusFile.wstring() + L".tmp");
@@ -546,7 +553,7 @@ bool ProcessLifecycleRegression() {
              std::to_wstring(static_cast<int>(dialogError)) + L".json");
         TaskbarCoreProcessApi api;
         api.readDialogFailure = [&](DWORD pid) {
-            DWORD explorer = 0; GetWindowThreadProcessId(FindWindowW(L"Shell_TrayWnd", nullptr), &explorer);
+            const DWORD explorer = FixtureExplorerPid();
             std::ofstream stream(statusFile, std::ios::binary | std::ios::trunc);
             stream << nlohmann::json{{"schemaVersion", 1}, {"pid", pid}, {"explorerPid", explorer},
                 {"serviceReady", true}, {"effectStatus", "pending"}, {"stage", "synthetic-ready-after-dialog"},
@@ -603,7 +610,7 @@ bool ProcessLifecycleRegression() {
         TaskbarCoreProcessApi api;
         api.readDialogFailure = [&](DWORD pid) {
             if (healthy) return Error::None;
-            DWORD explorer = 0; GetWindowThreadProcessId(FindWindowW(L"Shell_TrayWnd", nullptr), &explorer);
+            const DWORD explorer = FixtureExplorerPid();
             std::ofstream stream(statusFile, std::ios::binary | std::ios::trunc);
             stream << nlohmann::json{{"schemaVersion", 1}, {"pid", pid}, {"explorerPid", explorer},
                 {"serviceReady", false}, {"effectStatus", "failed"}, {"stage", "synthetic-old-failure"},
@@ -787,7 +794,7 @@ bool DiagnosticReportRegression() {
         }, limits);
         Check(process.Start() == Error::None && process.Ready(), "real subprocess status handshake confirms service readiness");
         Check(process.Transparency().effectStatus != "inactive", "status channel is read instead of assuming effect from a tray window");
-        DWORD explorer = 0; GetWindowThreadProcessId(FindWindowW(L"Shell_TrayWnd", nullptr), &explorer);
+        const DWORD explorer = FixtureExplorerPid();
         if (explorer) Check(Wait([&] { return process.Transparency().effectStatus == "applied"; }, 1500), "real subprocess heartbeat updates synthetic effect evidence");
         Check(process.Stop(false) == Error::None, "status fixture exits through normal owned shutdown");
     }
@@ -832,6 +839,24 @@ int main(int count, char** args) {
     if (count == 3 && !std::strcmp(args[1], "--taskbar-core-fixture"))
         return RunCoreFixture(!std::strcmp(args[2], "never-ready"), {},
             !std::strcmp(args[2], "fail-close") ? 7 : 0);
+    // A fast exit can happen before Restore() has started a worker. Only a
+    // fake port and an in-memory journal participate in this regression.
+    for (const bool reject : {false, true}) {
+        Files data;
+        RecordStore store(data);
+        Record record; record.ownsAutoHide = true;
+        Check(store.Save("taskbar.json", record), "stage pending recovery without a worker");
+        Shared state; state.autoHide = true; state.failAutoHide = reject;
+        TaskbarRuntime early(TaskbarPaths{"taskbar.json", {}, {}}, {}, &data,
+            [&](const auto&, const auto& cancel) { return std::make_unique<Port>(state, cancel); });
+        Check(!early.Snapshot().worker && early.Shutdown() == !reject && state.autoHide == reject &&
+              early.Snapshot().state.pendingRecovery == reject &&
+              store.Load("taskbar.json").record.ownsAutoHide == reject,
+              "early exit restores or preserves the journal when Explorer refuses");
+        Check(early.Shutdown() == !reject && state.acquired == 1 && !early.Restore(),
+              "early shutdown result is stable and never starts a worker afterward");
+    }
+    if (count == 2 && !std::strcmp(args[1], "--early-shutdown-only")) return 0;
     Check(AtomicProcessRegression(), "atomic non-graphical subprocess regressions");
     Check(ProcessLifecycleRegression(), "real subprocess lifecycle regressions");
     Check(DiagnosticReportRegression(), "structured effect report regressions");

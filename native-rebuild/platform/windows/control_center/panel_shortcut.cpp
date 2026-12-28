@@ -105,7 +105,8 @@ LRESULT CALLBACK KeyboardHookProc(int code, WPARAM wParam, LPARAM lParam) {
                                 (key == PanelShortcutMachine::kVkLWin || key == PanelShortcutMachine::kVkRWin))
                                 state->winPress = state->gestures->Current();
                             ShortcutVerdict verdict =
-                                machine.Step(key, down, held, opts, injected);
+                                machine.Step(key, down, held, opts, injected,
+                                             static_cast<std::uint32_t>(info->time));
                             if (verdict.maskWinRelease) {
                                 verdict = machine.ConfirmMask(verdict, InjectMaskKey());
                             }

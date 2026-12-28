@@ -13,9 +13,9 @@ struct Text {
 };
 enum class RowKind : unsigned {
     Tray, Network, Paired, Output, Session, Plan, Option, Toggle, Usage, Limit, Reset, Search, Group, App,
-    Preedit, PowerMenu = 20, AppMenu,
+    Preedit, Display, PowerMenu = 20, AppMenu, PendingUpdate, TraySummary,
     Calendar = 40, Greeting, LongDate, Summary, Cell, Task, TaskTime, Notes, Sender, Subject, Body, Timestamp,
-    Track, Artist, Timer, QuickTile = 70
+    Track, Artist, Timer, Upcoming, QuickTile = 70
 };
 struct Row {
     Text name;
@@ -36,6 +36,7 @@ struct Snapshot {
     int wifi, bluetooth, brightness, mode, battery;
     unsigned ac, charging, saver, tilePage, readingBrightness;
     int passwordLength;
+    unsigned displays, adjusting;
 };
 struct Counts {
     unsigned page, tray, outputs, sessions, plans, brightness, battery, mode;
@@ -48,7 +49,7 @@ struct Hits {
     explicit Hits(PanelView& v) {
         // Only visible controls are exported, including at most 1 target per tray item.
         v.spots.resize(96 + 2 * v.start.size() + v.devices.tray.size() + v.devices.power.plans.size() +
-                       v.devices.outputs.size() + 2 * v.devices.mixer.size() + v.options.size());
+                       v.devices.outputs.size() + 2 * v.devices.mixer.size() + v.options.size() + v.displayNames.size());
         data = v.spots.data();
         capacity = v.spots.size();
     }
@@ -59,7 +60,7 @@ struct Hits {
         v.scrollLimit = limit;
     }
 };
-static_assert(sizeof(Row) == 48 && sizeof(Snapshot) == 232 && sizeof(Counts) == 32);
+static_assert(sizeof(Row) == 48 && sizeof(Snapshot) == 240 && sizeof(Counts) == 32);
 static_assert(sizeof(DockStatusLayout) == 144 && sizeof(PanelGeometry) == 60);
 static_assert(std::is_trivially_copyable_v<Spot> && sizeof(Spot) == 32 && sizeof(Hits) == 48);
 
@@ -88,9 +89,11 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
     rows.reserve(d.tray.size() + d.wireless.networks.size() + d.paired.size() +
                  d.outputs.size() + d.mixer.size() + d.power.plans.size() + v.options.size() + v.toggles.size() +
                  PanelView::TilesPerPage + v.usage.rings.size());
+    if (v.page == Page::Background && !v.traySummary.empty())
+        rows.push_back({v.traySummary, nullptr, 0, 0, RowKind::TraySummary, 0, 0, 0});
     if (v.page == Page::Background) for (const auto& item : d.tray) {
         const auto reg = item.registration;
-        Row r{item.label, nullptr, 0, 0, RowKind::Tray, 0,
+        Row r{item.hoverText.empty() ? item.label : item.hoverText, nullptr, 0, 0, RowKind::Tray, item.alert ? 1 : 0,
               static_cast<unsigned>(reg & 0xffffffffu), static_cast<unsigned>(reg >> 32)};
         const auto& image = item.image;
         if (HasPixels(image)) {
@@ -106,6 +109,8 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
         rows.push_back({device.name, nullptr, 0, 0, RowKind::Paired, device.battery.value_or(-1), device.connected, device.paired});
     for (const auto& out : d.outputs)
         rows.push_back({out.name, nullptr, 0, 0, RowKind::Output, 0, out.active, out.headphones});
+    for (std::size_t i = 0; i < v.displayNames.size(); ++i)
+        rows.push_back({v.displayNames[i], nullptr, 0, 0, RowKind::Display, 0, v.displayIndex == i, 0});
     for (const auto& app : d.mixer)
         rows.push_back({app.title, nullptr, 0, 0, RowKind::Session, app.volume, app.muted, 0});
     for (const auto& plan : d.power.plans)
@@ -115,7 +120,7 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
         rows.push_back({option.label, nullptr, 0, 0, RowKind::Option, radio(option.enabled), 0, 0});
     static const std::wstring empty;
     const auto visibleTiles = v.CurrentTiles();
-    if (v.page == Page::Main && !v.mixer) {
+    if (v.ShowingTiles()) {
         for (unsigned i = 0; i < visibleTiles.size(); ++i) {
             const unsigned slot = v.tilePage * PanelView::TilesPerPage + i;
             const auto preview = slot == v.tileTo ? v.tileFrom : slot == v.tileFrom ? v.tileTo : slot;
@@ -153,10 +158,12 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
         add(RowKind::LongDate, clock.date);
         add(RowKind::Summary, clock.summary, clock.selected.year * 12 + clock.selected.month - 1);
         add(RowKind::Timer, emptyName, clock.remaining, clock.timerTotal);
+        if (clock.upcomingIndex >= 0) add(RowKind::Upcoming, clock.upcoming, clock.upcomingIndex);
         const auto& track = clock.track;
         if (!track.id.empty()) {
             const auto& c = track.controls;
-            const auto flags = (track.playing ? 1u : 0u) | (c.previous ? 2u : 0u) | (c.next ? 4u : 0u);
+            const auto flags = (track.playing ? 1u : 0u) | (c.previous ? 2u : 0u) |
+                               (c.next ? 4u : 0u) | (track.canOpen ? 8u : 0u);
             Row row{track.title, nullptr, 0, 0, RowKind::Track, track.position, flags, static_cast<unsigned>(track.duration)};
             if (HasPixels(track.cover)) {
                 row.pixels = track.cover->pixels.data();
@@ -175,18 +182,19 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
             add(RowKind::TaskTime, task.time);
         }
         if (clock.notes) {
+            static const std::wstring unavailable = L"暂时无法打开此应用，点击重试";
             add(RowKind::Notes, emptyName, static_cast<int>(clock.notes->access));
             for (const auto& item : clock.notes->items) {
                 add(RowKind::Sender, item.app, 0, 0, item.id);
                 add(RowKind::Subject, item.title);
-                add(RowKind::Body, item.body);
+                add(RowKind::Body, clock.failedNote == item.id ? unavailable : item.body);
                 add(RowKind::Timestamp, item.time);
             }
         }
     }
     if (v.page == Page::Start) {
         rows.reserve(rows.size() + v.start.size() + 2);
-        rows.push_back({v.search, nullptr, 0, 0, RowKind::Search, 0, 0, 0});
+        rows.push_back({v.search, nullptr, 0, 0, RowKind::Search, 0, v.fileReads, 0});
         if (!v.preedit.empty())
             rows.push_back({v.preedit, nullptr, 0, 0, RowKind::Preedit, 0, 0, v.preeditCursor});
         for (const auto& tile : v.start) {
@@ -202,6 +210,8 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
             rows.push_back(row);
         }
     }
+    if (v.updatePending && (v.page == Page::Main || v.page == Page::Start))
+        rows.push_back({emptyName, nullptr, 0, 0, RowKind::PendingUpdate, 0, 0, 0});
     if (v.menu.owner.command == Command::SessionMenu && (v.page == Page::Main || v.page == Page::Start))
         rows.push_back({emptyName, nullptr, 0, 0, RowKind::PowerMenu, 0, v.menu.x, v.menu.y});
     if (v.menu.owner.command == Command::LaunchApp && v.page == Page::Start && v.menu.owner.index < v.start.size())
@@ -214,7 +224,7 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
             d.wireless.blocked, radio(d.wifi), radio(d.bluetooth), d.brightness.value_or(-1),
             d.power.mode ? static_cast<int>(*d.power.mode) : -1, s.batteryAvailable ? s.batteryPercent : -1,
             s.batteryAc, s.batteryCharging, s.batteryPowerSaver, v.tilePage, v.readingBrightness,
-            v.passwordLength ? static_cast<int>(*v.passwordLength) : -1};
+            v.passwordLength ? static_cast<int>(*v.passwordLength) : -1, v.displays, static_cast<unsigned>(v.adjusting)};
 }
 } // namespace
 
@@ -289,6 +299,12 @@ bool SmoothSurface::Scroll(PanelView& v, float delta) {
     return true;
 }
 
+RECT Spot::ScreenRect(const RECT& panel, unsigned dpi) const {
+    const auto px = [dpi](float dip) { return std::lround(dip * dpi / 96.f); };
+    return {panel.left + px(bounds.x), panel.top + px(bounds.y),
+            panel.left + px(bounds.x + bounds.width), panel.top + px(bounds.y + bounds.height)};
+}
+
 void PanelView::RestoreTiles(const std::vector<std::string>& ids) {
     static_assert(dock::QuickTileIds.size() == DefaultTiles.size());
     auto out = tileOrder.begin();
@@ -306,12 +322,12 @@ void PanelView::RestoreTiles(const std::vector<std::string>& ids) {
 PanelView::VisibleTiles PanelView::CurrentTiles() const {
     VisibleTiles result{};
     if (page == Page::Sound) result[0] = Command::Microphone;
-    else if (page == Page::Main && !mixer && tilePage < 2)
+    else if (ShowingTiles() && tilePage < 2)
         std::copy_n(tileOrder.begin() + tilePage * TilesPerPage, TilesPerPage, result.begin());
     return result;
 }
 unsigned PanelView::TileSlot(Target t) const {
-    if (page != Page::Main || mixer || menu.Open() || t.index != 0 || !Find(t)) return NoTile;
+    if (!ShowingTiles() || menu.Open() || t.index != 0 || !Find(t)) return NoTile;
     const auto it = std::find(tileOrder.begin(), tileOrder.end(), t.command);
     const auto i = static_cast<unsigned>(it - tileOrder.begin());
     return i / TilesPerPage == tilePage ? i : NoTile;
@@ -333,11 +349,11 @@ bool PanelView::DropTile(unsigned slot, const std::function<bool(const std::vect
     return true;
 }
 bool PanelView::InTiles(float x, float y) const {
-    if (page != Page::Main || mixer || menu.Open()) return false;
+    if (!ShowingTiles() || menu.Open()) return false;
     return x >= body.x && x < body.x + body.width && y >= body.y && y < body.y + body.height;
 }
 bool PanelView::ChangeTiles(int direction) {
-    if (page != Page::Main || mixer || menu.Open() || !direction) return false;
+    if (!ShowingTiles() || menu.Open() || !direction) return false;
     const auto next = static_cast<unsigned>(std::clamp(static_cast<int>(tilePage) + direction, 0, 1));
     if (tilePage == next) return false;
     tilePage = next;

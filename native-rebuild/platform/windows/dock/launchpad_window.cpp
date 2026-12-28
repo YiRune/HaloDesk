@@ -764,9 +764,14 @@ struct LaunchpadWindow::Impl {
     }
     int PageSize() const {const auto layout=CurrentLayout();return std::max(1,layout.columns*layout.rows);}
     int Pages() const { return std::max(1, static_cast<int>((shown.size() + PageSize() - 1) / PageSize())); }
-    std::vector<dock::Entry> PageEntries() const {
-        const auto preview = Preview();
-        const std::size_t begin = std::min(preview.size(), static_cast<std::size_t>(std::max(0, page)) * PageSize());
+    std::vector<dock::Entry> PageEntries(int offset = 0) const {
+        if (offset < -page || offset >= Pages() - page) return {};
+        // The ordinary paint and hover paths only need one slice. A live drag
+        // is the only case in which the arranged order can differ from shown.
+        const bool arranging = dragged >= 0 && drop >= 0;
+        const auto reordered = arranging ? Preview() : std::vector<dock::Entry>{};
+        const auto& preview = arranging ? reordered : shown;
+        const std::size_t begin = std::min(preview.size(), static_cast<std::size_t>(page + offset) * PageSize());
         const std::size_t end = std::min(preview.size(), begin + PageSize());
         return {preview.begin() + static_cast<std::ptrdiff_t>(begin), preview.begin() + static_cast<std::ptrdiff_t>(end)};
     }
@@ -881,6 +886,9 @@ struct LaunchpadWindow::Impl {
         return true;
     }
     void Filter() {
+        auto changed = ScopeExit([this] {
+            if (visible && !closing && ports.pageChanged) ports.pageChanged();
+        });
         calcResult = {};
         calcSelected = false;
         calcCopied = false;
@@ -1307,6 +1315,8 @@ struct LaunchpadWindow::Impl {
             presence = {};
             return true;
         }
+        // Reopening can reverse an in-flight close on the same layered HWND.
+        SetWindowLongPtrW(window, GWL_EXSTYLE, GetWindowLongPtrW(window, GWL_EXSTYLE) & ~LONG_PTR{WS_EX_TRANSPARENT});
         window_layer::SetAboveApplications(window, true);
         SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
         ShowWindow(window, SW_SHOW);
@@ -1338,6 +1348,9 @@ struct LaunchpadWindow::Impl {
         }
         HideGhost();
         FreezeSearch();
+        // The closing frame travels back across the launch icon. Even a
+        // near-invisible layered pixel otherwise steals hover from the Dock.
+        if (window) SetWindowLongPtrW(window, GWL_EXSTYLE, GetWindowLongPtrW(window, GWL_EXSTYLE) | WS_EX_TRANSPARENT);
         // Retain the same text/selection as the live EDIT throughout closing.
         Paint();
         visible = false;
@@ -1911,7 +1924,7 @@ struct LaunchpadWindow::Impl {
             if (closeStageFrames++ == 1) {
                 const POINT at{final.left, final.top};
                 const SIZE finalSize{final.right - final.left, final.bottom - final.top};
-                // Closing: let the pointer through to what lies beneath.
+                // Only the glass remains visible. Input already passed through at Hide().
                 if (!surface.Compose(window, at, finalSize, {}, 1)) return false;
             }
         } else if (stageHandoff) {
@@ -2075,6 +2088,7 @@ struct LaunchpadWindow::Impl {
         if (next == page) return;
         const int moved = next - page;
         page = next;
+        if (visible && ports.pageChanged) ports.pageChanged();
         hover = -1;
         const int streak = wheelPager.RecordTurn(moved, AnimationSeconds());
         const float dir = moved > 0 ? 1.f : -1.f;
@@ -2719,6 +2733,9 @@ struct LaunchpadWindow::Impl {
         }
         if (!self) return DefWindowProcW(hwnd, message, w, l);
         switch (message) {
+        case WM_NCHITTEST:
+            if (!self->visible || self->closing) return HTTRANSPARENT;
+            break;
         case WM_CANCELMODE:
             if(window_layer::Suppressed(hwnd)) {
                 self->HideGhost();self->FreezeSearch();self->pressed=self->dragged=self->drop=-1;
@@ -3137,7 +3154,7 @@ void LaunchpadWindow::BeginRename(std::string id, std::string title) {
 }
 int LaunchpadWindow::Page() const { return impl_->page; }
 int LaunchpadWindow::Pages() const { return impl_->Pages(); }
-std::vector<dock::Entry> LaunchpadWindow::PageEntries() const { return impl_->PageEntries(); }
+std::vector<dock::Entry> LaunchpadWindow::PageEntries(int offset) const { return impl_->PageEntries(offset); }
 void LaunchpadWindow::Turn(int delta) { impl_->Turn(delta); }
 void LaunchpadWindow::Invalidate() {
     if (!impl_->visible && !impl_->closing) return;

@@ -14,7 +14,7 @@ namespace detail {
 // Internal resource planning: visible icons first, nearby prefetch within the
 // existing cache budget. Collection capacity is independent of this window.
 std::vector<std::wstring> OrganizerIconPathsForViewport(const organizer::Collection&,
-    const platform::windows::OrganizerLayout&);
+    const platform::windows::OrganizerLayout&,std::size_t* visibleCount=nullptr);
 }
 class OrganizerSession final {
 public:

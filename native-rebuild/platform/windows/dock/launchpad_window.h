@@ -43,6 +43,8 @@ struct LaunchpadPorts {
     std::function<bool(const std::string& text)> copyText;
     // Optional: execute a matched `>` quick command.
     std::function<void(dock::QuickCommandId)> runQuickCommand;
+    // Page turns and search results change icon demand without a visibility change.
+    std::function<void()> pageChanged;
 };
 // A paged glass grid above the Dock with a native search box. It springs open
 // from the Dock and fades out on close. Items can be dragged to rearrange,
@@ -97,7 +99,7 @@ public:
     void BeginRename(std::string id, std::string title);
     int Page() const;
     int Pages() const;
-    std::vector<dock::Entry> PageEntries() const;
+    std::vector<dock::Entry> PageEntries(int offset = 0) const;
     void Turn(int delta);
     // Testing: true while the open/close or item springs are moving.
     bool Animating() const;

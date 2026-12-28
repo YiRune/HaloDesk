@@ -43,6 +43,10 @@ int main() {
     Check(defaultEnabled.ManualToggle(o) == Change::HideManually,
           "double-click hiding remains available without automatic hiding");
     o.visible = false; defaultEnabled.Confirm(Change::HideManually, o);
+    auto shownAgain = o;
+    shownAgain.visible = true;
+    Check(defaultEnabled.Tick(shownAgain) == Change::HideManually && !defaultEnabled.NextWake(shownAgain),
+          "a refresh cannot cancel manual hide with idle hiding disabled");
     Check(defaultEnabled.ManualToggle(o) == Change::ShowManually,
           "double-click can restore manually hidden icons");
     o.visible = true;
@@ -74,6 +78,12 @@ int main() {
     Check(policy.Settings().manuallyHidden && !policy.NextWake(o) &&
           policy.Tick(o) == Change::None && policy.DesktopInput(o, true) == Change::None,
           "manually hidden icons ignore all input and need no timer");
+    o.visible = true; o.inputKnown = false; o.fullscreen = true;
+    Check(policy.Tick(o) == Change::HideManually && !policy.AutoHidden() && !policy.NextWake(o),
+          "manual hide overrides external show regardless of auto-hide, input or fullscreen");
+    o.visible = false; o.inputKnown = true; o.fullscreen = false;
+    Check(policy.Tick(o) == Change::None && policy.DesktopInput(o, true) == Change::None && !policy.NextWake(o),
+          "confirmed manual hide with auto-hide enabled stays silent and timer-free");
     Check(policy.ManualToggle(o) == Change::ShowManually, "hidden desktop can be toggled visible");
     o.visible = true; policy.Confirm(Change::ShowManually, o);
     Check(!policy.Settings().manuallyHidden, "manual show clears saved hide preference");
@@ -95,10 +105,26 @@ int main() {
     Check(!policy.NextWake(o) && policy.Tick(o) == Change::None &&
           policy.DesktopInput(o, true) == Change::None, "disabled restore has no polling");
     Check(policy.Stop(o) == Change::RestoreOnStop, "unload restores hidden icons");
+    o.visible = true;
+    Check(policy.Tick(o) == Change::HideAutomatically,
+          "an Explorer refresh cannot restore auto-hidden icons when input restore is off");
+    o.visible = false;
+    policy.Confirm(Change::HideAutomatically, o);
+    Check(policy.ManualToggle(o) == Change::ShowManually, "manual show remains available after refresh");
 
     Policy external(Enabled());
     Check(external.Tick(o) == Change::None && !external.NextWake(o),
           "external hidden state is not claimed as auto-hidden");
+    o.visible = true;
+    o.lastInput = 10000; o.now = 15000;
+    ConfirmHide(external, o);
+    auto forceManual = external.Settings(); forceManual.manuallyHidden = true;
+    Check(external.Configure(forceManual) && !external.AutoHidden() &&
+          external.DesktopInput(o, true) == Change::None && !external.NextWake(o),
+          "configuring manual hide clears auto-hide ownership");
+    o.visible = false;
+    Check(external.Tick(o) == Change::None, "manual hide never restores automatically");
+    o.visible = true;
     o.available = false;
     Check(external.Tick(o) == Change::None && external.ManualToggle(o) == Change::None &&
           external.Stop(o) == Change::None && !external.NextWake(o), "missing desktop has no visibility work");

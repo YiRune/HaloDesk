@@ -3,6 +3,7 @@
 #include "platform/windows/control_center/panel_feed.h"
 #include "platform/windows/control_center/panel_accent.h"
 #include "platform/windows/control_center/panel_antigravity.h"
+#include "platform/windows/control_center/panel_session_menu.h"
 #include <cmath>
 #include <ctime>
 
@@ -41,6 +42,45 @@ std::wstring UsageCaption(const UsageWindow& window) {
     else if (split != std::wstring::npos) caption += L" · " + window.label.substr(split + 3);
     return caption;
 }
+void UsageResets::Observe(const std::vector<UsageWindow>& windows, std::int64_t now) {
+    for (const auto& w : windows) {
+        if (w.provider.empty() || w.resetsAt <= now || !std::isfinite(w.used)) continue;
+        // A new snapshot can arrive just before the Dock's next status tick.
+        // Keep any due window until TakeDue has consumed it.
+        const auto it = std::find_if(pending_.begin(), pending_.end(), [&](const auto& prev) {
+            return prev.resetsAt > now && prev.provider == w.provider &&
+                   prev.label == w.label && prev.seconds == w.seconds;
+        });
+        if (it != pending_.end()) *it = w;
+        else if (pending_.size() < 128) pending_.push_back(w);
+    }
+}
+
+std::vector<UsageWindow> UsageResets::TakeDue(std::int64_t now) {
+    std::vector<UsageWindow> due;
+    pending_.erase(std::remove_if(pending_.begin(), pending_.end(), [&](const auto& window) {
+        if (window.resetsAt > now) return false;
+        // No backlog on resume and no alerts for windows that were unused.
+        if (now - window.resetsAt <= 120 && window.used > 0) due.push_back(window);
+        return true;
+    }), pending_.end());
+    return due;
+}
+
+std::vector<std::wstring> PanelFeed::TakeResetCaptions() {
+    const auto now = std::time(nullptr);
+    std::vector<std::wstring> captions;
+    for (const auto& window : resets_.TakeDue(now)) {
+        const auto caption = UsageCaption(window);
+        if (std::find(captions.begin(), captions.end(), caption) == captions.end()) captions.push_back(caption);
+        if (window.provider == L"Antigravity") {
+            if (!summary_.refreshing) cliDue_ = std::min(cliDue_, refreshDue_);
+        } else localDue_ = 0;
+    }
+    if (!captions.empty()) Publish();
+    return captions;
+}
+
 void PanelFeed::Publish() {
     const auto now = std::time(nullptr);
     auto list = std::make_shared<std::vector<UsageLine>>();
@@ -61,7 +101,25 @@ void PanelFeed::Publish() {
     summary_.used = peak;
 }
 
+void PanelFeed::CheckUpdates(HWND owner, UINT message, bool opening) {
+    const auto now = GetTickCount64();
+    // Keep a warm snapshot without probing WUA on every Dock status tick.
+    static constexpr ULONGLONG interval = 120000, onOpen = 15000;
+    if (checkingUpdates_ || now + (opening ? interval - onOpen : 0) < updateDue_) return;
+    if (!backend_) backend_ = std::make_shared<Backend>(message);
+    checkingUpdates_ = true;
+    backend_->Async(owner, [this] {
+        const auto pending = WindowsUpdatePending();
+        return [this, pending] {
+            updatePending_ = pending;
+            checkingUpdates_ = false;
+            updateDue_ = GetTickCount64() + interval;
+        };
+    });
+}
+
 void PanelFeed::Poll(HWND owner, UINT message, bool refresh) {
+    CheckUpdates(owner, message);
     const auto now = GetTickCount64();
     if (refresh && now >= refreshDue_) {
         localDue_ = cliDue_ = 0;
@@ -82,6 +140,7 @@ void PanelFeed::Poll(HWND owner, UINT message, bool refresh) {
             try { local = ReadUsage(); } catch (...) {}
             return [this, data = std::move(local)]() mutable {
                 local_ = std::move(data);
+                resets_.Observe(local_, std::time(nullptr));
                 Publish();
             };
         });
@@ -99,6 +158,7 @@ void PanelFeed::Poll(HWND owner, UINT message, bool refresh) {
                 // Retry without waiting a whole normal background interval.
                 if (summary_.cliUnavailable) cliDue_ = GetTickCount64() + 120000;
                 cli_ = std::move(data);
+                resets_.Observe(cli_, std::time(nullptr));
                 summary_.refreshing = false;
                 Publish();
             };
@@ -112,8 +172,11 @@ void PanelFeed::Stop() {
     if (backend_) backend_->Begin();
     backend_.reset();
     accentDue_ = localDue_ = cliDue_ = refreshDue_ = 0;
+    updateDue_ = 0;
+    checkingUpdates_ = updatePending_ = false;
     local_.clear();
     cli_.clear();
+    resets_ = {};
     summary_ = {};
 }
 } // namespace lume::platform::windows::control_center

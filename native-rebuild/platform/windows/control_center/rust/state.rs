@@ -13,10 +13,12 @@ pub enum Command {
     Privacy, Network, Output, Mode, Plan, ChannelMute, Appearance,
     TilePage, RetryBrightness, Connect, CancelConnect, Pair, Airplane, Hotspot,
     Vpn, EnergySaver, Nearby, Captions, Project, Rotation, Option, Microphone,
-    RefreshUsage, LaunchApp, StartSearch, ClearSearch, StartPin, OpenCategory, CloseCategory,
+    RefreshUsage, LaunchApp, StartSearch, ClearSearch, StartPin, OpenCategory, CloseCategory, WindowsStart,
+    Displays, SelectDisplay,
     DismissPopup = 70, MenuLaunch, MenuPin, SessionLock, SessionSleep, SessionSignOut, SessionRestart, SessionShutDown,
     CategoryTitle,
     MenuRunAsAdmin = 79, MenuDockPin, MenuOpenLocation, MenuUninstall, MenuMoreOptions,
+    UpdateRestart, UpdateShutDown,
     CalendarStep = 90, CalendarZoom, CalendarToday, CalendarPick, CalendarExpand, ClockTab,
     TimeSettings, FocusMinutes, NotificationCenter, NotificationAccess, NotificationPrivacy,
     NoteOpen, NoteDismiss, NotesClear, TaskToggle, TaskEdit, TaskAdd,
@@ -56,7 +58,7 @@ pub struct Sound {
     pub available: bool, pub volume: f32, pub muted: bool,
     pub device: usize, pub devices: Vec<Output>, pub sessions: Vec<Session>,
 }
-pub struct Tray { pub id: u64, pub tip: String, pub image: Option<Rc<Bitmap>> }
+pub struct Tray { pub id: u64, pub tip: String, pub image: Option<Rc<Bitmap>>, pub alert: bool }
 pub enum IconRef { Tray(usize), App(usize) }
 pub const APP_MENU_RUN_AS_ADMIN: u32 = 1 << 0;
 pub const APP_MENU_DOCK_PIN: u32 = 1 << 1;
@@ -79,6 +81,7 @@ pub struct Usage { pub rings: [Option<f32>; 3], pub refreshing: bool, pub cli_un
 #[derive(Default)]
 pub struct Start {
     pub query: String, pub preedit: String, pub cursor: usize,
+    pub looking_for_files: bool,
     pub category: Option<usize>, pub tiles: Vec<AppTile>,
 }
 
@@ -87,12 +90,15 @@ pub struct State {
     // Original hit command, preview command and drag highlight for the visible page.
     pub quick_tiles: Vec<(u32, u32, u32)>,
     pub menu: Option<(Menu, f32, f32)>,
+    pub update_pending: bool,
+    pub tray_summary: String,
     pub usage: Usage, pub start: Start, pub page: Quick,
     pub tile_page: u32, pub reading_brightness: bool, pub password_length: Option<usize>,
     pub options: Vec<(String, Option<bool>)>, pub toggles: Vec<(u32, bool)>,
     pub pal: Palette, pub net: Net, pub sound: Sound, pub battery: Option<Battery>,
     pub screens: Vec<Screen>, pub mode: Option<Mode>, pub plans: Vec<Plan>, pub tray: Vec<Tray>,
     pub quiet: bool, pub focus: bool, pub mixer: bool, pub message: String,
+    pub displays: bool, pub display_names: Vec<(String, bool)>, pub adjusting: u32,
     pub date: String, pub time: String, pub ime: String, pub input: String, pub battery_time: String,
     pub layout: crate::snapshot::StatusLayout,
 }

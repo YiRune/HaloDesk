@@ -30,9 +30,9 @@ $ui = Join-Path $source 'ui'
 # Positive lists only. "isolated" CTest labels alone do not rule out SendInput.
 # Check both the entry point and its arguments before admitting a new test.
 $core = @'
-panel-wireless panel-usage panel-antigravity panel-shortcut panel-start dock-model dock-reflection dock-quick_panel launchpad-wheel island-notification-preferences
+panel-wireless panel-usage panel-antigravity panel-shortcut panel-start frame-clock dock-model dock-reflection dock-quick_panel launchpad-wheel island-notification-preferences
 island-reminder-scheduler island-shape-mask island-almanac organizer-model organizer-interaction
-desktop-icons-policy desktop-icons-store taskbar-controller taskbar-store device-battery-model
+desktop-icons-policy desktop-icons-store taskbar-controller taskbar-store taskbar-port taskbar-early-shutdown device-battery-model
 music-model home-screen-model settings-store json-settings-codec widget-preferences
 calendar-model lunar-calendar almanac calendar-settings calendar-controller calendar-page-state
 calendar-preferences-codec calendar-preferences-store calendar-preferences-file calendar-todo-draft
@@ -41,7 +41,7 @@ icon-art static-wallpaper-image calendar-layout calendar-todo-form_layout calend
 calendar-antialias organizer-motion source-boundaries
 '@ -split '\s+'
 $privateDesktop = @'
-dock-tray_host dock-window-isolated dock-application-layer dock-context-menu launchpad-diagnostics dock-interaction launchpad-collection
+taskbar-visibility dock-tray_host dock-window-isolated dock-application-layer dock-context-menu launchpad-diagnostics dock-interaction launchpad-collection
 dynamic-island island-reminder-history island-animation-updates island-content-motion island-notification-session
 '@ -split '\s+'
 $node = @'

@@ -16,7 +16,11 @@ inline std::optional<taskbar::Preferences> TaskbarPreferencesForPage(
         case PageCommand::TaskbarHideFully:next.hideBehavior=taskbar::HideBehavior::FullyHidden;break;
         case PageCommand::TaskbarHideAuto:next.hideBehavior=taskbar::HideBehavior::AutoHide;break;
         case PageCommand::TaskbarReset:{
-            const bool enabled=next.enabled;next={};next.enabled=enabled;break;
+            const bool enabled=next.enabled;
+            const bool keepTransparencyOff=taskbar::TaskbarResetPreservesTransparencyOff(next);
+            next={};next.enabled=enabled;
+            if(keepTransparencyOff)next.transparentTaskbar=false;
+            break;
         }
         default:return {};
     }

@@ -1,5 +1,6 @@
 #include "platform/windows/dock/dock_desktop_layer.h"
 #include "platform/windows/lume_window_ids.h"
+#include "platform/windows/taskbar/explorer_taskbar.h"
 #include "platform/windows/widget_ui/desktop_level.h"
 #include <dwmapi.h>
 #include <algorithm>
@@ -31,6 +32,12 @@ bool ShellDesktop(HWND window, HWND host, DWORD shellPid) {
     wchar_t name[32]{};
     return GetClassNameW(window, name, 32) &&
            (wcscmp(name, L"WorkerW") == 0 || wcscmp(name, L"Progman") == 0);
+}
+// Explorer taskbars (primary or secondary) may momentarily fail
+// window_layer::ShellSurface() when GetShellWindow() is unavailable during
+// shell restart or taskbar restoration. Never treat them as normal apps.
+bool ShellOrTaskbar(HWND window) {
+    return window_layer::ShellSurface(window) || IsExplorerTaskbar(window);
 }
 // Ordinary applications cover a resident Dock through z-order, never SW_HIDE.
 // Only the shared foreground fullscreen/exclusive policy suppresses its monitor.
@@ -87,7 +94,7 @@ HWND ResolveForegroundApp(HWND host, DWORD shellPid) {
     for (int hop = 0; fg && hop < 2; ++hop) {
         if (!IsWindowVisible(fg) || IsIconic(fg)) return nullptr;
         if (OwnOverlay(fg) || ShellDesktop(fg, host, shellPid) ||
-            desktop_level::NotificationSink(fg) || window_layer::ShellSurface(fg)) return nullptr;
+            desktop_level::NotificationSink(fg) || ShellOrTaskbar(fg)) return nullptr;
         DWORD cloaked = 0;
         if (SUCCEEDED(DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return nullptr;
         const LONG_PTR exStyle = GetWindowLongPtrW(fg, GWL_EXSTYLE);
@@ -164,7 +171,7 @@ bool AnyWindowObscuresDock(HWND bar, HWND host, const RECT* restBounds) {
         if (p.desktop && window == p.host) return FALSE;
         if (!IsWindowVisible(window) || IsIconic(window)) return TRUE;
         if (OwnOverlay(window) || ShellDesktop(window, p.host, p.shellPid) ||
-            desktop_level::NotificationSink(window) || window_layer::ShellSurface(window)) return TRUE;
+            desktop_level::NotificationSink(window) || ShellOrTaskbar(window)) return TRUE;
         DWORD cloaked = 0;
         if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return TRUE;
         const LONG_PTR exStyle = GetWindowLongPtrW(window, GWL_EXSTYLE);
@@ -212,7 +219,7 @@ DesktopScan ScanDesktop(HWND bar, HWND host, const RECT* restBounds, bool checkO
         DWORD cloaked = 0;
         if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return TRUE;
         const LONG_PTR exStyle = GetWindowLongPtrW(window, GWL_EXSTYLE);
-        if (s.checkOverlap && !window_layer::ShellSurface(window) && !IgnoredOverlayOrPopup(window, exStyle)) {
+        if (s.checkOverlap && !ShellOrTaskbar(window) && !IgnoredOverlayOrPopup(window, exStyle)) {
             if (WindowOverlapsDock(window, s.dockRect, s.target)) {
                 // Any visible normal window overlapping the Dock triggers smart auto-hide
                 // (not only the foreground window), preventing the Dock from ever appearing
@@ -341,7 +348,7 @@ void DockDesktopLayer::UpdateLocationHook(HWND foreground) {
     // Keep the existing process hook intact when focus briefly touches our own
     // overlays, the desktop host, or shell surfaces so dragging never goes blind.
     if (!pid || pid == GetCurrentProcessId() ||
-        foreground == desktop_level::Host() || window_layer::ShellSurface(foreground)) {
+        foreground == desktop_level::Host() || ShellOrTaskbar(foreground)) {
         return;
     }
     if (locationHook_ && pid == locationPid_) return;
@@ -391,7 +398,7 @@ void CALLBACK DockDesktopLayer::Event(HWINEVENTHOOK hook, DWORD event, HWND wind
     if (event == EVENT_OBJECT_LOCATIONCHANGE) {
         if (object != OBJID_WINDOW || child != CHILDID_SELF) return;
         if (!window || !IsWindow(window) || window == GetDesktopWindow() || GetAncestor(window, GA_ROOT) != window) return;
-        if (!IsWindowVisible(window) || IsIconic(window) || window_layer::ShellSurface(window)) return;
+        if (!IsWindowVisible(window) || IsIconic(window) || ShellOrTaskbar(window)) return;
         if (OwnOverlay(window)) return;
         bool hasTarget = false;
         for (auto* watcher : watchers)
@@ -440,7 +447,7 @@ void CALLBACK DockDesktopLayer::Event(HWINEVENTHOOK hook, DWORD event, HWND wind
         if (object != OBJID_WINDOW || child != CHILDID_SELF) return;
         if (IsWindow(window) && window != GetDesktopWindow() && GetAncestor(window, GA_ROOT) != window) return;
         if (OwnOverlay(window)) return;  // our own placements cannot feed back
-        if (event != EVENT_OBJECT_DESTROY && IsWindow(window) && window_layer::ShellSurface(window)) return;
+        if (event != EVENT_OBJECT_DESTROY && IsWindow(window) && ShellOrTaskbar(window)) return;
     }
     const bool highFreqObject = event == EVENT_OBJECT_REORDER;
     for (auto* watcher : watchers)

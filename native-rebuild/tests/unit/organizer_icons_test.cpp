@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
+#include <mutex>
 #include <thread>
 #include "organizer_viewport_test.h"
 using namespace lume::platform::windows;
@@ -17,6 +18,185 @@ template<class F>bool Until(F&& condition){
 }
 }
 int main(){
+    {
+        const HWND shelf=reinterpret_cast<HWND>(std::uintptr_t{11});
+        const HWND bar=reinterpret_cast<HWND>(std::uintptr_t{12});
+        const std::vector<std::wstring> paths{L"C:\\warm.lnk"};
+        const auto smallIcon=std::make_shared<const WidgetBitmap>(WidgetBitmap{1,1,{0xff224466}});
+        const auto large=std::make_shared<const WidgetBitmap>(WidgetBitmap{1,1,{0xff6688aa}});
+        std::atomic_uint low{0},high{0},paint{0};
+        std::atomic<ULONGLONG> now{100};
+        OrganizerIconCache cache(OrganizerIconCache::SharedTag{},
+            [&](const auto&,const auto&,unsigned side){
+                if(side==64){++low;return smallIcon;}
+                Check(side==128,"upgrade retains the largest shared request");
+                return ++high<=2?std::shared_ptr<const WidgetBitmap>{}:large;
+            },[&]{return now.load();});
+        Check(cache.SetViewport(shelf,paths,1,{},64)&&
+              Until([&]{return OrganizerIconCache::ActiveWorkers()==0&&cache.Find(paths.front())==smallIcon;}),
+              "cold extraction works with no notification callback");
+        const auto notify=[&]{++paint;};
+        Check(cache.SetViewport(shelf,paths,1,notify,64)&&paint==1&&
+              cache.SetViewport(shelf,paths,1,notify,64)&&paint==1&&low==1,
+              "subscribing after completion invalidates once without a new decode");
+        Check(cache.SetViewport(bar,paths,1,{},128)&&
+              Until([&]{return OrganizerIconCache::ActiveWorkers()==0&&high==2;})&&
+              cache.Find(paths.front())==smallIcon&&paint==2&&cache.NextRetryDelayMs(bar)==5000u,
+              "failed upgrade retains the old icon and a recovery deadline");
+        now=5100;
+        Check(cache.RetryMissing()&&Until([&]{return OrganizerIconCache::ActiveWorkers()==0&&paint==3;})&&
+              cache.Find(paths.front())==large&&!cache.NextRetryDelayMs(bar)&&high==3,
+              "upgrade recovers without opening another UI");
+        Check(cache.SetViewport(shelf,paths,1,notify,64)&&cache.Find(paths.front())==large&&
+              low==1&&high==3&&paint==3,"smaller requests do not overwrite recovered pixels");
+    }
+    {
+        // The organizer's first two icons must survive a large prefetch
+        // batch owned by another window and a Dock helper teardown.
+        const auto pixel=std::make_shared<const WidgetBitmap>(WidgetBitmap{1,1,{0xff4477aa}});
+        const HWND organizer=reinterpret_cast<HWND>(std::uintptr_t{1});
+        const HWND dock=reinterpret_cast<HWND>(std::uintptr_t{2});
+        std::atomic_uint shown{0},bar{0},calls{0};
+        OrganizerIconCache shared(OrganizerIconCache::SharedTag{},
+            [&](const std::wstring&,const std::atomic_bool&,unsigned side){
+                Check(side<=128,"shared cache keeps the resolution limit");
+                ++calls;return pixel;
+            });
+        const std::vector<std::wstring> visible{L"C:\\first.lnk",L"C:\\second.lnk"};
+        Check(shared.SetViewport(organizer,visible,visible.size(),[&]{++shown;},64),"subscribe visible group");
+        Check(Until([&]{return shown==2&&OrganizerIconCache::ActiveWorkers()==0;}),"both visible icons ready");
+        auto batch=visible;
+        for(int i=0;i<120;++i)batch.push_back(L"C:\\prefetch"+std::to_wstring(i)+L".exe");
+        Check(shared.SetViewport(dock,batch,3,[&]{++bar;},192),"second viewport and background prefetch");
+        Check(Until([&]{return calls==124&&OrganizerIconCache::ActiveWorkers()==0;}),"finite cross-window batch");
+        Check(shown==4&&bar==3&&shared.CachedPaths()<=96&&shared.Find(visible[0])&&shared.Find(visible[1])&&
+              shared.Find(batch[2]),"prefetch cannot displace live icons or suppress another window's redraw");
+        shared.ReleaseViewport(dock);
+        Check(shared.Invalidate(visible)&&Until([&]{return shown==6&&OrganizerIconCache::ActiveWorkers()==0;})&&bar==3,
+              "detaching the Dock preserves organizer subscriptions");
+        Check(shared.SetViewport(organizer,batch,batch.size(),[&]{++shown;},64)&&
+              Until([&]{return shared.CachedPaths()==batch.size()&&OrganizerIconCache::ActiveWorkers()==0;}),
+              "a large visible grid fits without evicting its first cells");
+        shared.ReleaseViewport(organizer);
+        Check(shared.CachedPaths()<=96,"visible overflow is reclaimed after the last window closes");
+    }
+    {
+        // A miss in a prefetched tab has no completion callback. Switching
+        // to that tab must attach the new owner even before cooldown expires.
+        const HWND organizer=reinterpret_cast<HWND>(std::uintptr_t{3});
+        const HWND dock=reinterpret_cast<HWND>(std::uintptr_t{4});
+        std::atomic_uint attempts{0},notices{0};
+        std::atomic<ULONGLONG> clockMs{0};
+        const auto bitmap=std::make_shared<const WidgetBitmap>(WidgetBitmap{1,1,{0xff2266bb}});
+        OrganizerIconCache shared(OrganizerIconCache::SharedTag{},
+            [&](const std::wstring&,const std::atomic_bool&,unsigned side){
+                Check(side==96,"retry keeps requested pixel size");
+                return ++attempts<=4?std::shared_ptr<const WidgetBitmap>{}:bitmap;
+            },[&]{return clockMs.load();});
+        const std::vector<std::wstring> paths{L"C:\\cold.lnk"};
+        Check(shared.SetViewport(dock,paths,0,{},96)&&
+              Until([&]{return attempts==2&&OrganizerIconCache::ActiveWorkers()==0;}),"prefetch stores a bounded miss");
+        Check(shared.SetViewport(organizer,paths,1,[&]{++notices;},96),"activate a tab with a cached miss");
+        shared.ReleaseViewport(dock);
+        Check(!shared.NextRetryDelayMs(dock),"unsubscribed owner reports no retry delay");
+        const auto firstDelay=shared.NextRetryDelayMs(organizer);
+        Check(firstDelay==5000u,"visible miss exposes initial 5s cooldown");
+        Check(shared.RetryMissing()&&attempts==2&&notices==0,"no immediate retries during cooldown");
+        clockMs=10500;
+        Check(shared.RetryMissing()&&Until([&]{return notices==1&&OrganizerIconCache::ActiveWorkers()==0;})&&
+              shared.NextRetryDelayMs(organizer)==30000u,"late second batch schedules a fresh cooldown");
+        clockMs=35700;
+        Check(shared.NextRetryDelayMs(organizer)==4800u&&shared.RetryMissing()&&attempts==4,
+              "last retry stays scheduled past the former polling window");
+        clockMs=40500;
+        Check(shared.RetryMissing()&&Until([&]{return notices==2&&OrganizerIconCache::ActiveWorkers()==0;})&&
+              shared.Find(paths[0])==bitmap&&attempts==5,"visible icon recovers without launching its app");
+        Check(!shared.NextRetryDelayMs(organizer),"recovered icon clears pending retry delay");
+        shared.ReleaseViewport(organizer);
+    }
+    {
+        // A single bad/unsupported path must never drop the rest of the
+        // viewport batch, and a failing visible icon must expose its 30s
+        // cooldown accurately without being starved by offscreen prefetch.
+        const HWND organizer=reinterpret_cast<HWND>(std::uintptr_t{5});
+        const HWND other=reinterpret_cast<HWND>(std::uintptr_t{6});
+        const auto pixel=std::make_shared<const WidgetBitmap>(WidgetBitmap{1,1,{0xff3388cc}});
+        std::atomic_uint validCalls{0},missCalls{0};
+        std::atomic<ULONGLONG> clockMs{0};
+        OrganizerIconCache resilient(OrganizerIconCache::SharedTag{},
+            [&](const std::wstring& path,const std::atomic_bool&,unsigned){
+                if(path==L"C:\\always-miss.lnk"){++missCalls;return std::shared_ptr<const WidgetBitmap>{};}
+                ++validCalls;return pixel;
+            },[&]{return clockMs.load();});
+        const std::vector<std::wstring> mixed{
+            L"\\\\server\\share\\bad.lnk",L"",L"C:\\always-miss.lnk",L"C:\\good-visible.lnk",L"C:\\good-prefetch.lnk"
+        };
+        Check(resilient.SetViewport(organizer,mixed,4,[&]{},64),
+              "invalid paths in a viewport batch do not fail valid items");
+        Check(Until([&]{return validCalls==2&&missCalls==2&&OrganizerIconCache::ActiveWorkers()==0;}),
+              "valid icons load and missing icon finishes its initial retry pair");
+        Check(resilient.Find(L"C:\\good-visible.lnk")==pixel&&resilient.Find(L"C:\\good-prefetch.lnk")==pixel,
+              "valid icons survive invalid siblings");
+        Check(!resilient.NextRetryDelayMs(other),"unrelated viewport sees no retry delay");
+        const auto cooldown1=resilient.NextRetryDelayMs(organizer);
+        Check(cooldown1&&*cooldown1<=5100,"initial miss reports <=5s retry cooldown");
+        clockMs=5000;
+        Check(resilient.SetViewport(organizer,mixed,4,[&]{},64)&&
+              Until([&]{return missCalls==4&&OrganizerIconCache::ActiveWorkers()==0;}),
+              "same viewport refresh after 5s preserves the previous attempt pair");
+        const auto cooldown2=resilient.NextRetryDelayMs(organizer);
+        Check(cooldown2&&*cooldown2>20000&&*cooldown2<=30000,
+              "third retry round exposes its 30s cooldown so fixed short timers cannot drop it");
+        Check(resilient.RetryMissing()&&missCalls==4,"no early retry during 30s cooldown");
+        std::vector<std::wstring> prefetch{L"C:\\good-visible.lnk"};
+        for(int i=0;i<110;++i)prefetch.push_back(L"C:\\other-pref"+std::to_wstring(i)+L".exe");
+        Check(resilient.SetViewport(other,prefetch,0,{},64)&&
+              Until([&]{return OrganizerIconCache::ActiveWorkers()==0;}),
+              "heavy prefetch batch completes");
+        Check(resilient.Find(L"C:\\good-visible.lnk")==pixel&&resilient.NextRetryDelayMs(organizer).has_value(),
+              "visible icon and visible miss entry remain protected after invalid-path filtering");
+        clockMs=35000;
+        Check(resilient.RetryMissing()&&Until([&]{return missCalls==6&&OrganizerIconCache::ActiveWorkers()==0;}),
+              "permanent miss finishes its final batch");
+        clockMs=90000;
+        Check(resilient.SetViewport(organizer,mixed,4,[&]{},64)&&
+              Until([&]{return OrganizerIconCache::ActiveWorkers()==0;})&&
+              !resilient.NextRetryDelayMs(organizer)&&resilient.RetryMissing()&&missCalls==6&&
+              OrganizerIconCache::ActiveWorkers()==0,"exhausted miss leaves no timer or worker");
+        resilient.ReleaseViewport(other);
+        resilient.ReleaseViewport(organizer);
+    }
+    {
+        // A visible miss that fails once must retry ahead of offscreen prefetch
+        // entries rather than waiting behind the entire tail of the batch.
+        const HWND organizer=reinterpret_cast<HWND>(std::uintptr_t{7});
+        const auto pixel=std::make_shared<const WidgetBitmap>(WidgetBitmap{1,1,{0xff449955}});
+        std::mutex orderMutex;
+        std::vector<std::wstring> seen;
+        std::atomic_uint missCount{0};
+        OrganizerIconCache priorityShared(OrganizerIconCache::SharedTag{},
+            [&](const std::wstring& path,const std::atomic_bool&,unsigned){
+                {
+                    std::lock_guard<std::mutex> lock(orderMutex);
+                    seen.push_back(path);
+                }
+                if(path==L"C:\\vis-flaky.lnk")return ++missCount==1?std::shared_ptr<const WidgetBitmap>{}:pixel;
+                return pixel;
+            });
+        std::vector<std::wstring> batch{L"C:\\vis-flaky.lnk",L"C:\\vis-ok.lnk"};
+        for(int i=0;i<8;++i)batch.push_back(L"C:\\tail"+std::to_wstring(i)+L".exe");
+        Check(priorityShared.SetViewport(organizer,batch,2,{},64)&&
+              Until([&]{return priorityShared.Find(L"C:\\vis-flaky.lnk")==pixel&&
+                  priorityShared.Find(L"C:\\tail7.exe")==pixel&&OrganizerIconCache::ActiveWorkers()==0;}),
+              "flaky visible icon recovers alongside prefetch tail");
+        std::size_t retryPos=seen.size();
+        unsigned hits=0;
+        for(std::size_t i=0;i<seen.size();++i){
+            if(seen[i]==L"C:\\vis-flaky.lnk"&&++hits==2){retryPos=i;break;}
+        }
+        Check(retryPos<=2,"visible miss retry executes before offscreen prefetch tail");
+        priorityShared.ReleaseViewport(organizer);
+    }
     Check(OrganizerIconPixelsForDpi(96)==64&&OrganizerIconPixelsForDpi(120)==64&&
         OrganizerIconPixelsForDpi(192)==88&&OrganizerIconPixelsForDpi(288)==132&&
         OrganizerIconPixelsForDpi(UINT_MAX)==256,"DPI request follows physical 44 DIP size with a bounded allocation");

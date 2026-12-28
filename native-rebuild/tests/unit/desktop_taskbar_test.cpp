@@ -119,8 +119,8 @@ int main() {
         if(mode==='disable')return;
         const transparency=document.querySelector('[data-action="taskbar-transparent"]');
         const autoHide=document.querySelector('[data-action="taskbar-autoHide"]');
-        if(step===2&&autoHide&&!autoHide.disabled&&autoHide.getAttribute('aria-disabled')!=='true'){step++;autoHide.click();return;}
-        if(step===3&&transparency&&!transparency.disabled){step++;transparency.click();return;}
+        if(step===2&&transparency&&!transparency.disabled){step++;transparency.click();return;}
+        if(step===3&&autoHide&&!autoHide.disabled&&autoHide.getAttribute('aria-disabled')!=='true'){step++;autoHide.click();return;}
         const behavior=document.querySelector('#taskbar-hide-behavior');
         if((step===4||step===5)&&behavior&&!behavior.disabled&&behavior.getAttribute('aria-disabled')!=='true'){
           const value=step===4?'fully-hidden':'auto-hide';step++;

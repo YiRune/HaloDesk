@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include <cstdint>
 
 namespace lume::platform::windows::control_center {
 
@@ -20,6 +21,73 @@ bool IsQuickSettingsOpen();
 bool QuickSettingsRect(RECT& out);
 bool IsTrayOverflowOpen();
 bool TrayOverflowRect(RECT& out);
+// Snapshot of currently visible native flyouts and their anchor-guard generations.
+struct NativeFlyoutState {
+    HWND overflow = nullptr;
+    HWND quickSettings = nullptr;
+    std::uint64_t overflowGeneration = 0;
+    std::uint64_t quickSettingsGeneration = 0;
+};
+
+// Tracks native flyouts that were already open when a Smooth panel finished
+// showing so their normal focus-loss exit never hides the newly opened panel.
+// Clears immediately if the HWND changes, disappears, its guard generation
+// advances, or the same HWND regains foreground after Smooth held it.
+struct NativeFlyoutTransition {
+    HWND ignoredOverflow = nullptr;
+    HWND ignoredQuickSettings = nullptr;
+    std::uint64_t overflowGeneration = 0;
+    std::uint64_t quickSettingsGeneration = 0;
+    bool panelHadForeground = false;
+
+    void BeginOpen(const NativeFlyoutState& state, bool hadForeground) noexcept {
+        ignoredOverflow = state.overflow;
+        ignoredQuickSettings = state.quickSettings;
+        overflowGeneration = state.overflowGeneration;
+        quickSettingsGeneration = state.quickSettingsGeneration;
+        panelHadForeground = hadForeground;
+    }
+
+    void NoteForeground() noexcept {
+        if (ignoredOverflow || ignoredQuickSettings) panelHadForeground = true;
+    }
+
+    void Clear() noexcept {
+        *this = {};
+    }
+
+    bool ShouldHide(bool pastGraceWindow, bool trackingMenu,
+                    const NativeFlyoutState& current,
+                    HWND foreground) noexcept {
+        if (ignoredOverflow &&
+            (current.overflow != ignoredOverflow ||
+             current.overflowGeneration != overflowGeneration ||
+             (panelHadForeground && foreground == ignoredOverflow))) {
+            ignoredOverflow = nullptr;
+            overflowGeneration = 0;
+        }
+        if (ignoredQuickSettings &&
+            (current.quickSettings != ignoredQuickSettings ||
+             current.quickSettingsGeneration != quickSettingsGeneration ||
+             (panelHadForeground && foreground == ignoredQuickSettings))) {
+            ignoredQuickSettings = nullptr;
+            quickSettingsGeneration = 0;
+        }
+        if (!ignoredOverflow && !ignoredQuickSettings) panelHadForeground = false;
+        if (!pastGraceWindow) return false;
+        const bool unexpectedOverflow =
+            !trackingMenu && current.overflow && current.overflow != ignoredOverflow;
+        const bool unexpectedQuickSettings =
+            current.quickSettings && current.quickSettings != ignoredQuickSettings;
+        return unexpectedOverflow || unexpectedQuickSettings;
+    }
+};
+
+// Returns the currently visible native flyouts and their guard generations.
+NativeFlyoutState QueryNativeFlyoutState();
+// Cancels anchor guards only if they still target the exact captured HWNDs
+// and generations, updating state generations for any guard that was cancelled.
+void CancelNativeFlyoutGuards(NativeFlyoutState& state);
 // Cancels any background anchor guards during application shutdown.
 void ShutdownNativeControls();
 

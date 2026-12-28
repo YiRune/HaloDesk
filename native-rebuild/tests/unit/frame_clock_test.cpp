@@ -25,10 +25,10 @@ HWND Make() {
 }
 
 void Pump(int milliseconds) {
-    const DWORD end = GetTickCount() + static_cast<DWORD>(milliseconds);
+    const ULONGLONG end = GetTickCount64() + static_cast<ULONGLONG>(milliseconds);
     MSG message;
-    while (GetTickCount() < end) {
-        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+    while (GetTickCount64() < end) {
+        while (GetTickCount64() < end && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
@@ -42,7 +42,32 @@ bool ExpectFrames(const char* stage, HWND window, int milliseconds) {
     Pump(milliseconds);
     const int seen = frames.load();
     std::printf("%s: frames=%d\n", stage, seen);
-    return seen > 0;
+    // A single stale message from before Pause/Start cannot prove progress.
+    return seen >= 2;
+}
+
+bool ExpectOneQueuedFrame(FrameClock& clock, HWND window) {
+    constexpr UINT tick = WM_APP + 1;
+    MSG message{};
+    clock.Pause();
+    while (PeekMessageW(&message, window, tick, tick, PM_REMOVE)) {}
+    clock.Start(window, tick);
+    const auto takeFrame = [&] {
+        const ULONGLONG deadline = GetTickCount64() + 500;
+        do {
+            if (PeekMessageW(&message, window, tick, tick, PM_REMOVE)) return true;
+            Sleep(1);
+        } while (GetTickCount64() < deadline);
+        return false;
+    };
+    if (!takeFrame()) return false;
+    // Model Dock's frame entry. Do not dispatch another message while "painting".
+    clock.Consumed();
+    if (!takeFrame()) return false;
+    // The next frame is now outstanding. Leave its latch held for more ticks.
+    Sleep(45);
+    clock.Pause();
+    return !PeekMessageW(&message, window, tick, tick, PM_REMOVE);
 }
 }  // namespace
 
@@ -83,6 +108,24 @@ int main() {
     frameClock.Pause();
     frameClock.Start(third, WM_APP + 1);
     if (!ExpectFrames("restart same target", third, 300)) ++failures;
+
+    if (frameClock.TargetHz() != 0) {
+        std::fprintf(stderr, "FAIL: expected default TargetHz 0, got %u\n", frameClock.TargetHz());
+        ++failures;
+    }
+    // Liveness only: HWND_MESSAGE cannot prove that a real mode changed or
+    // that DXGI re-resolved the output (the fallback also produces frames).
+    frameClock.InvalidateDisplay();
+    if (!ExpectFrames("invalidate display while running", third, 250)) ++failures;
+    frameClock.Pause();
+    frameClock.InvalidateDisplay();
+    frameClock.Start(third, WM_APP + 1);
+    if (!ExpectFrames("invalidate display while paused", third, 250)) ++failures;
+
+    if (!ExpectOneQueuedFrame(frameClock, third)) {
+        std::fprintf(stderr, "FAIL: expected one outstanding frame after early consumption\n");
+        ++failures;
+    }
 
     frameClock.Pause();
     DestroyWindow(second);

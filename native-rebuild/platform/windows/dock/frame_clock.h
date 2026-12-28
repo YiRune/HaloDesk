@@ -52,6 +52,9 @@ public:
     }
     void Consumed() { pending_ = false; }
     bool Running() const { return active_; }
+    // Forces the clock thread to re-resolve IDXGIOutput and refresh rate on the
+    // next iteration even when HMONITOR stays unchanged (e.g. WM_DISPLAYCHANGE).
+    void InvalidateDisplay() { displayGeneration_.fetch_add(1, std::memory_order_release); }
     // Optional integer VBlank pacing cap: 0 (default) posts at native display
     // refresh (1:1 VBlank). Non-zero values pace via an integer VBlank divisor
     // inside the clock thread so dropped VBlanks never wake the UI thread and
@@ -85,16 +88,19 @@ private:
             }
             // Blocks until the window's display refreshes; falls back to the
             // next composition, then to ~120 Hz.
-            const bool synced = vblank_.Wait(window);
-            if (synced) { LARGE_INTEGER at{}; QueryPerformanceCounter(&at); lastVBlank_ = at.QuadPart; }
+            const std::uint64_t displayGeneration = displayGeneration_.load(std::memory_order_acquire);
+            const bool synced = vblank_.Wait(window, displayGeneration);
+            LARGE_INTEGER at{};
+            if (synced) QueryPerformanceCounter(&at);
             else if (FAILED(DwmFlush())) Sleep(8);
-            // Retargeting while DwmFlush blocks must not post to the old
-            // (possibly destroyed) window. The next loop will read the new
-            // target and generation.
+            // Keep validation and posting atomic with respect to Start/Pause.
+            // Otherwise an old target can claim the new target's pending latch.
+            std::lock_guard<std::mutex> lock(mutex_);
             if (!active_ || generation_.load() != generation) {
                 vblankCounter = 0;
                 continue;
             }
+            lastVBlank_ = at.QuadPart;
             const unsigned refresh = vblank_.RefreshHz();
             refreshHz_.store(refresh, std::memory_order_relaxed);
             const unsigned target = targetHz_.load(std::memory_order_relaxed);
@@ -115,18 +121,34 @@ private:
         VBlank(const VBlank&) = delete;
         VBlank& operator=(const VBlank&) = delete;
         ~VBlank() { Reset(); if (factory_) factory_->Release(); if (dxgi_) FreeLibrary(dxgi_); }
-        bool Wait(HWND window) {
+        static constexpr ULONGLONG RetryBackoffMs = 250;
+        bool Wait(HWND window, std::uint64_t displayGeneration = 0) {
             const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY);
-            if (!output_ || monitor != monitor_ || (factory_ && !factory_->IsCurrent())) Resolve(monitor);
-            if (output_ && SUCCEEDED(output_->WaitForVBlank())) return true;
-            Reset();  // a removed or changed display: resolve again next frame
+            const bool monitorChanged = monitor != monitor_;
+            const bool displayChanged = displayGeneration != resolvedGeneration_;
+            const bool factoryStale = factory_ && !factory_->IsCurrent();
+            if (!output_ || monitorChanged || displayChanged || factoryStale) {
+                const ULONGLONG now = GetTickCount64();
+                if (monitorChanged || displayChanged || factoryStale || now >= retryAt_)
+                    Resolve(monitor, displayGeneration);
+            }
+            if (output_) {
+                if (SUCCEEDED(output_->WaitForVBlank())) return true;
+                // Keep monitor_/resolvedGeneration_ so repeated WaitForVBlank
+                // failures back off instead of re-enumerating DXGI every frame.
+                ReleaseOutput();
+                retryAt_ = GetTickCount64() + RetryBackoffMs;
+            }
             return false;
         }
         unsigned RefreshHz() const { return refreshHz_; }
     private:
-        void Reset() { if (output_) { output_->Release(); output_ = nullptr; } monitor_ = nullptr; }
-        void Resolve(HMONITOR monitor) {
+        void ReleaseOutput() { if (output_) { output_->Release(); output_ = nullptr; } }
+        void Reset() { ReleaseOutput(); monitor_ = nullptr; retryAt_ = 0; }
+        void Resolve(HMONITOR monitor, std::uint64_t displayGeneration) {
             Reset();
+            monitor_ = monitor;
+            resolvedGeneration_ = displayGeneration;
             if (factory_ && !factory_->IsCurrent()) { factory_->Release(); factory_ = nullptr; }
             if (!factory_) {
                 if (!dxgi_) dxgi_ = LoadLibraryW(L"dxgi.dll");
@@ -135,6 +157,7 @@ private:
                     reinterpret_cast<void*>(GetProcAddress(dxgi_, "CreateDXGIFactory1"))) : nullptr;
                 if (!create || FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory_)))) {
                     factory_ = nullptr;
+                    retryAt_ = GetTickCount64() + RetryBackoffMs;
                     return;
                 }
             }
@@ -143,7 +166,9 @@ private:
                 IDXGIOutput* candidate = nullptr;
                 for (UINT o = 0; SUCCEEDED(adapter->EnumOutputs(o, &candidate)); ++o) {
                     DXGI_OUTPUT_DESC description{};
-                    if (SUCCEEDED(candidate->GetDesc(&description)) && description.Monitor == monitor) {
+                    if (SUCCEEDED(candidate->GetDesc(&description)) &&
+                        description.AttachedToDesktop &&
+                        description.Monitor == monitor) {
                         output_ = candidate;
                         DEVMODEW mode{};
                         mode.dmSize = sizeof(mode);
@@ -159,12 +184,14 @@ private:
                 }
                 adapter->Release();
             }
-            if (output_) monitor_ = monitor;
+            if (!output_) retryAt_ = GetTickCount64() + RetryBackoffMs;
         }
         HMODULE dxgi_ = nullptr;
         IDXGIFactory1* factory_ = nullptr;
         IDXGIOutput* output_ = nullptr;
         HMONITOR monitor_ = nullptr;
+        std::uint64_t resolvedGeneration_ = 0;
+        ULONGLONG retryAt_ = 0;
         unsigned refreshHz_ = 60;
     };
     VBlank vblank_;
@@ -175,6 +202,7 @@ private:
     UINT message_ = 0;
     std::atomic<bool> active_{false}, pending_{false};
     std::atomic<std::uint64_t> generation_{0};
+    std::atomic<std::uint64_t> displayGeneration_{0};
     std::atomic<std::int64_t> lastVBlank_{0};
     std::atomic<unsigned> targetHz_{0};
     std::atomic<unsigned> refreshHz_{60};

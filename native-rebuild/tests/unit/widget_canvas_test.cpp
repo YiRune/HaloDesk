@@ -61,6 +61,16 @@ int main(){
             "prepared BGRA image painted with correct color and alpha");
         Expect(canvas.Begin(160,80,96)&&canvas.Finish(bitmap)&&canvas.CachedBitmaps()==0,
             "unused prepared images released after a frame");
+        std::vector<std::shared_ptr<const WidgetBitmap>> dense;
+        Expect(canvas.Begin(160,80,96),"dense icon grid begins");
+        for(unsigned i=0;i<144;++i){
+            dense.push_back(std::make_shared<const WidgetBitmap>(WidgetBitmap{1,1,{0xff117733}}));
+            Expect(canvas.ImageBitmap(dense.back(),{float(i%16)*8,float(i/16)*8,8,8}),
+                "visible icons past the bitmap cache limit still draw");
+        }
+        Expect(canvas.CachedBitmaps()<=128&&canvas.Finish(bitmap)&&
+               bitmap.pixels[4*160+4]==0xff117733&&bitmap.pixels[68*160+124]==0xff117733,
+               "both ends of the dense grid paint without growing the bitmap cache");
         const auto frame=std::make_shared<const WidgetBitmap>(WidgetBitmap{400,300,
             std::vector<std::uint32_t>(400*300,0xffff0000)});
         Expect(canvas.Begin(160,80,96),"retained UI frame begins");

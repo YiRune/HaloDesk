@@ -1,9 +1,11 @@
 #pragma once
 #include "platform/windows/widget_ui/widget_canvas.h"
+#include <windows.h>
 #include <atomic>
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 namespace lume::platform::windows {
@@ -25,19 +27,28 @@ public:
     // Recent mode retains other tabs' completed icons in a bounded LRU cache.
     // Default mode keeps only wanted paths, as used by the Dock.
     explicit OrganizerIconCache(Loader={},bool keepRecent=false,std::size_t maxWanted=MaxIconPaths);
+    struct SharedTag {};
+    explicit OrganizerIconCache(SharedTag, Loader = {}, std::function<ULONGLONG()> ticks = GetTickCount64);
     ~OrganizerIconCache();
     OrganizerIconCache(const OrganizerIconCache&)=delete;
     OrganizerIconCache& operator=(const OrganizerIconCache&)=delete;
-    // UI-owner calls are serialized. Notify runs on the worker and may only
-    // post a notification; it must not call SetPaths/Stop.
+    // UI-owner calls are serialized. Notify may run on the worker or inline
+    // for a newly visible warm hit. Only post a notification; never reenter.
     // A size change refreshes each path once while retaining its old visible
     // bitmap. Completed paths keep only one bitmap, not one per historical DPI.
     // Input order is load priority. Recent mode retains up to the larger of
     // MaxIconPaths and the current request count. Current paths cannot be evicted.
     bool SetPaths(const std::vector<std::wstring>&,Notify,unsigned pixelSize=64);
+    // A shared consumer protects its visible prefix independently of all
+    // other windows. Nearby prefetch remains subject to the ordinary LRU.
+    bool SetViewport(HWND owner,const std::vector<std::wstring>& paths,std::size_t visibleCount,
+                     Notify notify,unsigned pixelSize);
+    void ReleaseViewport(HWND owner);
     // Explicit owner polling: two delayed recovery batches, then stop until
     // the wanted paths/DPI change. Successful icons are never re-extracted.
     bool RetryMissing();
+    // Only this viewport's visible misses can arm its recovery timer.
+    std::optional<unsigned> NextRetryDelayMs(HWND owner)const;
     // Forces re-extraction of specific dynamic icons (e.g. Recycle Bin empty/full)
     // while retaining their previous pixels until the fresh bitmap arrives.
     bool Invalidate(const std::vector<std::wstring>& paths);
@@ -49,12 +60,9 @@ public:
     void Stop();
     static unsigned ActiveWorkers();
 private:
-    struct SharedTag {};
-    explicit OrganizerIconCache(SharedTag);
-    friend OrganizerIconCache& SharedOrganizerIconCache();
     struct Impl;std::unique_ptr<Impl> impl_;
 };
-// Process-wide shared LRU-capped icon cache (96-entry LRU, <=128px cap).
+// Process-wide icon cache (96-entry LRU plus visible overflow, <=128px cap).
 // Safely merges queues and per-path notifications across Dock, Launchpad, and Organizer.
 OrganizerIconCache& SharedOrganizerIconCache();
 }

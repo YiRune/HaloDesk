@@ -13,11 +13,13 @@ pub struct Task { pub title: String, pub time: String, pub done: bool }
 #[derive(Default)]
 pub struct Note { pub id: usize, pub app: String, pub title: String, pub body: String, pub time: String }
 pub struct Track {
+    pub can_open: bool,
     pub title: String, pub artist: String, pub cover: Option<Rc<Bitmap>>, pub tint: Option<Color>,
     pub playing: bool, pub prev: bool, pub next: bool, pub position: i32, pub duration: i32,
 }
 #[derive(Default)]
 pub struct Clock {
+    pub upcoming: Option<(usize, String)>,
     pub greeting: String, pub date: String, pub title: String, pub summary: String,
     pub level: i32, pub month: i32, pub week_start: usize, pub expanded: bool, pub agenda: bool, pub writable: bool,
     pub cells: Vec<Cell>, pub tasks: Vec<Task>, pub notes: Vec<Note>, pub access: i32,
@@ -46,8 +48,16 @@ pub fn draw(ui: &mut Ui) {
     let w = ui.p.measure(&st.time, 30., 600) + 6.;
     ui.right(&st.time, head.cut_right(w), 30., 600, c.text);
     head.cut_right(10.);
-    ui.text(&h.greeting, rect(head.x, head.y + 2., head.w, 26.), 19., 600, c.text);
-    ui.text(&h.date, rect(head.x, head.y + 28., head.w, 18.), 12.5, 400, c.dim);
+    let title = rect(head.x, head.y + 2., head.w, 26.);
+    let subtitle = rect(head.x, head.y + 28., head.w, 18.);
+    if let Some((task, left)) = h.upcoming.as_ref().and_then(|(i, left)| h.tasks.get(*i).map(|t| (t, left))) {
+        ui.text(&task.title, title, 17., 600, c.text);
+        ui.text(&format!("{}  ·  {left}", task.time), subtitle, 12.5, 500, c.accent);
+        ui.spot(head, "查看下一项待办", 10., Cmd::ClockTab.at(2));
+    } else {
+        ui.text(&h.greeting, title, 19., 600, c.text);
+        ui.text(&h.date, subtitle, 12.5, 400, c.dim);
+    }
     if let Some(track) = &h.track {
         media(ui, a.cut_top(116.), track);
         a.cut_top(10.);
@@ -110,6 +120,11 @@ fn media(ui: &mut Ui, r: Rect, t: &Track) {
     else { ui.p.fill(cover, 13., c.track); ui.p.icon('\u{E8D6}', cover, 30., c.dim); }
     a.cut_left(14.);
     let top = a.cut_top(40.);
+    if t.can_open {
+        // Distinct targets keep keyboard focus and pointer feedback local.
+        ui.spot(cover, "打开当前播放器", 13., Cmd::Transport.at(3));
+        ui.spot(top, "打开当前播放器", 8., Cmd::Transport.at(4));
+    }
     ui.text(&t.title, rect(top.x, top.y, top.w, 21.), 14.5, 600, c.text);
     ui.text(if t.artist.is_empty() { "未知艺术家" } else { &t.artist }, rect(top.x, top.y + 20., top.w, 18.), 12.5, 400, c.dim);
     let keys = a.cut_bottom(32.);
@@ -178,7 +193,10 @@ pub fn body(ui: &mut Ui) {
                 ui.spot(b.center(30., 30.), &task.title, 9., Cmd::TaskToggle.at(i)).role = Role::Toggle(task.done);
                 ui.spot(r, "编辑待办", 10., Cmd::TaskEdit.at(i));
             }
-            if !task.time.is_empty() { ui.right(&task.time, r.cut_right(110.), 12., 400, c.dim); }
+            if !task.time.is_empty() {
+                let next = h.upcoming.as_ref().is_some_and(|(at, _)| *at == i);
+                ui.right(&task.time, r.cut_right(74.), 12., if next { 600 } else { 400 }, if next { c.accent } else { c.dim });
+            }
             ui.text(&task.title, r, 13., 400, if task.done { c.faint } else { c.text });
         }
         return;

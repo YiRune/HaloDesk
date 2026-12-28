@@ -151,9 +151,247 @@ pub fn recover(keys: impl Iterator<Item = Key>, mut current: impl FnMut() -> boo
     }
 }
 
+/// On TaskbarCreated some programs (e.g. Proton VPN) delete their icon before
+/// adding it again. The delete can arrive at us while the replacement ADD goes
+/// to Explorer's new window. Track only restart-window removals and ask each
+/// surviving same-PID owner once after the new taskbar stabilizes.
+const MAX_FRONT_WAITS: u8 = 4;
+
+#[derive(Default)]
+pub struct Restart {
+    bar: isize,
+    bar_seen: bool,
+    wait: u8,
+    front_waits: u8,
+    removed: Vec<Removed>,
+}
+
+struct Removed {
+    guid: u128,
+    hwnd: isize,
+    uid: u32,
+    pid: u32,
+}
+
+impl Restart {
+    pub fn set_bar(&mut self, bar: isize) {
+        self.bar = bar;
+        self.bar_seen = bar != 0;
+        self.wait = 0;
+        self.front_waits = 0;
+        self.removed.clear();
+    }
+
+    pub fn remember(&mut self, guid: u128, hwnd: isize, uid: u32, available: bool, owner_pid: impl Fn(isize) -> u32) {
+        // Ignore deletes before a real Explorer has ever been observed (boot phase),
+        // and ignore ordinary deletes while the last-seen taskbar is still alive
+        // and we are not in a restart settle window.
+        if !available || !self.bar_seen {
+            return;
+        }
+        if self.wait == 0 && self.bar != 0 && owner_pid(self.bar) != 0 {
+            return;
+        }
+        let pid = owner_pid(hwnd);
+        if pid != 0 && pid != std::process::id() && self.removed.len() < 256
+            && !self.removed.iter().any(|r| r.guid == guid && r.hwnd == hwnd && r.uid == uid && r.pid == pid)
+        {
+            self.removed.push(Removed { guid, hwnd, uid, pid });
+        }
+    }
+
+    /// Once the new taskbar has settled for two ticks, return owner HWNDs whose
+    /// icons have not come back and whose PID has not changed. If Explorer is
+    /// briefly in front at settle time, wait up to `MAX_FRONT_WAITS` ticks
+    /// without recording new ordinary deletes.
+    pub fn tick(
+        &mut self,
+        bar: isize,
+        in_front: bool,
+        present: impl Fn(u128, isize, u32) -> bool,
+        owner_pid: impl Fn(isize) -> u32,
+    ) -> Vec<isize> {
+        if bar == 0 {
+            self.bar = 0;
+            self.wait = if self.bar_seen { 2 } else { 0 };
+            self.front_waits = 0;
+            self.removed.retain(|r| owner_pid(r.hwnd) == r.pid);
+            return Vec::new();
+        }
+        self.bar_seen = true;
+        if bar != self.bar {
+            self.bar = bar;
+            self.wait = 2;
+            self.front_waits = 0;
+            return Vec::new();
+        }
+        if self.wait > 0 {
+            self.wait -= 1;
+            if self.wait > 0 {
+                return Vec::new();
+            }
+        } else if self.front_waits == 0 {
+            self.removed.clear();
+            return Vec::new();
+        }
+        if self.removed.is_empty() {
+            self.front_waits = 0;
+            return Vec::new();
+        }
+        if !in_front {
+            if self.front_waits < MAX_FRONT_WAITS {
+                self.front_waits += 1;
+                self.removed.retain(|r| owner_pid(r.hwnd) == r.pid);
+                return Vec::new();
+            }
+            self.front_waits = 0;
+            self.removed.clear();
+            return Vec::new();
+        }
+        self.front_waits = 0;
+        let mut ask = Vec::new();
+        for r in self.removed.drain(..) {
+            if present(r.guid, r.hwnd, r.uid) {
+                continue;
+            }
+            if !ask.contains(&r.hwnd) && owner_pid(r.hwnd) == r.pid {
+                ask.push(r.hwnd);
+            }
+        }
+        ask
+    }
+}
+
+/// Tracks the exact key currently probed by `Shell_NotifyIconGetRect` so our
+/// own synthetic anchor reply only suppresses that single key instead of
+/// interfering with concurrent probes for unrelated icons.
+#[derive(Default)]
+pub struct AnchorProbe {
+    active: Option<(Key, bool)>,
+}
+
+impl AnchorProbe {
+    pub fn begin(&mut self, key: Key) {
+        self.active = Some((key, false));
+    }
+
+    pub fn record_hit(&mut self, key: Key) {
+        if let Some((probed, hit)) = &mut self.active {
+            if *probed == key {
+                *hit = true;
+            }
+        }
+    }
+
+    pub fn finish(&mut self, key: Key) -> bool {
+        matches!(self.active.take(), Some((probed, true)) if probed == key)
+    }
+
+    pub fn clear(&mut self) {
+        self.active = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_ignores_pre_explorer_boot_deletes() {
+        let mut restart = Restart::default();
+        restart.set_bar(0);
+        let pids = |h: isize| match h {
+            200 => 700,
+            15 => 905,
+            _ => 0,
+        };
+        restart.remember(10, 15, 1, true, pids);
+        assert!(restart.tick(0, false, |_, _, _| false, pids).is_empty());
+        assert!(restart.tick(200, true, |_, _, _| false, pids).is_empty());
+        assert!(restart.tick(200, true, |_, _, _| false, pids).is_empty());
+        assert!(restart.tick(200, true, |_, _, _| false, pids).is_empty());
+    }
+
+    #[test]
+    fn restart_recovers_only_surviving_missing_icons_after_settle() {
+        let mut restart = Restart::default();
+        restart.set_bar(100);
+        let pids = |h: isize| match h {
+            100 => 500, // old Explorer alive initially
+            200 => 700, // new Explorer
+            11 | 12 | 13 => 900,
+            14 => 901,
+            _ => 0,
+        };
+        // Ordinary delete while Explorer is alive is ignored.
+        restart.remember(1, 11, 1, true, pids);
+        assert!(restart.tick(100, true, |_, _, _| false, pids).is_empty());
+
+        // Explorer dies; deletes during the restart window are recorded.
+        let gone = |h: isize| if h == 100 { 0 } else { pids(h) };
+        restart.remember(2, 12, 2, true, gone); // comes back via GUID before settle
+        restart.remember(3, 13, 3, true, gone); // missing, same PID -> recover once
+        restart.remember(4, 14, 4, true, gone); // PID changes before settle -> skip
+        assert!(restart.tick(0, false, |_, _, _| false, gone).is_empty());
+        assert!(restart.tick(0, false, |_, _, _| false, gone).is_empty());
+
+        // New Explorer appears and stabilizes across two ticks.
+        let after = |h: isize| if h == 14 { 999 } else { gone(h) };
+        let present = |g: u128, _: isize, _: u32| g == 2;
+        assert!(restart.tick(200, true, present, after).is_empty());
+        assert!(restart.tick(200, true, present, after).is_empty());
+        assert_eq!(restart.tick(200, true, present, after), vec![13]);
+        // Second settle does not re-send.
+        assert!(restart.tick(200, true, present, after).is_empty());
+    }
+
+    #[test]
+    fn restart_waits_bounded_when_explorer_is_briefly_in_front() {
+        let mut restart = Restart::default();
+        restart.set_bar(100);
+        let pids = |h: isize| match h {
+            200 => 700,
+            13 | 19 => 900,
+            _ => 0,
+        };
+        // Explorer 100 is gone; delete of 13 is recorded.
+        restart.remember(3, 13, 3, true, pids);
+        assert!(restart.tick(200, false, |_, _, _| false, pids).is_empty());
+        assert!(restart.tick(200, false, |_, _, _| false, pids).is_empty());
+        // At settle time Explorer is still in front: wait without recording ordinary delete of 19.
+        assert!(restart.tick(200, false, |_, _, _| false, pids).is_empty());
+        restart.remember(9, 19, 9, true, pids);
+        assert_eq!(restart.tick(200, true, |_, _, _| false, pids), vec![13]);
+        assert!(restart.tick(200, true, |_, _, _| false, pids).is_empty());
+
+        // If Explorer stays in front past the bounded cap, removed entries are dropped cleanly.
+        let mut stuck = Restart::default();
+        stuck.set_bar(100);
+        stuck.remember(3, 13, 3, true, pids);
+        assert!(stuck.tick(200, false, |_, _, _| false, pids).is_empty());
+        assert!(stuck.tick(200, false, |_, _, _| false, pids).is_empty());
+        for _ in 0..=MAX_FRONT_WAITS {
+            assert!(stuck.tick(200, false, |_, _, _| false, pids).is_empty());
+        }
+        assert!(stuck.tick(200, true, |_, _, _| false, pids).is_empty());
+    }
+
+    #[test]
+    fn anchor_probe_only_suppresses_matching_key() {
+        let mut probe = AnchorProbe::default();
+        probe.begin((11, 1));
+        probe.record_hit((22, 9));
+        assert!(!probe.finish((11, 1)));
+
+        probe.begin((11, 1));
+        probe.record_hit((11, 1));
+        assert!(probe.finish((11, 1)));
+
+        probe.begin((11, 1));
+        probe.record_hit((11, 1));
+        probe.clear();
+        assert!(!probe.finish((11, 1)));
+    }
 
     #[test]
     fn missed_icons_only_request_live_missing_owners_once() {

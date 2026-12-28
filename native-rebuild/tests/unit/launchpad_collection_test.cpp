@@ -161,6 +161,8 @@ void Scenario(){
         window->Refresh();
     };
     ports.visibility=[&]{++visibility;};
+    int pageUpdates=0;
+    ports.pageChanged=[&]{++pageUpdates;};
     ports.open=[&](const Entry& entry){if(entry.collection){inCollection=true;window->SetCollection("c1","收纳");}
         else{++opens;opened=entry.path;}};
     ports.back=[&]{inCollection=false;window->SetCollection("","");};
@@ -177,6 +179,8 @@ void Scenario(){
     };
     LaunchpadWindow pad(GetModuleHandleW(nullptr),ports);window=&pad;
     Check(pad.Show({},true),"launchpad opens");
+    Check(pad.PageEntries(-1).empty()&&pad.PageEntries(1).size()==flat.size()-21&&pad.PageEntries(2).empty(),
+          "prefetch reads only a real adjacent page without turning");
     original=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(pad.Handle(),GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(Procedure)));
     pad.Settle();auto layout=Layout(pad);
     SaveFrame(pad,L"flat.bmp");
@@ -198,12 +202,18 @@ void Scenario(){
     Check(GetWindowTextLengthW(edit)==0&&(GetWindowLongPtrW(edit,GWL_STYLE)&(ES_CENTER|ES_RIGHT))==0,
           "search native text and alignment restored");
     SaveFrame(pad,L"renamed.bmp");
-    SetWindowTextW(edit,L"收纳");Check(pad.PageEntries().size()==1,"fixture search really filters");
+    const auto beforeSearch=pageUpdates;
+    SetWindowTextW(edit,L"收纳");Check(pad.PageEntries().size()==1&&pageUpdates>beforeSearch&&pad.PageEntries(1).empty(),
+        "search updates icon demand and drops stale page prefetch");
     pad.BeginRename("c1",flat[0].name);SetWindowTextW(edit,L"收纳重命名");SendMessageW(edit,WM_KEYDOWN,VK_RETURN,0);
     wchar_t restoredQuery[32]{};GetWindowTextW(edit,restoredQuery,32);
     Check(renames==2&&std::wstring(restoredQuery)==L"收纳"&&pad.PageEntries().size()==1,
           "rename preserves an existing search query");
-    SetWindowTextW(edit,L"");collectionOnPageTwo=true;pad.Refresh();pad.Turn(1);pad.Settle();
+    SetWindowTextW(edit,L"");collectionOnPageTwo=true;pad.Refresh();
+    const auto beforeTurn=pageUpdates;
+    pad.Turn(1);pad.Settle();
+    Check(pageUpdates>beforeTurn&&pad.PageEntries(-1).size()==21&&pad.PageEntries(1).empty(),
+          "a page turn updates icon demand independently of visibility");
     const auto pageTwo=pad.PageEntries().front().path;
     Check(pad.PageEntries().front().collection,"rename fixture collection is on the second page");
     pad.BeginRename("c1",flat[0].name);SetWindowTextW(edit,L"第二页收纳");SendMessageW(edit,WM_KEYDOWN,VK_RETURN,0);

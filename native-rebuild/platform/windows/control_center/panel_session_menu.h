@@ -7,9 +7,11 @@
 namespace lume::platform::windows::control_center {
 
 enum class Command;
-// Called only after an explicit choice in the Smooth submenu. Sign out, Restart, and
-// Shut down require an extra confirmation defaulting to No. Never forces closure,
-// alters token privileges, or bypasses UAC.
-void ExecuteSessionCommand(HWND owner, Command selected);
+// Local WUA metadata only. Run on a COM-initialized background thread.
+bool WindowsUpdatePending();
+DWORD UpdatePowerFlags(Command selected, bool pending);
+// Only sign out asks for confirmation. Update choices never fall back to an
+// ordinary shutdown, force applications closed, or request elevation.
+void ExecuteSessionCommand(HWND owner, Command selected, bool updatePending = false);
 
 }  // namespace lume::platform::windows::control_center

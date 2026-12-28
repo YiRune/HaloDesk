@@ -57,21 +57,52 @@ std::wstring Rate(double number) {
     wchar_t value[32]{};const bool mega=number>=1048576;
     swprintf_s(value,L"%.1f %s",number/(mega?1048576:1024),mega?L"MB/s":L"KB/s");return value;
 }
+std::optional<int> RoundedPercent(const std::optional<double>& number) noexcept {
+    if(!number||!std::isfinite(*number))return std::nullopt;
+    return static_cast<int>(std::lround(std::clamp(*number,0.,100.)));
 }
-void CompactData::Refresh() {
-    GetLocalTime(&time);const auto now=GetTickCount64();
-    if(refreshed&&now-refreshed<1000)return;refreshed=now;
-    SYSTEM_POWER_STATUS power{};battery.reset();hasBattery=false;plugged=false;charging=false;
-    if(GetSystemPowerStatus(&power)) {
-        hasBattery=power.BatteryFlag!=255&&!(power.BatteryFlag&128);plugged=power.ACLineStatus==1;
-        charging=hasBattery&&(power.BatteryFlag&8)!=0;
-        if(hasBattery&&power.BatteryLifePercent<=100)battery=power.BatteryLifePercent;
+}
+bool CompactDiskChanged(const std::optional<double>& before,const std::optional<double>& after) noexcept {
+    return RoundedPercent(before)!=RoundedPercent(after);
+}
+void CompactData::Prune(CompactDemand keep) noexcept {
+    if(!keep.power) {
+        battery.reset();hasBattery=false;plugged=false;charging=false;
+        powerAt=0;powerSampled=false;
     }
-    if(!diskAt||now-diskAt>=15000) {
-        diskAt=now;disk.reset();wchar_t directory[MAX_PATH]{},volume[MAX_PATH]{};ULARGE_INTEGER total{},free{};
-        if(GetWindowsDirectoryW(directory,MAX_PATH)&&GetVolumePathNameW(directory,volume,MAX_PATH)&&
-           GetDiskFreeSpaceExW(volume,nullptr,&total,&free)&&total.QuadPart)
-            disk=(1-static_cast<double>(free.QuadPart)/static_cast<double>(total.QuadPart))*100;
+    if(!keep.disk) {
+        disk.reset();diskAt=0;diskSampled=false;
+    }
+}
+void CompactData::Refresh(CompactDemand demand,std::optional<ULONGLONG> nowOverride,
+                          const CompactProbes* probes) {
+    if(!nowOverride)GetLocalTime(&time);
+    const auto now=nowOverride?*nowOverride:GetTickCount64();
+    refreshed=now;
+    if(demand.power&&(!powerSampled||now-powerAt>=1000)) {
+        powerAt=now;powerSampled=true;
+        battery.reset();hasBattery=false;plugged=false;charging=false;
+        if(probes&&probes->readPower) {
+            probes->readPower(probes->context,hasBattery,plugged,charging,battery);
+        } else {
+            SYSTEM_POWER_STATUS power{};
+            if(GetSystemPowerStatus(&power)) {
+                hasBattery=power.BatteryFlag!=255&&!(power.BatteryFlag&128);plugged=power.ACLineStatus==1;
+                charging=hasBattery&&(power.BatteryFlag&8)!=0;
+                if(hasBattery&&power.BatteryLifePercent<=100)battery=power.BatteryLifePercent;
+            }
+        }
+    }
+    if(demand.disk&&(!diskSampled||now-diskAt>=15000)) {
+        diskAt=now;diskSampled=true;disk.reset();
+        if(probes&&probes->readDisk) {
+            disk=probes->readDisk(probes->context);
+        } else {
+            wchar_t directory[MAX_PATH]{},volume[MAX_PATH]{};ULARGE_INTEGER total{},free{};
+            if(GetWindowsDirectoryW(directory,MAX_PATH)&&GetVolumePathNameW(directory,volume,MAX_PATH)&&
+               GetDiskFreeSpaceExW(volume,nullptr,&total,&free)&&total.QuadPart)
+                disk=(1-static_cast<double>(free.QuadPart)/static_cast<double>(total.QuadPart))*100;
+        }
     }
 }
 CompactValue ReadCompact(W kind,const CompactData& data,const dynamic_island::Weather& weather,

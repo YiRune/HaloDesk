@@ -1,4 +1,5 @@
 #include "core/dock/dock_model.h"
+#include "core/dock/dock_launch.h"
 #include "core/ui/page_bridge.h"
 #include "core/ui/smooth_motion.h"
 #include <algorithm>
@@ -18,6 +19,24 @@ std::string Lower(std::string_view text) {
 const TextKey key = [](std::string_view text) { return Lower(text); };
 }  // namespace
 int main() {
+    {
+        PendingDockLaunch request{"chat.lnk", "chat.exe", 100};
+        Check(request.Repeat("chat.lnk", 160) && request.withdraw, "second pin click requests immediate withdrawal");
+        Check(request.Repeat("chat.lnk", 180) && !request.withdraw, "third click leaves the app open");
+        Check(request.Repeat("chat.lnk", 230) && request.withdraw, "fourth click withdraws without relaunch");
+        Check(!request.Repeat("other.lnk", 275) && !request.Active(280), "another pin cancels the previous request");
+        request = {"chat.lnk", "chat.exe", 100};
+        Check(request.Repeat("chat.lnk", 3099) && !request.Repeat("chat.lnk", 3100) &&
+              !request.withdraw, "rapid clicks cannot extend the launch deadline");
+        request = {"chat.lnk", "chat.exe", 100};
+        Check(!request.Arrived(160) && !request.Repeat("chat.lnk", 220) && !request.withdraw,
+              "after arrival and Alt+Tab a click is a new activation");
+        request = {"chat.lnk", "chat.exe", 100};
+        Check(request.Repeat("chat.lnk", 130) && request.Arrived(140) && !request.Arrived(170),
+              "only the first matching foreground task receives the pending minimize");
+        request = {"chat.lnk", "chat.exe", 100};
+        Check(request.Repeat("chat.lnk", 130) && !request.Arrived(3100), "a late window is never minimized");
+    }
     {
         Preferences prefs, restored;
         std::string encoded;
@@ -194,9 +213,26 @@ int main() {
         const auto shared = DockItems({"C:\\Apps\\music.exe"}, {"C:\\Apps\\music.exe"},
             {{"C:\\Apps\\tools\\editor.exe", "Editor"}}, key);
         Check(shared.size() == 5 && !shared[2].running, "a shallow shared folder does not claim programs");
+        const auto downloads = DockItems({"C:\\Users\\a\\Downloads\\A.exe"}, {"C:\\Users\\a\\Downloads\\A.exe"},
+            {{"C:\\Users\\a\\Downloads\\B\\B.exe", "Other"}}, key);
+        Check(!downloads[2].running && downloads[2].runningProgram.empty(),
+              "an unrelated program under Downloads cannot light a pin or receive its clicks");
+        Check(!InstallSubfolder("c:\\apps\\acme\\acme.exe", "c:\\apps\\acme\\tools\\other.exe"),
+              "unrelated tools do not own a launcher's button");
         const auto system = DockItems({"C:\\Windows\\System32\\cmd.exe"}, {"C:\\Windows\\System32\\cmd.exe"},
             {{"C:\\Windows\\System32\\wbem\\wmic.exe", "WMIC"}}, key);
         Check(system.size() == 5 && !system[2].running, "Windows folders never claim programs");
+        const auto shallow = DockItems({"C:\\Desktop\\Orbit.lnk"}, {"D:\\Orbit\\Orbit.exe"},
+            {{"D:\\Orbit\\bin\\ui\\OrbitWebHelper.exe", "Web UI"}}, key);
+        Check(shallow[2].running && shallow[2].runningProgram == "D:\\Orbit\\bin\\ui\\OrbitWebHelper.exe",
+              "a dedicated install folder directly on a drive can own a nested UI");
+        Check(!InstallSubfolder("d:\\orbit.exe", "d:\\bin\\orbitui.exe") &&
+              !InstallSubfolder("d:\\orbit\\orbit.exe", "d:\\orbit\\bin\\editor.exe"),
+              "a drive root or an unrelated executable is not an install identity");
+        const auto ambiguous = DockItems({"C:\\Desktop\\Orbit.lnk"}, {"D:\\Orbit\\Orbit.exe"},
+            {{"D:\\Orbit\\bin\\OrbitUI.exe", "UI"}, {"D:\\Orbit\\tools\\OrbitEditor.exe", "Editor"}}, key);
+        Check(!ambiguous[2].running && ambiguous[2].runningProgram.empty(),
+              "different matching child programs do not let enumeration order decide who gets a click");
     }
     {   // A program whose windows are all minimized appears only as its window thumbnails,
         // but a pinned one still shows its running dot.

@@ -1,4 +1,5 @@
 #include "core/dock/dock_model.h"
+#include "core/dock/dock_launch.h"
 #include "vendor/nlohmann/json.hpp"
 #include <algorithm>
 #include <cmath>
@@ -115,27 +116,6 @@ std::vector<std::string> Terms(const std::string& query) {
         start = end + 1;
     }
     return terms;
-}
-// The folder of a path key, without the trailing separator; empty for a bare name.
-std::string FolderKey(const std::string& key) {
-    const auto slash = key.find_last_of("\\/");
-    return slash == std::string::npos ? std::string{} : key.substr(0, slash);
-}
-// A launcher's UI often runs from a subfolder of its install folder under a
-// different executable name. Only a strictly deeper folder counts, and only
-// for a dedicated install folder: shared folders (a drive root, Program
-// Files, Windows) hold unrelated programs.
-bool InstallSubfolder(const std::string& target, const std::string& running) {
-    const auto folder = FolderKey(target);
-    if (folder.empty() || running.size() <= folder.size() + 1 || running.compare(0, folder.size(), folder) != 0 ||
-        (running[folder.size()] != '\\' && running[folder.size()] != '/')) return false;
-    if (FolderKey(running) == folder) return false;
-    std::size_t parts = 0;
-    for (const char c : folder) parts += c == '\\' || c == '/';
-    if (parts < 2) return false;  // "c:\\x" or a root
-    const auto second = folder.find_first_of("\\/");
-    const auto top = folder.substr(second + 1, folder.find_first_of("\\/", second + 1) - second - 1);
-    return top != "windows";
 }
 std::vector<std::string>::iterator FindPath(std::vector<std::string>& paths, std::string_view path,
                                              const TextKey& pathKey) {
@@ -801,13 +781,14 @@ std::vector<Item> DockItems(const std::vector<std::string>& pinned, const std::v
     for (auto& item : items) {
         if (item.kind != Kind::Pinned || item.running) continue;
         const auto target = pathKey(item.target.empty() ? item.path : item.target);
-        for (const auto& app : running) {
-            const auto key = pathKey(app.executable);
-            if (key.empty() || claimed.count(key) || !InstallSubfolder(target, key)) continue;
-            claimed.insert(key);
+        const auto match = ResolveLauncherKey(target, runningKeys,
+            [](const auto& key) -> const auto& { return key; });
+        if (match == target || !claimed.insert(match).second) continue;
+        const auto ui = std::find_if(running.begin(), running.end(),
+            [&](const auto& app) { return pathKey(app.executable) == match; });
+        if (ui != running.end()) {
             item.running = true;
-            item.runningProgram = app.executable;
-            break;
+            item.runningProgram = ui->executable;
         }
     }
     if (lumeSlot == static_cast<int>(pinned.size())) addLume();

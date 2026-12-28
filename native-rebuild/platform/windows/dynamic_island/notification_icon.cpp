@@ -59,6 +59,7 @@ std::shared_ptr<const WidgetBitmap> Decode(std::string_view key) {
 } // namespace
 
 std::shared_ptr<const WidgetBitmap> NotificationIconCache::Load(std::string_view key) {
+    if (key == "usage-reset") key = "lume";
     const auto found = std::find(Keys.begin(), Keys.end(), key);
     if (found == Keys.end()) return {};
     const auto index = static_cast<std::size_t>(found - Keys.begin());

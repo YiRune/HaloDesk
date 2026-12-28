@@ -1,4 +1,6 @@
 #include "platform/windows/dynamic_island/notification_receiver.h"
+#include "platform/windows/control_center/tray_chevron_match.h"
+#include "platform/windows/control_center/qq_tray_wake.h"
 #include "core/dynamic_island/expanded_widgets.h"
 #include <windows.h>
 #include <appmodel.h>
@@ -174,6 +176,37 @@ int main(int argc, char** argv) {
     for (const auto* source : {L"", L"qq", L"QQMusic", L"Tencent.QQMusic", L"NotQQ", L"QQ.exe", L"QQ "})
         Check(!IsQQNotificationSource(source));
     Check(IsQQExecutablePath(L"C:\\Apps\\Tencent\\QQ.exe"));
+    Check(IsQQExecutablePath(L"C:\\Apps\\Tencent\\nTqQ.ExE"));
+    Check(!IsQQExecutablePath(L"C:\\Apps\\Tencent\\NotNTQQ.exe"));
+    Check(!IsQQExecutablePath(L"C:\\Apps\\Tencent\\NTQQ.exe.bak"));
+    {
+        namespace wake = control_center::qq_wake;
+        wake::Hosts registry;
+        unsigned calls = 0, second = 0;
+        const auto invoke = [](void* context, DWORD pid, int x, int y) {
+            ++*static_cast<unsigned*>(context);
+            return pid == 42 && x == -25 && y == 70 ? wake::Result::Dispatched : wake::Result::Missing;
+        };
+        const POINT point{-25, 70};
+        Check(registry.Wake(42, point) == wake::Result::Missing);
+        registry.Add(&calls, invoke);
+        Check(registry.Wake(42, point) == wake::Result::Dispatched && calls == 1);
+        registry.Add(&second, invoke);
+        Check(registry.Wake(42, point) == wake::Result::Ambiguous && calls == 1 && second == 0);
+        registry.Remove(&calls);
+        Check(registry.Wake(42, point) == wake::Result::Dispatched && second == 1);
+        registry.Remove(&second);
+        Check(registry.Wake(42, point) == wake::Result::Missing && second == 1);
+        registry.Add(&calls, [](void* context, DWORD, int, int) {
+            ++*static_cast<unsigned*>(context);
+            return static_cast<wake::Result>(3u);
+        });
+        Check(registry.Wake(42, point) == wake::Result::DeliveryFailed && calls == 2);
+        registry.Remove(&calls);
+        const auto previous = wake::previewMatch.exchange([](HWND w) { return w == HWND_TOPMOST; });
+        Check(wake::IsPreview(HWND_TOPMOST) && !wake::IsPreview(HWND_NOTOPMOST));
+        wake::previewMatch.store(previous);
+    }
     Check(MatchesInstalledNotificationApp("qq", L"QQ", L"C:\\Apps\\Tencent\\QQ.exe"));
     Check(!MatchesInstalledNotificationApp("qq", L"QQMusic", L"C:\\Apps\\Tencent\\QQ.exe"));
     Check(!MatchesInstalledNotificationApp("qq", L"QQ", L"C:\\Apps\\Tencent\\QQMusic.exe"));
@@ -224,6 +257,9 @@ int main(int argc, char** argv) {
     Check(MatchesTrayIconName("qq", L"QQ：小明(123456789)", false));
     Check(MatchesTrayIconName("qq", L"腾讯QQ", false));
     Check(MatchesTrayIconName("qq", L"QQNT", false));
+    Check(MatchesTrayIconName("qq", L"NTQQ", false));
+    Check(!MatchesTrayIconName("qq", L"NotNTQQ", false));
+    Check(!MatchesTrayIconName("qq", L"NTQQHelper", false));
     Check(MatchesTrayIconName("qq", L"QQ9.9", false));
     Check(MatchesTrayIconName("qq", L"在线\nQQ(12345678)", false));
     Check(!MatchesTrayIconName("qq", L"QQ音乐", false));
@@ -240,6 +276,28 @@ int main(int argc, char** argv) {
     Check(!MatchesTrayIconName("wechat", L"企业微信", false));
     Check(!IsNotificationAppForeground(""));
     Check(!IsNotificationAppForeground("other"));
+    // Verify shared tray chevron matching rejects tray icons / unlabeled buttons
+    // and supports hidden-taskbar empty rects, non-CN/EN locales and nested bridges.
+    {
+        namespace tc = lume::platform::windows::control_center::tray_chevron;
+        Check(!tc::IsChevronCandidate(tc::kNormalButtonClass, tc::kNotifyItemAutomationId));
+        Check(!tc::IsChevronCandidate(tc::kAccentButtonClass, tc::kNotifyItemAutomationId));
+        Check(tc::IsChevronCandidate(tc::kNormalButtonClass, tc::kSystemTrayIconAutomationId));
+        Check(tc::IsChevronCandidate(tc::kAccentButtonClass, L""));
+        Check(tc::IsChevronCandidate(L"Button", tc::kSystemTrayIconAutomationId));
+        Check(tc::IsChevronGlyphText(L" \uE70E "));
+        Check(!tc::IsChevronGlyphText(L"\uE765"));
+        Check(!tc::IsChevronGlyphText(L""));
+        tc::ChevronEvidence notifyFake{tc::kNormalButtonClass, tc::kNotifyItemAutomationId, L"Show hidden icons", L"", true, false, true, true, 10};
+        tc::ChevronEvidence imeButton{tc::kNormalButtonClass, tc::kSystemTrayIconAutomationId, L"中", L"", false, false, true, true, 20};
+        tc::ChevronEvidence emptyGlyphChevron{tc::kAccentButtonClass, L"", L"", L"", true, false, true, false, 0};
+        Check(tc::ScoreChevronCandidate(notifyFake) == 0);
+        Check(tc::ScoreChevronCandidate(imeButton) == 0);
+        Check(tc::SelectChevronCandidate({notifyFake, imeButton}) == tc::kNoChevron);
+        Check(tc::SelectChevronCandidate({notifyFake, imeButton, emptyGlyphChevron}) == 2);
+        tc::ChevronEvidence esChevron{L"Button", tc::kSystemTrayIconAutomationId, L"Mostrar iconos ocultos", L"", false, false, true, false, 0};
+        Check(tc::ScoreChevronCandidate(esChevron) > 0);
+    }
     for (const auto* path : {L"", L"C:\\WeChat.exe\\Other.exe", L"C:\\NotWeChat.exe", L"C:\\WeChat.exe.bak"})
         Check(!IsWeChatExecutablePath(path));
     const auto start = std::chrono::steady_clock::now();

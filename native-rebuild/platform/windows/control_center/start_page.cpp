@@ -8,9 +8,9 @@ unsigned ComputeMenuFlags(const PanelAnchor& anchor, const StartApp& app) {
     unsigned flags = AppMenuFlags::Uninstall;
     if (app.canRunAsAdmin) flags |= AppMenuFlags::RunAsAdmin;
     if (app.canOpenLocation) flags |= AppMenuFlags::OpenLocation;
-    if (!app.filePath.empty() && anchor.setDockPin) {
+    if (!app.DockTarget().empty() && anchor.setDockPin) {
         flags |= AppMenuFlags::DockPin;
-        if (anchor.isDockPinned && anchor.isDockPinned(app.filePath)) flags |= AppMenuFlags::DockPinned;
+        if (anchor.isDockPinned && anchor.isDockPinned(app.DockTarget())) flags |= AppMenuFlags::DockPinned;
     }
     if (!app.shellPath.empty() && anchor.showShellMenu) flags |= AppMenuFlags::MoreOptions;
     return flags;
@@ -87,11 +87,15 @@ void StartPage::Project(const PanelAnchor& anchor, PanelView& view) const {
             return CompareStringEx(LOCALE_NAME_USER_DEFAULT, NORM_IGNORECASE | SORT_DIGITSASNUMBERS,
                 apps[a.second].name.c_str(), -1, apps[b.second].name.c_str(), -1, nullptr, nullptr, 0) == CSTR_LESS_THAN;
         });
-        if (!matched.empty()) {
+        // Broad application matches can fill several screens. Keep files
+        // within the first viewport without dropping the remaining apps.
+        const bool hasFiles = filesQuery == view.search && !files.empty();
+        const auto first = hasFiles ? std::min<std::size_t>(6, matched.size()) : matched.size();
+        if (first) {
             header(L"应用");
-            for (const auto& entry : matched) add(entry.second);
+            for (std::size_t i = 0; i < first; ++i) add(matched[i].second);
         }
-        if (filesQuery == view.search && !files.empty()) {
+        if (hasFiles) {
             header(L"文件");
             const unsigned fileFlags = ComputeFileMenuFlags(anchor);
             for (std::size_t fi = 0; fi < files.size(); ++fi) {
@@ -99,6 +103,10 @@ void StartPage::Project(const PanelAnchor& anchor, PanelView& view) const {
                 view.start.push_back({files[fi].name, it == fileCache_.end() ? Image{} : it->second,
                                       false, false, fi, fileFlags, true});
             }
+        }
+        if (matched.size() > first) {
+            header(L"更多应用");
+            for (std::size_t i = first; i < matched.size(); ++i) add(matched[i].second);
         }
         return;
     }

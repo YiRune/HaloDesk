@@ -30,22 +30,28 @@ struct OrganizerIconCache::Impl {
     struct CachedIcon {
         std::shared_ptr<const WidgetBitmap> pixels;
         unsigned requestedSize=0;
+        unsigned readySize=0; // Last successful decode, independent of a failed upgrade.
         ULONGLONG retryAfter=0;
         mutable std::uint64_t used=0;
         Notify lastNotify;
     };
-    struct SharedQueueEntry {
-        std::wstring path;
-        unsigned pixelSize=64;
+    struct Viewport {
+        std::set<std::wstring> visible;
+        Notify notify;
     };
+    std::map<HWND,Viewport> viewports;
+    bool Visible(const std::wstring& path)const{
+        return std::any_of(viewports.begin(),viewports.end(),[&](const auto& view){
+            return view.second.visible.count(path)!=0;
+        });
+    }
     Impl(Loader loader,bool keepRecent,std::size_t maxWanted,bool shared=false,
          std::size_t lruBudget=MaxIconPaths,unsigned maxPixelSize=256)
         : loader(std::move(loader)),keepRecent(keepRecent),maxWanted(maxWanted),
           shared(shared),lruBudget(lruBudget),maxPixelSize(maxPixelSize){}
     ~Impl(){Stop();}
     bool InSharedQueueLocked(const std::wstring& path)const{
-        for(const auto& item:sharedQueue)if(item.path==path)return true;
-        return false;
+        return queuedSizes.count(path)!=0;
     }
     // Called under mutex.
     void TrimShared(const std::set<std::wstring>* protectedPaths){
@@ -56,6 +62,7 @@ struct OrganizerIconCache::Impl {
         evictable.reserve(cache.size());
         for(auto it=cache.begin();it!=cache.end();++it){
             if(it->first==loading)continue;
+            if(Visible(it->first))continue;
             if(protectedPaths&&protectedPaths->count(it->first))continue;
             if(InSharedQueueLocked(it->first))continue;
             evictable.push_back(it);
@@ -112,49 +119,90 @@ struct OrganizerIconCache::Impl {
             else list.back()=callback;
         }
         if(path==loading&&loadingSize>=pixelSize)return;
-        for(auto& item:sharedQueue){
-            if(item.path==path){
-                if(pixelSize>item.pixelSize)item.pixelSize=pixelSize;
-                return;
-            }
-        }
-        sharedQueue.push_back({path,pixelSize});
+        auto [it,inserted]=queuedSizes.emplace(path,pixelSize);
+        if(inserted)sharedQueue.push_back(path);
+        else it->second=std::max(it->second,pixelSize);
     }
-    bool SetPathsShared(const std::vector<std::wstring>& paths,Notify nextNotify,unsigned pixelSize){
+    bool SetPathsShared(const std::vector<std::wstring>& paths,Notify nextNotify,unsigned pixelSize,
+                        HWND owner=nullptr,std::size_t visibleCount=0){
         if(!pixelSize||pixelSize>256)return false;
         const unsigned effectiveSize=std::min(pixelSize,maxPixelSize);
         std::set<std::wstring> uniquePaths;
-        for(const auto& path:paths){
-            if(!Local(path)&&!IsDockShellTarget(path))return false;
-            uniquePaths.insert(path);
+        std::vector<const std::wstring*> ordered;
+        std::set<std::wstring> visible;
+        for(std::size_t i=0;i<paths.size();++i){
+            const auto& path=paths[i];
+            if(!Local(path)&&!IsDockShellTarget(path)){
+                if(owner)continue; // An unsupported item must not suppress its neighbours.
+                return false;
+            }
+            if(!uniquePaths.insert(path).second)continue;
+            if(uniquePaths.size()>maxWanted)return false;
+            if(i<visibleCount)visible.insert(path);
+            ordered.push_back(&path);
         }
-        if(uniquePaths.size()>maxWanted)return false;
-        if(uniquePaths.empty())return true;
+        if(uniquePaths.empty()&&!owner)return true;
+        Notify warm;
         bool launch=false,reap=false;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            std::set<std::wstring_view> seenInBatch;
-            for(const auto& path:paths){
-                if(!seenInBatch.insert(path).second)continue;
+            const auto now=ticks();
+            if(owner){
+                auto& view=viewports[owner];
+                // A prefetch may have completed between painting a placeholder
+                // and subscribing. Only signal newly covered warm paths once.
+                for(const auto& path:visible){
+                    if(view.visible.count(path)&&(view.notify||!nextNotify))continue;
+                    const auto hit=cache.find(path);
+                    if(hit==cache.end())continue;
+                    const auto& entry=hit->second;
+                    if(entry.readySize>=effectiveSize){
+                        if(nextNotify&&!warm)warm=nextNotify;
+                    }else if(now>=entry.retryAfter&&!Visible(path)&&path!=loading&&!InSharedQueueLocked(path)){
+                        attempts.erase(path);
+                    }
+                }
+                view.visible=std::move(visible);
+                view.notify=std::move(nextNotify);
+                nextNotify={};
+            }
+            for(const auto* item:ordered){
+                const auto& path=*item;
                 const auto found=cache.find(path);
                 if(found!=cache.end()){
                     found->second.used=++useSerial;
                     if(nextNotify)found->second.lastNotify=nextNotify;
-                    if(found->second.requestedSize>=effectiveSize){
-                        // Already cached at equal or higher resolution (or in negative-cache cooldown).
+                    const auto& entry=found->second;
+                    if(entry.readySize>=effectiveSize)continue;
+                    if(entry.requestedSize>=effectiveSize){
+                        if(now<entry.retryAfter||attempts[path]>=6)continue;
+                        EnqueueSharedLocked(path,entry.requestedSize,nextNotify);
                         continue;
-                    }
-                    // Upgrade requested resolution without clearing old visible bitmap.
-                    attempts.erase(path);
+                    }else if(path!=loading&&!InSharedQueueLocked(path))attempts.erase(path);
                 }
                 EnqueueSharedLocked(path,effectiveSize,nextNotify);
             }
-            TrimShared(&uniquePaths);
+            // A new window may become visible halfway through another tab's prefetch.
+            if(owner&&visibleCount&&sharedQueue.size()>1)
+                std::stable_partition(sharedQueue.begin(),sharedQueue.end(),
+                    [&](const auto& queued){return Visible(queued);});
+            TrimShared(owner?nullptr:&uniquePaths);
             reap=worker.joinable()&&!accepting;
             launch=!sharedQueue.empty()&&!accepting;
             if(launch)accepting=true;
         }
+        if(warm){try{warm();}catch(...){}}
         return LaunchWorkerIfNeeded(reap,launch);
+    }
+    void ReleaseViewport(HWND owner){
+        if(!shared||!owner)return;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if(!viewports.erase(owner))return;
+            TrimShared(nullptr);
+            if(!viewports.empty())return;
+        }
+        Suspend();
     }
     bool SetPaths(const std::vector<std::wstring>& paths,Notify nextNotify,unsigned pixelSize){
         if(shared)return SetPathsShared(paths,std::move(nextNotify),pixelSize);
@@ -207,8 +255,8 @@ struct OrganizerIconCache::Impl {
                 std::lock_guard<std::mutex> lock(mutex);
                 if(shared){
                     if(cancelled||sharedQueue.empty()){accepting=false;break;}
-                    path=std::move(sharedQueue.front().path);
-                    pixelSize=sharedQueue.front().pixelSize;
+                    path=std::move(sharedQueue.front());
+                    pixelSize=queuedSizes.extract(path).mapped();
                     sharedQueue.pop_front();
                 }else{
                     if(cancelled||queue.empty()){accepting=false;break;}
@@ -229,20 +277,35 @@ struct OrganizerIconCache::Impl {
                 loading.clear();loadingSize=0;
                 if(cancelled){accepting=false;break;}
                 if(shared){
-                    if(!pixels&&attempts[path]%2==1&&attempts[path]<6){
-                        sharedQueue.push_back({path,pixelSize});
+                    if(!pixels&&attempts[path]%2==1&&attempts[path]<6&&!InSharedQueueLocked(path)){
+                        queuedSizes.emplace(path,pixelSize);
+                        if(Visible(path)){
+                            const auto pos=std::find_if(sharedQueue.begin(),sharedQueue.end(),
+                                [&](const auto& queued){return !Visible(queued);});
+                            sharedQueue.insert(pos,path);
+                        }else{
+                            sharedQueue.push_back(path);
+                        }
                     }else{
                         auto& entry=cache[path];
-                        if(pixels&&(!entry.pixels||pixelSize>=entry.requestedSize))entry.pixels=std::move(pixels);
-                        if(pixelSize>entry.requestedSize||!entry.pixels)entry.requestedSize=pixelSize;
+                        if(pixels&&pixelSize>=entry.readySize){
+                            entry.pixels=std::move(pixels);
+                            entry.readySize=pixelSize;
+                            attempts.erase(path);
+                        }
+                        entry.requestedSize=std::max(entry.requestedSize,pixelSize);
                         entry.used=++useSerial;
-                        entry.retryAfter=GetTickCount64()+(attempts[path]<=2?5000:30000);
+                        entry.retryAfter=entry.readySize>=entry.requestedSize?0:ticks()+(attempts[path]<=2?5000:30000);
                         if(const auto cbIt=pendingCallbacks.find(path);cbIt!=pendingCallbacks.end()){
                             callbacks=std::move(cbIt->second);
                             pendingCallbacks.erase(cbIt);
                             if(!callbacks.empty()&&callbacks.back())entry.lastNotify=callbacks.back();
                         }else if(entry.lastNotify){
                             callbacks.push_back(entry.lastNotify);
+                        }
+                        for(const auto& pair:viewports){
+                            const auto& view=pair.second;
+                            if(view.notify&&view.visible.count(path))callbacks.push_back(view.notify);
                         }
                         TrimShared(nullptr);
                     }
@@ -276,11 +339,12 @@ struct OrganizerIconCache::Impl {
             bool launch=false,reap=false;
             {
                 std::lock_guard<std::mutex> lock(mutex);
-                const auto now=GetTickCount64();
+                const auto now=ticks();
                 for(auto& [path,entry]:cache){
-                    if(!entry.pixels&&attempts[path]<6&&now>=entry.retryAfter){
+                    if(entry.readySize<entry.requestedSize&&attempts[path]<6&&now>=entry.retryAfter&&
+                       path!=loading&&!InSharedQueueLocked(path)&&
+                       (viewports.empty()||Visible(path))){
                         const unsigned retrySize=std::clamp(entry.requestedSize?entry.requestedSize:64u,64u,maxPixelSize);
-                        entry.requestedSize=0;
                         EnqueueSharedLocked(path,retrySize,entry.lastNotify);
                     }
                 }
@@ -302,6 +366,23 @@ struct OrganizerIconCache::Impl {
         }
         return SetPaths(paths,std::move(callback),size);
     }
+    std::optional<unsigned> NextRetryDelayMs(HWND owner)const{
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto view=viewports.find(owner);
+        if(view==viewports.end())return {};
+        const auto now=ticks();
+        std::optional<unsigned> soonest;
+        for(const auto& path:view->second.visible){
+            const auto it=cache.find(path);
+            if(it==cache.end()||it->second.readySize>=it->second.requestedSize||path==loading||InSharedQueueLocked(path))continue;
+            const auto tried=attempts.find(path);
+            if(tried!=attempts.end()&&tried->second>=6)continue;
+            if(now>=it->second.retryAfter)return 0u;
+            const auto remaining=static_cast<unsigned>(it->second.retryAfter-now);
+            if(!soonest||remaining<*soonest)soonest=remaining;
+        }
+        return soonest;
+    }
     bool Invalidate(const std::vector<std::wstring>& targets){
         if(targets.empty())return true;
         if(shared){
@@ -312,7 +393,7 @@ struct OrganizerIconCache::Impl {
                     attempts.erase(path);
                     if(auto it=cache.find(path);it!=cache.end()){
                         const unsigned refreshSize=std::clamp(it->second.requestedSize?it->second.requestedSize:64u,64u,maxPixelSize);
-                        it->second.requestedSize=0;
+                        it->second.readySize=0;
                         it->second.retryAfter=0;
                         EnqueueSharedLocked(path,refreshSize,it->second.lastNotify);
                     }
@@ -343,7 +424,7 @@ struct OrganizerIconCache::Impl {
         cancelled=true;
         if(worker.joinable())worker.join();
         std::lock_guard<std::mutex> lock(mutex);
-        wanted.clear();queue.clear();sharedQueue.clear();pendingCallbacks.clear();
+        wanted.clear();queue.clear();sharedQueue.clear();queuedSizes.clear();pendingCallbacks.clear();viewports.clear();
         loading.clear();loadingSize=0;notify={};accepting=false;
         for(auto& [path,entry]:cache){(void)path;entry.lastNotify={};}
     }
@@ -359,6 +440,7 @@ struct OrganizerIconCache::Impl {
         if(shared)it->second.used=++useSerial;
         return it->second.pixels;
     }
+    std::function<ULONGLONG()> ticks=GetTickCount64;
     Loader loader;const bool keepRecent;const std::size_t maxWanted;
     const bool shared;const std::size_t lruBudget;const unsigned maxPixelSize;
     Notify notify;std::thread worker;
@@ -369,18 +451,27 @@ struct OrganizerIconCache::Impl {
     std::map<std::wstring,unsigned> attempts;
     std::map<std::wstring,std::vector<Notify>> pendingCallbacks;
     std::deque<std::wstring> queue;
-    std::deque<SharedQueueEntry> sharedQueue;
+    std::deque<std::wstring> sharedQueue;
+    std::map<std::wstring,unsigned> queuedSizes;
     std::wstring loading;
     unsigned requestedSize=64,loadingSize=0;
     mutable std::uint64_t useSerial=0;
 };
 OrganizerIconCache::OrganizerIconCache(Loader loader,bool keepRecent,std::size_t maxWanted)
     :impl_(std::make_unique<Impl>(std::move(loader),keepRecent,maxWanted)){}
-OrganizerIconCache::OrganizerIconCache(SharedTag)
-    :impl_(std::make_unique<Impl>(Loader{},true,MaxOrganizerViewportIconPaths,true,96,128)){}
+OrganizerIconCache::OrganizerIconCache(SharedTag,Loader loader,std::function<ULONGLONG()> ticks)
+    :impl_(std::make_unique<Impl>(std::move(loader),true,MaxOrganizerViewportIconPaths,true,96,128)){
+    if(ticks)impl_->ticks=std::move(ticks);
+}
+bool OrganizerIconCache::SetViewport(HWND owner,const std::vector<std::wstring>& paths,std::size_t visibleCount,
+                                     Notify notify,unsigned pixelSize){
+    return owner&&impl_->shared&&impl_->SetPathsShared(paths,std::move(notify),pixelSize,owner,visibleCount);
+}
+void OrganizerIconCache::ReleaseViewport(HWND owner){impl_->ReleaseViewport(owner);}
 OrganizerIconCache::~OrganizerIconCache()=default;
 bool OrganizerIconCache::SetPaths(const std::vector<std::wstring>& paths,Notify notify,unsigned pixelSize){return impl_->SetPaths(paths,std::move(notify),pixelSize);}
 bool OrganizerIconCache::RetryMissing(){return impl_->RetryMissing();}
+std::optional<unsigned> OrganizerIconCache::NextRetryDelayMs(HWND owner)const{return impl_->NextRetryDelayMs(owner);}
 bool OrganizerIconCache::Invalidate(const std::vector<std::wstring>& paths){return impl_->Invalidate(paths);}
 std::shared_ptr<const WidgetBitmap> OrganizerIconCache::Find(const std::wstring& path)const{return impl_->Find(path);}
 std::size_t OrganizerIconCache::CachedPaths()const{std::lock_guard<std::mutex> lock(impl_->mutex);return impl_->cache.size();}

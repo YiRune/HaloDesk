@@ -7,6 +7,7 @@
 #include "platform/windows/dock/launchpad_window.h"
 #include "platform/windows/dock/dock_sources.h"
 #include "platform/windows/organizer/organizer_icon_client.h"
+#include "platform/windows/organizer/organizer_icons.h"
 #include "platform/windows/organizer/organizer_text.h"
 #include "platform/windows/ui_stall_trace.h"
 #include "platform/windows/widget_ui/desktop_level.h"
@@ -198,6 +199,8 @@ void ToggleLatencyProbe() {
     const auto root = std::filesystem::path(windows);
     for (const auto& relative : {L"explorer.exe", L"System32\\notepad.exe", L"System32\\Taskmgr.exe"})
         prefs.pinned.push_back((root / relative).u8string());
+    const auto gridOnly = root / L"System32\\cmd.exe";
+    prefs.added.push_back(gridOnly.u8string());
     Check(dock::Encode(prefs, files.values["toggle-latency.json"]), "encode toggle fixture preferences");
     DockSession session(GetModuleHandleW(nullptr), {"toggle-latency.json", true}, {}, {}, {}, [] { return false; }, &files);
     Check(session.Restore() && !session.Running(), "restore disabled toggle fixture");
@@ -217,6 +220,9 @@ void ToggleLatencyProbe() {
         }
         Check(state.value("missingIcons", 0u) == 0, "fixture icons complete before deadline");
         const auto readyMs = platform::windows::ui_stall::Now() - start;
+        auto& shared = platform::windows::SharedOrganizerIconCache();
+        while (!shared.Find(gridOnly.wstring()) && GetTickCount64() < deadline) Pump(5);
+        Check(shared.Find(gridOnly.wstring()) != nullptr, "launchpad-only icon warms before the first open");
         const auto stop = platform::windows::ui_stall::Now();
         const auto disabled = session.HandlePage(PageCommand::DockDisable);
         const auto disabledMs = platform::windows::ui_stall::Now() - stop;
@@ -372,8 +378,24 @@ void RunningAreaScenario() {
         const auto mode = session.HandlePage(ui::ParsePageCommand(native
             ? L"v1|dock|nativeSystemPanel|true" : L"v1|dock|nativeSystemPanel|false"));
         Check(mode && nlohmann::json::parse(*mode).value("nativeSystemPanel", !native) == native &&
+              !nlohmann::json::parse(*mode).value("nativeSystemTray", true) &&
               session.Snapshot().controlCenter, "switch panel provider independently of Dock entries");
+        for (const bool useTray : {true, false}) {
+            const auto replyTray = session.HandlePage(useTray ? PageCommand::DockNativeSystemTrayOn :
+                                                       PageCommand::DockNativeSystemTrayOff);
+            Check(replyTray && nlohmann::json::parse(*replyTray).value("nativeSystemTray", !useTray) == useTray &&
+                  nlohmann::json::parse(*replyTray).value("nativeSystemPanel", !native) == native &&
+                  files.values["running-area.json.native-tray"] == (useTray ? "windows" : "smooth") &&
+                  !nlohmann::json::parse(files.values["running-area.json"]).contains("nativeSystemTray"),
+                  "four provider combinations preserve the v1 preferences format");
+        }
     }
+    files.failWrites = true;
+    const auto rejectedTray = session.HandlePage(PageCommand::DockNativeSystemTrayOn);
+    files.failWrites = false;
+    Check(rejectedTray && !nlohmann::json::parse(*rejectedTray).value("saved", true) &&
+          !nlohmann::json::parse(*rejectedTray).value("nativeSystemTray", true) &&
+          files.values["running-area.json.native-tray"] == "smooth", "failed native tray change rolls back");
     const auto trayOff = session.HandlePage(ui::ParsePageCommand(L"v1|dock|showNotificationArea|false"));
     Check(trayOff && !nlohmann::json::parse(*trayOff).value("showNotificationArea", true) && session.Snapshot().controlCenter,
           "the tray setting hides only the tray, not Control Center");
@@ -747,6 +769,16 @@ void Scenario() {
         Check(lume::dock::Encode(prefs, files.values["dock.json"]), "encode in-memory preferences");
         unsigned settings = 0;
         lume::shell::DockSessionOptions options{"dock.json", true};
+        // A distinct bounds rectangle lets the isolated fixture supply its
+        // own work area without ever changing the desktop work area.
+        const RECT display{0, 0, GetSystemMetrics(SM_CXSCREEN) - 1, GetSystemMetrics(SM_CYSCREEN)};
+        lume::platform::windows::DisplayMonitor fixtureScreen{L"TEST", display, display, true};
+        const RECT secondaryDisplay{display.right, 0, display.right + 800, display.bottom};
+        lume::platform::windows::DisplayMonitor secondaryScreen{L"TEST-2", secondaryDisplay, secondaryDisplay, false};
+        std::vector<lume::platform::windows::DisplayMonitor> fixtureScreens{fixtureScreen};
+        options.monitors = [&] { return fixtureScreens; };
+        bool fixtureTaskbarHidden = true;
+        options.taskbarFullyHidden = [&] { return fixtureTaskbarHidden; };
         std::vector<int> startEvents;
         const auto recordStartInput = [&](UINT count, INPUT* input, int) {
             for (UINT i = 0; i < count; ++i) {
@@ -772,6 +804,69 @@ void Scenario() {
         Check(!topmost(icons) && !topmost(bar), "Dock initially stays in the desktop band");
         summon();
         Check(topmost(icons) && topmost(bar), "the summon shortcut raises both Dock layers");
+        Pump(210);
+        RECT prior{}, reserved{};
+        Check(GetWindowRect(icons, &prior) != FALSE, "capture summoned Dock position");
+        // Single-screen taskbar restore: flipping taskbarFullyHidden off and
+        // shrinking work area reflows the Dock without dropping summon.
+        fixtureTaskbarHidden = false;
+        fixtureScreen.work.bottom -= 48;
+        fixtureScreens = {fixtureScreen};
+        SendMessageW(icons, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
+        Pump(250);
+        Check(topmost(icons) && topmost(bar) && GetWindowRect(icons, &reserved) &&
+              reserved.bottom == prior.bottom - 48, "taskbar reservation reflows both layers without ending summon");
+        fixtureTaskbarHidden = true;
+        fixtureScreen.work = display;
+        fixtureScreens = {fixtureScreen};
+        SendMessageW(icons, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
+        Pump(250);
+        Check(topmost(icons) && topmost(bar) && GetWindowRect(icons, &reserved) &&
+              reserved.bottom == prior.bottom, "removing the taskbar reservation restores the same summoned Dock");
+        // Single-screen real monitor identity change control: must end summon.
+        auto differentDevice = fixtureScreen;
+        differentDevice.device = L"TEST-OTHER";
+        fixtureScreens = {differentDevice};
+        SendMessageW(icons, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
+        Pump(250);
+        Check(!topmost(icons) && !topmost(bar),
+              "single-screen monitor identity change still ends summon");
+        fixtureScreens = {fixtureScreen};
+        SendMessageW(icons, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
+        Pump(250);
+        summon();
+        Check(topmost(icons) && topmost(bar), "re-summon after restoring fixture display identity");
+        // Multi-monitor transition: a secondary display appearing/disappearing
+        // while the summoned primary monitor only changes work area must keep
+        // the summon active on slot 0.
+        fixtureScreen.work.bottom -= 48;
+        fixtureScreens = {fixtureScreen, secondaryScreen};
+        SendMessageW(icons, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
+        Pump(250);
+        Check(topmost(icons) && topmost(bar) && GetWindowRect(icons, &reserved) &&
+              reserved.bottom == prior.bottom - 48,
+              "secondary monitor arrival during taskbar work-area change preserves primary summon");
+        fixtureScreen.work = display;
+        fixtureScreens = {fixtureScreen};
+        SendMessageW(icons, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
+        Pump(250);
+        Check(topmost(icons) && topmost(bar) && GetWindowRect(icons, &reserved) &&
+              reserved.bottom == prior.bottom,
+              "secondary monitor departure during taskbar restore preserves primary summon");
+        // A real bounds change on the summoned monitor still ends summon.
+        auto resized = fixtureScreen;
+        resized.bounds.right -= 20;
+        resized.work = resized.bounds;
+        fixtureScreens = {resized};
+        SendMessageW(icons, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
+        Pump(250);
+        Check(!topmost(icons) && !topmost(bar),
+              "display bounds change on the summoned monitor still ends summon");
+        fixtureScreens = {fixtureScreen};
+        SendMessageW(icons, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
+        Pump(250);
+        summon();
+        Check(topmost(icons) && topmost(bar), "re-summon after restoring fixture display bounds");
         summon();
         Check(!topmost(icons) && !topmost(bar), "pressing the shortcut again restores both Dock layers");
         const auto changeSummonMode = [&](PageCommand command) {

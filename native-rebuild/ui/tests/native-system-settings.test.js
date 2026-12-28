@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import {createBridge,validHostMessage} from '../bridge.js';
 import {initialState,reduce} from '../state.js';
 import {card} from '../pages.js';
-import {taskbarPage,taskbarStatus,taskbarNotice} from '../taskbar.js';
+import {taskbarPage,taskbarStatus,taskbarNotice,taskbarTransparencyPromptCopy} from '../taskbar.js';
+import {taskbarHidingBlockedByTransparency,taskbarResetBlockedByTransparency,taskbarResetPreservesTransparencyOff,taskbarResetTargetPreferences} from '../system-feature-state.js';
+import {createComponentSettingsCommands} from '../component-settings-commands.js';
 
 const taskbarMessage=(fields={})=>({
   version:1,type:'taskbar-state',enabled:false,running:false,transparentTaskbar:true,
@@ -196,7 +198,7 @@ test('taskbar toggles respond immediately while confirmation and failures stay t
     assert.doesNotMatch(taskbarPage(state),/data-action="taskbar-toggle"/);
     assert.match(taskbarPage(state),/data-action="taskbar-transparent" disabled/);
     assert.match(taskbarPage(state),/data-action="taskbar-autoHide" disabled/);
-    assert.equal(taskbarStatus(state),'');
+    assert.match(taskbarStatus(state),/正在启用任务栏美化/);
     assert.doesNotMatch(taskbarStatus(state),/已应用|已保存/);
   };
   assertRequested();
@@ -245,4 +247,171 @@ test('taskbar status only mentions restoring when the feature is off',async()=>{
   assert.match(taskbarStatus(on),/自动隐藏/);
   const off={...base,taskbarError:'',taskbar:{...base.taskbar,enabled:false,running:false,pendingRecovery:true}};
   assert.match(taskbarStatus(off),/尚未完全恢复/);
+});
+
+test('taskbarHidingBlockedByTransparency gates only enabled+transparent and keeps saving/timeout truthful',()=>{
+  const base=initialState();
+  // Disabled beautification with default transparentTaskbar=true must NOT be blocked.
+  assert.equal(taskbarHidingBlockedByTransparency(base),false);
+  assert.equal(taskbarHidingBlockedByTransparency(reduce(base,{type:'host',message:taskbarMessage({revision:1,loadStatus:'loaded',enabled:false,transparentTaskbar:true})})),false);
+  assert.equal(taskbarHidingBlockedByTransparency(reduce(base,{type:'host',message:taskbarMessage({revision:1,loadStatus:'loaded',enabled:false,transparentTaskbar:false})})),false);
+  assert.equal(taskbarHidingBlockedByTransparency(reduce(base,{type:'host',message:taskbarMessage({revision:1,loadStatus:'loaded',enabled:true,transparentTaskbar:false})})),false);
+
+  const deferred=taskbarMessage({
+    revision:5,loadStatus:'loaded',enabled:true,running:true,
+    transparentTaskbar:true,autoHideTaskbar:true,hideBehavior:'fully-hidden',
+    effectStatus:'applied',taskbarType:'hidden',stage:'deferred-fully-hidden',
+    hideApplied:true,effectiveAutoHide:true,fullyHidden:true,
+  });
+  let state=reduce(base,{type:'host',message:deferred});
+  assert.equal(state.taskbarStatus,'idle');
+  assert.equal(taskbarHidingBlockedByTransparency(state),true);
+  assert.equal(taskbarTransparencyPromptCopy().body,'请先关闭「任务栏透明化」，再更改任务栏隐藏设置。');
+  // Controls stay reachable (not disabled) while idle so clicking can show the prompt.
+  const idleHtml=taskbarPage(state);
+  assert.match(idleHtml,/data-action="taskbar-autoHide" data-blocked-by-transparency="true"/);
+  assert.match(idleHtml,/id="taskbar-hide-behavior" data-blocked-by-transparency="true"/);
+  assert.doesNotMatch(idleHtml,/data-action="taskbar-autoHide"[^>]* disabled/);
+
+  // Turning transparency off shows progress; hiding remains blocked until host confirms.
+  state=reduce(state,{type:'request',scope:'taskbar',key:'transparent',value:false});
+  assert.equal(state.taskbarStatus,'saving');
+  assert.equal(taskbarHidingBlockedByTransparency(state),true,'unconfirmed off must not unlock hiding');
+  assert.match(taskbarStatus(state),/正在关闭任务栏透明化/);
+  assert.doesNotMatch(taskbarStatus(state),/重新开启隐藏/);
+  assert.doesNotMatch(taskbarStatus(state),/已应用|已保存/);
+  const savingHtml=taskbarPage(state);
+  assert.match(savingHtml,/data-action="taskbar-transparent"[^>]* disabled/);
+  assert.match(savingHtml,/data-action="taskbar-autoHide"[^>]* disabled/);
+  assert.match(savingHtml,/data-action="taskbar-reset"[^>]* disabled/);
+
+  // Failed save keeps hiding blocked and reports error truthfully.
+  state=reduce(state,{type:'host',message:taskbarMessage({
+    revision:6,loadStatus:'loaded',enabled:true,running:false,applying:false,
+    transparentTaskbar:true,autoHideTaskbar:true,hideBehavior:'fully-hidden',
+    error:'save',effectStatus:'failed',taskbarType:'unknown',
+    hideApplied:true,effectiveAutoHide:true,fullyHidden:true,
+  })});
+  assert.equal(state.taskbarStatus,'error');
+  assert.equal(taskbarHidingBlockedByTransparency(state),true);
+  assert.match(taskbarStatus(state),/保存失败/);
+
+  // Confirmed transparency off unlocks both hiding behaviors.
+  state=reduce(state,{type:'host',message:taskbarMessage({
+    revision:7,loadStatus:'loaded',enabled:true,running:true,applying:false,
+    transparentTaskbar:false,autoHideTaskbar:true,hideBehavior:'fully-hidden',
+    effectStatus:'inactive',taskbarType:'hidden',
+    hideApplied:true,effectiveAutoHide:true,fullyHidden:true,
+  })});
+  assert.equal(taskbarHidingBlockedByTransparency(state),false);
+  const unlockedHtml=taskbarPage(state);
+  assert.doesNotMatch(unlockedHtml,/data-blocked-by-transparency/);
+
+  // Late mismatched settled snapshot must not falsely claim applied.
+  state=reduce(state,{type:'request',scope:'taskbar',key:'autoHide',value:false});
+  assert.match(taskbarStatus(state),/正在关闭任务栏隐藏/);
+  const mismatched=reduce(state,{type:'host',message:taskbarMessage({
+    revision:8,loadStatus:'loaded',enabled:true,running:true,applying:false,
+    transparentTaskbar:false,autoHideTaskbar:true,hideBehavior:'fully-hidden',
+    effectStatus:'inactive',taskbarType:'hidden',hideApplied:true,effectiveAutoHide:true,fullyHidden:true,
+  })});
+  assert.notEqual(mismatched.taskbarStatus,'applied');
+  assert.doesNotMatch(taskbarStatus(mismatched),/任务栏设置已应用/);
+
+  // Timeout error still reports 0x80070102 honestly and keeps hideBehavior.
+  const timedOut=reduce(state,{type:'host',message:taskbarMessage({
+    revision:9,loadStatus:'loaded',enabled:true,running:false,applying:false,
+    transparentTaskbar:true,autoHideTaskbar:false,hideBehavior:'fully-hidden',
+    error:'core-attach-timeout',effectStatus:'failed',taskbarType:'unknown',
+    hideApplied:true,effectiveAutoHide:false,fullyHidden:false,
+  })});
+  assert.equal(timedOut.taskbarStatus,'error');
+  assert.equal(timedOut.taskbar.hideBehavior,'fully-hidden');
+  assert.match(taskbarStatus(timedOut),/0x80070102/);
+  assert.doesNotMatch(taskbarStatus(timedOut),/任务栏设置已应用/);
+});
+
+test('taskbar reset guards transparency conflict and avoids restarting transparency while exiting hiding',()=>{
+  const base=initialState();
+  const withPrefs=(fields={})=>reduce(base,{type:'host',message:taskbarMessage({revision:1,loadStatus:'loaded',...fields})});
+
+  // Disabled or no hiding change must NOT be falsely blocked.
+  assert.equal(taskbarResetBlockedByTransparency(withPrefs({enabled:false,transparentTaskbar:true,autoHideTaskbar:true,hideBehavior:'fully-hidden'})),false);
+  assert.equal(taskbarResetBlockedByTransparency(withPrefs({enabled:true,transparentTaskbar:true,autoHideTaskbar:false,hideBehavior:'auto-hide'})),false);
+  assert.equal(taskbarResetBlockedByTransparency(withPrefs({enabled:true,transparentTaskbar:false,autoHideTaskbar:true,hideBehavior:'fully-hidden'})),false);
+
+  // Enabled + transparent + reset changes hiding MUST be blocked before request or resetGlass.
+  for(const hiding of [
+    {autoHideTaskbar:true,hideBehavior:'auto-hide'},
+    {autoHideTaskbar:false,hideBehavior:'fully-hidden'},
+    {autoHideTaskbar:true,hideBehavior:'fully-hidden'},
+  ]){
+    const blockedState=withPrefs({enabled:true,running:true,transparentTaskbar:true,effectStatus:'applied',...hiding});
+    assert.equal(taskbarResetBlockedByTransparency(blockedState),true,JSON.stringify(hiding));
+    assert.match(taskbarPage(blockedState),/data-action="taskbar-reset" data-blocked-by-transparency="true"/);
+    let prompted=0,requested=0,glassReset=0;
+    const commands=createComponentSettingsCommands({
+      getState:()=>blockedState,
+      request:()=>{requested++;},
+      send:()=>{},
+      showNotice:()=>{},
+      resetGlass:()=>{glassReset++;},
+      onTaskbarHidingBlocked:()=>{prompted++;},
+    });
+    assert.equal(commands.action('taskbar-reset'),true);
+    assert.equal(prompted,1);
+    assert.equal(requested,0,'blocked reset must not send request');
+    assert.equal(glassReset,0,'blocked reset must not call resetGlass');
+  }
+
+  // Disabled reset or default-hiding reset still invokes request and resetGlass normally.
+  for(const prefs of [
+    {enabled:false,transparentTaskbar:true,autoHideTaskbar:true,hideBehavior:'fully-hidden'},
+    {enabled:true,running:true,transparentTaskbar:true,autoHideTaskbar:false,hideBehavior:'auto-hide',effectStatus:'applied'},
+    {enabled:true,running:true,transparentTaskbar:false,autoHideTaskbar:false,hideBehavior:'auto-hide'},
+  ]){
+    const allowed=withPrefs(prefs);
+    assert.equal(taskbarResetBlockedByTransparency(allowed),false);
+    assert.doesNotMatch(taskbarPage(allowed),/data-action="taskbar-reset" data-blocked-by-transparency/);
+    assert.deepEqual(taskbarResetTargetPreferences(allowed),{transparentTaskbar:true,autoHideTaskbar:false,hideBehavior:'auto-hide'});
+    let prompted=0,requested=null,glassReset=0;
+    const commands=createComponentSettingsCommands({
+      getState:()=>allowed,
+      request:(...args)=>{requested=args;},
+      send:()=>{},
+      showNotice:()=>{},
+      resetGlass:()=>{glassReset++;},
+      onTaskbarHidingBlocked:()=>{prompted++;},
+    });
+    assert.equal(commands.action('taskbar-reset'),true);
+    assert.equal(prompted,0);
+    assert.deepEqual(requested,['taskbar','reset']);
+    assert.equal(glassReset,1);
+  }
+
+  // Transparency off + reset changes hiding: keeps transparency off and explains the exception.
+  let state=withPrefs({enabled:true,running:true,transparentTaskbar:false,autoHideTaskbar:true,hideBehavior:'fully-hidden',taskbarType:'hidden',hideApplied:true,effectiveAutoHide:true,fullyHidden:true});
+  assert.equal(taskbarResetPreservesTransparencyOff(state),true);
+  assert.deepEqual(taskbarResetTargetPreferences(state),{transparentTaskbar:false,autoHideTaskbar:false,hideBehavior:'auto-hide'});
+  state=reduce(state,{type:'request',scope:'taskbar',key:'reset'});
+  assert.equal(state.taskbarStatus,'saving');
+  assert.equal(state.taskbarResetKeptTransparencyOff,true);
+  assert.deepEqual(state.taskbarPending,{transparentTaskbar:false,autoHideTaskbar:false,hideBehavior:'auto-hide'});
+  assert.match(taskbarStatus(state),/暂不开启透明化/);
+  assert.doesNotMatch(taskbarStatus(state),/正在开启任务栏透明化/);
+
+  // Settling with transparentTaskbar=false completes cleanly and shows the exception notice.
+  state=reduce(state,{type:'host',message:taskbarMessage({revision:2,loadStatus:'loaded',enabled:true,running:true,transparentTaskbar:false,autoHideTaskbar:false,hideBehavior:'auto-hide',effectStatus:'inactive',taskbarType:'unknown'})});
+  assert.equal(state.taskbarStatus,'applied');
+  assert.equal(state.taskbar.transparentTaskbar,false);
+  assert.match(taskbarStatus(state),/任务栏透明化保持关闭/);
+  assert.match(taskbarStatus(state),/手动开启/);
+
+  // Error clears the exception notice and reports the real failure.
+  const failed=reduce(reduce(withPrefs({enabled:true,running:true,transparentTaskbar:false,autoHideTaskbar:true,hideBehavior:'fully-hidden'}),{type:'request',scope:'taskbar',key:'reset'}),
+    {type:'host',message:taskbarMessage({revision:2,loadStatus:'loaded',enabled:true,running:false,transparentTaskbar:false,autoHideTaskbar:true,hideBehavior:'fully-hidden',error:'apply-auto-hide'})});
+  assert.equal(failed.taskbarStatus,'error');
+  assert.equal(failed.taskbarResetKeptTransparencyOff,false);
+  assert.match(taskbarStatus(failed),/自动隐藏/);
+  assert.doesNotMatch(taskbarStatus(failed),/保持关闭/);
 });

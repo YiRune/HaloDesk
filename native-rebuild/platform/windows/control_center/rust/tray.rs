@@ -3,6 +3,8 @@
 //! Shell_NotifyIcon wire format, icon lifecycle and callbacks.
 use crate::tray_image::Pixels;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Threading::*;
@@ -26,6 +28,31 @@ pub(super) fn process_path(pid: u32) -> Option<String> {
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+// Some owners request attention by alternating two frames (often an
+// invisible HICON) without flashing a taskbar window. A registration, a
+// tooltip change, or a single icon replacement is not an alert.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Blink {
+    previous: Option<Arc<Pixels>>,
+    blank: bool,
+    changed: Option<Instant>,
+    steps: u8,
+}
+impl Blink {
+    fn observe(&mut self, displayed: &Option<Arc<Pixels>>, next: &Option<Arc<Pixels>>, now: Instant) -> bool {
+        let current = if self.blank { None } else { displayed.clone() };
+        if *next == current { return false; }
+        let alternating = self.changed.is_some_and(|last| {
+            (Duration::from_millis(120)..=Duration::from_millis(1800)).contains(&now.saturating_duration_since(last))
+        }) && self.previous == *next;
+        self.steps = if alternating { self.steps.saturating_add(1) } else { 1 };
+        self.changed = Some(now);
+        self.previous = current;
+        self.blank = next.is_none();
+        self.steps == 3
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Icon {
     pub token: u64,
@@ -39,8 +66,10 @@ pub struct Icon {
     pub tip: String,
     pub image: Option<std::sync::Arc<Pixels>>,
     pub hidden: bool,
+    blink: Blink,
     callback: u32,
     version: u32,
+    standard_tip: bool,
 }
 
 impl Icon {
@@ -56,6 +85,18 @@ impl Icon {
     /// Volume, network, battery and notifications, which Windows itself puts there.
     pub fn of_windows(&self) -> bool {
         (0x7820_AE73..=0x7820_AE76).contains(&(self.guid as u32))
+    }
+
+    pub(super) fn guid(&self) -> u128 {
+        self.guid
+    }
+
+    pub(super) fn matches(&self, guid: u128, hwnd: isize, uid: u32) -> bool {
+        if guid != 0 {
+            self.guid != 0 && self.guid == guid
+        } else {
+            self.hwnd == hwnd && self.uid == uid
+        }
     }
 }
 
@@ -123,6 +164,13 @@ const DELETE: u32 = 2;
 const SETVERSION: u32 = 4;
 
 impl Request {
+    // Only registration changes can replace the callback process. Avoid
+    // copying the whole inventory for tooltip updates and animation frames.
+    pub(super) fn may_change_programs(&self, icons: &[Icon]) -> bool {
+        matches!(self.what, ADD | DELETE) ||
+            (self.what == MODIFY && self.hwnd != 0 && self.flags & NIF_GUID.0 != 0 && self.guid != 0 &&
+                icons.iter().any(|i| i.guid == self.guid && (i.hwnd != self.hwnd || i.uid != self.uid)))
+    }
     // Partial changes cannot tell us the callback, version or hidden state of
     // a missed registration. Ask the verified owner for its original ADD.
     pub(super) fn missing_owner(&self, accepted: bool, unreadable: bool) -> Option<(isize, u32)> {
@@ -131,13 +179,101 @@ impl Request {
     }
 }
 
+/// Screen bounds for the most recently hovered or clicked live registration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Anchor {
+    pub token: u64,
+    pub hwnd: isize,
+    pub uid: u32,
+    pub guid: u128,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Anchor {
+    pub(super) fn new(icon: &Icon, left: i32, top: i32, right: i32, bottom: i32) -> Option<Self> {
+        let (w, h) = (right.checked_sub(left)?, bottom.checked_sub(top)?);
+        if !icon.available() || w <= 0 || h <= 0 {
+            return None;
+        }
+        if i16::try_from(left).is_err()
+            || i16::try_from(top).is_err()
+            || i16::try_from(w).is_err()
+            || i16::try_from(h).is_err()
+        {
+            return None;
+        }
+        Some(Self {
+            token: icon.token,
+            hwnd: icon.hwnd,
+            uid: icon.uid,
+            guid: icon.guid,
+            left,
+            top,
+            right,
+            bottom,
+        })
+    }
+
+    pub(super) fn matches_icon(&self, icon: &Icon) -> bool {
+        icon.token == self.token && icon.available() && icon.matches(self.guid, self.hwnd, self.uid)
+    }
+}
+
+/// Answer `Shell_NotifyIconGetRect` (`WM_COPYDATA / dwData = 3`) for the anchored
+/// live registration only. Query 1 returns top-left `(left, top)`; query 2 returns
+/// `(width, height)`, each packed as two signed 16-bit screen coordinates.
+fn whereabouts_with(
+    b: &[u8],
+    anchor: &Anchor,
+    icons: &[Icon],
+    is_live: impl Fn(&Icon) -> bool,
+) -> Option<isize> {
+    let u = |at: usize| b.get(at..at + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
+    if u(0)? != 0x3475_3423 {
+        return None;
+    }
+    let query = u(4)?;
+    let hwnd = u(16)? as i32 as isize;
+    let uid = u(20)?;
+    let guid = u128::from_le_bytes(b.get(24..40)?.try_into().unwrap());
+    let same = if guid != 0 {
+        anchor.guid != 0 && guid == anchor.guid
+    } else {
+        (hwnd, uid) == (anchor.hwnd, anchor.uid)
+    };
+    if !same || !icons.iter().any(|i| anchor.matches_icon(i) && is_live(i)) {
+        return None;
+    }
+    let (x, y) = match query {
+        1 => (anchor.left, anchor.top),
+        2 => (anchor.right.checked_sub(anchor.left)?, anchor.bottom.checked_sub(anchor.top)?),
+        _ => return None,
+    };
+    Some((((y as i16 as i32) << 16) | (x as u16 as i32)) as isize)
+}
+
+pub(super) fn whereabouts(b: &[u8], anchor: &Anchor, icons: &[Icon]) -> Option<isize> {
+    whereabouts_with(b, anchor, icons, Icon::live)
+}
+
 /// Apply a request. Returns whether the list changed, or `None` if there was no such icon.
-pub(super) fn apply(list: &mut Vec<Icon>, r: &Request, image: impl FnOnce(isize) -> Option<Pixels>) -> Option<bool> {
+pub(super) fn apply(
+    list: &mut Vec<Icon>,
+    r: &Request,
+    image: impl FnOnce(isize) -> Option<Pixels>,
+    alert: impl FnOnce(&Icon),
+    removed: impl FnOnce(&Icon),
+) -> Option<bool> {
     let by_guid = r.flags & NIF_GUID.0 != 0 && r.guid != 0;
-    let at = list.iter().position(|i| if by_guid { i.guid == r.guid } else { i.hwnd == r.hwnd && i.uid == r.uid });
+    let guid = if by_guid { r.guid } else { 0 };
+    let at = list.iter().position(|i| i.matches(guid, r.hwnd, r.uid));
     match r.what {
         DELETE => at.map(|i| {
-            list.remove(i);
+            let old = list.remove(i);
+            removed(&old);
             true
         }),
         SETVERSION => at.map(|i| {
@@ -155,12 +291,13 @@ pub(super) fn apply(list: &mut Vec<Icon>, r: &Request, image: impl FnOnce(isize)
                 list.push(Icon { guid: if by_guid { r.guid } else { 0 }, ..Default::default() });
                 list.len() - 1
             });
-            let before = list[i].clone();
+            let mut before = list[i].clone();
             let o = &mut list[i];
             // GUID-only updates intentionally omit the HWND. Never dispatch a stale
             // gesture to a re-registered icon, even if the OS recycled its HWND.
             if r.hwnd != 0 && (r.what == ADD || r.hwnd != o.hwnd || r.uid != o.uid) {
                 o.bind(r, by_guid);
+                o.blink = Blink::default();
                 if r.what == ADD {
                     o.version = 0;
                     o.callback = 0;
@@ -172,16 +309,28 @@ pub(super) fn apply(list: &mut Vec<Icon>, r: &Request, image: impl FnOnce(isize)
             if r.flags & NIF_TIP.0 != 0 {
                 o.tip = r.tip.clone();
             }
-            if r.flags & NIF_ICON.0 != 0 {
-                if let Some(p) = image(r.hicon) {
-                    if o.image.as_deref() != Some(&p) {
-                        o.image = Some(p.into());
-                    }
-                }
+            if r.what == ADD || r.flags & (NIF_TIP.0 | NIF_SHOWTIP.0) != 0 {
+                o.standard_tip = r.flags & NIF_SHOWTIP.0 != 0;
             }
             if r.flags & NIF_STATE.0 != 0 && r.mask & NIS_HIDDEN.0 != 0 {
                 o.hidden = r.state & NIS_HIDDEN.0 != 0;
             }
+            if o.hidden || r.what == ADD { o.blink = Blink::default(); }
+            if r.flags & NIF_ICON.0 != 0 {
+                let decoded = image(r.hicon);
+                // A failed read of a non-null handle is a recovery case.
+                if decoded.is_some() || r.hicon == 0 {
+                    let next = decoded.filter(|p| p.bgra.chunks_exact(4).any(|px| px[3] != 0)).map(Arc::new);
+                    if r.what == MODIFY && o.available() && before.token == o.token &&
+                        o.blink.observe(&o.image, &next, Instant::now()) {
+                        alert(o);
+                    }
+                    if next.is_some() && o.image != next { o.image = next; }
+                }
+            }
+            // Keep the last visible artwork during blank frames. Internal
+            // timing state must not invalidate the tray grid.
+            before.blink = o.blink.clone();
             Some(before != list[i] || at.is_none())
         }
         _ => Some(false),
@@ -197,6 +346,86 @@ pub enum Click {
     Middle,
 }
 
+fn callback_args(i: &Icon, msg: u32, x: i32, y: i32) -> (WPARAM, LPARAM) {
+    if i.version < 4 {
+        return (WPARAM(i.uid as usize), LPARAM(msg as isize));
+    }
+    let anchor = if msg == NIN_POPUPCLOSE { 0 } else { ((y as u16 as usize) << 16) | x as u16 as usize };
+    (WPARAM(anchor), LPARAM(((i.uid << 16) | msg) as isize))
+}
+
+fn hover_message(i: &Icon, action: u32) -> Option<u32> {
+    match action {
+        0 => Some(WM_MOUSEMOVE),
+        1 if i.version >= 4 && !i.standard_tip => Some(NIN_POPUPOPEN),
+        2 if i.version >= 4 => Some(NIN_POPUPCLOSE),
+        // Legacy ID-only owners may open on WM_MOUSEMOVE. Pair that gesture
+        // without sending version-4 popup notifications to legacy icons.
+        2 => Some(0x02a3), // WM_MOUSELEAVE
+        _ => None,
+    }
+}
+
+// Hover never delegates foreground rights, activates a menu or synthesizes a click.
+pub fn hover(i: &Icon, action: u32, x: i32, y: i32) -> bool {
+    if i.callback < WM_USER || !i.live() { return false; }
+    let Some(msg) = hover_message(i, action) else { return false };
+    let (w, l) = callback_args(i, msg, x, y);
+    unsafe {
+        let owner = hwnd(i.hwnd);
+        // Keep the same delivery order as click() across processes. For
+        // local UI-thread callbacks avoid re-entering a panel mid-transition.
+        if GetWindowThreadProcessId(owner, None) == GetCurrentThreadId() {
+            PostMessageW(Some(owner), i.callback, w, l).is_ok()
+        } else {
+            SendNotifyMessageW(owner, i.callback, w, l).is_ok()
+        }
+    }
+}
+
+// The caller holds the live registration list through dispatch. Do not
+// infer identity from a nickname, an app order key, or the window title.
+pub(super) fn qq_registration(
+    icons: &[Icon], preferred: u32, verified: impl Fn(&Icon) -> bool,
+) -> Result<Option<&Icon>, ()> {
+    let mut selected = None;
+    let mut other = false;
+    for icon in icons {
+        let name = icon.path.rsplit(['\\', '/']).next().unwrap_or_default();
+        if !(name.eq_ignore_ascii_case("qq.exe") || name.eq_ignore_ascii_case("ntqq.exe"))
+            || icon.pid == 0 || icon.token == 0 || icon.callback < WM_USER
+            || !icon.available() || !verified(icon) {
+            continue;
+        }
+        if preferred != 0 && preferred != icon.pid {
+            other = true;
+            continue;
+        }
+        if selected.replace(icon).is_some() { return Err(()); }
+    }
+    if selected.is_none() && other { return Err(()); }
+    Ok(selected)
+}
+
+// A standalone wake has no preceding button press. Mirror Click::Left,
+// including legacy ID packing and the version 3+ selection notification.
+fn qq_left_sequence(i: &Icon, x: i32, y: i32, mut send: impl FnMut(WPARAM, LPARAM) -> bool) -> bool {
+    let mut notify = |msg| {
+        let (w, l) = callback_args(i, msg, x, y);
+        send(w, l)
+    };
+    notify(WM_MOUSEMOVE) && notify(WM_LBUTTONDOWN) && notify(WM_LBUTTONUP)
+        && (i.version < 3 || notify(NIN_SELECT))
+}
+
+pub(super) fn qq_click(i: &Icon, x: i32, y: i32) -> bool {
+    if i.callback < WM_USER || !i.live() { return false; }
+    unsafe { let _ = AllowSetForegroundWindow(i.pid); }
+    qq_left_sequence(i, x, y, |w, l| {
+        i.live() && unsafe { SendNotifyMessageW(hwnd(i.hwnd), i.callback, w, l).is_ok() }
+    })
+}
+
 /// Tell the icon's owner it was clicked at a point on screen.
 pub fn click(i: &Icon, c: Click, x: i32, y: i32) -> bool {
     unsafe {
@@ -204,10 +433,9 @@ pub fn click(i: &Icon, c: Click, x: i32, y: i32) -> bool {
             return false;
         }
         let _ = AllowSetForegroundWindow(i.pid);
-        let modern = i.version >= 4;
         let send = |msg: u32| {
-            let (w, l) = if modern { (((y as u16 as usize) << 16) | x as u16 as usize, ((i.uid << 16) | msg) as isize) } else { (i.uid as usize, msg as isize) };
-            let _ = SendNotifyMessageW(hwnd(i.hwnd), i.callback, WPARAM(w), LPARAM(l));
+            let (w,l) = callback_args(i, msg, x, y);
+            let _ = SendNotifyMessageW(hwnd(i.hwnd), i.callback, w, l);
         };
         send(WM_MOUSEMOVE);
         match c {
@@ -261,17 +489,67 @@ mod tests {
         b
     }
     #[test]
+    fn qq_wake_sends_one_left_click_and_stops_on_any_delivery_error() {
+        for version in [0, 3, 4] {
+            let icon = Icon { uid: 42, version, ..Default::default() };
+            let mut expected = vec![WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP];
+            if version >= 3 { expected.push(NIN_SELECT); }
+            let expected: Vec<_> = expected.into_iter().map(|msg| {
+                if version < 4 {
+                    (WPARAM(42), LPARAM(msg as isize))
+                } else {
+                    (WPARAM((70 << 16) | 0xffe7), LPARAM(((42 << 16) | msg) as isize))
+                }
+            }).collect();
+            for fail_at in 0..=expected.len() {
+                let mut sent = Vec::new();
+                let ok = qq_left_sequence(&icon, -25, 70, |w, l| {
+                    sent.push((w, l));
+                    sent.len() <= fail_at
+                });
+                assert_eq!(ok, fail_at == expected.len());
+                assert_eq!(sent.as_slice(), &expected[..(fail_at + 1).min(expected.len())]);
+            }
+        }
+    }
+    #[test]
+    fn qq_wake_requires_one_current_callback_for_the_requested_process() {
+        let first = Icon {
+            token: 1, pid: 42, path: r"C:\Apps\QQ.exe".into(), callback: WM_USER + 1,
+            image: Some(Arc::new(Pixels { w: 1, h: 1, bgra: vec![255; 4] })),
+            tip: "unrelated".into(), ..Default::default()
+        };
+        let mut other = Icon { token: 2, pid: 43, path: r"C:\Apps\NtQQ.EXE".into(), ..first.clone() };
+        let select = |icons: &[Icon], pid| qq_registration(icons, pid, |_| true).map(|i| i.map(|v| v.token));
+        assert_eq!(select(&[], 0), Ok(None));
+        assert_eq!(select(&[first.clone(), other.clone()], 0), Err(()));
+        assert_eq!(select(&[first.clone(), other.clone()], 43), Ok(Some(2)));
+        assert_eq!(select(std::slice::from_ref(&first), 43), Err(()));
+        assert_eq!(qq_registration(std::slice::from_ref(&first), 0, |_| false), Ok(None));
+        other.pid = first.pid;
+        assert_eq!(select(&[first.clone(), other.clone()], 42), Err(()));
+        other.hidden = true;
+        assert_eq!(select(&[first.clone(), other], 0), Ok(Some(1)));
+        for invalid in [
+            Icon { token: 0, ..first.clone() }, Icon { callback: 0, ..first.clone() },
+            Icon { image: None, ..first.clone() }, Icon { pid: 0, ..first.clone() },
+            Icon { path: r"C:\QQMusic.exe".into(), tip: "QQ".into(), ..first.clone() },
+        ] {
+            assert_eq!(select(&[invalid], 0), Ok(None));
+        }
+    }
+    #[test]
     fn missed_add_requires_the_real_registration() {
         let mut list = vec![];
         let change = parse(&wire(MODIFY, 42, NIF_TIP.0, "later")).unwrap();
-        let result = apply(&mut list, &change, |_| None);
+        let result = apply(&mut list, &change, |_| None, |_| {}, |_| {});
         let key = change.missing_owner(result.is_some(), false).unwrap();
         assert!(list.is_empty());
         let add = parse(&wire(ADD, 42, 7, "original")).unwrap();
         assert_eq!(add.missing_owner(true, true), Some(key));
         crate::tray_recovery::recover([key].into_iter(), || true, |_| true, |_| true, |window| {
             assert_eq!(window, add.hwnd);
-            apply(&mut list, &add, |_| Some(Pixels { w: 1, h: 1, bgra: vec![255; 4] }));
+            apply(&mut list, &add, |_| Some(Pixels { w: 1, h: 1, bgra: vec![255; 4] }), |_| {}, |_| {});
         });
         assert_eq!(list.len(), 1);
         assert!(list[0].available());
@@ -279,9 +557,42 @@ mod tests {
         assert_eq!(change.missing_owner(true, false), None);
     }
     #[test]
+    fn blink_signals_once_and_rearms_after_a_pause() {
+        let frame = |value| Some(Arc::new(Pixels { w: 1, h: 1, bgra: vec![value; 4] }));
+        let mut blink = Blink::default();
+        let visible = frame(255);
+        let start = Instant::now();
+        for i in 0..8 {
+            let next = if i % 2 == 0 { &None } else { &visible };
+            let now = start + Duration::from_millis(i * 500);
+            assert_eq!(blink.observe(&visible, next, now), i == 2);
+            assert!(!blink.observe(&visible, next, now));
+        }
+        let other = frame(128);
+        assert!(!blink.observe(&visible, &other, start + Duration::from_millis(7000)));
+        assert!(!blink.observe(&other, &visible, start + Duration::from_millis(7500)));
+        assert!(blink.observe(&visible, &other, start + Duration::from_millis(8000)));
+        // A live meter, not alternating frames.
+        for i in 1..10 {
+            assert!(!blink.observe(&frame(i), &frame(i+1), start + Duration::from_millis(8000 + i as u64 * 500)));
+        }
+    }
+    #[test]
+    fn registration_and_missing_frames_do_not_create_notifications() {
+        let mut list = vec![];
+        let add = parse(&wire(ADD, 7, NIF_ICON.0, "")).unwrap();
+        let change = parse(&wire(MODIFY, 7, NIF_ICON.0, "")).unwrap();
+        for _ in 0..5 {
+            apply(&mut list, &add, |_| Some(Pixels { w: 1, h: 1, bgra: vec![255; 4] }), |_| panic!(), |_| {});
+            assert_eq!(apply(&mut list, &change, |_| None, |_| panic!(), |_| {}), Some(false));
+            assert_eq!(apply(&mut list, &change, |_| Some(Pixels { w: 1, h: 1, bgra: vec![0; 4] }), |_| panic!(), |_| {}), Some(false));
+            assert!(list[0].available());
+        }
+    }
+    #[test]
     fn life_of_an_icon() {
         let mut l = vec![];
-        let go = |l: &mut Vec<Icon>, b: Vec<u8>| apply(l, &parse(&b).unwrap(), |_| None);
+        let go = |l: &mut Vec<Icon>, b: Vec<u8>| apply(l, &parse(&b).unwrap(), |_| None, |_| {}, |_| {});
         assert_eq!(go(&mut l, wire(MODIFY, 7, 5, "x")), None, "changing an unknown icon fails");
         assert_eq!(go(&mut l, wire(ADD, 7, 5, "Zażółć")), Some(true));
         assert_eq!((l[0].tip.as_str(), l[0].hwnd, l[0].callback), ("Zażółć", -256, 1234));
@@ -302,7 +613,7 @@ mod tests {
             b
         };
         let mut l = vec![];
-        let go = |l: &mut Vec<Icon>, b: Vec<u8>| apply(l, &parse(&b).unwrap(), |_| None);
+        let go = |l: &mut Vec<Icon>, b: Vec<u8>| apply(l, &parse(&b).unwrap(), |_| None, |_| {}, |_| {});
         assert_eq!(go(&mut l, named(ADD, 67296, NIS_HIDDEN.0)), Some(true));
         let key = l[0].order_key.clone();
         assert_eq!(go(&mut l, named(MODIFY, 0, 0)), Some(true), "it comes out of hiding");
@@ -310,6 +621,79 @@ mod tests {
         go(&mut l, named(DELETE, 67296, 0));
         go(&mut l, named(ADD, 72951, 0));
         assert_eq!(l[0].order_key, key);
+    }
+    #[test]
+    fn whereabouts_validates_identity_signed_coords_and_liveness() {
+        let query = |kind: u32, hwnd: u32, uid: u32, guid: u128| {
+            let mut b = vec![0u8; 40];
+            b[0..4].copy_from_slice(&0x3475_3423u32.to_le_bytes());
+            b[4..8].copy_from_slice(&kind.to_le_bytes());
+            b[16..20].copy_from_slice(&hwnd.to_le_bytes());
+            b[20..24].copy_from_slice(&uid.to_le_bytes());
+            b[24..40].copy_from_slice(&guid.to_le_bytes());
+            b
+        };
+        let unpack = |v: isize| ((v as i32) as i16 as i32, ((v as i32) >> 16) as i16 as i32);
+        let guid = 0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00u128;
+        let icon = Icon {
+            token: 10,
+            hwnd: -256,
+            uid: 77,
+            guid,
+            image: Some(Arc::new(Pixels { w: 1, h: 1, bgra: vec![255; 4] })),
+            ..Default::default()
+        };
+        let anchor = Anchor::new(&icon, -320, -140, -284, -98).unwrap();
+        assert_eq!(Anchor::new(&icon, 10, 10, 10, 20), None);
+        assert_eq!(Anchor::new(&icon, -40000, 0, -39968, 32), None);
+
+        let pos = whereabouts_with(&query(1, 0, 0, guid), &anchor, &[icon.clone()], |_| true).unwrap();
+        let size = whereabouts_with(&query(2, 0xFFFF_FF00, 77, 0), &anchor, &[icon.clone()], |_| true).unwrap();
+        assert_eq!(unpack(pos), (-320, -140));
+        assert_eq!(unpack(size), (36, 42));
+
+        // Wrong query kind, wrong packet length, wrong magic, wrong guid/hwnd/uid.
+        assert_eq!(whereabouts_with(&query(3, 0, 0, guid), &anchor, &[icon.clone()], |_| true), None);
+        assert_eq!(whereabouts_with(&query(1, 0, 0, guid)[..39], &anchor, &[icon.clone()], |_| true), None);
+        let mut bad_magic = query(1, 0, 0, guid);
+        bad_magic[0] = 0;
+        assert_eq!(whereabouts_with(&bad_magic, &anchor, &[icon.clone()], |_| true), None);
+        assert_eq!(whereabouts_with(&query(1, 0, 0, guid + 1), &anchor, &[icon.clone()], |_| true), None);
+        assert_eq!(whereabouts_with(&query(1, 0xFFFF_FF00, 78, 0), &anchor, &[icon.clone()], |_| true), None);
+
+        // Hidden, deleted, rebound token, or dead owner must not return stale coordinates.
+        let mut hidden = icon.clone();
+        hidden.hidden = true;
+        assert_eq!(whereabouts_with(&query(1, 0, 0, guid), &anchor, &[hidden], |_| true), None);
+        let mut rebound = icon.clone();
+        rebound.token = 11;
+        assert_eq!(whereabouts_with(&query(1, 0, 0, guid), &anchor, &[rebound], |_| true), None);
+        assert_eq!(whereabouts_with(&query(1, 0, 0, guid), &anchor, &[], |_| true), None);
+        assert_eq!(whereabouts_with(&query(1, 0, 0, guid), &anchor, &[icon], |_| false), None);
+    }
+    #[test]
+    fn hover_protocol_distinguishes_v4_and_legacy_close() {
+        let mut legacy = Icon { uid: 42, version: 0, ..Default::default() };
+        assert_eq!(hover_message(&legacy, 0), Some(WM_MOUSEMOVE));
+        assert_eq!(hover_message(&legacy, 1), None);
+        assert_eq!(hover_message(&legacy, 2), Some(0x02a3));
+        assert_eq!(callback_args(&legacy, 0x02a3, 120, 340), (WPARAM(42), LPARAM(0x02a3)));
+
+        legacy.version = 3;
+        assert_eq!(hover_message(&legacy, 1), None);
+        assert_eq!(hover_message(&legacy, 2), Some(0x02a3));
+
+        let v4_rich = Icon { uid: 7, version: 4, standard_tip: false, ..Default::default() };
+        assert_eq!(hover_message(&v4_rich, 0), Some(WM_MOUSEMOVE));
+        assert_eq!(hover_message(&v4_rich, 1), Some(NIN_POPUPOPEN));
+        assert_eq!(hover_message(&v4_rich, 2), Some(NIN_POPUPCLOSE));
+        assert_eq!(callback_args(&v4_rich, NIN_POPUPCLOSE, 120, 340),
+            (WPARAM(0), LPARAM(((7u32 << 16) | NIN_POPUPCLOSE) as isize)));
+
+        let v4_tip = Icon { uid: 7, version: 4, standard_tip: true, ..Default::default() };
+        assert_eq!(hover_message(&v4_tip, 0), Some(WM_MOUSEMOVE));
+        assert_eq!(hover_message(&v4_tip, 1), None);
+        assert_eq!(hover_message(&v4_tip, 2), Some(NIN_POPUPCLOSE));
     }
     #[test]
     fn rubbish_is_refused() {

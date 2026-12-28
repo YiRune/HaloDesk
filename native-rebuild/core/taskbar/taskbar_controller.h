@@ -13,6 +13,8 @@ public:
     virtual void Release() = 0;
     virtual Error ReadAutoHide(bool&) = 0;
     virtual Error SetAutoHide(bool) = 0;
+    // Restoring a journaled setting must be able to finish during shutdown.
+    virtual Error RestoreAutoHide(bool value) { return SetAutoHide(value); }
     virtual Error ReadVisibility(std::vector<Visibility>&) { return Error::Unsupported; }
     virtual Error Hide(const Visibility&) { return Error::Unsupported; }
     virtual Error Hide(const Visibility& target, bool /*cloakOnly*/) { return Hide(target); }

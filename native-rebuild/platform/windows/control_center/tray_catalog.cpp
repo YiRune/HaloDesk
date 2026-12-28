@@ -1,5 +1,6 @@
 // Windows / Smooth tray ABI. Neither the UI nor the preferences hold HWNDs or callback messages.
 #include "platform/windows/control_center/tray_catalog.h"
+#include "platform/windows/control_center/qq_tray_wake.h"
 #include "platform/windows/control_center/tray_explorer.h"
 #include "platform/windows/taskbar/explorer_taskbar.h"
 #include <atomic>
@@ -26,13 +27,20 @@ struct Row {
     Text tip, key, path;
     const void* pixels;
     unsigned width, height;
+    DWORD pid;
 };
-static_assert(sizeof(Row) == 72);
+static_assert(sizeof(Row) == 80);
 extern "C" {
 void* hd_tray_start(HWND target, UINT message);
 void hd_tray_stop(void*);
+qq_wake::Result hd_tray_wake_qq(void*, DWORD, int, int);
 void hd_tray_read(void*, void*, void (*)(void*, const Row&));
+void hd_tray_programs(void*, void*, void (*)(void*, const wchar_t*, std::size_t));
+void hd_tray_describe(void*, std::uint64_t, void*, void (*)(void*, const Row&));
 bool hd_tray_invoke(void*, std::uint64_t, TrayClick, int, int);
+bool hd_tray_hover(void*, std::uint64_t, TrayHover, int, int);
+void hd_tray_set_anchor(void*, std::uint64_t, int, int, int, int);
+void hd_tray_clear_anchor(void*);
 }
 
 std::wstring LowerText(std::wstring_view text) {
@@ -115,7 +123,8 @@ struct Snapshot {
                 const auto path = row.path.Read();
                 label = path.substr(path.find_last_of(L"\\/") + 1);
             }
-            self.items.push_back({row.registration, std::move(label), std::move(bitmap), std::move(key)});
+            self.items.push_back({row.registration, std::move(label), std::move(bitmap), std::move(key),
+                                  row.pid, row.path.Read()});
         } catch (...) { /* An allocation failure must not unwind across the Rust ABI. */ }
     }
 };
@@ -135,6 +144,8 @@ void Prepare(Inventory& current, const Inventory& previous) {
     std::unordered_map<std::string, unsigned> occurrences;
     for (auto& entry : current) {
         auto& item = entry.item;
+        if (entry.source.rfind(L"app:", 0) == 0 && entry.source.rfind(L':') > 4)
+            item.program = entry.source.substr(4, entry.source.rfind(L':') - 4);
         const auto trimmed = TrimLabel(item.label);
         // Explorer can prefix the application caption with a space when
         // there is no tooltip. Preserve that evidence before trimming it.
@@ -148,6 +159,7 @@ void Prepare(Inventory& current, const Inventory& previous) {
         if (same) {
             entry.directImage = old->directImage;
             entry.directToken = old->directToken;
+            if (item.program.empty()) item.program = old->item.program;
             if (!item.image) item.image = old->item.image;
         }
         item.registration = same ? old->item.registration : TokenFlag | next.fetch_add(1);
@@ -167,6 +179,8 @@ void Merge(std::vector<TrayItem>& registrations, Inventory& inventory) {
         matched[index] = present[i] = true;
         const auto& direct = registrations[index];
         inventory[i].directToken = direct.registration;
+        inventory[i].item.program = direct.program;
+        inventory[i].item.pid = direct.pid;
         if (direct.image) inventory[i].directImage = direct.image;
     };
     // A tooltip can change independently on the two sides of a refresh.
@@ -319,6 +333,7 @@ bool TrayCatalog::Start(HWND target, UINT message) {
         host->target = target;
         host->message = message;
         host_ = std::move(host);
+        qq_wake::hosts.Add(host_->smooth, hd_tray_wake_qq);
         RefreshExplorer();
     }
     return host_ != nullptr;
@@ -327,6 +342,7 @@ bool TrayCatalog::Start(HWND target, UINT message) {
 void TrayCatalog::Stop() {
     auto host = std::move(host_);
     if (!host) return;
+    qq_wake::hosts.Remove(host->smooth);
     {
         std::lock_guard lock(host->mutex);
         host->target = nullptr;
@@ -357,6 +373,54 @@ bool TrayCatalog::Invoke(const TrayItem& item, TrayClick click, POINT screen) co
     return hd_tray_invoke(host_->smooth, item.registration, click, screen.x, screen.y);
 }
 
+bool TrayCatalog::Hover(std::uint64_t registration, TrayHover event, POINT screen) const {
+    // UIA-only buttons do not expose a notification callback.
+    return host_ && registration && !(registration & explorer_tray::TokenFlag) &&
+        hd_tray_hover(host_->smooth, registration, event, screen.x, screen.y);
+}
+
+void TrayCatalog::SetAnchor(const TrayItem& item, RECT screen) const {
+    if (!host_) return;
+    if (!item.registration || (item.registration & explorer_tray::TokenFlag) ||
+        screen.right <= screen.left || screen.bottom <= screen.top) {
+        hd_tray_clear_anchor(host_->smooth);
+        return;
+    }
+    hd_tray_set_anchor(host_->smooth, item.registration, screen.left, screen.top, screen.right, screen.bottom);
+}
+
+void TrayCatalog::ClearAnchor() const {
+    if (!host_) return;
+    hd_tray_clear_anchor(host_->smooth);
+}
+
+TrayItem TrayCatalog::Describe(std::uint64_t registration) const {
+    TrayItem item;
+    if (host_ && registration) hd_tray_describe(host_->smooth, registration, &item, [](void* context, const Row& row) noexcept {
+        try {
+            auto& out = *static_cast<TrayItem*>(context);
+            const auto text = row.tip.Read();
+            out.label = explorer_tray::TrimLabel(text);
+            out.program = row.path.Read();
+            out.pid = row.pid;
+            out.registration = row.registration;
+        } catch (...) {}
+    });
+    return item;
+}
+
+std::vector<std::wstring> TrayCatalog::Programs() const {
+    if (!host_) return {};
+    std::vector<std::wstring> programs;
+    hd_tray_programs(host_->smooth, &programs, [](void* ctx, const wchar_t* data, std::size_t count) noexcept {
+        if (!data || !count) return;
+        try {
+            static_cast<std::vector<std::wstring>*>(ctx)->emplace_back(data, count);
+        } catch (...) { /* An allocation failure must not unwind across the Rust ABI. */ }
+    });
+    return programs;
+}
+
 std::vector<TrayItem> TrayCatalog::Read(const TrayOrder& order) const {
     if (!host_) return {};
     Snapshot snapshot(!order.empty());
@@ -382,6 +446,122 @@ std::vector<TrayItem> TrayCatalog::Read(const TrayOrder& order) const {
     };
     std::stable_sort(items.begin(), items.end(), [&](const auto& a, const auto& b) { return rank(a) < rank(b); });
     return std::move(items);
+}
+
+namespace {
+std::wstring ProgramName(std::wstring_view path) {
+    auto name = path.substr(path.find_last_of(L"\\/") + 1);
+    if (name.size() > 4 && LowerText(name.substr(name.size() - 4)) == L".exe") name.remove_suffix(4);
+    return std::wstring(name);
+}
+std::wstring SingleLine(std::wstring_view text) {
+    std::wstring out;
+    for (const auto c : text) {
+        if (out.size() >= 120) break;
+        if (c <= L' ') {
+            if (!out.empty() && out.back() != L' ') out += L' ';
+        } else out += c;
+    }
+    if (!out.empty() && (out.back() == L' ' || IS_HIGH_SURROGATE(out.back()))) out.pop_back();
+    return out;
+}
+std::wstring StatusWithoutTitle(std::wstring_view title, std::wstring_view status) {
+    // Native tooltips frequently start with the app name on its own line.
+    if (!title.empty() && status.size() >= title.size() &&
+        LowerText(status.substr(0, title.size())) == LowerText(title)) {
+        if (status.size() == title.size()) return {};
+        if (status[title.size()] == L' ') status.remove_prefix(title.size() + 1);
+    }
+    return std::wstring(status);
+}
+int MatchNotice(const TrayNotice& notice, const TrayItem& item) {
+    if (notice.registration && notice.registration == item.registration) return 5;
+    // Don't move a blink to another icon of the same process. Explorer's
+    // fallback entries can still stand in for the original registration.
+    if (notice.registration && !(item.registration & explorer_tray::TokenFlag)) return 0;
+    if (notice.pid && item.pid) return notice.pid == item.pid ? 4 : 0;
+    if (!notice.program.empty() && !item.program.empty() &&
+        _wcsicmp(notice.program.c_str(), item.program.c_str()) == 0) return 3;
+    const auto program = LowerText(ProgramName(item.program));
+    if (!program.empty() && program == LowerText(ProgramName(notice.program))) return 2;
+    if (notice.source == "wechat" && (program == L"wechat" || program == L"weixin")) return 2;
+    if (notice.source == "qq" && (program == L"qq" || program == L"ntqq")) return 2;
+    if (!program.empty()) return 0;
+    const auto label = LowerText(explorer_tray::TrimLabel(std::wstring_view(item.label).substr(0, item.label.find_first_of(L"\r\n"))));
+    if (notice.source == "wechat" && (label == L"wechat" || label == L"weixin")) return 1;
+    return label == LowerText(notice.title) ? 1 : 0;
+}
+}
+
+static std::atomic<std::uint64_t> nextNotice{1};
+bool ForgetTrayPreviews(TrayNotices& notices) {
+    bool changed = false;
+    for (auto& n : notices) if (n.preview) {
+        n.detail.clear();
+        n.preview = false;
+        n.id = nextNotice.fetch_add(1);
+        changed = true;
+    }
+    return changed;
+}
+void RecordTrayNotice(TrayNotices& notices, TrayNotice notice) {
+    notice.id = nextNotice.fetch_add(1);
+    notice.title = notice.source == "wechat" ? L"微信" : notice.source == "qq" ? L"QQ" : ProgramName(notice.program);
+    notice.detail = SingleLine(notice.detail);
+    if (notice.title.empty()) notice.title = notice.detail.empty() ? L"后台应用" : notice.detail;
+    if (!notice.preview) notice.detail = StatusWithoutTitle(notice.title, notice.detail);
+    const auto found = std::find_if(notices.begin(), notices.end(), [&](const auto& old) {
+        if (old.registration && notice.registration) return old.registration == notice.registration;
+        if (old.pid && notice.pid) return old.pid == notice.pid;
+        return !notice.source.empty() && old.source == notice.source;
+    });
+    if (found != notices.end()) {
+        if (!notice.registration) notice.registration = found->registration;
+        if (!notice.pid) notice.pid = found->pid;
+        if (notice.program.empty()) notice.program = found->program;
+        if (!notice.preview && (notice.detail.empty() || found->preview)) {
+            notice.detail = found->detail;
+            notice.preview = found->preview;
+        }
+        notices.erase(found);
+    }
+    notices.insert(notices.begin(), std::move(notice));
+}
+
+std::wstring TrayNoticeSummary(const TrayNotices& notices, bool details) {
+    if (notices.empty()) return {};
+    std::wstring result;
+    for (std::size_t i = 0; i < notices.size() && i < 3; ++i) {
+        if (i) result += L" / ";
+        result += notices[i].title;
+    }
+    if (notices.size() > 3) result += L" 等 " + std::to_wstring(notices.size()) + L" 项";
+    if (details && notices.size() == 1 && !notices.front().detail.empty())
+        return result + L" · " + notices.front().detail;
+    return result + L" 有新消息";
+}
+
+void ProjectTrayNotices(std::vector<TrayItem>& items, const TrayNotices& notices) {
+    for (auto& item : items) {
+        item.alert = 0;
+        item.hoverText.clear();
+    }
+    for (const auto& notice : notices) {
+        TrayItem* owner = nullptr;
+        int best = 0;
+        for (auto& item : items) {
+            const int rank = MatchNotice(notice, item);
+            if (rank > best) { owner = &item; best = rank; }
+            else if (rank == best) owner = nullptr;
+        }
+        if (!owner || owner->alert) continue; // Ambiguous registrations stay unmarked.
+        owner->alert = notice.id;
+        owner->hoverText = notice.title + L" · 有新消息";
+        const auto tip = StatusWithoutTitle(notice.title, SingleLine(owner->label));
+        if (notice.preview && !notice.detail.empty()) owner->hoverText += L" · " + notice.detail;
+        if (!tip.empty() && (!notice.preview || tip != notice.detail)) owner->hoverText += L" · " + tip;
+        if (tip.empty() && !notice.preview && !notice.detail.empty()) owner->hoverText += L" · " + notice.detail;
+    }
 }
 
 void TrayDrag::Begin(const std::vector<TrayItem>& items, std::size_t index) {

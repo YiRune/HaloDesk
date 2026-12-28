@@ -371,8 +371,8 @@ struct IslandWindow::Impl {
     std::optional<IslandHud> activeHud;
     HWND previousForegroundForPaste = nullptr;
     SYSTEMTIME lastTickTime{};
-    std::optional<double> lastTickBattery;
-    bool lastTickPlugged = false, lastTickCharging = false;
+    std::optional<double> lastTickBattery, lastTickDisk;
+    bool lastTickHasBattery = false, lastTickPlugged = false, lastTickCharging = false;
     WidgetMaterialRuntime glass;
     LumeMaterialParameters lastGlass{};
     EditWidget editWidget;
@@ -865,6 +865,7 @@ struct IslandWindow::Impl {
             return;
         }
         visible = true;
+        compactData.Refresh(ActiveCompactDemand());
         Pulse();
         Place();
         EnsureLayerOrder(true, true);
@@ -2201,6 +2202,7 @@ struct IslandWindow::Impl {
             return;
         }
         SyncNoticeLayer();
+        compactData.Refresh(ActiveCompactDemand());
         Activity(LeaveDelay);
         Animate();
     }
@@ -2440,6 +2442,7 @@ struct IslandWindow::Impl {
         SetHistoryDetail(0);
         if (next == IslandPage::History) historyScroll = 0;
         SyncPerformance();
+        compactData.Refresh(ActiveCompactDemand());
         Animate();
     }
     void Wheel(int delta,bool horizontal=false,LPARAM position=0) {
@@ -2692,6 +2695,14 @@ struct IslandWindow::Impl {
         if (hwnd) {
             if (popupChanged) ReconcileAutoPopup();
             window_layer::ConfigureIsland(hwnd,AboveApplications(),transientLayer || display.hideFullscreen);
+            const auto configured = ConfiguredCompactDemand();
+            compactData.Prune(configured);
+            if (!configured.power) {
+                lastTickHasBattery = lastTickPlugged = lastTickCharging = false;
+                lastTickBattery.reset();
+            }
+            if (!configured.disk) lastTickDisk.reset();
+            compactData.Refresh(ActiveCompactDemand());
             SyncPerformance();
             CheckForeground();Animate();EnsureLayerOrder(false,true);return true;
         }
@@ -2710,7 +2721,7 @@ struct IslandWindow::Impl {
             target.rcWork.left+(target.rcWork.right-target.rcWork.left)/2,target.rcWork.top,1,1,nullptr,nullptr,instance,this);
         if (!hwnd) return false;
         if(!window_layer::Register(hwnd,window_layer::Kind::Island,nullptr,display.topmost,display.hideFullscreen)){Stop();return false;}
-        compactData.Refresh();
+        compactData.Refresh(ActiveCompactDemand());
         dpi = GetDpiForWindow(hwnd);
         if (!dpi) dpi = 96;
         canvas = std::make_unique<WidgetCanvas>();
@@ -2738,6 +2749,17 @@ struct IslandWindow::Impl {
     }
     bool ExpandedPerformance() const {
         return dynamic_island::HasExpandedWidget(display.expandedWidgets,dynamic_island::ExpandedWidget::System);
+    }
+    CompactDemand ConfiguredCompactDemand() const {
+        return {CompactWidgetNeedsPower(display.leftWidget)||CompactWidgetNeedsPower(display.rightWidget)||
+                ExpandedPerformance(),
+                CompactWidgetNeedsDisk(display.leftWidget)||CompactWidgetNeedsDisk(display.rightWidget)};
+    }
+    CompactDemand ActiveCompactDemand() const {
+        if(!hwnd||!visible||suppressed)return {};
+        if(!expanded&&(notice||activeHud))return {};
+        return CompactDemandFor(display.leftWidget,display.rightWidget,expanded,
+            !notificationDetail&&page==IslandPage::Music&&ExpandedPerformance());
     }
     // Suspend sampling while folded. PerformanceMonitor releases the PDH
     // sampler and retains the last reading until the first new CPU delta.
@@ -2798,6 +2820,11 @@ struct IslandWindow::Impl {
         preview.reset();
         notificationIcons.Clear();
         notificationDisplayStatus.clear();
+        compactData.Prune({});
+        lastTickTime = {};
+        lastTickBattery.reset();
+        lastTickDisk.reset();
+        lastTickHasBattery = lastTickPlugged = lastTickCharging = false;
         bitmap = {};
         canvasWidth=280;canvasHeight=72;
         expanded = hoverExpanded = hovered = visible = transientLayer = false;
@@ -2849,6 +2876,9 @@ struct IslandWindow::Impl {
         SyncNoticeLayer(next);
         hoverExpanded = next && byHover;
         SyncPerformance();
+        compactData.Refresh(next
+            ? CompactDemand{!notificationDetail && page == IslandPage::Music && ExpandedPerformance(), false}
+            : ActiveCompactDemand());
         WatchOutside(next);
         if (!next) Activity(LeaveDelay, false);
         KillTimer(hwnd, CollapseTimer);
@@ -3192,6 +3222,7 @@ struct IslandWindow::Impl {
                 self->activeHud.reset();
                 self->SyncNoticeLayer();
                 self->SyncPerformance();
+                self->compactData.Refresh(self->ActiveCompactDemand());
                 self->Animate();
                 return 0;
             case TickTimer: {
@@ -3204,9 +3235,12 @@ struct IslandWindow::Impl {
                 const bool needCompactData = self->expanded || self->HasCompactWidgets();
                 bool compactChanged = false;
                 if (needCompactData) {
-                    self->compactData.Refresh();
+                    const auto demand = self->ActiveCompactDemand();
+                    self->compactData.Refresh(demand);
                     const bool needSeconds =
                         (self->expanded && self->page == IslandPage::Music &&
+                         dynamic_island::HasExpandedWidget(self->display.expandedWidgets,
+                                                           dynamic_island::ExpandedWidget::Clock) &&
                          (self->display.clockStyle == IslandClockStyle::Digital ||
                           self->display.clockStyle == IslandClockStyle::Pixel ||
                           self->display.clockStyle == IslandClockStyle::Progress)) ||
@@ -3215,13 +3249,19 @@ struct IslandWindow::Impl {
                         self->compactData.time.wHour != self->lastTickTime.wHour ||
                         self->compactData.time.wMinute != self->lastTickTime.wMinute ||
                         (needSeconds && self->compactData.time.wSecond != self->lastTickTime.wSecond) ||
-                        self->compactData.battery != self->lastTickBattery ||
-                        self->compactData.plugged != self->lastTickPlugged ||
-                        self->compactData.charging != self->lastTickCharging;
+                        (demand.power && (self->compactData.hasBattery != self->lastTickHasBattery ||
+                                          self->compactData.battery != self->lastTickBattery ||
+                                          self->compactData.plugged != self->lastTickPlugged ||
+                                          self->compactData.charging != self->lastTickCharging)) ||
+                        (demand.disk && CompactDiskChanged(self->lastTickDisk, self->compactData.disk));
                     self->lastTickTime = self->compactData.time;
-                    self->lastTickBattery = self->compactData.battery;
-                    self->lastTickPlugged = self->compactData.plugged;
-                    self->lastTickCharging = self->compactData.charging;
+                    if (demand.power) {
+                        self->lastTickHasBattery = self->compactData.hasBattery;
+                        self->lastTickBattery = self->compactData.battery;
+                        self->lastTickPlugged = self->compactData.plugged;
+                        self->lastTickCharging = self->compactData.charging;
+                    }
+                    if (demand.disk) self->lastTickDisk = self->compactData.disk;
                 }
                 self->TickClockFlip();
                 const bool tickVisual = compactChanged ||
@@ -3508,7 +3548,9 @@ IslandPreviewFrame IslandWindow::Preview(const IslandDisplay& display,bool expan
         }
     }
     auto& p=*impl_->preview;
-    impl_->compactData.Refresh();
+    const auto previewDemand=CompactDemandFor(display.leftWidget,display.rightWidget,expanded,
+        dynamic_island::HasExpandedWidget(display.expandedWidgets,dynamic_island::ExpandedWidget::System));
+    impl_->compactData.Refresh(previewDemand);
     impl_->SyncPerformance();impl_->performanceSample=impl_->performance.Latest();
     p.compactData=impl_->compactData;p.weather=impl_->weather;p.performanceSample=impl_->performanceSample;p.view.english=impl_->view.english;
     p.deviceBatterySnapshot=impl_->deviceBatterySnapshot;p.deviceBatteryBrandColors=impl_->deviceBatteryBrandColors;

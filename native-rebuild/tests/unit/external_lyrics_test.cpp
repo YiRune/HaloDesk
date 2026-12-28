@@ -1,6 +1,7 @@
 // Exercise the real matcher/cache with a deterministic provider, never a network.
 #include "apps/shell/external_lyrics.cpp"
 #include "platform/windows/dynamic_island/media_timeline.h"
+#include "platform/windows/dynamic_island/system_media_session.h"
 #include <iostream>
 #include <limits>
 
@@ -93,6 +94,70 @@ int main() {
     Check(!media.lyrics && media.position == 30, "loss of timeline clears stale synchronized lyrics without inventing progress");
     media.title = L"Next song"; lyrics.Apply(media);
     Check(!media.lyrics && lookups == 2, "track changes with no timeline do not start an approximate lyric clock");
+
+    // MediaTrack::canOpen participates in equality and MediaTransport::open sits at the end.
+    platform::windows::MediaTrack trackA;
+    trackA.session = 7; trackA.id = "track-a"; trackA.title = L"Song";
+    platform::windows::MediaTrack trackB = trackA;
+    Check(!trackA.canOpen && trackA == trackB, "MediaTrack defaults canOpen to false and matches copy");
+    trackB.canOpen = true;
+    Check(!(trackA == trackB), "MediaTrack equality tracks canOpen changes");
+    platform::windows::MediaTransport transport;
+    transport.open = [](const platform::windows::MediaTrack& t) { return t.canOpen; };
+    Check(!transport.open(trackA) && transport.open(trackB), "MediaTransport::open receives MediaTrack");
+
+    // Strict AUMID / exe classification rejects command lines, quotes, UNC paths, traversal and URLs.
+    using platform::windows::ClassifyMediaSource;
+    using platform::windows::MatchesMediaExecutable;
+    using platform::windows::MediaSourceKind;
+    using platform::windows::MediaWindowTitleMatches;
+    using platform::windows::SelectUniqueMediaSourceWindow;
+    const wchar_t* selfExe = L"C:\\Program Files\\HaloDesk\\HaloDesk.exe";
+    Check(ClassifyMediaSource(L"", selfExe).kind == MediaSourceKind::None, "empty source rejected");
+    Check(ClassifyMediaSource(L"HaloDesk.exe", selfExe).kind == MediaSourceKind::Self, "self exe filename recognized");
+    Check(ClassifyMediaSource(L"c:\\program files\\halodesk\\halodesk.exe", selfExe).kind == MediaSourceKind::Self,
+        "self exe path recognized case-insensitively");
+    Check(ClassifyMediaSource(L"SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", selfExe).kind == MediaSourceKind::Aumid,
+        "packaged AUMID recognized");
+    Check(ClassifyMediaSource(L"QQMusic.exe", selfExe).kind == MediaSourceKind::ExecutableName,
+        "plain exe filename recognized");
+    Check(ClassifyMediaSource(L"C:\\Apps\\Music\\player.exe", selfExe).kind == MediaSourceKind::ExecutablePath,
+        "local absolute exe path recognized");
+    Check(ClassifyMediaSource(L"C:\\Apps\\player.exe --flag", selfExe).kind == MediaSourceKind::None,
+        "command line rejected");
+    Check(ClassifyMediaSource(L"\"C:\\Apps\\player.exe\"", selfExe).kind == MediaSourceKind::None,
+        "quoted path rejected");
+    Check(ClassifyMediaSource(L"\\\\server\\share\\player.exe", selfExe).kind == MediaSourceKind::None,
+        "UNC path rejected");
+    Check(ClassifyMediaSource(L"C:\\Apps\\..\\Other\\player.exe", selfExe).kind == MediaSourceKind::None,
+        "path traversal rejected");
+    Check(ClassifyMediaSource(L"https://example.com/music", selfExe).kind == MediaSourceKind::None,
+        "URL rejected");
+    Check(MatchesMediaExecutable(MediaSourceKind::ExecutablePath, L"C:\\Apps\\player.exe", L"c:\\apps\\player.exe"),
+        "full path match is exact and case-insensitive");
+    Check(!MatchesMediaExecutable(MediaSourceKind::ExecutablePath, L"C:\\Apps\\player.exe", L"D:\\Other\\player.exe"),
+        "different directory rejected for full path match");
+    Check(MatchesMediaExecutable(MediaSourceKind::ExecutableName, L"QQMusic.exe", L"D:\\QQMusic\\qqmusic.exe"),
+        "basename match works for plain exe name");
+    Check(MediaWindowTitleMatches(L"Song - YouTube - Edge", L"song"), "case-insensitive window title match");
+    Check(!MediaWindowTitleMatches(L"Anything", L"A"), "single-character title never disambiguates windows");
+
+    // Uniqueness checks: reject hidden windows, same-named binaries across paths, and ambiguous multiples.
+    Check(SelectUniqueMediaSourceWindow({{10, 100, true, false, false, true}}, 1) == 10,
+        "single visible exe match succeeds");
+    Check(SelectUniqueMediaSourceWindow({{10, 100, false, false, true, true}}, 1) == 0,
+        "hidden window never activated");
+    Check(SelectUniqueMediaSourceWindow({{10, 100, true, false, false, true}, {20, 200, true, false, false, true}}, 2) == 0,
+        "same-named exe across distinct paths rejected");
+    Check(SelectUniqueMediaSourceWindow({{10, 100, true, false, false, true}, {20, 200, true, false, false, true}}, 1) == 0,
+        "ambiguous duplicate windows without title match rejected");
+    Check(SelectUniqueMediaSourceWindow({{10, 100, true, false, false, true}, {20, 200, true, true, false, true}}, 1) == 20,
+        "unique track title disambiguates same-exe windows");
+    Check(SelectUniqueMediaSourceWindow({{10, 100, true, true, false, true}, {20, 200, true, true, false, true}}, 1) == 0,
+        "multiple title matches remain ambiguous");
+    Check(SelectUniqueMediaSourceWindow({{10, 100, true, false, false, true}, {20, 200, true, false, true, false}}, 2) == 20,
+        "AUMID match takes precedence over exe match");
+
     std::cout << (failures ? "FAIL" : "PASS") << " external lyric recording, measured timeline and seek/pause regression\n";
     return failures ? 1 : 0;
 }

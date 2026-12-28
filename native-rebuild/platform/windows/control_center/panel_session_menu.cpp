@@ -5,6 +5,8 @@
 #include "platform/windows/control_center/quick_panel_view.h"
 
 #include <reason.h>
+#include <wuapi.h>
+#include <wrl/client.h>
 
 #include <string>
 #include <thread>
@@ -59,9 +61,54 @@ void RequestSleep() {
     }).detach();
 }
 
+DWORD RequestUpdatePower(DWORD flags) {
+    // Enable only the caller's existing local shutdown privilege, on a
+    // private thread token. Leave the process token and other threads alone.
+    TOKEN_PRIVILEGES privilege{};
+    privilege.PrivilegeCount = 1;
+    privilege.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    if (!LookupPrivilegeValueW(nullptr, SE_SHUTDOWN_NAME, &privilege.Privileges[0].Luid))
+        return GetLastError();
+    HANDLE existing = nullptr;
+    if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &existing)) {
+        CloseHandle(existing);
+        return ERROR_ACCESS_DENIED;
+    }
+    if (GetLastError() != ERROR_NO_TOKEN || !ImpersonateSelf(SecurityImpersonation))
+        return GetLastError();
+    struct Scope {
+        HANDLE token = nullptr;
+        ~Scope() {
+            if (token) CloseHandle(token);
+            RevertToSelf();
+        }
+    } scope;
+    if (!OpenThreadToken(GetCurrentThread(), TOKEN_ADJUST_PRIVILEGES, TRUE, &scope.token))
+        return GetLastError();
+    if (!AdjustTokenPrivileges(scope.token, FALSE, &privilege, 0, nullptr, nullptr) || GetLastError() != ERROR_SUCCESS)
+        return GetLastError();
+    return InitiateShutdownW(nullptr, nullptr, 0, flags, SHTDN_REASON_MAJOR_OPERATINGSYSTEM |
+        SHTDN_REASON_MINOR_UPGRADE | SHTDN_REASON_FLAG_PLANNED);
+}
 }  // namespace
 
-void ExecuteSessionCommand(HWND owner, Command selected) {
+bool WindowsUpdatePending() {
+    // Avoid scanning for new updates or interpreting unrelated file renames as updates.
+    Microsoft::WRL::ComPtr<ISystemInformation> info;
+    VARIANT_BOOL required = VARIANT_FALSE;
+    return SUCCEEDED(CoCreateInstance(__uuidof(SystemInformation), nullptr, CLSCTX_INPROC_SERVER,
+                                      IID_PPV_ARGS(&info))) &&
+           SUCCEEDED(info->get_RebootRequired(&required)) && required == VARIANT_TRUE;
+}
+
+DWORD UpdatePowerFlags(Command selected, bool pending) {
+    if (!pending) return 0;
+    if (selected == Command::UpdateRestart) return SHUTDOWN_INSTALL_UPDATES | SHUTDOWN_RESTART;
+    if (selected == Command::UpdateShutDown) return SHUTDOWN_INSTALL_UPDATES | SHUTDOWN_POWEROFF;
+    return 0;
+}
+
+void ExecuteSessionCommand(HWND owner, Command selected, bool updatePending) {
     if (owner && !IsWindow(owner)) return;
     switch (selected) {
     case Command::SessionLock:
@@ -76,15 +123,19 @@ void ExecuteSessionCommand(HWND owner, Command selected) {
         }
         break;
     case Command::SessionRestart:
-        if (ConfirmAction(owner, L"重启", L"确定要重启电脑吗？\n未保存的内容可能会丢失。")) {
-            RunSystemShutdown(L"/r /t 0");
-        }
+        RunSystemShutdown(L"/r /t 0");
         break;
     case Command::SessionShutDown:
-        if (ConfirmAction(owner, L"关机", L"确定要关闭电脑吗？\n未保存的内容可能会丢失。")) {
-            RunSystemShutdown(L"/s /hybrid /t 0");
-        }
+        RunSystemShutdown(L"/s /hybrid /t 0");
         break;
+    case Command::UpdateRestart:
+    case Command::UpdateShutDown: {
+        const auto flags = UpdatePowerFlags(selected, updatePending);
+        if (!flags || RequestUpdatePower(flags) != ERROR_SUCCESS)
+            MessageBoxW(owner, L"Windows 未能启动更新操作。请在「设置 → Windows 更新」中检查更新状态。",
+                        L"Windows 更新", MB_OK | MB_ICONWARNING);
+        break;
+    }
     default:
         break;
     }

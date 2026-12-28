@@ -1,5 +1,11 @@
 #include "core/ui/smooth_motion.h"
+#include "platform/windows/app_window_identity.h"
 #include "platform/windows/control_center/quick_panel.h"
+#include "platform/windows/control_center/panel_session_menu.h"
+#include "platform/windows/control_center/system_controls.h"
+#include "platform/windows/control_center/tray_chevron_match.h"
+#include "platform/windows/control_center/tray_hover_preview.h"
+#include "platform/windows/dock/tray_preview_policy.h"
 #include "platform/windows/dynamic_island/island_motion.h"
 #include <objbase.h>
 #include <algorithm>
@@ -16,6 +22,184 @@ namespace motion = lume::smooth;
 
 void Check(bool valid, const char* what) {
     if (!valid) throw std::runtime_error(what);
+}
+
+void TestNativeFlyoutTransition() {
+    const HWND kPanel = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(0x101));
+    const HWND kOverflow1 = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(0x201));
+    const HWND kOverflow2 = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(0x202));
+    const HWND kQs1 = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(0x301));
+
+    NativeFlyoutTransition guard;
+
+    // Combo 4 (Problem B): native tray overflow kOverflow1 is open when Smooth CC opens.
+    const NativeFlyoutState overflowOpen{kOverflow1, nullptr, 10, 20};
+    guard.BeginOpen(overflowOpen, true);
+    Check(!guard.ShouldHide(false, false, overflowOpen, kPanel),
+          "native overflow still closing inside grace window must not hide Smooth panel");
+    Check(!guard.ShouldHide(true, false, overflowOpen, kPanel),
+          "native overflow still closing after grace window must not hide Smooth panel");
+    Check(guard.ShouldHide(true, false, {kOverflow1, kQs1, 10, 20}, kPanel),
+          "newly opened native Quick Settings must still hide Smooth panel");
+    // Once kOverflow1 closes, reopening even the same HWND must hide Smooth CC.
+    Check(!guard.ShouldHide(true, false, {nullptr, nullptr, 10, 20}, kPanel),
+          "closing pre-existing native overflow clears the transition latch");
+    Check(guard.ShouldHide(true, false, overflowOpen, kPanel),
+          "same-HWND native overflow reopened after close must hide Smooth panel");
+
+    // Rapid A -> B -> A without observing nullptr: same HWND regains foreground.
+    guard.BeginOpen(overflowOpen, true);
+    Check(guard.ShouldHide(true, false, overflowOpen, kOverflow1),
+          "same-HWND native overflow regaining foreground must hide Smooth panel");
+
+    // Rapid A -> B -> A without observing nullptr: guard generation advances.
+    guard.BeginOpen(overflowOpen, true);
+    Check(guard.ShouldHide(true, false, {kOverflow1, nullptr, 11, 20}, kPanel),
+          "generation bump on same-HWND native overflow must hide Smooth panel");
+
+    // Different overflow HWND replaces the pre-existing one.
+    guard.BeginOpen(overflowOpen, true);
+    Check(guard.ShouldHide(true, false, {kOverflow2, nullptr, 10, 20}, kPanel),
+          "different native overflow HWND must hide Smooth panel");
+
+    // Delayed WM_ACTIVATE foreground (hadForeground=false at open, NoteForeground later).
+    guard.BeginOpen(overflowOpen, false);
+    Check(!guard.ShouldHide(true, false, overflowOpen, kOverflow1),
+          "before Smooth ever held foreground, departing overflow does not hide it");
+    guard.NoteForeground();
+    Check(guard.ShouldHide(true, false, overflowOpen, kOverflow1),
+          "after WM_ACTIVATE grants foreground, same-HWND overflow focus return hides Smooth");
+
+    // Combo 3: Windows Quick Settings open when Smooth tray opens.
+    const NativeFlyoutState qsOpen{nullptr, kQs1, 10, 20};
+    guard.BeginOpen(qsOpen, true);
+    Check(!guard.ShouldHide(true, false, qsOpen, kPanel),
+          "pre-existing Quick Settings still closing must not hide Smooth tray");
+    Check(!guard.ShouldHide(true, true, {kOverflow1, kQs1, 10, 20}, kPanel),
+          "menu tracking keeps suppressing overflow hide while Quick Settings is ignored");
+    Check(guard.ShouldHide(true, true, qsOpen, kQs1),
+          "same-HWND Quick Settings regaining foreground must hide Smooth tray even while tracking menu");
+    guard.BeginOpen(qsOpen, true);
+    Check(!guard.ShouldHide(false, false, {nullptr, nullptr, 10, 20}, kPanel),
+          "closing Quick Settings inside grace window clears the latch immediately");
+    Check(guard.ShouldHide(true, false, qsOpen, kPanel),
+          "Quick Settings reopened after early close must hide Smooth tray");
+
+    // Failed show / Clear(): no stale suppression remains.
+    guard.BeginOpen({kOverflow1, kQs1, 10, 20}, true);
+    guard.Clear();
+    Check(guard.ShouldHide(true, false, overflowOpen, kPanel),
+          "Clear resets overflow latch");
+    Check(guard.ShouldHide(true, false, qsOpen, kPanel),
+          "Clear resets Quick Settings latch");
+
+    // Combo 1 (Smooth + Smooth): neither native flyout open at start.
+    guard.BeginOpen({}, true);
+    Check(!guard.ShouldHide(false, false, overflowOpen, kPanel),
+          "inside grace window panel stays visible");
+    Check(guard.ShouldHide(true, false, overflowOpen, kPanel),
+          "unexpected native overflow hides panel after grace window");
+    Check(!guard.ShouldHide(true, true, overflowOpen, kPanel),
+          "tracking a tray menu suppresses overflow hide");
+}
+
+void TestTrayPreviewTransition() {
+    using tray_preview::Parked;
+    using tray_preview::AwaitClose;
+    constexpr LONG_PTR caption = 0x14C20000, surface = 0x00280108;
+    constexpr RECT staging{-15000, -15000, -14578, -14782};
+    constexpr RECT shown{1688, 1079, 2108, 1295};
+    Check(Parked(caption, surface, false, false, staging, 144),
+          "titled composited preview is parked before its first on-screen frame");
+    Check(tray_preview::HasShadowRim(caption, surface) &&
+          !tray_preview::HasShadowRim(caption | WS_THICKFRAME, surface) &&
+          !tray_preview::HasShadowRim(caption, 0),
+          "a retained caption does not trap the pointer in a composited preview shadow");
+    Check(!Parked(caption, surface, false, true, shown, 144) &&
+          !Parked(caption, surface, false, true, staging, 144),
+          "on-screen exclusion requires hover identity even on a negative-origin monitor");
+    Check(!Parked(caption, surface, true, false, staging, 144) &&
+          !Parked(caption | WS_THICKFRAME, surface, false, false, staging, 144) &&
+          !Parked(caption, surface | WS_EX_APPWINDOW, false, false, staging, 144) &&
+          !Parked(caption, 0, false, false, staging, 144) &&
+          !Parked(caption, surface, false, false, RECT{0, 0, 1200, 900}, 144),
+          "keep minimized, resizable, explicit, ordinary and large application windows");
+    Check(!Parked(0x160A0000, 0x00080088, false, true, shown, 144) &&
+          Parked(WS_POPUP, WS_EX_APPWINDOW, false, false, staging, 144),
+          "native tool preview and existing parked borderless popup policy");
+    Check(AwaitClose(60, false, false, false) && !AwaitClose(180, false, false, false) &&
+          AwaitClose(180, true, true, false) && !AwaitClose(450, true, true, false),
+          "late popup keeps the original close deadline");
+    Check(AwaitClose(200, true, true, false) && !AwaitClose(240, true, true, false),
+          "allow normal async hide without blocking another icon for 450 ms");
+    Check(tray_preview::LayeredToolRim(0x160A0000, 0x00080088) &&
+          !tray_preview::LayeredToolRim(0x160A0000 | WS_THICKFRAME, 0x00080088) &&
+          !tray_preview::LayeredToolRim(0x160A0000, WS_EX_LAYERED),
+          "constant-alpha tool edge yields only for a frameless layered tool");
+    Check(!AwaitClose(60, true, false, false) && !AwaitClose(60, true, true, true) &&
+          !AwaitClose(60, false, false, true),
+          "a parked preview or A to B to A before B opens never waits out the close budget");
+}
+
+void TestTrayPreviewHandoff() {
+    using tray_preview::AwaitClose;
+    using tray_preview::HoverOffsetY;
+    using tray_preview::Owner;
+    using tray_preview::OwnerOf;
+    const auto qq = OwnerOf(L"C:\\Apps\\QQ\\QQ.exe");
+    const auto wx = OwnerOf(L"D:/Apps/Weixin/WEIXIN.EXE");
+    Check(qq == Owner::QQ && wx == Owner::WeChat && OwnerOf(L"ntqq.exe") == qq &&
+          OwnerOf(L"wechat.exe") == wx && OwnerOf(L"notQQ.exe") == Owner::Other &&
+          OwnerOf(L"C:\\Weixin.exe\\helper.exe") == Owner::Other && OwnerOf(L"") == Owner::Other,
+          "hover policy uses exact executable names, not a path component or label");
+
+    using tray_preview::ShouldRetireQQ;
+    Check(!ShouldRetireQQ(144, wx) && ShouldRetireQQ(168, wx) && !ShouldRetireQQ(224, wx) &&
+          !ShouldRetireQQ(168, qq) && !ShouldRetireQQ(168, Owner::Other) &&
+          !AwaitClose(168, true, false, false) && !AwaitClose(168, true, true, true) &&
+          !AwaitClose(224, true, true, false), "handoff never adds to the original timeout");
+
+    using tray_preview::QQCard;
+    constexpr RECT card{1688, 1079, 2108, 1295};
+    constexpr POINT icon{1853, 1323};
+    constexpr LONG_PTR style = 0x14C20000, extended = 0x00280108;
+    Check(QQCard(style, extended, card, icon, 144) &&
+          !QQCard(0x34C70000, 0x00200100, card, icon, 144) &&
+          !QQCard(style | WS_SYSMENU, extended, card, icon, 144) &&
+          !QQCard(style, extended | WS_EX_APPWINDOW, card, icon, 144) &&
+          !QQCard(style, extended, card, {1900, 1170}, 144) &&
+          !QQCard(style, extended, card, {1200, 1323}, 144) &&
+          !QQCard(style, extended, card, {1900, 1430}, 144) &&
+          !QQCard(style, extended, {1300, 600, 2200, 1295}, icon, 144),
+          "only a compact compositor card anchored above its icon qualifies");
+
+    const RECT work{0, 0, 2560, 1600}, cell{1883, 1293, 1943, 1353};
+    const POINT center{1913, 1323};
+    const auto dy = HoverOffsetY(wx, cell, work, center, 144);
+    Check(dy == -15 && 1331 + dy < center.y && cell.bottom + dy > center.y &&
+          HoverOffsetY(wx, cell, work, {center.x, cell.bottom - 1}, 144) == 0,
+          "observed eight-pixel WeChat rim clears the icon center without losing the pointer");
+    Check(HoverOffsetY(wx, {-720, -140, -680, -100}, {-1920, -1080, 0, 0}, {-700, -120}, 96) == -10 &&
+          HoverOffsetY(wx, {10, 10, 50, 50}, work, {30, 30}, 96) == 0 &&
+          HoverOffsetY(wx, cell, work, {0, 0}, 144) == 0 &&
+          HoverOffsetY(qq, cell, work, center, 144) == 0 &&
+          HoverOffsetY(Owner::Other, cell, work, center, 144) == 0,
+          "offset scales on other monitors and leaves unrelated cells and owners unchanged");
+}
+
+void TestNotificationIdentity() {
+    using app_identity::Classify;
+    using app_identity::Kind;
+    using app_identity::Match;
+    Check(Classify(L"Acme.Chat_123!App") == Kind::Aumid &&
+          Classify(L"C:\\Program Files\\Acme Chat\\chat.EXE") == Kind::Executable, "notification sender identities");
+    for (auto id : {L"", L"chat.exe", L"https://example.com", L"shell:AppsFolder\\chat",
+                    L"\\\\server\\chat.exe", L"C:\\Apps\\..\\chat.exe", L"\"C:\\chat.exe\"",
+                    L"C:\\chat.exe --arg", L"Acme Chat", L"Acme\nChat"})
+        Check(Classify(id) == Kind::Invalid, "never interpret notification content as a launch command");
+    Check(Match(L"Chat", L"CHAT", L"Host") > Match(L"Chat", {}, L"Chat") &&
+          Match(L"Chat", {}, L"Chat") > 0 && !Match(L"Chat", L"Other", L"Chat") &&
+          !Match(L"Chat", {}, L"ChatHelper"), "window identity takes precedence over a shared host");
 }
 
 bool SameRect(const WidgetRect& a, const WidgetRect& b) {
@@ -99,6 +283,19 @@ void TestPowerMenu(SmoothSurface& surface, PanelView& view, unsigned dpi) {
     float x = button.x + button.width * .5f, y = button.y + button.height * .5f;
     Check(surface.Hit(x, y).command == Command::DismissPopup, "repeat click on power can only dismiss");
     Check(surface.Focus(view, {Command::SessionLock}), "keyboard can focus the power menu");
+    Check(!view.Find({Command::UpdateRestart}) && !view.Find({Command::UpdateShutDown}),
+          "no speculative update actions");
+    view.updatePending = true;
+    Draw(surface, view, dpi);
+    Check(view.spots.size() == 7 && view.Find({Command::UpdateRestart}) && view.Find({Command::UpdateShutDown}) &&
+          view.Find({Command::SessionRestart}) && view.Find({Command::SessionShutDown}) &&
+          surface.Hit(x, y).command == Command::DismissPopup, "pending update menu keeps ordinary actions and safe opener");
+    Check(!UpdatePowerFlags(Command::UpdateRestart, false) && !UpdatePowerFlags(Command::UpdateShutDown, false) &&
+          !UpdatePowerFlags(Command::SessionRestart, true) && !UpdatePowerFlags(Command::SessionShutDown, true) &&
+          UpdatePowerFlags(Command::UpdateRestart, true) == (SHUTDOWN_INSTALL_UPDATES | SHUTDOWN_RESTART) &&
+          UpdatePowerFlags(Command::UpdateShutDown, true) == (SHUTDOWN_INSTALL_UPDATES | SHUTDOWN_POWEROFF),
+          "update routing is explicit and never requests hybrid or force");
+    view.updatePending = false;
     view.menu = {};
     Draw(surface, view, dpi);
     Check(view.scroll == savedScroll && view.Find({Command::SessionMenu}) &&
@@ -271,6 +468,97 @@ void TestQuickTileOrder(SmoothSurface& surface, unsigned dpi) {
     v.page = Page::Sound;
     Check(v.CurrentTiles()[0] == Command::Microphone && v.CurrentTiles()[1] == Command::Empty,
           "sound detail still reads only the microphone switch");
+}
+
+void TestTrayChevronMatch() {
+    namespace tc = lume::platform::windows::control_center::tray_chevron;
+    // Glyph detection tolerates outer whitespace and rejects unrelated symbols.
+    Check(tc::IsChevronGlyphText(L"\uE70E"), "plain chevron up glyph");
+    Check(tc::IsChevronGlyphText(L" \t\uE971\u200B "), "trimmed chevron small glyph");
+    Check(tc::IsChevronGlyphText(L"\uE70D"), "chevron down glyph");
+    Check(!tc::IsChevronGlyphText(L"\uE765"), "keyboard glyph rejected");
+    Check(!tc::IsChevronGlyphText(L"\uE70E\uE70D"), "multi-glyph string rejected");
+    Check(!tc::IsChevronGlyphText(L"Show hidden icons"), "plain text is not a glyph");
+
+    // Multi-locale accessible label recognition.
+    for (const wchar_t* label : {
+             L"显示隐藏的图标", L"顯示隱藏的圖示", L"Show hidden icons",
+             L"Notification Chevron", L"隠れているインジケーターを表示",
+             L"숨겨진 아이콘 표시", L"Ausgeblendete Symbole einblenden",
+             L"Afficher les icônes cachées", L"Mostrar iconos ocultos",
+             L"Mostra icone nascoste", L"Mostrar ícones ocultos",
+             L"Показать скрытые значки"}) {
+        Check(tc::IsShowHiddenIconsLabel(label), "localized chevron label matched");
+    }
+    Check(!tc::IsShowHiddenIconsLabel(L"微信"), "app name rejected as chevron label");
+    Check(!tc::IsShowHiddenIconsLabel(L"中文(简体)"), "IME label rejected as chevron label");
+
+    // Scoring strictly forbids clicking NotifyItemIcon, image buttons, or unlabeled buttons.
+    tc::ChevronEvidence notifyFake{tc::kNormalButtonClass, tc::kNotifyItemAutomationId, L"Show hidden icons", L"", true, false, true, true, 10};
+    tc::ChevronEvidence imageBtn{tc::kNormalButtonClass, tc::kSystemTrayIconAutomationId, L"Show hidden icons", L"", true, true, true, true, 20};
+    tc::ChevronEvidence unlabeled{tc::kNormalButtonClass, tc::kSystemTrayIconAutomationId, L"", L"", false, false, true, true, 30};
+    tc::ChevronEvidence ime{tc::kNormalButtonClass, tc::kSystemTrayIconAutomationId, L"中", L"", false, false, true, true, 40};
+    Check(tc::ScoreChevronCandidate(notifyFake) == 0, "NotifyItemIcon never scores");
+    Check(tc::ScoreChevronCandidate(imageBtn) == 0, "image-bearing button never scores");
+    Check(tc::ScoreChevronCandidate(unlabeled) == 0, "unlabeled button never guessed");
+    Check(tc::ScoreChevronCandidate(ime) == 0, "IME button never guessed");
+    Check(tc::SelectChevronCandidate({notifyFake, imageBtn, unlabeled, ime}) == tc::kNoChevron,
+          "no guess when all candidates lack chevron evidence");
+
+    // Hidden taskbar empty rect + AccentButton + no label still matches via glyph.
+    tc::ChevronEvidence hiddenAccent{tc::kAccentButtonClass, L"", L"", L"", true, false, true, false, 0};
+    Check(tc::SelectChevronCandidate({unlabeled, hiddenAccent}) == 1,
+          "empty-rect AccentButton with Fluent glyph is selected");
+
+    // Generic class with SystemTrayIcon ID matches via localized label or glyph.
+    tc::ChevronEvidence genericLabel{L"Button", tc::kSystemTrayIconAutomationId, L"Mostrar iconos ocultos", L"", false, false, true, false, 0};
+    Check(tc::ScoreChevronCandidate(genericLabel) > tc::ScoreChevronCandidate(hiddenAccent),
+          "localized label beats glyph-only when image check is unknown or equivalent");
+
+    // Verified !hasImageChild beats unknown image check for glyph-only candidates.
+    tc::ChevronEvidence unknownImgGlyph{tc::kNormalButtonClass, tc::kSystemTrayIconAutomationId, L"", L"", true, false, false, true, 5};
+    tc::ChevronEvidence verifiedGlyph{tc::kAccentButtonClass, L"", L"", L"", true, false, true, false, 0};
+    Check(tc::SelectChevronCandidate({unknownImgGlyph, verifiedGlyph}) == 1,
+          "verified no-image glyph beats unverified image check");
+
+    // Tie-breaking prefers hasRect then leftmost x.
+    tc::ChevronEvidence tieNoRect{tc::kNormalButtonClass, tc::kSystemTrayIconAutomationId, L"", L"", true, false, true, false, 0};
+    tc::ChevronEvidence tieRight{tc::kNormalButtonClass, tc::kSystemTrayIconAutomationId, L"", L"", true, false, true, true, 200};
+    tc::ChevronEvidence tieLeft{tc::kNormalButtonClass, tc::kSystemTrayIconAutomationId, L"", L"", true, false, true, true, 100};
+    Check(tc::SelectChevronCandidate({tieNoRect, tieRight, tieLeft}) == 2,
+          "tie-breaking prefers valid rect and leftmost position");
+
+    // Hidden-parent child bridge discovery finds nested grandchildren (EnumChildWindows).
+    const HINSTANCE inst = GetModuleHandleW(nullptr);
+    auto registerOnce = [inst](const wchar_t* cls) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = inst;
+        wc.lpszClassName = cls;
+        RegisterClassW(&wc);
+    };
+    const wchar_t* parentCls = L"LumeChevronTestParent";
+    const wchar_t* notifyCls = L"TrayNotifyWnd";
+    registerOnce(parentCls);
+    registerOnce(notifyCls);
+    registerOnce(tc::kBridgeClass);
+    HWND parent = CreateWindowExW(0, parentCls, L"", 0,
+                                  0, 0, 100, 40, HWND_MESSAGE, nullptr, inst, nullptr);
+    Check(parent != nullptr, "hidden test parent window created");
+    HWND container = CreateWindowExW(0, notifyCls, L"", WS_CHILD | WS_VISIBLE,
+                                     0, 0, 80, 40, parent, nullptr, inst, nullptr);
+    HWND nestedBridge = CreateWindowExW(0, tc::kBridgeClass, L"", WS_CHILD | WS_VISIBLE,
+                                        0, 0, 40, 40, container, nullptr, inst, nullptr);
+    HWND win10Btn = CreateWindowExW(0, L"Button", L"", WS_CHILD | WS_VISIBLE,
+                                    40, 0, 20, 20, container, nullptr, inst, nullptr);
+    const auto bridges = tc::FindChildBridges(parent, GetCurrentProcessId());
+    Check(bridges.size() == 1 && bridges[0] == nestedBridge,
+          "FindChildBridges discovers nested bridge inside hidden parent");
+    Check(tc::FindChildBridges(parent, GetCurrentProcessId() + 1).empty(),
+          "FindChildBridges enforces expected owner PID");
+    Check(tc::FindLegacyWin10Chevron(parent) == win10Btn,
+          "FindLegacyWin10Chevron finds WS_VISIBLE button even when parent is hidden");
+    DestroyWindow(parent);
 }
 
 void TestTrayIdentity() {
@@ -531,6 +819,34 @@ void TestClock(SmoothSurface& surface, unsigned dpi) {
     now.wDay = 31;
     now.wHour = 12;
     Check(page.UpdateTime(now, {}) && page.expanded && page.cells.size() == 42, "calendar opens expanded");
+    {
+        ClockPage agenda;
+        int reads = 0;
+        IslandTodoSource daily;
+        daily.forDay = [&](Date) {
+            ++reads;
+            std::vector<IslandTodo> tasks;
+            for (const auto time : {L"14:05", L"12:04", L"12:06", L"", L"11:59", L"24:00", L"12:06", L"12:60"}) {
+                IslandTodo item;
+                item.time = time;
+                tasks.push_back(item);
+            }
+            tasks[1].completed = true;
+            return tasks;
+        };
+        auto at = now;
+        Check(agenda.UpdateTime(at, daily) && agenda.upcomingIndex == 2 && agenda.upcoming == L"还有 6 分钟",
+              "next scheduled todo skips done, all-day and past items, breaking ties by source order");
+        Check(!agenda.UpdateTime(at, daily), "no same-minute refresh");
+        at.wMinute = 6;
+        Check(agenda.UpdateTime(at, daily) && agenda.upcoming == L"现在", "task due this minute");
+        at.wMinute = 7;
+        Check(agenda.UpdateTime(at, daily) && agenda.upcoming == L"还有 1 小时 58 分钟" &&
+              agenda.upcomingIndex == 0 && reads == 1, "countdown updates without calendar I/O");
+        agenda.Move(1);
+        agenda.Refresh(daily);
+        Check(agenda.upcoming.empty() && agenda.upcomingIndex == -1, "no countdown on a browsed date");
+    }
     Check(!page.Wheel(-60) && page.Wheel(-60) && page.selected == Date{2024, 2, 29}, "fractional wheel and leap month");
     now.wMonth = 2;
     now.wDay = 1;
@@ -560,6 +876,7 @@ void TestClock(SmoothSurface& surface, unsigned dpi) {
         notes->items.push_back({0x80000000u + i, 123, L"App", L"id", L"Title", L"Text", L"12:30"});
     page.track.id = "track";
     page.track.title = L"Music";
+    page.track.canOpen = true;
     page.track.controls = {true, true};
     page.track.duration = 240;
     page.track.position = 90;
@@ -580,9 +897,15 @@ void TestClock(SmoothSurface& surface, unsigned dpi) {
               "clock returns to capsule height");
     }
     Draw(surface, v, dpi);
+    Check(v.Find({Command::Transport, 3}) && v.Find({Command::Transport, 4}), "media source cover and title");
     Check(v.Height() > height && v.Find({Command::Transport, 0}) && v.Find({Command::Transport, 1}) &&
           v.Find({Command::Transport, 2}) && v.Find({Command::NoteDismiss, 0x80000000u}) &&
           v.Find({Command::NoteOpen, 0x80000000u}) && v.scrollLimit > 0, "media controls and notification identity");
+    v.clock.failedNote = 0x80000000u;
+    Draw(surface, v, dpi);
+    Check(v.Find({Command::NoteOpen, 0x80000000u}) && v.Find({Command::NoteDismiss, 0x80000000u}),
+          "failed notification remains available for retry and dismissal");
+    v.clock.failedNote.reset();
     Check(surface.Scroll(v, v.scrollLimit), "notification list scroll");
     Draw(surface, v, dpi);
     Check(v.Find({Command::NoteOpen, 0x80000009u}) && v.Find({Command::CalendarPick, 41}), "calendar stays pinned");
@@ -594,9 +917,10 @@ void TestClock(SmoothSurface& surface, unsigned dpi) {
     IslandTodoSource source;
     source.edit = [](const std::string&, Date) {};
     source.hasTodos = [](Date d) { return d.day == 1; };
-    source.forDay = [](Date) { IslandTodo todo; todo.title = L"Test"; return std::vector<IslandTodo>{todo}; };
+    source.forDay = [](Date) { IslandTodo todo; todo.title = L"Test"; todo.time = L"13:25"; return std::vector<IslandTodo>{todo}; };
     page.Refresh(source);
     Draw(surface, v, dpi);
+    Check(v.Find({Command::ClockTab, 2}), "upcoming task can be revealed");
     Check(v.Height() == height && !v.Find({Command::CalendarPick, 0}) && v.Find({Command::CalendarExpand}) &&
           v.Find({Command::TaskToggle}) && v.Find({Command::TaskAdd}) && v.Find({Command::TimerPause}) &&
           v.Find({Command::TimerEnd}) && !v.Find({Command::Transport}), "shared agenda and paused timer");
@@ -605,6 +929,34 @@ void TestClock(SmoothSurface& surface, unsigned dpi) {
 
 void TestPanel() {
     // Do not send actions to Explorer or change any hardware in these tests.
+    SliderWheel wheel;
+    const Target sound{Command::Volume}, light{Command::Brightness};
+    Check(wheel.Steps(sound, 120) == 1 && wheel.Steps(light, -120) == -1 && wheel.Steps(sound, 360) == 3,
+          "one percent per wheel notch including coalesced input");
+    Check(!wheel.Steps(sound, -60) && !wheel.Steps(light, -60) && wheel.Steps(light, -60) == -1 &&
+          !wheel.Steps(light, -40) && !wheel.Steps(light, 80) && wheel.Steps(light, 40) == 1,
+          "precision wheel resets across targets and direction changes");
+    DisplayLevel builtIn, external;
+    Check(builtIn.Due(500) && !builtIn.Begin() && !builtIn.Due(500), "one initial panel read");
+    builtIn.Finish(53, 501);
+    Check(!builtIn.Due(30500) && builtIn.Due(30501) && builtIn.value == 53 && !external.value,
+          "reopen uses cached value and external stays lazy");
+    external.Request(60);
+    Check(external.Begin() == 60, "external change started");
+    external.Request(61);
+    external.Request(62);
+    external.Finish(60, 520);
+    Check(external.value == 62 && external.Begin() == 62 && builtIn.value == 53,
+          "stale I/O cannot roll back a later wheel target or affect another display");
+    external.Finish({}, 600);
+    Check(!external.value && !external.Due(601) && external.Due(5600), "failed transfer invalidates only that screen");
+    const TrayClickGuard guard{123, 1700, true};
+    Check(guard.Second(123, 1699) && !guard.Second(124, 1699) && !guard.Second(123, 1700),
+          "tray double click follows registration and expires at system timeout");
+    const Spot traySpot{{Command::Tray, 1}, {20, 10, 32, 32}};
+    const RECT rect = traySpot.ScreenRect({-1800, -350, -900, 600}, 144);
+    Check(rect.left == -1770 && rect.top == -335 && rect.right == -1722 && rect.bottom == -287,
+          "native tray hit rectangle converts negative screen origin and scaled bounds");
     TestTrayIdentity();
     QuickPanel panel;
     Check(!panel.Toggle({}, {}, {}) && !panel.Visible(), "missing anchor");
@@ -624,7 +976,8 @@ void TestPanel() {
     Check(!view.Find({Command::Brightness}) && !view.Find({Command::RetryBrightness}), "reading brightness unavailable");
     view.readingBrightness = false;
     Draw(surface, view, 96);
-    Check(!view.Find({Command::Brightness}) && view.Find({Command::RetryBrightness}), "retry brightness when unavailable");
+    Check(!view.Find({Command::Brightness}) && view.Find({Command::RetryBrightness}) &&
+          view.Find({Command::Displays}), "unavailable display keeps retry and picker distinct");
     view.readingBrightness = true;
     Draw(surface, view, 96);
     for (auto cmd : {Command::Quiet, Command::Focus, Command::Appearance, Command::Screenshot,
@@ -709,6 +1062,24 @@ void TestPanel() {
                             volumeAfter->bounds.y + volumeAfter->bounds.height * .5f),
               "InTiles false in volume area");
         Check(view.ChangeTiles(-1), "return to tile page 0");
+
+        view.displays = true;
+        view.displayNames = {L"1  内置显示器", L"2  外接显示器 · Studio", L"3  外接显示器 · Studio"};
+        view.displayIndex = 1;
+        view.adjusting = Command::Brightness;
+        Draw(surface, view, dpi);
+        Check(view.Find({Command::Displays}) && view.Find({Command::Mixer}) &&
+              view.Find({Command::SelectDisplay, 0}) && view.Find({Command::SelectDisplay, 1}) &&
+              !view.Find({Command::Quiet}) && !view.Find({Command::Channel}) && !view.ChangeTiles(1) &&
+              view.Height() == mainHeight && SameRect(view.Find({Command::Volume})->bounds, volumeRect),
+              "display selector anchors both sliders and hides tiles without allowing a tile gesture");
+        Check(surface.Scroll(view, 48.f), "display picker scrolls");
+        view.adjusting = Command::Volume;
+        Draw(surface, view, dpi);
+        Check(view.Find({Command::SelectDisplay, 2}) && view.Find({Command::Brightness})->value == 65,
+              "same-model monitor has a distinct selection and numeric feedback does not cover hit targets");
+        view.displays = false;
+        view.adjusting = Command::Empty;
 
         view.theme.dark = false;
         view.mixer = true;
@@ -809,7 +1180,7 @@ void TestPanel() {
               !view.Find({Command::ClearSearch}) && !view.Find({Command::LaunchApp}) &&
               !view.Find({Command::OpenCategory}) && !view.Find({Command::CloseCategory}) &&
               view.Find({Command::SessionMenu}) && view.Find({Command::Lock}) &&
-              view.Find({Command::Settings}), "start page empty state");
+              view.Find({Command::Settings}) && view.Find({Command::WindowsStart}), "start page empty state");
 
         view.preedit = L"zhong'wen";
         view.preeditCursor = 5;
@@ -826,7 +1197,8 @@ void TestPanel() {
         Draw(surface, view, dpi);
         Check(view.Find({Command::StartSearch}) && view.Find({Command::ClearSearch}) &&
               view.Find({Command::LaunchApp, 1}) && !view.Find({Command::OpenCategory}) &&
-              !view.Find({Command::CloseCategory}), "start page search clear and launch");
+              !view.Find({Command::CloseCategory}) && view.Find({Command::WindowsStart}),
+              "start page search clear, launch and native switch");
         TestAppMenu(surface, view, dpi, 1);
         TestFullAppMenu(surface, view, dpi, 1);
 
@@ -895,7 +1267,7 @@ void TestPanel() {
         view.category = view.start[lastHeader].name;
         Draw(surface, view, dpi);
         Check(view.Find({Command::CloseCategory}) && !view.Find({Command::OpenCategory}) &&
-              !view.Find({Command::StartSearch}) && !view.Find({Command::SessionMenu}) &&
+              !view.Find({Command::StartSearch}) && !view.Find({Command::WindowsStart}) && !view.Find({Command::SessionMenu}) &&
               !view.Find({Command::LaunchApp, 1}) && view.Find({Command::LaunchApp, lastHeader + 1}) &&
               view.scroll == 0 && view.scrollLimit > 0, "folder owns the only scrollable hit map");
         TestFolderEdges(surface, view, dpi);
@@ -975,6 +1347,11 @@ int main() {
     int result = 0;
     try {
         TestMotion();
+        TestNativeFlyoutTransition();
+        TestTrayPreviewTransition();
+        TestTrayPreviewHandoff();
+        TestNotificationIdentity();
+        TestTrayChevronMatch();
         TestPanel();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

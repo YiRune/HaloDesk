@@ -169,7 +169,7 @@ WidgetWindowPorts Shelf(WidgetWindowPorts ports,std::function<float(float,float)
 }
 }
 std::vector<std::wstring> detail::OrganizerIconPathsForViewport(const organizer::Collection& collection,
-    const OrganizerLayout& layout){
+    const OrganizerLayout& layout,std::size_t* visibleCount){
     std::vector<std::wstring> paths;paths.reserve(std::min(collection.items.size(),MaxIconPaths));
     std::set<std::string> queued;
     const auto append=[&](std::size_t at){
@@ -193,9 +193,10 @@ std::vector<std::wstring> detail::OrganizerIconPathsForViewport(const organizer:
         last=i;append(i);
     }
     if(first==layout.cells.size()){
-        if(!haveNearest)return paths;
+        if(!haveNearest){if(visibleCount)*visibleCount=0;return paths;}
         first=last=nearest;append(nearest);
     }
+    if(visibleCount)*visibleCount=paths.size();
     // Prefetch around this viewport, not always from the start of a large tab.
     // Search and collapsed layouts only include their actual displayed cells.
     auto before=first,after=last+1;
@@ -270,17 +271,28 @@ struct OrganizerSession::Impl {
                         interaction.Dragged(),dragPrimary,dragOffset,dt,reducedMotion,externalDrop,externalCount,hoverBlend);
                     auto paintFrame=frame;paintFrame.marquee=marquee;
                     const bool animating=scrollAnimating||tabScrollAnimating||scrollBarAnimating||view.folding||view.unfold<1.f||motion.Active();
+                    const bool previouslyMissing=missingIcons;
                     missingIcons=false;
                     DrawOrganizer(canvas,w,h,*c,renderLayout,hover,[this](const auto& item){
                         auto image=SharedOrganizerIconCache().Find(Wide(item.path));
                         if(!image)missingIcons=true;
                         return image;
                     },renderView,&paintFrame,!animating);
+                    if(previouslyMissing!=missingIcons||iconViewportChanged){
+                        iconViewportChanged=false;
+                        PlanIconRetry(window.ContentVisible());
+                    }
                     ScheduleMotion();
                 }
             },
             [this](WidgetAction action,const auto& bounds){this->owner.Native(*this,action,bounds);},
-            [this]{iconUpdatePosted->store(false);window.Paint();PlanIconRetry(window.ContentVisible());},
+            [this]{
+                iconUpdatePosted->store(false);
+                if(stopping||this->owner.stopped)return;
+                if(std::exchange(refreshOnReveal,false))RefreshIcons();
+                window.Paint();
+                PlanIconRetry(window.ContentVisible());
+            },
             [this]{if(!this->owner.stopped&&!this->owner.applying)this->owner.Publish(false);},
             [this](HWND hwnd,UINT message,WPARAM w,LPARAM l){return Event(hwnd,message,w,l);},
             [this](float w,float h){
@@ -307,7 +319,17 @@ struct OrganizerSession::Impl {
         },[this](float width,float height){
             const auto expanded=std::max(22.f,std::min(width*.064705882353f,height*.061111111111f));
             return Collapsed()&&!view.folding?10.f:10.f+(expanded-10.f)*view.unfold;
-        },[this](float w,float h){return RevealBounds(w,h);},[this](bool visible){PlanIconRetry(visible);},
+        },[this](float w,float h){return RevealBounds(w,h);},[this](bool visible){
+            // Visibility can change during Start/Place before the final layout
+            // is committed. Reconcile once after that stack unwinds, even if
+            // every decode finished while this window was hidden.
+            if(visible&&!stopping&&!this->owner.stopped){
+                refreshOnReveal=true;
+                if(!iconUpdatePosted->exchange(true)&&
+                    !PostMessageW(window.Handle(),NativeWidgetWindow::UpdateMessage,0,0))iconUpdatePosted->store(false);
+            }
+            PlanIconRetry(visible);
+        },
           lume::platform::windows::MakeWidgetLayoutKey("organizer",this->id))){}
         ~Entry(){Stop();}
         // id names the host collection that owns this window; Collection() is
@@ -790,30 +812,42 @@ struct OrganizerSession::Impl {
         }
         void PlanIconRetry(bool visible){
             const auto hwnd=window.Handle();if(!hwnd)return;
-            if(!visible||!missingIcons||stopping||owner.stopped){
+            // The cache also tracks failed size upgrades while old pixels draw.
+            const auto delay=visible&&!stopping&&!owner.stopped
+                ?SharedOrganizerIconCache().NextRetryDelayMs(hwnd):std::nullopt;
+            if(!delay){
                 if(iconRetryArmed)KillTimer(hwnd,IconRetryTimer);
-                iconRetryArmed=false;
+                iconRetryArmed=false;iconRetryAt=0;
                 return;
             }
-            // A miss can be reported long after the first frame. Start the
-            // bounded checks on completion, without keeping an idle poll alive.
-            iconRetryChecks=0;
-            if(!iconRetryArmed)iconRetryArmed=SetTimer(hwnd,IconRetryTimer,5100,nullptr)!=0;
+            // Schedule directly against the cache cooldown so the 30s retry
+            // round is never dropped by a shorter fixed polling cap.
+            const unsigned waitMs=std::max(*delay,static_cast<unsigned>(USER_TIMER_MINIMUM));
+            const ULONGLONG due=GetTickCount64()+waitMs;
+            if(iconRetryArmed&&due>=iconRetryAt)return;
+            if(SetTimer(hwnd,IconRetryTimer,waitMs,nullptr)){
+                iconRetryArmed=true;iconRetryAt=due;
+            }
         }
         bool RefreshIcons(unsigned dpi=0,bool force=false){
             const auto* c=Collection();if(!c||!window.Handle()||stopping)return false;
             const auto receiver=window.Handle();
             const unsigned pixelSize=OrganizerIconPixelsForDpi(MulDiv(static_cast<int>(dpi?dpi:GetDpiForWindow(receiver)),c->iconScale,100));
-            const auto paths=detail::OrganizerIconPathsForViewport(*c,Layout());
-            if(!force&&pixelSize==lastIconPixelSize&&paths==lastIconPaths)return true;
+            std::size_t visibleCount=0;
+            const auto paths=detail::OrganizerIconPathsForViewport(*c,Layout(),&visibleCount);
+            if(!force&&pixelSize==lastIconPixelSize&&paths==lastIconPaths&&visibleCount==lastVisibleCount)return true;
             iconCallbackAlive->store(true);
             const auto alive=iconCallbackAlive;
             const auto posted=iconUpdatePosted;
-            const bool ok=SharedOrganizerIconCache().SetPaths(paths,[alive,posted,receiver]{
+            const bool ok=SharedOrganizerIconCache().SetViewport(receiver,paths,visibleCount,[alive,posted,receiver]{
                 if(alive->load()&&!posted->exchange(true)&&
                     !PostMessageW(receiver,NativeWidgetWindow::UpdateMessage,0,0))posted->store(false);
             },pixelSize);
-            if(ok){lastIconPaths=paths;lastIconPixelSize=pixelSize;}
+            if(ok){
+                lastIconPaths=paths;lastIconPixelSize=pixelSize;lastVisibleCount=visibleCount;
+                // Two tabs can both have missing icons with different retry deadlines.
+                iconViewportChanged=true;
+            }
             return ok;
         }
         void Stop(){
@@ -822,16 +856,18 @@ struct OrganizerSession::Impl {
             nameTip=nullptr;nameTipHit={};nameTipText.clear();
             motionClock.Pause();motionClockActive=false;pendingInteractivePaint=false;
             if(window.Handle()){KillTimer(window.Handle(),TabPressTimer);KillTimer(window.Handle(),DropHoverTimer);KillTimer(window.Handle(),ScrollBarFadeTimer);}
-            PlanIconRetry(false);missingIcons=false;
+            PlanIconRetry(false);missingIcons=false;refreshOnReveal=false;
             shownId.clear();wasFolded=false;
             motion.Reset();interaction.Clear();interaction.EndDrag();pointer.reset();marquee.reset();
             externalDrop=false;externalCount=0;lastMotionTime=0.0;lastScrollTime=0.0;unfoldStartTime=0.0;dragPrimary.clear();
             visualScroll=0.f;scrollVelocity=0.f;scrollAnimating=false;
             visualTabScroll=0.f;tabScrollVelocity=0.f;tabScrollAnimating=false;
             scrollBarAlpha=0.f;scrollBarAnimating=false;scrollBarHover=false;scrollBarDragging=false;scrollBarDragOffset=0.f;scrollBarHoldUntil=0.0;
-            lastIconPaths.clear();lastIconPixelSize=0;
+            lastIconPaths.clear();lastIconPixelSize=0;lastVisibleCount=0;
             dropHoverPending=false;dropHoverTarget.clear();dropExpanded=false;view.dropTarget=false;view.dropTab.reset();
-            DestroyEditor();iconCallbackAlive->store(false);window.Stop();iconUpdatePosted->store(false);
+            DestroyEditor();iconCallbackAlive->store(false);
+            SharedOrganizerIconCache().ReleaseViewport(window.Handle());
+            window.Stop();iconUpdatePosted->store(false);
             view={};hover.reset();pressed.reset();lastClick=0;stopping=false;
         }
         void DestroyEditor(){
@@ -1585,11 +1621,13 @@ struct OrganizerSession::Impl {
         std::optional<LRESULT> HandleTimer(HWND hwnd, WPARAM w) {
             if(w==IconRetryTimer){
                 if(!iconRetryArmed)return 0;
-                if(!missingIcons||!window.ContentVisible()){PlanIconRetry(false);return 0;}
+                KillTimer(hwnd,IconRetryTimer);
+                iconRetryArmed=false;iconRetryAt=0;
+                if(!window.ContentVisible()||stopping||owner.stopped)return 0;
                 // The cache owns the five- and thirty-second cooldowns and
                 // per-path attempt limit. Successful icons are never reloaded.
                 SharedOrganizerIconCache().RetryMissing();
-                if(++iconRetryChecks>=7)PlanIconRetry(false);
+                PlanIconRetry(window.ContentVisible());
                 return 0;
             }
             if(w==ScrollBarFadeTimer){
@@ -2056,11 +2094,12 @@ struct OrganizerSession::Impl {
         double lastMotionTime=0.0,lastScrollTime=0.0;
         FrameClock motionClock;
         std::vector<std::wstring> lastIconPaths;unsigned lastIconPixelSize=0;
+        std::size_t lastVisibleCount=0;
         HWND editor=nullptr;UINT editorKind=0;WNDPROC editorProcedure=nullptr;HFONT font=nullptr;
         EditorDib editorBlack,editorWhite;
         unsigned editorDpi=0;UINT editorCaretInterval=0;COLORREF editorMatte=0;
         bool editorPaintPending=false,editorPainting=false,editorCaretVisible=true;
-        bool missingIcons=false,iconRetryArmed=false;unsigned iconRetryChecks=0;
+        bool missingIcons=false,iconRetryArmed=false,iconViewportChanged=false,refreshOnReveal=false;ULONGLONG iconRetryAt=0;
         std::shared_ptr<std::atomic_bool> iconCallbackAlive=std::make_shared<std::atomic_bool>(true);
         std::shared_ptr<std::atomic_bool> iconUpdatePosted=std::make_shared<std::atomic_bool>(false);
         NativeWidgetWindow window;

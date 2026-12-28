@@ -22,6 +22,8 @@ import {mountDockSummonShortcut,syncDockControls} from './dock.js';
 import {islandStatus,syncIslandControls,validIslandHoverDelay,previewIslandHoverDelay} from './dynamic-island.js';
 import {createComponentSettingsController} from './component-settings.js';
 import {createComponentSettingsCommands} from './component-settings-commands.js';
+import {taskbarHidingBlockedByTransparency,taskbarResetBlockedByTransparency} from './system-feature-state.js';
+import {closeTaskbarTransparencyPrompt,showTaskbarTransparencyPrompt} from './taskbar.js';
 import {mountOrganizerTitleEditor} from './organizer.js';
 import {mountDeviceBatteryControls} from './device-battery.js';
 import {islandStyleWidgets} from './island-styles.js';
@@ -108,6 +110,7 @@ const componentCommands = createComponentSettingsCommands({
   send: (...command) => bridge.send(...command),
   showNotice,
   resetGlass: component => glass.reset(component),
+  onTaskbarHidingBlocked: () => showTaskbarTransparencyPrompt(),
 });
 const musicDesktopController = createMusicDesktop({
   send: (action, fields) => bridge.musicDesktop(action, fields),
@@ -227,8 +230,10 @@ function dispatch(event) {
     app.classList.toggle("fullscreen", state.fullscreen);
     titlebar.update(state.fullscreen);
   } else if (state !== previousState) {
-    if (event.type === "navigate" || event.type === "back") interactionMotion.changePage(render);
-    else render();
+    if (event.type === "navigate" || event.type === "back") {
+      closeTaskbarTransparencyPrompt();
+      interactionMotion.changePage(render);
+    } else render();
   }
 }
 function render() {
@@ -305,10 +310,44 @@ function updateVisibility() {
 function request(scope, key, ...values) {
   if ((scope === 'clock' ? state.status : state[`${scope}Status`]) === 'saving') return;
   if (['taskbar', 'dock', 'dynamicIsland'].includes(scope) && state[`${scope}Status`] === 'loading') return;
+  if (scope === 'taskbar' && ['autoHide', 'hideBehavior'].includes(key) && taskbarHidingBlockedByTransparency(state)) {
+    showTaskbarTransparencyPrompt();
+    return;
+  }
+  if (scope === 'taskbar' && key === 'reset' && taskbarResetBlockedByTransparency(state)) {
+    showTaskbarTransparencyPrompt();
+    return;
+  }
   if (bridge.send(scope, key, ...values))
     dispatch({ type: "request", scope, key, value: values[0] });
   else dispatch({ type: "unavailable", scope });
 }
+const closeBlockedHideBehaviorListbox = () => {
+  const trigger = content.querySelector('#taskbar-hide-behavior');
+  if (trigger) {
+    const list = trigger.nextElementSibling;
+    if (list) list.hidden = true;
+    trigger.setAttribute('aria-expanded', 'false');
+  }
+  return trigger;
+};
+content.addEventListener("click", (event) => {
+  if (['saving', 'loading'].includes(state.taskbarStatus) || !taskbarHidingBlockedByTransparency(state)) return;
+  if (!event.target.closest?.('#taskbar-hide-behavior, [data-select-owner="taskbar-hide-behavior"]')) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const trigger = closeBlockedHideBehaviorListbox();
+  showTaskbarTransparencyPrompt(trigger);
+}, true);
+content.addEventListener("keydown", (event) => {
+  if (['saving', 'loading'].includes(state.taskbarStatus) || !taskbarHidingBlockedByTransparency(state)) return;
+  const trigger = event.target.closest?.('#taskbar-hide-behavior');
+  if (!trigger || !['ArrowDown', 'ArrowUp', 'Home', 'End', 'Enter', ' '].includes(event.key)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  closeBlockedHideBehaviorListbox();
+  showTaskbarTransparencyPrompt(trigger);
+}, true);
 content.addEventListener("click", (event) => {
   const button = event.target.closest("button");
   if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') return;
@@ -403,6 +442,12 @@ content.addEventListener("click", (event) => {
     if (button.dataset.dockLaunchpadTheme !== (state.dock.launchpadTheme ?? 'dark')) request('dock', 'launchpadTheme', button.dataset.dockLaunchpadTheme);
   } else if (button.dataset.dockPosition) {
     if (button.dataset.dockPosition !== state.dock.positionMode) request('dock', 'positionMode', button.dataset.dockPosition);
+  } else if (button.dataset.action === "taskbar-autoHide" && taskbarHidingBlockedByTransparency(state)) {
+    showTaskbarTransparencyPrompt(button);
+    return;
+  } else if (button.dataset.action === "taskbar-reset" && taskbarResetBlockedByTransparency(state)) {
+    showTaskbarTransparencyPrompt(button);
+    return;
   } else if (componentCommands.action(button.dataset.action)) return;
   else if (button.dataset.action === "music-toggle" || button.dataset.musicAction === "desktop-enabled")
     musicDesktopController.setEnabled(!musicDesktopState.enabled);
@@ -412,6 +457,7 @@ content.addEventListener("click", (event) => {
     input.focus();
     button.hidden = true;
   } else if (button.dataset.tab) {
+    closeTaskbarTransparencyPrompt();
     tab = button.dataset.tab;
     interactionMotion.changePage(render);
     if (state.view === 'dynamicIsland' && tab === 'notifications') sendIslandNotificationCommand({ version: 1, scope: 'island-notifications', action: 'snapshot' });
@@ -503,6 +549,7 @@ const unsubscribe = bridge.subscribe((message) => {
   } else dispatch({ type: "host", message });
 });
 window.addEventListener("beforeunload", () => {
+  closeTaskbarTransparencyPrompt();
   closeWhatsNew(false);
   glass.dispose();
   clearTimeout(islandNotificationTimeout); unmountIslandNotifications();

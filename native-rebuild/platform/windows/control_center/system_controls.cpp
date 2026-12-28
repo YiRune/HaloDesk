@@ -1,4 +1,5 @@
 #include "platform/windows/control_center/system_controls.h"
+#include "platform/windows/control_center/tray_chevron_match.h"
 #include "platform/windows/taskbar/explorer_taskbar.h"
 #include "platform/windows/diagnostics/runtime_log.h"
 #include <dwmapi.h>
@@ -21,46 +22,36 @@ std::atomic_bool controlsShuttingDown{false};
 std::mutex nativeControlsMutex;
 
 // --- notification area overflow --------------------------------------------
-HWND Win10Chevron() {
-    const HWND primary = FindExplorerTaskbar();
-    const HWND notify = primary ? FindWindowExW(primary, nullptr, L"TrayNotifyWnd", nullptr) : nullptr;
-    const HWND button = notify ? FindWindowExW(notify, nullptr, L"Button", nullptr) : nullptr;
-    // IsWindowVisible also tests the parent, which Lume may have hidden.
-    return button && (GetWindowLongPtrW(button, GWL_STYLE) & WS_VISIBLE) ? button : nullptr;
+HWND Win10Chevron(HWND tray = nullptr) {
+    const HWND primary = tray ? tray : FindExplorerTaskbar();
+    return tray_chevron::FindLegacyWin10Chevron(primary);
 }
 struct BstrGuard {
     BSTR value = nullptr;
     ~BstrGuard() { if (value) SysFreeString(value); }
 };
-bool IsChevronGlyph(BSTR text) {
-    if (!text || SysStringLen(text) != 1) return false;
-    switch (text[0]) {
-    case 0xE70D: case 0xE70E: case 0xE76B: case 0xE76C:
-    case 0xE96D: case 0xE96E: case 0xE96F: case 0xE970:
-    case 0xE971: case 0xE972: case 0xE973: case 0xE974:
-    case 0xE010: case 0xE011: case 0xE0E4: case 0xE0E5:
-        return true;
-    default:
-        return false;
-    }
+std::wstring BstrText(BSTR value) {
+    return value ? std::wstring(value, SysStringLen(value)) : std::wstring{};
 }
-bool HasChevronGlyph(IUIAutomationTreeWalker* walker, IUIAutomationElement* element, int depth, ULONGLONG started) {
-    if (!walker || !element || depth > 2 || GetTickCount64() - started >= 450) return false;
+bool HasChevronGlyph(IUIAutomationTreeWalker* walker, IUIAutomationElement* element,
+                     int depth, int& visited, ULONGLONG started, ULONGLONG budgetMs) {
+    if (!walker || !element || depth > 4 || visited >= 48 || GetTickCount64() - started >= budgetMs) return false;
     ComPtr<IUIAutomationElement> child;
     if (FAILED(walker->GetFirstChildElement(element, &child))) return false;
-    while (child && GetTickCount64() - started < 450) {
+    while (child && visited < 48 && GetTickCount64() - started < budgetMs) {
+        ++visited;
         BstrGuard name;
-        if (SUCCEEDED(child->get_CurrentName(&name.value)) && IsChevronGlyph(name.value)) return true;
-        if (depth < 2 && HasChevronGlyph(walker, child.Get(), depth + 1, started)) return true;
+        if (SUCCEEDED(child->get_CurrentName(&name.value)) &&
+            tray_chevron::IsChevronGlyphText(BstrText(name.value))) return true;
+        if (depth < 4 && HasChevronGlyph(walker, child.Get(), depth + 1, visited, started, budgetMs)) return true;
         ComPtr<IUIAutomationElement> next;
         if (FAILED(walker->GetNextSiblingElement(child.Get(), &next))) break;
         child = std::move(next);
     }
     return false;
 }
-// Windows 11: the chevron is a SystemTray.NormalButton or (when taskbar accent
-// styling / newer 24H2+ tray styles are active) SystemTray.AccentButton with a
-// Fluent chevron glyph and no Image child. Language independent.
+// Windows 11: identify the overflow chevron by class/AutomationId plus
+// positive Fluent chevron glyph or localized label evidence (no blind guess).
 ComPtr<IUIAutomationInvokePattern> Win11Chevron(HWND tray) {
     ComPtr<IUIAutomation> automation;
     if (FAILED(CoCreateInstance(__uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&automation))) &&
@@ -68,92 +59,104 @@ ComPtr<IUIAutomationInvokePattern> Win11Chevron(HWND tray) {
     ComPtr<IUIAutomation2> limits;
     if (SUCCEEDED(automation.As(&limits)) && limits) {
         limits->put_ConnectionTimeout(250);
-        limits->put_TransactionTimeout(350);
+        limits->put_TransactionTimeout(300);
     }
     // Hidden taskbars expose no descendants through their root UIA provider.
-    // Explorer's XAML child still exposes the chevron without revealing the bar.
-    std::vector<HWND> hosts;
-    for (HWND bridge = FindWindowExW(tray, nullptr, L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr);
-         bridge; bridge = FindWindowExW(tray, bridge, L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr)) {
-        hosts.push_back(bridge);
-    }
+    // Enumerate nested DesktopWindowContentBridge descendants as well.
+    const DWORD trayPid = tray_chevron::WindowOwnerPid(tray);
+    std::vector<HWND> hosts = tray_chevron::FindChildBridges(tray, trayPid);
     hosts.push_back(tray);
-    auto makeClassCondition = [&](const wchar_t* className) {
+    auto makeStringCondition = [&](PROPERTYID prop, const wchar_t* value) {
         ComPtr<IUIAutomationCondition> cond;
         VARIANT v;
         VariantInit(&v);
         v.vt = VT_BSTR;
-        v.bstrVal = SysAllocString(className);
-        if (v.bstrVal) automation->CreatePropertyCondition(UIA_ClassNamePropertyId, v, &cond);
+        v.bstrVal = SysAllocString(value);
+        if (v.bstrVal) automation->CreatePropertyCondition(prop, v, &cond);
         VariantClear(&v);
         return cond;
     };
-    const auto byNormal = makeClassCondition(L"SystemTray.NormalButton");
-    const auto byAccent = makeClassCondition(L"SystemTray.AccentButton");
-    ComPtr<IUIAutomationCondition> byClass, image;
+    const auto byNormal = makeStringCondition(UIA_ClassNamePropertyId, tray_chevron::kNormalButtonClass);
+    const auto byAccent = makeStringCondition(UIA_ClassNamePropertyId, tray_chevron::kAccentButtonClass);
+    const auto bySysIcon = makeStringCondition(UIA_AutomationIdPropertyId, tray_chevron::kSystemTrayIconAutomationId);
+    ComPtr<IUIAutomationCondition> byClass, byCandidate, image;
     if (byNormal && byAccent) automation->CreateOrCondition(byNormal.Get(), byAccent.Get(), &byClass);
     else byClass = byNormal ? byNormal : byAccent;
+    if (byClass && bySysIcon) automation->CreateOrCondition(byClass.Get(), bySysIcon.Get(), &byCandidate);
+    else byCandidate = byClass ? byClass : bySysIcon;
     VARIANT type;
     VariantInit(&type);
     type.vt = VT_I4;
     type.lVal = UIA_ImageControlTypeId;
     automation->CreatePropertyCondition(UIA_ControlTypePropertyId, type, &image);
     ComPtr<IUIAutomationCacheRequest> cache;
-    if (!byClass || !image || FAILED(automation->CreateCacheRequest(&cache)) || !cache ||
+    if (!byCandidate || !image || FAILED(automation->CreateCacheRequest(&cache)) || !cache ||
         FAILED(cache->AddProperty(UIA_BoundingRectanglePropertyId)) ||
         FAILED(cache->AddProperty(UIA_ClassNamePropertyId)) ||
-        FAILED(cache->AddProperty(UIA_AutomationIdPropertyId))) return nullptr;
+        FAILED(cache->AddProperty(UIA_AutomationIdPropertyId)) ||
+        FAILED(cache->AddProperty(UIA_NamePropertyId))) return nullptr;
+    cache->AddProperty(UIA_HelpTextPropertyId);
     ComPtr<IUIAutomationTreeWalker> rawWalker;
     automation->get_RawViewWalker(&rawWalker);
+    constexpr ULONGLONG kBudgetMs = 1200;
     const auto started = GetTickCount64();
-    struct Candidate {
-        LONG left = 0;
-        bool isNormal = false;
-        bool isNotifyItem = false;
-        ComPtr<IUIAutomationElement> button;
-    };
     for (HWND host : hosts) {
         if (!host) continue;
-        if (GetTickCount64() - started >= 450) break;
+        if (GetTickCount64() - started >= kBudgetMs) break;
         ComPtr<IUIAutomationElement> root;
         ComPtr<IUIAutomationElementArray> buttons;
         int count = 0;
-        if (FAILED(automation->ElementFromHandle(host, &root)) || !root || GetTickCount64() - started >= 450 ||
-            FAILED(root->FindAllBuildCache(TreeScope_Descendants, byClass.Get(), cache.Get(), &buttons)) || !buttons ||
+        if (FAILED(automation->ElementFromHandle(host, &root)) || !root || GetTickCount64() - started >= kBudgetMs ||
+            FAILED(root->FindAllBuildCache(TreeScope_Descendants, byCandidate.Get(), cache.Get(), &buttons)) || !buttons ||
             FAILED(buttons->get_Length(&count))) continue;
-        std::vector<Candidate> candidates;
-        candidates.reserve(static_cast<std::size_t>(std::max(count, 0)));
-        for (int i = 0; i < count; ++i) {
+        std::vector<tray_chevron::ChevronEvidence> evidence;
+        std::vector<ComPtr<IUIAutomationElement>> elements;
+        evidence.reserve(static_cast<std::size_t>(std::max(count, 0)));
+        elements.reserve(static_cast<std::size_t>(std::max(count, 0)));
+        for (int i = 0; i < count && GetTickCount64() - started < kBudgetMs; ++i) {
             ComPtr<IUIAutomationElement> button;
+            if (FAILED(buttons->GetElement(i, &button)) || !button) continue;
+            BstrGuard cls, aid, name, help;
+            button->get_CachedClassName(&cls.value);
+            button->get_CachedAutomationId(&aid.value);
+            button->get_CachedName(&name.value);
+            button->get_CachedHelpText(&help.value);
+            tray_chevron::ChevronEvidence ev;
+            ev.className = BstrText(cls.value);
+            ev.automationId = BstrText(aid.value);
+            if (!tray_chevron::IsChevronCandidate(ev.className, ev.automationId)) continue;
+            ev.name = BstrText(name.value);
+            ev.helpText = BstrText(help.value);
             RECT bounds{};
-            if (SUCCEEDED(buttons->GetElement(i, &button)) && button &&
-                SUCCEEDED(button->get_CachedBoundingRectangle(&bounds)) && !IsRectEmpty(&bounds)) {
-                BstrGuard cls, aid;
-                button->get_CachedClassName(&cls.value);
-                button->get_CachedAutomationId(&aid.value);
-                const bool isNormal = cls.value && wcscmp(cls.value, L"SystemTray.NormalButton") == 0;
-                const bool isNotify = aid.value && wcscmp(aid.value, L"NotifyItemIcon") == 0;
-                candidates.push_back({bounds.left, isNormal, isNotify, std::move(button)});
+            if (SUCCEEDED(button->get_CachedBoundingRectangle(&bounds)) && !IsRectEmpty(&bounds)) {
+                ev.hasRect = true;
+                ev.left = bounds.left;
             }
-        }
-        std::stable_sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.left < b.left; });
-        std::vector<std::size_t> normalFallback;
-        for (std::size_t idx = 0; idx < candidates.size(); ++idx) {
-            if (GetTickCount64() - started >= 450) break;
-            const auto& c = candidates[idx];
-            if (c.isNotifyItem) continue;
             ComPtr<IUIAutomationElement> child;
-            if (FAILED(c.button->FindFirst(TreeScope_Descendants, image.Get(), &child)) || child) continue;
-            if (rawWalker && HasChevronGlyph(rawWalker.Get(), c.button.Get(), 0, started)) {
-                ComPtr<IUIAutomationInvokePattern> invoke;
-                if (SUCCEEDED(c.button->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(&invoke))) && invoke) return invoke;
+            const HRESULT imgHr = button->FindFirst(TreeScope_Descendants, image.Get(), &child);
+            ev.imageCheckKnown = SUCCEEDED(imgHr);
+            ev.hasImageChild = SUCCEEDED(imgHr) && child != nullptr;
+            if (!ev.hasImageChild && !tray_chevron::IsChevronGlyphText(ev.name) &&
+                !tray_chevron::IsShowHiddenIconsLabel(ev.name) &&
+                !tray_chevron::IsShowHiddenIconsLabel(ev.helpText) && rawWalker) {
+                int visited = 0;
+                ev.hasChevronGlyph = HasChevronGlyph(rawWalker.Get(), button.Get(), 0, visited, started, kBudgetMs);
             }
-            if (c.isNormal) normalFallback.push_back(idx);
+            if (tray_chevron::ScoreChevronCandidate(ev) <= 0) continue;
+            evidence.push_back(std::move(ev));
+            elements.push_back(std::move(button));
         }
-        for (const auto idx : normalFallback) {
-            if (GetTickCount64() - started >= 450) break;
+        while (GetTickCount64() - started < kBudgetMs) {
+            const auto picked = tray_chevron::SelectChevronCandidate(evidence);
+            if (picked == tray_chevron::kNoChevron) break;
             ComPtr<IUIAutomationInvokePattern> invoke;
-            if (SUCCEEDED(candidates[idx].button->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(&invoke))) && invoke) return invoke;
+            if (SUCCEEDED(elements[picked]->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(&invoke))) && invoke) {
+                return invoke;
+            }
+            // Retry next positively scored candidate without dropping to a guess.
+            evidence[picked].hasChevronGlyph = false;
+            evidence[picked].name.clear();
+            evidence[picked].helpText.clear();
         }
     }
     return nullptr;
@@ -176,29 +179,42 @@ bool VisibleTrayWindow(HWND window) {
         intersection.right - intersection.left > 8 && intersection.bottom - intersection.top > 8;
 }
 HWND VisibleOverflow() {
-    for (const auto* name : {L"TopLevelWindowForOverflowXamlIsland", L"NotifyIconOverflowWindow"}) {
-        const auto window = FindWindowW(name, nullptr);
+    DWORD explorerPid = tray_chevron::WindowOwnerPid(FindExplorerTaskbar());
+    if (!explorerPid) explorerPid = tray_chevron::WindowOwnerPid(GetShellWindow());
+    if (!explorerPid) return nullptr;
+    for (HWND window : tray_chevron::FindExplorerOverflowWindows(explorerPid)) {
         if (VisibleTrayWindow(window)) return window;
     }
     return nullptr;
 }
 bool InvokeChevron(HWND tray) {
-    if (const HWND chevron = Win10Chevron())
-        return SendMessageTimeoutW(chevron, BM_CLICK, 0, 0, SMTO_ABORTIFHUNG, 500, nullptr) != 0;
-    const HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    if (FAILED(apartment) && apartment != RPC_E_CHANGED_MODE) return false;
-    bool invoked = false;
-    {
-        const auto invoke = Win11Chevron(tray);
-        invoked = invoke && SUCCEEDED(invoke->Invoke());
-    }
-    if (SUCCEEDED(apartment)) CoUninitialize();
-    return invoked;
+    const DWORD trayPid = tray_chevron::WindowOwnerPid(tray);
+    const bool hasBridges = !tray_chevron::FindChildBridges(tray, trayPid).empty();
+    auto tryWin10 = [tray]() -> bool {
+        if (const HWND chevron = Win10Chevron(tray))
+            return SendMessageTimeoutW(chevron, BM_CLICK, 0, 0, SMTO_ABORTIFHUNG, 500, nullptr) != 0;
+        return false;
+    };
+    auto tryWin11 = [tray]() -> bool {
+        const HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (FAILED(apartment) && apartment != RPC_E_CHANGED_MODE) return false;
+        bool invoked = false;
+        {
+            const auto invoke = Win11Chevron(tray);
+            invoked = invoke && SUCCEEDED(invoke->Invoke());
+        }
+        if (SUCCEEDED(apartment)) CoUninitialize();
+        return invoked;
+    };
+    if (hasBridges) return tryWin11() || tryWin10();
+    return tryWin10() || tryWin11();
 }
 std::atomic<std::uint64_t> overflowAnchorGeneration{0};
 constexpr UINT AnchorLocationChanged = WM_APP + 0x7e1;
 std::atomic<DWORD> overflowGuardThreadId{0};
 std::atomic<DWORD> quickSettingsGuardThreadId{0};
+std::atomic<HWND> overflowGuardTarget{nullptr};
+std::atomic<HWND> quickSettingsGuardTarget{nullptr};
 
 void WakeGuardThread(std::atomic<DWORD>& tidSlot) {
     if (const DWORD tid = tidSlot.exchange(0, std::memory_order_acq_rel)) {
@@ -271,6 +287,7 @@ void StartOverflowAnchorGuard(HWND overflow, POINT anchor, TrayPlacement placeme
             const DWORD selfTid = GetCurrentThreadId();
             if (overflowAnchorGeneration.load(std::memory_order_acquire) != generation) return;
             overflowGuardThreadId.store(selfTid, std::memory_order_release);
+            overflowGuardTarget.store(overflow, std::memory_order_release);
             DWORD pid = 0;
             const DWORD tid = GetWindowThreadProcessId(overflow, &pid);
             AnchorGuardContext ctx{};
@@ -313,7 +330,9 @@ void StartOverflowAnchorGuard(HWND overflow, POINT anchor, TrayPlacement placeme
             if (hideHook) UnhookWinEvent(hideHook);
             tlsAnchorGuard = nullptr;
             DWORD expected = selfTid;
-            overflowGuardThreadId.compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
+            if (overflowGuardThreadId.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) {
+                overflowGuardTarget.store(nullptr, std::memory_order_release);
+            }
         }).detach();
     } catch (...) {}
 }
@@ -444,6 +463,7 @@ void StartQuickSettingsAnchorGuard(HWND hwnd, RECT anchor, TrayPlacement placeme
             const DWORD selfTid = GetCurrentThreadId();
             if (quickSettingsAnchorGeneration.load(std::memory_order_acquire) != generation) return;
             quickSettingsGuardThreadId.store(selfTid, std::memory_order_release);
+            quickSettingsGuardTarget.store(hwnd, std::memory_order_release);
             DWORD pid = 0;
             const DWORD tid = GetWindowThreadProcessId(hwnd, &pid);
             AnchorGuardContext ctx{};
@@ -496,7 +516,9 @@ void StartQuickSettingsAnchorGuard(HWND hwnd, RECT anchor, TrayPlacement placeme
             if (hideHook) UnhookWinEvent(hideHook);
             tlsAnchorGuard = nullptr;
             DWORD expected = selfTid;
-            quickSettingsGuardThreadId.compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
+            if (quickSettingsGuardThreadId.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) {
+                quickSettingsGuardTarget.store(nullptr, std::memory_order_release);
+            }
         }).detach();
     } catch (...) {}
 }
@@ -513,9 +535,9 @@ bool OpenTrayOverflow(POINT anchor, TrayPlacement placement) {
     if (!tray) return finish(false, "taskbar-missing");
     // Defensive uncloak in case a silent tray-wake cloak was ever interrupted.
     constexpr wchar_t cloakMark[] = L"Lume.TrayOverflow.Cloaked.v1";
-    for (const auto* name : {L"TopLevelWindowForOverflowXamlIsland", L"NotifyIconOverflowWindow"}) {
-        const HWND w = FindWindowW(name, nullptr);
-        if (!w) continue;
+    const DWORD trayPid = tray_chevron::WindowOwnerPid(tray);
+    if (!trayPid) return finish(false, "taskbar-missing");
+    for (HWND w : tray_chevron::FindExplorerOverflowWindows(trayPid)) {
         const bool marked = GetPropW(w, cloakMark) != nullptr;
         const auto ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
         bool alphaZero = false;
@@ -688,10 +710,42 @@ bool TrayOverflowRect(RECT& out) {
     return false;
 }
 
+NativeFlyoutState QueryNativeFlyoutState() {
+    return {
+        VisibleOverflow(),
+        VisibleQuickSettings(),
+        overflowAnchorGeneration.load(std::memory_order_acquire),
+        quickSettingsAnchorGeneration.load(std::memory_order_acquire),
+    };
+}
+
+void CancelNativeFlyoutGuards(NativeFlyoutState& state) {
+    if (state.overflow) {
+        std::uint64_t expected = state.overflowGeneration;
+        if (overflowGuardTarget.load(std::memory_order_acquire) == state.overflow &&
+            overflowAnchorGeneration.compare_exchange_strong(expected, expected + 1, std::memory_order_acq_rel)) {
+            state.overflowGeneration = expected + 1;
+            overflowGuardTarget.store(nullptr, std::memory_order_release);
+            WakeGuardThread(overflowGuardThreadId);
+        }
+    }
+    if (state.quickSettings) {
+        std::uint64_t expected = state.quickSettingsGeneration;
+        if (quickSettingsGuardTarget.load(std::memory_order_acquire) == state.quickSettings &&
+            quickSettingsAnchorGeneration.compare_exchange_strong(expected, expected + 1, std::memory_order_acq_rel)) {
+            state.quickSettingsGeneration = expected + 1;
+            quickSettingsGuardTarget.store(nullptr, std::memory_order_release);
+            WakeGuardThread(quickSettingsGuardThreadId);
+        }
+    }
+}
+
 void ShutdownNativeControls() {
     controlsShuttingDown.store(true, std::memory_order_release);
     overflowAnchorGeneration.fetch_add(1, std::memory_order_acq_rel);
     quickSettingsAnchorGeneration.fetch_add(1, std::memory_order_acq_rel);
+    overflowGuardTarget.store(nullptr, std::memory_order_release);
+    quickSettingsGuardTarget.store(nullptr, std::memory_order_release);
     WakeGuardThread(overflowGuardThreadId);
     WakeGuardThread(quickSettingsGuardThreadId);
 }

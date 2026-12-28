@@ -16,7 +16,7 @@ window.chrome={webview:{
 }};
 const receive=data=>callbacks.forEach(fn=>fn({data}));
 const taskbar=(fields={})=>receive({
-  version:1,type:'taskbar-state',enabled:false,running:false,transparentTaskbar:true,autoHideTaskbar:true,
+  version:1,type:'taskbar-state',enabled:false,running:false,transparentTaskbar:true,autoHideTaskbar:true,hideBehavior:'auto-hide',
   applying:false,pendingRecovery:false,taskbars:0,mode:'classic',error:'',loadStatus:'loaded',revision:0,...fields,
 });
 const find=selector=>{
@@ -43,7 +43,7 @@ try {
   assert.equal(document.activeElement,taskbarToggle);
   taskbar();
   assert.equal(taskbarToggle.getAttribute('aria-disabled'),'true','old snapshot does not complete the operation');
-  taskbar({revision:1,enabled:true,running:true});
+  taskbar({revision:1,enabled:true,running:true,effectStatus:'applied',hideApplied:true,effectiveAutoHide:true});
   assert.equal(taskbarToggle.getAttribute('aria-checked'),'true');
   assert.equal(taskbarToggle.getAttribute('aria-disabled'),'false');
   assert.equal(document.activeElement,taskbarToggle);
@@ -51,31 +51,64 @@ try {
   assert.ok(find('[data-settings-scope="taskbar"]'));
   assert.equal(document.querySelector('[data-action="taskbar-toggle"]'),null);
   assert.match(status(),/已应用/);
+  const beforeBlocked=commands.length;
+  const autoHide=find('[data-action="taskbar-autoHide"]');
+  autoHide.focus();autoHide.click();
+  assert.equal(commands.length,beforeBlocked,'transparency blocks hiding change without sending command');
+  assert.equal(autoHide.getAttribute('aria-checked'),'true');
+  assert.ok(document.querySelector('[data-taskbar-transparency-prompt]'));
+  window.dispatchEvent(new window.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+  assert.equal(document.querySelector('[data-taskbar-transparency-prompt]'),null);
+  assert.equal(document.activeElement,autoHide);
+  click('[data-action="taskbar-transparent"]');
+  assert.equal(commands.at(-1),'v1|taskbar|transparent|false');
+  assert.match(status(),/正在关闭任务栏透明化/);
+  taskbar({revision:2,enabled:true,running:true,transparentTaskbar:false,effectStatus:'inactive',hideApplied:true,effectiveAutoHide:true});
   click('[data-action="taskbar-autoHide"]');
   assert.equal(commands.at(-1),'v1|taskbar|autoHide|false');
-  assert.equal(status(),'');
-  assert.equal(find('.status').hidden,true);
+  assert.match(status(),/正在关闭任务栏隐藏/);
+  assert.equal(find('.status').hidden,false);
   assert.doesNotMatch(status(),/已应用/);
   assert.equal(find('[data-action="taskbar-autoHide"]').getAttribute('aria-checked'),'false');
-  taskbar({revision:2,enabled:true,error:'apply-auto-hide',pendingRecovery:true});
+  taskbar({revision:3,enabled:true,transparentTaskbar:false,error:'apply-auto-hide',pendingRecovery:true});
   assert.equal(find('[data-action="taskbar-autoHide"]').getAttribute('aria-checked'),'true','failure restores the actual preference');
   assert.match(status(),/自动隐藏/);
-  assert.match(status(),/恢复/);
+  assert.doesNotMatch(status(),/尚未完全恢复/);
   assert.equal(find('.status').getAttribute('role'),'alert');
   assert.doesNotMatch(status(),/已应用|保存成功/);
   click('[data-action="taskbar-transparent"]');
+  assert.equal(commands.at(-1),'v1|taskbar|transparent|true');
+  taskbar({revision:4,enabled:true,running:true,transparentTaskbar:true,effectStatus:'applied',hideApplied:true,effectiveAutoHide:true});
+  const resetBtn=find('[data-action="taskbar-reset"]');
+  const beforeResetBlocked=commands.length;
+  resetBtn.focus();resetBtn.click();
+  assert.equal(commands.length,beforeResetBlocked,'blocked reset must not send command while transparent + hiding');
+  assert.ok(document.querySelector('[data-taskbar-transparency-prompt]'));
+  window.dispatchEvent(new window.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+  assert.equal(document.querySelector('[data-taskbar-transparency-prompt]'),null);
+  assert.equal(document.activeElement,resetBtn);
+  click('[data-action="taskbar-transparent"]');
   assert.equal(commands.at(-1),'v1|taskbar|transparent|false');
-  taskbar({revision:3,enabled:true,running:true,transparentTaskbar:false});
+  taskbar({revision:5,enabled:true,running:true,transparentTaskbar:false,effectStatus:'inactive',hideApplied:true,effectiveAutoHide:true});
   click('[data-action="taskbar-reset"]');assert.equal(commands.at(-1),'v1|taskbar|reset');
-  taskbar({revision:4,enabled:true,running:true});
-  click('[data-tab="details"]');
-  assert.match(find('.settings-body').textContent,/关闭/);
+  assert.match(status(),/暂不开启透明化/);
+  assert.equal(find('[data-action="taskbar-transparent"]').getAttribute('aria-checked'),'false');
+  taskbar({revision:6,enabled:true,running:true,transparentTaskbar:false,autoHideTaskbar:false,hideBehavior:'auto-hide',effectStatus:'inactive',hideApplied:false,effectiveAutoHide:false});
+  assert.match(status(),/任务栏透明化保持关闭/);
+  // Resetting when hiding is already default is allowed without blocking.
+  click('[data-action="taskbar-reset"]');assert.equal(commands.at(-1),'v1|taskbar|reset');
+  taskbar({revision:7,enabled:true,running:true,transparentTaskbar:true,autoHideTaskbar:false,hideBehavior:'auto-hide',effectStatus:'applied',hideApplied:false,effectiveAutoHide:false});
+  click('[data-action="toggle-settings-info"]');
+  assert.equal(find('[data-settings-info]').hidden,false);
+  assert.ok(find('[data-settings-info]').textContent.trim());
+  click('[data-action="toggle-settings-info"]');
+  assert.equal(find('[data-settings-info]').hidden,true);
   receive({version:1,type:'navigate',page:'taskbar'});
   assert.ok(find('[data-action="taskbar-transparent"]'));
   click('[data-action="back"]');
   assert.ok(find('[data-open="taskbar"]'));
   click('[data-action="taskbar-toggle"]');
-  taskbar({revision:5,enabled:false,pendingRecovery:true,error:'recovery'});
+  taskbar({revision:8,enabled:false,pendingRecovery:true,error:'recovery'});
   assert.match(find('#notice').textContent,/恢复/);
   assert.doesNotMatch(find('#notice').textContent,/已应用|保存成功/);
   console.log('系统设置 DOM 回归通过：卡片启停、准确命令、异步确认、真实失败、草稿与焦点保留、重复输入阻断和重置返回。');

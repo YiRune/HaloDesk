@@ -53,7 +53,6 @@ const GUID& EnergySaverStatusGuid();
 const GUID& PowerSavingStatusGuid();
 void NotifyEnergySaverStatus(bool active);
 void NotifyPowerSavingStatus(bool active);
-bool IsAppVisibleOnScreen(std::string_view source);
 bool IsTrayAppRunning(std::string_view source);
 struct TrayAppPresence {
     bool wechat = false;
@@ -93,16 +92,18 @@ std::string ShortcutTarget(const std::string& path);
 // Programs with a taskbar-style window (visible, unowned, not a tool window,
 // not cloaked), excluding this process and Explorer's shell windows.
 std::vector<dock::RunningApp> RunningApps();
-// Restores and focuses the program's windows; a program already in front is
-// minimized, and one with several windows cycles to the next. Returns false
-// when the program has no window (the caller starts it instead).
-bool ActivateProgram(const std::string& executable);
+// A program click shows the whole group or minimizes it if already active
+// and fully restored. Only pins may resolve a separate launcher executable.
+bool ActivateProgram(const std::string& executable, HWND foreground = GetForegroundWindow(), bool launcher = false);
+// Probe only the foreground task during a pending launch. Never focus a
+// different window to satisfy a delayed minimize request.
+HWND LaunchedForeground(const std::string& executable, HWND foreground);
 bool CloseProgram(const std::string& executable);
 // Taskbar-style windows in first-seen order, each marked minimized or not.
 std::vector<dock::ProgramWindow> ProgramWindows();
-std::vector<dock::ProgramWindow> ProgramWindowsFor(const std::string& executable);
+std::vector<dock::ProgramWindow> ProgramWindowsFor(const std::string& executable, bool launcher = false);
 // Restores and focuses a window; a window already in front is minimized.
-bool ActivateWindow(std::uint64_t handle);
+bool ActivateWindow(std::uint64_t handle, HWND foreground = GetForegroundWindow());
 // Selecting a preview always restores/focuses; it never toggles minimization.
 bool FocusWindow(std::uint64_t handle);
 // True when `path` is the Recycle Bin, or a shortcut to it.

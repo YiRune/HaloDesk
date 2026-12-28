@@ -15,7 +15,7 @@ Policy::Policy(Preferences preferences) : preferences_(preferences) {
 bool Policy::Configure(const Preferences& preferences) noexcept {
     if (!Valid(preferences)) return false;
     preferences_ = preferences;
-    if (!preferences.enabled) Detached();
+    if (!preferences.enabled || preferences.manuallyHidden) Detached();
     return true;
 }
 void Policy::Detached() noexcept { autoHidden_ = false; }
@@ -29,7 +29,14 @@ Change Policy::ManualToggle(const Observation& o) const noexcept {
 }
 Change Policy::Tick(const Observation& o) noexcept {
     if (!preferences_.enabled || !o.available) return Change::None;
-    if (o.visible) autoHidden_ = false; // An external show cancels our old ownership.
+    if (preferences_.manuallyHidden) return Attached(o);
+    if (o.visible && autoHidden_) {
+        // Explorer can show the same list again on a refresh. An idle hide
+        // with input restore disabled lasts until an explicit show.
+        if (preferences_.enableAutoHide && !preferences_.showIconsOnAnyInput && !o.fullscreen)
+            return Change::HideAutomatically;
+        autoHidden_ = false;
+    }
     if (!preferences_.enableAutoHide || !o.inputKnown) return Change::None;
     if (o.visible) {
         const auto idle = std::uint32_t(o.now - o.lastInput);
@@ -42,8 +49,8 @@ Change Policy::Tick(const Observation& o) noexcept {
         ? Change::RestoreAutomatically : Change::None;
 }
 Change Policy::DesktopInput(const Observation& o, bool buttonDown) const noexcept {
-    return preferences_.enabled && o.available && !o.visible && autoHidden_ &&
-           preferences_.showIconsOnAnyInput &&
+    return preferences_.enabled && o.available && !o.visible && !preferences_.manuallyHidden &&
+           autoHidden_ && preferences_.showIconsOnAnyInput &&
            (buttonDown || o.mouseX != mouseXAtHide_ || o.mouseY != mouseYAtHide_)
         ? Change::RestoreAutomatically : Change::None;
 }
@@ -63,7 +70,7 @@ void Policy::Confirm(Change change, const Observation& o) noexcept {
     else if (change == Change::ShowManually) preferences_.manuallyHidden = false;
 }
 std::optional<std::uint32_t> Policy::NextWake(const Observation& o) const noexcept {
-    if (!preferences_.enabled || !preferences_.enableAutoHide || !o.available) return {};
+    if (!preferences_.enabled || preferences_.manuallyHidden || !preferences_.enableAutoHide || !o.available) return {};
     if (!o.visible) {
         if (autoHidden_ && preferences_.showIconsOnAnyInput) return 500;
         return {};

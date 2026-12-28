@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include "platform/windows/taskbar/explorer_taskbar.h"
+#include <atomic>
 #include <cwchar>
 #include <iostream>
 
@@ -9,6 +10,10 @@ HWND tray = reinterpret_cast<HWND>(static_cast<ULONG_PTR>(1));
 UINT_PTR shellState = ABS_ALWAYSONTOP;
 unsigned writes = 0;
 bool refuseWrite = false;
+unsigned readsUntilApplied = 0;
+std::atomic_bool* cancelAfterSubmit = nullptr;
+unsigned outstandingReads = 0;
+UINT_PTR pendingState = 0;
 bool validRequests = true;
 HWND writtenWindow = nullptr;
 int failures = 0;
@@ -19,14 +24,21 @@ UINT_PTR WINAPI TestAppBarMessage(DWORD message, PAPPBARDATA data) {
         validRequests = false;
         return 0;
     }
-    if (message == ABM_GETSTATE) return shellState;
+    if (message == ABM_GETSTATE) {
+        if (outstandingReads && --outstandingReads == 0) shellState = pendingState;
+        return shellState;
+    }
     if (message == ABM_SETSTATE) {
         ++writes;
         writtenWindow = data->hWnd;
         // SETSTATE requires the target HWND and always returns TRUE. Only a
         // GETSTATE read-back can prove that Explorer accepted the requested bit.
-        if (tray && data->hWnd == tray && !refuseWrite)
-            shellState = static_cast<UINT_PTR>(data->lParam);
+        if (tray && data->hWnd == tray && !refuseWrite) {
+            pendingState = static_cast<UINT_PTR>(data->lParam);
+            if (readsUntilApplied) outstandingReads = readsUntilApplied;
+            else shellState = pendingState;
+            if (cancelAfterSubmit) *cancelAfterSubmit = true;
+        }
         return TRUE;
     }
     validRequests = false;
@@ -82,6 +94,45 @@ int main() {
     Check(port.SetAutoHide(true) == Error::ApplyAutoHide && shellState == ABS_ALWAYSONTOP,
           "successful message return does not mask a rejected setting");
     refuseWrite = false;
+    readsUntilApplied = 2;
+    cancelled = true;
+    Check(port.SetAutoHide(true) == Error::Cancelled && outstandingReads == 1,
+          "normal asynchronous edits still honor cancellation");
+    Check(port.ReadAutoHide(hidden) == Error::None && hidden,
+          "Explorer can finish a cancelled request before shutdown");
+    const auto beforeRestore = writes;
+    Check(port.RestoreAutoHide(false) == Error::None && shellState == ABS_ALWAYSONTOP &&
+          writes == beforeRestore + 1 && cancelled,
+          "shutdown confirms delayed restoration without resubmitting or enabling normal work");
+    // RestoreHiding reads first and skips the restore if that read still
+    // matches the journal's original false bit. Cancel inside SETSTATE and
+    // keep returning false for several more reads after SetAutoHide exits.
+    for (const unsigned delay : {5u, 24u}) {
+        cancelled = false;
+        readsUntilApplied = delay;
+        cancelAfterSubmit = &cancelled;
+        const auto beforeSubmit = writes;
+        Check(port.SetAutoHide(true) == Error::Cancelled && cancelled &&
+              outstandingReads == delay - 1 && shellState == ABS_ALWAYSONTOP,
+              "cancellation returns promptly after a submitted write");
+        cancelAfterSubmit = nullptr;
+        if (delay == 24) {
+            Check(port.ReadAutoHide(hidden) == Error::ReadAutoHide && outstandingReads &&
+                  writes == beforeSubmit + 1,
+                  "unconfirmed cancellation fails the read so recovery stays journaled");
+            Check(port.SetAutoHide(true) == Error::ApplyAutoHide && writes == beforeSubmit + 1,
+                  "a retry cannot submit a second write while confirmation is pending");
+        }
+        Check(port.ReadAutoHide(hidden) == Error::None && hidden && !outstandingReads &&
+              writes == beforeSubmit + 1,
+              "shutdown sees the late change without accepting stale state or resubmitting");
+        readsUntilApplied = 3;
+        Check(port.RestoreAutoHide(false) == Error::None && shellState == ABS_ALWAYSONTOP &&
+              writes == beforeSubmit + 2 && cancelled,
+              "exactly one confirmed restore follows the late auto-hide change");
+    }
+    cancelled = false;
+    readsUntilApplied = 0;
     tray = nullptr;
     const auto previousWrites = writes;
     Check(port.ReadAutoHide(hidden) == Error::ReadAutoHide,

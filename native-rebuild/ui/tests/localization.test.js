@@ -15,7 +15,7 @@ import { almanacPage, almanacStatus, almanacNotice, syncAlmanacControls } from "
 import { weatherPage, weatherStatus, weatherNotice, weatherCities, syncWeatherControls } from "../weather.js";
 import { organizerPage, organizerStatus, organizerNotice, syncOrganizerControls } from "../organizer.js";
 import { desktopIconsPage, desktopIconsStatus, desktopIconsNotice, syncDesktopIconsControls } from "../desktop-icons.js";
-import { taskbarPage, taskbarStatus, syncTaskbarControls } from "../taskbar.js";
+import { taskbarPage, taskbarStatus, syncTaskbarControls, taskbarTransparencyPromptCopy } from "../taskbar.js";
 import { validHostMessage } from "../bridge.js";
 
 afterEach(() => setLanguage("zh-CN"));
@@ -76,7 +76,7 @@ const chineseBaseline = {
   "icons-settings": "b05778a3073b4783397f9d1052a9d4145d8fed0b4a5f981cb1bdad5f338106eb",
   "icons-details": "54f48e7ad3c5348ab28ca5500c3f0181b38b5fc83dbb34097bdf07954835bd67",
   "taskbar-settings": "728b78fdc00e985c2edec0d96843ec5fd48c3842ad473f01858c425fa9b95c18",
-  "taskbar-details": "8cae43b221913a9afe9fd51f80a6bdad73ac84eac9efa6fadab124ac92585569",
+  "taskbar-details": "713f4ecf40f819623a0128e0cd4a0eb0d43e6b576555954caa39f3526caaba5a",
 };
 
 function selectors(html) {
@@ -264,6 +264,12 @@ test("all defined component error codes and recovered settings stay reversible",
     setLanguage("zh-CN");
     assert.match(status(state), /备份/, scope);
   }
+  setLanguage("en");
+  const enPrompt = taskbarTransparencyPromptCopy();
+  assert.doesNotMatch(enPrompt.title + enPrompt.body + enPrompt.confirm + enPrompt.close, /[\u3400-\u9fff]/u);
+  assert.match(enPrompt.body, /transparency/i);
+  setLanguage("zh-CN");
+  assert.equal(taskbarTransparencyPromptCopy().body, "请先关闭「任务栏透明化」，再更改任务栏隐藏设置。");
 });
 
 test("running component DOM retains language through pending, error and confirmed updates", {
@@ -299,8 +305,16 @@ test("running component DOM retains language through pending, error and confirme
         assert.equal(reset.disabled, true, `${scope} 保存期间重置不可用`);
         sync(root, state);
         assert.deepEqual(state, pendingState, `${scope}: language does not change pending/native state`);
-        assert.equal(root.querySelector(".status").textContent, "", `${scope}: saving is silent`);
-        assert.equal(root.querySelector(".status").hidden, true, `${scope}: no saving status occupies the footer`);
+        if (scope === "taskbar") {
+          const savingStatus = root.querySelector(".status");
+          assert.equal(savingStatus.hidden, false, "taskbar: saving shows progress");
+          assert.ok(savingStatus.textContent, "taskbar: saving progress is non-empty");
+          if (english) assert.doesNotMatch(savingStatus.textContent, /[\u3400-\u9fff]/u, scope);
+          else assert.match(savingStatus.textContent, /[\u3400-\u9fff]/u, scope);
+        } else {
+          assert.equal(root.querySelector(".status").textContent, "", `${scope}: saving is silent`);
+          assert.equal(root.querySelector(".status").hidden, true, `${scope}: no saving status occupies the footer`);
+        }
 
         state[statusKey] = "error";
         state[errorKey] = "runtime";

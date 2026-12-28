@@ -1,4 +1,6 @@
+#include "apps/shell/dock_ime_target.h"
 #include "platform/windows/control_center/panel_shortcut_machine.h"
+#include "platform/windows/dock/shortcut_batch.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -14,6 +16,8 @@ constexpr std::uint32_t kLWin = PanelShortcutMachine::kVkLWin;
 constexpr std::uint32_t kRWin = PanelShortcutMachine::kVkRWin;
 constexpr std::uint32_t kA = PanelShortcutMachine::kVkA;
 constexpr std::uint32_t kE = 0x45u;
+constexpr std::uint32_t kL = 0x4Cu;
+constexpr std::uint32_t kSpace = 0x20u;
 constexpr std::uint32_t kShift = 0xA0u;
 constexpr std::uint32_t kCtrl = 0xA2u;
 constexpr std::uint32_t kAlt = 0xA4u;
@@ -40,6 +44,10 @@ bool IsEmpty(const ShortcutVerdict& v) {
 
 bool SwallowOnly(const ShortcutVerdict& v) {
     return v.swallow && !v.maskWinRelease && !v.triggerQuick && !v.triggerStart;
+}
+
+bool MaskOnly(const ShortcutVerdict& v) {
+    return !v.swallow && v.maskWinRelease && !v.triggerQuick && !v.triggerStart;
 }
 
 void TestStartToggle() {
@@ -119,7 +127,8 @@ void TestWinA() {
            "Win+A masks native Start before triggering Quick");
     Expect(SwallowOnly(both.Step(kA, true, kWinHeld, kBoth)), "Win+A repeat suppressed");
     Expect(SwallowOnly(both.Step(kA, false, kWinHeld, kBoth)), "Win+A up swallowed");
-    Expect(IsEmpty(both.Step(kLWin, false, kNoMod, kBoth)), "Win+A release needs no second mask");
+    Expect(MaskOnly(both.Step(kLWin, false, kNoMod, kBoth)),
+           "Win+A release masks again to prevent double Start after delayed replay");
 
     PanelShortcutMachine startOnly;
     Expect(IsEmpty(startOnly.Step(kLWin, true, kNoMod, kStartOnly)), "win down start-only");
@@ -135,7 +144,7 @@ void TestWinAOwnership() {
         PanelShortcutMachine m;
         m.Step(kRWin, true, kNoMod, options);
         Expect(m.Step(kA, true, kWinHeld, options).triggerQuick, "Win+A captured before Win up");
-        Expect(IsEmpty(m.Step(kRWin, false, kNoMod, options)), "early Win up passes through");
+        Expect(MaskOnly(m.Step(kRWin, false, kNoMod, options)), "early Win up masks native Start");
         Expect(IsEmpty(m.Step(kA, false, kNoMod, options, true)), "injected A up passes through");
         Expect(SwallowOnly(m.Step(kA, true, kNoMod, options)) &&
                    SwallowOnly(m.Step(kA, false, kNoMod, options)),
@@ -234,6 +243,9 @@ void TestInjectedAndStuckWin() {
     Expect(IsEmpty(m.Step(kLWin, true, kNoMod, kBoth, true)) &&
                IsEmpty(m.Step(kLWin, false, kNoMod, kBoth, true)),
            "injected Win down/up are ignored completely");
+    m.Step(kLWin, true, kNoMod, kBoth);
+    Expect(m.ConfirmMask(m.Step(kLWin, false, kNoMod, kBoth), 2).triggerStart,
+           "the physical Win tap after a one-shot native Start still opens Smooth");
 
     PanelShortcutMachine injectedChord;
     Expect(IsEmpty(injectedChord.Step(kLWin, true, kNoMod, kBoth, false)), "physical win down");
@@ -243,12 +255,203 @@ void TestInjectedAndStuckWin() {
            "injected key cancels bare-Win tap");
 
     PanelShortcutMachine stuck;
-    stuck.Step(kLWin, true, kNoMod, kBoth);
-    // Win+L loses Win release on lock screen; next normal key with win=false clears state.
-    Expect(IsEmpty(stuck.Step(kE, true, kNoMod, kBoth)) && !stuck.winDown,
-           "missing Win release clears when Windows reports Win no longer held");
-    Expect(IsEmpty(stuck.Step(kLWin, false, kNoMod, kBoth)),
+    stuck.Step(kLWin, true, kNoMod, kBoth, false, 100);
+    // Win+L loses Win release on lock screen; next normal key with win=false clears state immediately.
+    Expect(IsEmpty(stuck.Step(kL, true, kWinHeld, kBoth, false, 140)), "Win+L passes through");
+    Expect(IsEmpty(stuck.Step(kE, true, kNoMod, kBoth, false, 200)) && !stuck.winDown,
+           "missing Win release clears when Windows previously reported Win held");
+    Expect(IsEmpty(stuck.Step(kLWin, false, kNoMod, kBoth, false, 240)),
            "late Win up after resynchronization cannot trigger Start");
+
+    // Lock-screen / chord loss even if Windows never reported Win held before Win+L.
+    PanelShortcutMachine stuckNoAsync;
+    stuckNoAsync.Step(kLWin, true, kNoMod, kBoth, false, 100);
+    Expect(IsEmpty(stuckNoAsync.Step(kL, true, kNoMod, kBoth, false, 140)) && stuckNoAsync.winDown,
+           "Win+L with transient false sample does not drop Win before chord tracking");
+    Expect(IsEmpty(stuckNoAsync.Step(kE, true, kNoMod, kBoth, false, 200)) && !stuckNoAsync.winDown,
+           "chord-marked Win clears on next key when Win is no longer held");
+    Expect(IsEmpty(stuckNoAsync.Step(kLWin, false, kNoMod, kBoth, false, 220)),
+           "late Win up after chord resync cannot trigger Start");
+}
+
+void TestImeTargetGeneration() {
+    lume::shell::DockImeTarget<unsigned> target;
+    constexpr unsigned a = 1, b = 2;
+    Expect(!target.Publish(target.Capture(), true), "no IME result without an external target");
+    Expect(target.Select(a), "first external foreground requests a sample");
+    const auto firstA = target.Capture();
+    Expect(target.Publish(firstA, false) && target.Ready(), "first sample may equal the default");
+    Expect(!target.Select(a) && !target.Select(0) && target.Ready() &&
+           !target.Publish(firstA, false), "steady polls and transient null foreground cause no wake or repost");
+
+    // No foreground notification. The poll observes B while an A read is in flight.
+    Expect(target.Select(b) && !target.Ready() && !target.Select(b),
+           "poll repairs a missed transition once and invalidates the queued A result");
+    const auto firstB = target.Capture();
+    Expect(firstB.window == b && !target.Publish(firstA, true) && !target.Ready(),
+           "late A result cannot overwrite B");
+    Expect(target.Publish(firstB, false), "equal IME value still publishes for B");
+
+    Expect(target.Select(a) && !target.Ready() && !target.Publish(firstA, true) &&
+           !target.Publish(firstB, true) && !target.Ready(), "A-B-A rejects both earlier generations");
+    const auto secondA = target.Capture();
+    Expect(target.Publish(secondA, false) && !target.Publish(firstA, true) && target.Ready(),
+           "stale result cannot replace or invalidate the new A sample");
+    Expect(target.Publish(secondA, true), "mode changes in the current window still publish");
+    Expect(target.Select(a, true) && target.Capture().window == a && !target.Ready() &&
+           !target.Publish(secondA, true) && target.Publish(target.Capture(), false),
+           "delayed B event invalidates A without retargeting away from the actual foreground");
+}
+
+void TestImeChords() {
+    for (const auto options : {kBoth, kStartOnly, kQuickOnly, kNone}) {
+        for (const auto win : {kLWin, kRWin}) {
+            const auto other = win == kLWin ? kRWin : kLWin;
+            for (const auto shift : {0xA0u, 0xA1u}) {
+                PanelShortcutMachine m;
+                Expect(IsEmpty(m.Step(shift, true, kNoMod, options)) &&
+                       IsEmpty(m.Step(shift, false, kNoMod, options)), "physical Shift tap passes");
+                Expect(IsEmpty(m.Step(shift, true, kNoMod, options)) &&
+                       IsEmpty(m.Step(win, true, {false, true}, options)) &&
+                       IsEmpty(m.Step(shift, false, kWinShiftHeld, options)) &&
+                       IsEmpty(m.Step(win, false, kWinHeld, options)), "Shift released before Win");
+                Expect(IsEmpty(m.Step(win, true, kNoMod, options)) &&
+                       IsEmpty(m.Step(kSpace, true, kWinHeld, options)) &&
+                       IsEmpty(m.Step(kSpace, true, kWinHeld, options)) &&
+                       IsEmpty(m.Step(shift, true, kWinHeld, options)) &&
+                       IsEmpty(m.Step(other, true, kWinShiftHeld, options)) &&
+                       IsEmpty(m.Step(win, false, kWinShiftHeld, options)) &&
+                       IsEmpty(m.Step(kSpace, false, kWinShiftHeld, options)) &&
+                       IsEmpty(m.Step(other, false, kWinShiftHeld, options)) &&
+                       IsEmpty(m.Step(shift, false, kNoMod, options)), "two Win keys and reverse cycling");
+            }
+        }
+    }
+    for (const auto key : {kSpace, kShift, kA}) {
+        PanelShortcutMachine m;
+        m.Step(kLWin, true, kNoMod, kBoth);
+        Expect(IsEmpty(m.Step(key, false, kWinHeld, kBoth)) &&
+               IsEmpty(m.Step(kLWin, false, kWinHeld, kBoth)),
+               "missed companion down cannot turn a chord into a bare Win tap");
+    }
+    PanelShortcutMachine m;
+    m.Step(kRWin, true, kNoMod, kBoth);
+    Expect(IsEmpty(m.Step(kSpace, true, kWinHeld, kBoth)) &&
+           IsEmpty(m.Step(kSpace, false, kNoMod, kBoth)) && !m.winDown,
+           "a missing async sample can clear Win tracking during a chord");
+    Expect(IsEmpty(m.Step(kRWin, true, kWinHeld, kBoth)) &&
+           IsEmpty(m.Step(kRWin, false, kWinHeld, kBoth)),
+           "joining a Win repeat mid-chord cannot open Start");
+    m.Step(kLWin, true, kNoMod, kBoth);
+    Expect(IsEmpty(m.Step(kSpace, true, kWinHeld, kBoth, true)) &&
+           IsEmpty(m.Step(kSpace, false, kWinHeld, kBoth, true)) &&
+           IsEmpty(m.Step(kLWin, false, kWinHeld, kBoth)), "injected Space cancels tap");
+    m.Step(kLWin, true, kNoMod, kBoth);
+    Expect(m.Step(kLWin, false, kWinHeld, kBoth).triggerStart, "fresh bare tap still works");
+}
+
+void TestPartialShortcutBatch() {
+    using lume::platform::windows::dock_sources::SendShortcutBatch;
+    auto check = [](auto& events, unsigned inserted, const char* expected) {
+        unsigned calls = 0;
+        const auto sent = SendShortcutBatch(events, [&](unsigned count, char* first) {
+            if (++calls == 1) {
+                Expect(count == sizeof(events) && first == events, "initial batch is intact");
+                return inserted;
+            }
+            Expect(count == 1 && *expected && *first == *expected++, "release only outstanding keys");
+            return 0u; // Even a failed Space up must not skip Win up.
+        });
+        Expect(sent == inserted && !*expected, "preserve original result and attempt all releases");
+    };
+    char chord[]{'W', 'S', 's', 'w'};
+    check(chord, 0, "");
+    check(chord, 1, "w");
+    check(chord, 2, "sw");
+    check(chord, 3, "w");
+    check(chord, 4, "");
+    char shift[]{'L', 'l'};
+    check(shift, 0, "");
+    check(shift, 1, "l");
+    check(shift, 2, "");
+}
+
+void TestDeferredReplayAndLostRelease() {
+    // PowerToys delays Win down: Win+Space passes through and never triggers Start.
+    {
+        PanelShortcutMachine m;
+        Expect(IsEmpty(m.Step(kLWin, true, kNoMod, kBoth, false, 0)), "Win down before Space");
+        Expect(IsEmpty(m.Step(kSpace, true, kNoMod, kBoth, false, 110)) && m.winDown,
+               "transient false Win sample keeps Win active for Win+Space");
+        Expect(IsEmpty(m.Step(kLWin, true, kNoMod, kBoth, true, 110)),
+               "injected Win replay during Win+Space is ignored");
+        Expect(IsEmpty(m.Step(kLWin, false, kNoMod, kBoth, false, 220)),
+               "Win+Space release does not trigger Start or mask");
+        Expect(IsEmpty(m.Step(kSpace, false, kNoMod, kBoth, false, 236)), "Space up passes through");
+    }
+
+    // PowerToys delays Win down: Win+A is still captured and masks again on release (no double Start).
+    for (const auto options : {kBoth, kQuickOnly}) {
+        PanelShortcutMachine m;
+        Expect(IsEmpty(m.Step(kLWin, true, kNoMod, options, false, 0)), "Win down before A");
+        const auto aDown = m.ConfirmMask(m.Step(kA, true, kNoMod, options, false, 200), 2u);
+        Expect(aDown.swallow && aDown.maskWinRelease && aDown.triggerQuick && !aDown.triggerStart,
+               "Win+A captured even when transient GetAsyncKeyState reports Win false");
+        Expect(IsEmpty(m.Step(kLWin, true, kNoMod, options, true, 200)),
+               "injected Win replay after Win+A down is ignored");
+        Expect(SwallowOnly(m.Step(kA, false, kNoMod, options, false, 300)),
+               "Win+A up stays swallowed during transient false Win sample");
+        const auto release = m.Step(kLWin, false, kNoMod, options, false, 360);
+        Expect(MaskOnly(release), "Win release masks replayed Win down to prevent double Start");
+        Expect(IsEmpty(m.ConfirmMask(release, 0u)) && IsEmpty(m.ConfirmMask(release, 1u)),
+               "failed release mask falls back cleanly without triggering Start");
+    }
+
+    // Win+A followed by another key lets Windows own the chord without a second release mask.
+    {
+        PanelShortcutMachine m;
+        m.Step(kLWin, true, kNoMod, kBoth, false, 0);
+        Expect(m.ConfirmMask(m.Step(kA, true, kWinHeld, kBoth, false, 50), 2u).triggerQuick,
+               "Win+A captured");
+        Expect(SwallowOnly(m.Step(kA, false, kWinHeld, kBoth, false, 80)), "A up swallowed");
+        Expect(IsEmpty(m.Step(kE, true, kWinHeld, kBoth, false, 120)), "Win+E passes through");
+        Expect(IsEmpty(m.Step(kE, false, kWinHeld, kBoth, false, 150)), "E up passes through");
+        Expect(IsEmpty(m.Step(kLWin, false, kNoMod, kBoth, false, 180)),
+               "Win release after Win+E does not double-mask or open Start");
+    }
+
+    // Lost Win release without winAsync or chord clears at >= 2000ms (with DWORD rollover).
+    {
+        PanelShortcutMachine m;
+        m.Step(kLWin, true, kNoMod, kBoth, false, 1000);
+        m.Agree(kSpace, kNoMod, 2999);
+        Expect(m.winDown && !m.usedByOther,
+               "Win remains active just before 2000ms lost-release threshold");
+        Expect(IsEmpty(m.Step(kSpace, false, kNoMod, kBoth, false, 3000)) && !m.winDown,
+               "Win clears at 2000ms when Windows still reports Win not held");
+        Expect(IsEmpty(m.Step(kLWin, false, kNoMod, kBoth, false, 3050)),
+               "late Win up after 2000ms timeout cannot open Start");
+
+        PanelShortcutMachine wrap;
+        wrap.Step(kLWin, true, kNoMod, kBoth, false, 0xFFFFFF00u);
+        Expect(IsEmpty(wrap.Step(kSpace, true, kNoMod, kBoth, false, 0x00000700u)) && !wrap.winDown,
+               "lost-release timeout survives 32-bit tick rollover");
+        Expect(IsEmpty(wrap.Step(kLWin, false, kNoMod, kBoth, false, 0x00000710u)),
+               "late Win up after rollover timeout cannot open Start");
+    }
+
+    // Modifier events change with the hook event; stale win=false must not drop Win+Shift.
+    {
+        PanelShortcutMachine m;
+        m.Step(kLWin, true, kNoMod, kBoth, false, 0);
+        Expect(IsEmpty(m.Step(kShift, true, kNoMod, kBoth, false, 50)) && m.winDown && m.usedByOther,
+               "modifier with stale win=false keeps Win tracked and marks chord");
+        Expect(IsEmpty(m.Step(kA, true, kWinShiftHeld, kBoth, false, 80)),
+               "Win+Shift+A passes through after stale modifier sample");
+        Expect(IsEmpty(m.Step(kShift, false, kWinShiftHeld, kBoth, false, 110)), "Shift up");
+        Expect(IsEmpty(m.Step(kLWin, false, kNoMod, kBoth, false, 140)),
+               "Win release after Win+Shift+A does not open Start");
+    }
 }
 }  // namespace
 
@@ -260,6 +463,10 @@ int main() {
     TestMaskFailure();
     TestChordsAndMousePassThrough();
     TestInjectedAndStuckWin();
+    TestImeTargetGeneration();
+    TestImeChords();
+    TestPartialShortcutBatch();
+    TestDeferredReplayAndLostRelease();
     std::cout << "panel_shortcut_test: passed\n";
     return 0;
 }

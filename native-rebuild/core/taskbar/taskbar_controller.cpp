@@ -126,7 +126,7 @@ bool Controller::RestoreHiding() {
         bool current = false;
         auto error = port_.ReadAutoHide(current);
         if (error == Error::None && current != record_.originalAutoHide)
-            error = port_.SetAutoHide(record_.originalAutoHide);
+            error = port_.RestoreAutoHide(record_.originalAutoHide);
         if (error == Error::None) {
             auto next = record_; next.ownsAutoHide = false;
             if (!Save(std::move(next))) error = error_;

@@ -33,6 +33,7 @@ struct DockSessionOptions {
     std::function<bool()> taskbarFullyHidden;
     std::function<bool()> suppressTaskbarForStartMenu;
     std::function<bool(std::string_view)> openTrayApp;
+    std::function<void(const std::vector<std::wstring>&)> onUsageReset;
     // Optional: toggle Windows system taskbar visibility from the Dock blank-area menu.
     std::function<void()> toggleSystemTaskbar;
     platform::windows::IslandTodoSource todos;
@@ -55,8 +56,10 @@ public:
     HWND Handle() const;
     // Re-reads running programs and the manager state (Lume's dot).
     void Refresh();
-    void NotifyAttention(const std::string& source, std::uint32_t pid = 0);
+    void NotifyAttention(const std::string& source, std::uint32_t pid = 0, std::wstring preview = {});
+    void ForgetTrayPreviews();
     void ClearAttentionSource(const std::string& source);
+    void OpenUsage();
     void SetGameIdle(bool idle);
     // Opens or closes the launchpad; false when the Dock is not running.
     bool ToggleLaunchpad();

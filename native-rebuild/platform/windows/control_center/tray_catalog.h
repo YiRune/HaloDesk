@@ -13,11 +13,31 @@ struct TrayItem {
     std::wstring label;
     std::shared_ptr<const WidgetBitmap> image;
     std::string orderKey;
+    // Ephemeral owner identity, never included in the saved tray order.
+    DWORD pid = 0;
+    std::wstring program;
+    std::uint64_t alert = 0;
+    std::wstring hoverText;
     bool SameIdentity(const TrayItem& other) const noexcept {
         return registration != 0 && registration == other.registration;
     }
 };
+struct TrayNotice {
+    std::uint64_t registration = 0;
+    DWORD pid = 0;
+    std::wstring program, title, detail;
+    std::string source;
+    ULONGLONG time = 0;
+    std::uint64_t id = 0;
+    bool preview = false;
+};
+using TrayNotices = std::vector<TrayNotice>;
+void RecordTrayNotice(TrayNotices& notices, TrayNotice notice);
+bool ForgetTrayPreviews(TrayNotices& notices);
+std::wstring TrayNoticeSummary(const TrayNotices& notices, bool details);
+void ProjectTrayNotices(std::vector<TrayItem>& items, const TrayNotices& notices);
 enum class TrayClick : unsigned { Left, Right, Double, Middle };
+enum class TrayHover : unsigned { Move, Open, Close };
 using TrayOrder = std::vector<std::string>;
 
 // Persist a drop once. Applications that are not running keep their slots.
@@ -45,7 +65,12 @@ public:
     void Stop();
     void RefreshExplorer() const;
     std::vector<TrayItem> Read(const TrayOrder& order) const;
+    std::vector<std::wstring> Programs() const;
+    TrayItem Describe(std::uint64_t registration) const;
     bool Invoke(const TrayItem& item, TrayClick click, POINT screen) const;
+    bool Hover(std::uint64_t registration, TrayHover event, POINT screen) const;
+    void SetAnchor(const TrayItem& item, RECT screen) const;
+    void ClearAnchor() const;
 private:
     struct Host;
     std::shared_ptr<Host> host_;

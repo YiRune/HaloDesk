@@ -43,6 +43,7 @@ struct DynamicIslandSessionOptions {
     std::function<void(bool playing)> externalSetPlaying;
     std::function<void()> openSettings;
     std::function<void()> openUpdateSettings;
+    std::function<void()> openUsage;
     std::function<void()> openReminderSettings;
     std::function<void()> openPomodoroSettings;
     std::function<void()> openCountdownSettings;
@@ -63,7 +64,8 @@ struct DynamicIslandSessionOptions {
     std::function<void()> openPerformanceSettings;
     std::function<void()> openDeviceBatterySettings;
     std::function<void(const device_battery::AlertOptions&)> onBatteryAlertsChanged;
-    std::function<void(const std::string& source, std::uint32_t pid)> onAttention;
+    std::function<void(const std::string& source, std::uint32_t pid, std::wstring preview)> onAttention;
+    std::function<void()> forgetTrayPreviews;
     std::function<void(const std::string& source)> onAttentionCleared;
     std::function<void(bool)> weatherActive;
     // Bundled Forest sample background; independent of the user's desktop.
@@ -91,6 +93,7 @@ public:
     bool OpenNotificationApp(std::string_view source);
     bool UpdateRemindersEnabled() const;
     bool ShowUpdateNotice(const std::string& version);
+    void NotifyUsageReset(const std::vector<std::wstring>& captions);
     std::wstring State() const;
     void Update(dynamic_island::Media);
     void UpdateExternal(dynamic_island::Media);

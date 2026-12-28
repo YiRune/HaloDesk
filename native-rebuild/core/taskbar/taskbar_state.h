@@ -16,6 +16,18 @@ struct Preferences {
 inline bool TransparencyDeferredByFullHide(const Preferences& p) noexcept {
     return p.enabled && p.autoHideTaskbar && p.hideBehavior == HideBehavior::FullyHidden;
 }
+inline bool CanChangeTaskbarHiding(const Preferences& p) noexcept {
+    return !(p.enabled && p.transparentTaskbar);
+}
+inline bool TaskbarResetChangesHiding(const Preferences& p) noexcept {
+    return p.autoHideTaskbar || p.hideBehavior != HideBehavior::AutoHide;
+}
+inline bool TaskbarResetBlockedByTransparency(const Preferences& p) noexcept {
+    return !CanChangeTaskbarHiding(p) && TaskbarResetChangesHiding(p);
+}
+inline bool TaskbarResetPreservesTransparencyOff(const Preferences& p) noexcept {
+    return p.enabled && !p.transparentTaskbar && TaskbarResetChangesHiding(p);
+}
 inline bool operator==(const Preferences& a, const Preferences& b) {
     return a.enabled == b.enabled && a.transparentTaskbar == b.transparentTaskbar &&
            a.autoHideTaskbar == b.autoHideTaskbar && a.hideBehavior == b.hideBehavior;

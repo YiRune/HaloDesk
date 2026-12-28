@@ -369,14 +369,37 @@ struct TaskbarRuntime::Impl {
     bool Shutdown() {
         std::lock_guard<std::mutex> operation(operationMutex);
         std::thread finishing;
+        std::optional<taskbar::Preferences> request;
+        bool needsDirectShutdown = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (stopped && !worker.joinable()) return shutdownOk;
             stopped = true; pending = accepted; cancel = true;
             if (requestEvent) SetEvent(requestEvent);
             if (worker.joinable()) finishing = std::move(worker);
+            else if (controller) {
+                request = pending;
+                needsDirectShutdown = true;
+            }
         }
         if (finishing.joinable()) finishing.join();
+        if (needsDirectShutdown) {
+            // No worker thread exists (e.g. Restore() was skipped or failed to
+            // start the thread). Run shutdown only when recovery or an accepted
+            // edit exists, so a disabled runtime never takes system ownership.
+            bool restored = true;
+            auto finalState = controller->Snapshot();
+            if (finalState.pendingRecovery || request.has_value()) {
+                restored = controller->Shutdown(request);
+                finalState = controller->Snapshot();
+            }
+            controller.reset(); port.reset();
+            std::lock_guard<std::mutex> lock(mutex);
+            shutdownOk = restored;
+            status.state = std::move(finalState);
+            status.worker = false; status.applying = false;
+            return shutdownOk;
+        }
         std::lock_guard<std::mutex> lock(mutex);
         status.worker = false; status.applying = false;
         return shutdownOk;
@@ -411,9 +434,16 @@ TaskbarRuntime::~TaskbarRuntime() = default;
 bool TaskbarRuntime::Apply(taskbar::Preferences p) { return impl_->Start(p); }
 bool TaskbarRuntime::Restore() {
     {
-        // No worker runs before the first Start, so this thread may use the controller.
-        std::lock_guard<std::mutex> lock(impl_->mutex);
-        if (impl_->controller && !impl_->status.worker) impl_->controller->RepairOrphans();
+        // Serialize with Start()/Shutdown() and wait until no worker is running
+        // or still exiting before touching the controller, without holding mutex
+        // across EnumWindows/restore confirmation.
+        std::lock_guard<std::mutex> operation(impl_->operationMutex);
+        bool canRepair = false;
+        {
+            std::lock_guard<std::mutex> lock(impl_->mutex);
+            canRepair = !impl_->stopped && impl_->controller && !impl_->status.worker && !impl_->worker.joinable();
+        }
+        if (canRepair) impl_->controller->RepairOrphans();
     }
     return impl_->Start({});
 }

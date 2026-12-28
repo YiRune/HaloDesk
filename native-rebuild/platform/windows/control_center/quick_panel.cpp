@@ -1,9 +1,15 @@
 // Adapted from Smooth crates/shell/src/surface.rs, overlay.rs, views/quick.rs.
 // Copyright 2026 Smooth contributors, GPL-3.0-only. Ported 2026-12-26.
 #include "platform/windows/control_center/quick_panel.h"
+#include "platform/windows/control_center/tray_attention.h"
+#include "platform/windows/control_center/tray_hover_preview.h"
+#include "platform/windows/control_center/tray_explorer.h"
+#include "platform/windows/control_center/tray_menu_layout.h"
 #include "platform/windows/control_center/panel_shortcut_machine.h"
 #include "platform/windows/control_center/system_controls.h"
 #include "platform/windows/dock/dock_sources.h"
+#include "platform/windows/dock/tray_preview.h"
+#include "platform/windows/dock/tray_preview_policy.h"
 #include "platform/windows/dock/dock_spring.h"
 #include "platform/windows/lume_window_ids.h"
 #include "platform/windows/widget_ui/window_layer_policy.h"
@@ -18,18 +24,26 @@
 #include <shellapi.h>
 #include "platform/windows/control_center/panel_backend.h"
 #include "platform/windows/control_center/panel_actions.h"
+#include <algorithm>
 #include <cmath>
 #include <utility>
 
 namespace lume::platform::windows::control_center {
 namespace {
 constexpr UINT Frame = WM_APP + 0x71a, Results = WM_APP + 0x71b, TrayChanged = WM_APP + 0x71c;
+constexpr UINT DisplayResults = WM_APP + 0x71d;
 constexpr auto ClassName = lume::window_ids::QuickPanelClass;
 constexpr UINT_PTR RefreshWifi = 0x287, Settle = 0x288, TrayRefresh = 0x289, TrayScroll = 0x28a;
 constexpr UINT_PTR TrayMenu = 0x28b, TrayTip = 0x28c;
 constexpr UINT_PTR TrayInventory = 0x28d;
 constexpr UINT_PTR StartFileSearch = 0x28e, ShellMenuGuard = 0x28f;
-constexpr UINT TrayTipDelayMs = 150, TrayTipSwitchMs = 65;
+constexpr UINT_PTR TrayHoverWatch = 0x290;
+constexpr UINT_PTR SliderFeedback = 0x291, TrayClickExpiry = 0x292;
+constexpr UINT_PTR TrayLaunchWatch = 0x293;
+constexpr UINT_PTR TrayPrograms = 0x294;
+constexpr UINT TrayTipDelayMs = 150, TrayTipSwitchMs = 65, TrayNativeDwellMs = 45;
+constexpr ULONGLONG TrayCrossingGraceMs = 160;
+constexpr ULONGLONG TrayRetiringTtlMs = 5000;
 constexpr UINT_PTR TileHover = 0x29e;
 enum class MenuStep : unsigned { KeepWaiting, TrackOwner, WaitForExit, Clear, Close, Restore };
 extern "C" MenuStep hd_tray_menu_step(HWND input, bool settled);
@@ -37,6 +51,10 @@ constexpr float Margin = 8.f;
 extern "C" float hd_panel_grow(float start, float span, float target, float space, int side);
 using Cmd = Command;
 bool SameRect(const RECT& a, const RECT& b) { return EqualRect(&a, &b) != FALSE; }
+WidgetRect CapsuleRect(const RECT& a, const RECT& screen, float scale) {
+    return {(a.left - screen.left) / scale, (a.top - screen.top) / scale,
+            (a.right - a.left) / scale, (a.bottom - a.top) / scale};
+}
 void OpenPage(const wchar_t* uri) { ShellExecuteW(nullptr, L"open", uri, nullptr, nullptr, SW_SHOWNORMAL); }
 
 // The backing allocation never grows and is scrubbed on cancel, completion
@@ -49,6 +67,373 @@ struct WifiSecret {
         if (!value.empty()) { value.back() = 0; value.pop_back(); }
     }
 };
+
+// Some applications host the tray icon and the UI in separate processes.
+// Require the owner PID, an explicit owner link or an exact executable path.
+bool TrayOwner(HWND window, DWORD process, DWORD pid, const std::wstring& program) {
+    if (!process) return false;
+    if (process == pid) return true;
+    DWORD owner = 0;
+    if (const auto parent = GetWindow(window, GW_OWNER)) GetWindowThreadProcessId(parent, &owner);
+    if (pid && owner == pid) return true;
+    return !program.empty() && _wcsicmp(program.c_str(), dock_sources::ExecutablePathForPid(process).c_str()) == 0;
+}
+
+bool NativeMenuWindow(HWND window) {
+    wchar_t name[64]{};
+    return GetClassNameW(window, name, ARRAYSIZE(name)) &&
+        (wcscmp(name, L"#32768") == 0 || wcscmp(name, L"Xaml_WindowedPopupClass") == 0);
+}
+bool VisibleWindowBounds(HWND root, RECT& out) {
+    if (!root || !IsWindowVisible(root) || IsIconic(root)) return false;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(root, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return false;
+    const auto extended = GetWindowLongPtrW(root, GWL_EXSTYLE);
+    if (extended & WS_EX_LAYERED) {
+        BYTE alpha = 255;
+        DWORD flags = 0;
+        if (GetLayeredWindowAttributes(root, nullptr, &alpha, &flags) && (flags & LWA_ALPHA) && alpha < 8)
+            return false;
+    }
+    RECT raw{};
+    if (!GetWindowRect(root, &raw) || IsRectEmpty(&raw)) return false;
+    RECT visible = raw;
+    RECT frame{};
+    if (SUCCEEDED(DwmGetWindowAttribute(root, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame))) &&
+        !IsRectEmpty(&frame)) {
+        RECT clipped{};
+        if (IntersectRect(&clipped, &visible, &frame)) visible = clipped;
+    }
+    RECT rgn{};
+    const int rgnType = GetWindowRgnBox(root, &rgn);
+    if (rgnType != ERROR && rgnType != NULLREGION && !IsRectEmpty(&rgn)) {
+        OffsetRect(&rgn, raw.left, raw.top);
+        RECT clipped{};
+        if (IntersectRect(&clipped, &visible, &rgn)) visible = clipped;
+    }
+    if (IsRectEmpty(&visible)) return false;
+    out = visible;
+    return true;
+}
+
+bool IsWindowOnAnyMonitor(const RECT& bounds) {
+    if (bounds.right - bounds.left <= 2 || bounds.bottom - bounds.top <= 2) return false;
+    return MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL) != nullptr;
+}
+
+bool HasPerPixelAlphaSurface(HWND root) {
+    const auto extended = GetWindowLongPtrW(root, GWL_EXSTYLE);
+    if (extended & WS_EX_NOREDIRECTIONBITMAP) return true;
+    if (!(extended & WS_EX_LAYERED)) return false;
+    BYTE alpha = 255;
+    DWORD flags = 0;
+    // SetLayeredWindowAttributes returns TRUE; UpdateLayeredWindow (per-pixel alpha) returns FALSE.
+    return !GetLayeredWindowAttributes(root, nullptr, &alpha, &flags) || (flags & LWA_COLORKEY) != 0;
+}
+
+bool IsFramelessCaption(HWND root, const RECT& windowBounds) {
+    RECT client{};
+    if (!GetClientRect(root, &client)) return false;
+    const LONG winH = windowBounds.bottom - windowBounds.top;
+    const LONG cliH = client.bottom - client.top;
+    return winH > 0 && winH - cliH <= 4;
+}
+
+bool IsPreviewWindowStyle(HWND root, LONG_PTR style, LONG_PTR extended, const RECT& bounds) {
+    if ((style & WS_CHILD) || IsZoomed(root)) return false;
+    // Click-through shadow/overlay HWNDs are never the interactive preview.
+    if (extended & WS_EX_TRANSPARENT) return false;
+    const bool resizableOrMax = (style & (WS_THICKFRAME | WS_MAXIMIZEBOX)) != 0;
+    if ((extended & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) && !resizableOrMax) return true;
+    if (resizableOrMax) return false;
+    const bool hasCaption = (style & WS_CAPTION) == WS_CAPTION;
+    // Frameless non-resizable surfaces (including ordinary WS_EX_APPWINDOW
+    // without WS_EX_TOPMOST) qualify as tray previews during an active hover.
+    if (!hasCaption) return true;
+    // Some frameworks keep WS_CAPTION for DWM shadow on non-resizable
+    // frameless flyouts while stripping the title bar or marking them topmost.
+    return (extended & WS_EX_TOPMOST) != 0 || IsFramelessCaption(root, bounds);
+}
+
+bool IsCompactPreviewBounds(const RECT& bounds, unsigned scale) {
+    const LONG w = bounds.right - bounds.left;
+    const LONG h = bounds.bottom - bounds.top;
+    if (w <= 2 || h <= 2) return false;
+    const LONG maxW = MulDiv(560, static_cast<int>(scale), 96);
+    const LONG maxH = MulDiv(600, static_cast<int>(scale), 96);
+    if (w > maxW || h > maxH) return false;
+    if (const HMONITOR mon = MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL)) {
+        MONITORINFO info{sizeof(info)};
+        if (GetMonitorInfoW(mon, &info)) {
+            const LONG workW = info.rcWork.right - info.rcWork.left;
+            const LONG workH = info.rcWork.bottom - info.rcWork.top;
+            if (workW > 0 && workH > 0 &&
+                static_cast<long long>(w) * h * 100 > static_cast<long long>(workW) * workH * 45)
+                return false;
+        }
+    }
+    return true;
+}
+
+bool IsPointOnPopupSurface(HWND popup, HWND under, POINT cursor, unsigned scale,
+                           bool overPanel, bool overOtherTrayIcon) {
+    if (!popup) return false;
+    RECT visible{};
+    if (!VisibleWindowBounds(popup, visible) || !PtInRect(&visible, cursor)) return false;
+
+    // Protect real child controls (e.g. an in-preview Ignore/Action button).
+    if (under && under != popup && IsChild(popup, under) && IsWindowVisible(under)) {
+        RECT childRect{};
+        if (GetWindowRect(under, &childRect) && PtInRect(&childRect, cursor)) {
+            const bool strictlySmaller = childRect.left > visible.left || childRect.right < visible.right ||
+                                         childRect.top > visible.top || childRect.bottom < visible.bottom;
+            if (strictlySmaller) return true;
+        }
+    }
+
+    // Cross-process WindowFromPoint skips WM_NCHITTEST. Query the top-level
+    // popup (never a STATIC child) so HTTRANSPARENT/HTNOWHERE shadows do not
+    // trap the hover.
+    DWORD_PTR hitResult = HTCLIENT;
+    if (SendMessageTimeoutW(popup, WM_NCHITTEST, 0,
+                            MAKELPARAM(static_cast<short>(cursor.x), static_cast<short>(cursor.y)),
+                            SMTO_ABORTIFHUNG | SMTO_BLOCK, 15, &hitResult)) {
+        const auto code = static_cast<LRESULT>(hitResult);
+        if (code == HTNOWHERE || code == HTTRANSPARENT || code == HTERROR) return false;
+    }
+
+    // Frameless per-pixel-alpha surfaces often bake a translucent drop shadow
+    // inside GetWindowRect. When the pointer enters that outer shadow band
+    // over another tray icon or the panel background, treat it as outside.
+    if (overOtherTrayIcon || overPanel) {
+        const auto style = GetWindowLongPtrW(popup, GWL_STYLE);
+        const auto extended = GetWindowLongPtrW(popup, GWL_EXSTYLE);
+        // A layered tool may use constant alpha and still paint a shadow.
+        // Give only a narrow edge to another icon, never the child above.
+        const bool perPixel = HasPerPixelAlphaSurface(popup);
+        if ((perPixel && tray_preview::HasShadowRim(style, extended)) ||
+            (overOtherTrayIcon && tray_preview::LayeredToolRim(style, extended))) {
+            const LONG w = visible.right - visible.left;
+            const LONG h = visible.bottom - visible.top;
+            const LONG maxBand = MulDiv(!perPixel ? 8 : overOtherTrayIcon ? 28 : 20, static_cast<int>(scale), 96);
+            const LONG band = std::min<LONG>(maxBand, std::min(w, h) / 4);
+            const LONG edgeDist = std::min({cursor.x - visible.left, visible.right - 1 - cursor.x,
+                                            cursor.y - visible.top, visible.bottom - 1 - cursor.y});
+            if (band > 0 && edgeDist < band) return false;
+        }
+    }
+    return true;
+}
+
+// Identify a newly shown, nearby popup without reading its text or granting
+// its process foreground rights.
+struct TrayFlyout {
+    std::uint64_t token = 0;
+    DWORD pid = 0;
+    std::wstring program;
+    POINT point{};
+    RECT vicinity{};
+    unsigned scale = 96;
+    HWND popup = nullptr;
+    DWORD popupPid = 0;
+    bool contextMenu = false;
+    ULONGLONG started = 0;
+    std::vector<HWND> existing;
+
+    // Activation, foreground hooks and hit testing can each report a different
+    // child of the same native surface. Only associate a new nearby popup.
+    bool Matches(HWND window) const {
+        if (!token || (!pid && !contextMenu) || !window) return false;
+        window = GetAncestor(window, GA_ROOT);
+        RECT bounds{};
+        if (!window || std::find(existing.begin(), existing.end(), window) != existing.end()) return false;
+        if (!VisibleWindowBounds(window, bounds) || !IsWindowOnAnyMonitor(bounds)) return false;
+        const auto style = GetWindowLongPtrW(window, GWL_STYLE);
+        const auto extended = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        if (contextMenu) {
+            if ((style & WS_CHILD) || (!(style & WS_POPUP) && !(extended & WS_EX_TOOLWINDOW)) ||
+                HasApplicationFrame(style, extended)) return false;
+        } else {
+            if (!IsPreviewWindowStyle(window, style, extended, bounds) ||
+                !IsCompactPreviewBounds(bounds, scale)) return false;
+        }
+        RECT overlap{};
+        if (!IntersectRect(&overlap, &bounds, &vicinity)) return false;
+        DWORD process = 0;
+        if (!GetWindowThreadProcessId(window, &process)) return false;
+        if (!(window == popup && process == popupPid) && !TrayOwner(window, process, pid, program)) {
+            // UI Automation may have no callback owner. Only associate a new
+            // system menu near the click, never an arbitrary app window.
+            if (!contextMenu || pid || !NativeMenuWindow(window)) return false;
+        }
+        return true;
+    }
+    bool Track(HWND window) {
+        if (!Matches(window)) return false;
+        const auto root = GetAncestor(window, GA_ROOT);
+        if (root != popup) {
+            popup = root;
+            popupPid = 0;
+            if (popup) GetWindowThreadProcessId(popup, &popupPid);
+        }
+        return popup != nullptr;
+    }
+    void Begin(const TrayItem& item, POINT at, unsigned dpiScale, const std::vector<HWND>& reusable = {}) {
+        token = item.registration;
+        pid = item.pid;
+        program = item.program;
+        point = at;
+        scale = std::max(1u, dpiScale);
+        started = GetTickCount64();
+        const auto margin = MulDiv(160, static_cast<int>(scale), 96);
+        vicinity = {at.x - margin, at.y - margin, at.x + margin, at.y + margin};
+        existing.clear();
+        struct SnapshotContext {
+            TrayFlyout* self;
+            const std::vector<HWND>* reusable;
+        } ctx{this, &reusable};
+        EnumWindows([](HWND window, LPARAM context) -> BOOL {
+            auto& s = *reinterpret_cast<SnapshotContext*>(context);
+            auto& self = *s.self;
+            if (self.contextMenu) {
+                if (self.Matches(window)) self.existing.push_back(window);
+                return TRUE;
+            }
+            if (!IsWindowVisible(window)) return TRUE;
+            if (std::find(s.reusable->begin(), s.reusable->end(), window) != s.reusable->end()) return TRUE;
+            // Record pre-existing minimized or genuinely visible on-monitor windows.
+            // Cached offscreen, 0x0, cloaked, or zero-alpha preview HWNDs remain eligible.
+            if (IsIconic(window)) {
+                self.existing.push_back(window);
+                return TRUE;
+            }
+            RECT visible{};
+            if (VisibleWindowBounds(window, visible) && IsWindowOnAnyMonitor(visible))
+                self.existing.push_back(window);
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&ctx));
+    }
+    void FindPopup() {
+        if (popup && Matches(popup)) return;
+        popup = nullptr;
+        popupPid = 0;
+        EnumWindows([](HWND window, LPARAM context) -> BOOL {
+            auto& self = *reinterpret_cast<TrayFlyout*>(context);
+            return !self.Track(window);
+        }, reinterpret_cast<LPARAM>(this));
+    }
+};
+
+struct RetiringPreview {
+    std::uint64_t token = 0;
+    HWND popup = nullptr;
+    DWORD popupPid = 0;
+    ULONGLONG since = 0;
+    std::shared_ptr<const dock_sources::TrayPreviewMatch> exclusion;
+    bool hidePosted = false;
+
+    bool Alive(ULONGLONG now) const {
+        if (!popup || !popupPid || now - since >= TrayRetiringTtlMs) return false;
+        RECT bounds{};
+        if (!VisibleWindowBounds(popup, bounds)) return false;
+        DWORD process = 0;
+        return GetWindowThreadProcessId(popup, &process) && process == popupPid;
+    }
+    bool Owns(HWND window) const {
+        return window && exclusion && (*exclusion)(GetAncestor(window, GA_ROOT));
+    }
+};
+
+// There is only one active native hover at a time. It publishes its Dock
+// exclusion before the first Move and locks to the identified preview HWND.
+struct TrayHoverSession : TrayFlyout {
+    enum class Phase { Idle, Icon, Crossing, Preview, Closing };
+    Phase phase = Phase::Idle;
+    std::shared_ptr<const dock_sources::TrayPreviewMatch> exclusion;
+    bool lockedToPopup = false;
+    tray_preview::Owner owner = tray_preview::Owner::Other;
+    LONG hoverOffsetY = 0;
+    HWND closingQQCard = nullptr;
+    bool hidePosted = false;
+    HWND reclaimedCard = nullptr;
+    POINT iconCenter{};
+    ULONGLONG lastMove = 0, nextProbe = 0, phaseSince = 0;
+    std::uint64_t pending = 0;
+
+    bool Active() const { return phase != Phase::Idle && phase != Phase::Closing; }
+    bool Closing() const { return phase == Phase::Closing; }
+    POINT CallbackPoint(POINT actual) const { return {actual.x, actual.y + hoverOffsetY}; }
+    void Enter(Phase next, ULONGLONG now) {
+        if (phase == next) return;
+        phase = next;
+        phaseSince = now;
+    }
+    void PublishBroadExclusion() {
+        lockedToPopup = false;
+        // Copy only immutable identity and pre-existing windows. Never touch
+        // mutable panel state from the Dock telemetry thread.
+        exclusion = dock_sources::ExcludeTrayPreview([before = TrayFlyout(*this)](HWND window) {
+            return before.Matches(window);
+        });
+    }
+    void LockExclusionToPopup() {
+        if (!popup || !popupPid || lockedToPopup) return;
+        lockedToPopup = true;
+        // Once identified, exclude only this HWND+PID so clicking inside the
+        // preview to open a real window never masks that new task, and the
+        // preview stays excluded even if it drops TOPMOST while fading out.
+        exclusion = dock_sources::ExcludeTrayPreview([held = popup, owner = popupPid](HWND window) {
+            if (!window || window != held) return false;
+            RECT bounds{};
+            if (!VisibleWindowBounds(window, bounds)) return false;
+            DWORD process = 0;
+            return GetWindowThreadProcessId(window, &process) && process == owner;
+        });
+    }
+    void Prepare(const TrayItem& item, POINT at, unsigned dpiScale, const std::vector<HWND>& reusable) {
+        Begin(item, at, dpiScale, reusable);
+        owner = tray_preview::OwnerOf(program);
+        lastMove = started;
+        nextProbe = 0;
+        PublishBroadExclusion();
+    }
+    bool TrackAndLock(HWND window) {
+        const HWND previous = popup;
+        if (!Track(window)) return false;
+        if (previous != popup) lockedToPopup = false;
+        LockExclusionToPopup();
+        return true;
+    }
+    void FindPopupAndLock() {
+        // A known preview can lose TOPMOST or move out of the vicinity while
+        // fading. Keep its exact identity through Close, even when parked.
+        if (lockedToPopup && popup && exclusion && (*exclusion)(popup)) return;
+        lockedToPopup = false;
+        FindPopup();
+        if (popup) LockExclusionToPopup();
+    }
+    bool Owns(HWND window) const {
+        if (!window) return false;
+        const HWND root = GetAncestor(window, GA_ROOT);
+        if (!root) return false;
+        if (exclusion && (*exclusion)(root)) return true;
+        return Active() && Matches(root);
+    }
+    bool CrossingToPreview(POINT cursor, POINT origin, unsigned dpiScale) const {
+        if (phase == Phase::Preview || !popup) return false;
+        RECT bounds{};
+        if (!VisibleWindowBounds(popup, bounds)) return false;
+        const auto distance = [&bounds](POINT p) {
+            const double x = static_cast<double>(p.x - std::clamp(p.x, bounds.left, bounds.right));
+            const double y = static_cast<double>(p.y - std::clamp(p.y, bounds.top, bounds.bottom));
+            return x * x + y * y;
+        };
+        const auto pad = MulDiv(6, static_cast<int>(dpiScale), 96);
+        const auto current = distance(cursor);
+        return current <= static_cast<double>(pad) * pad || (cursor.x == origin.x && cursor.y == origin.y) ||
+            current < distance(origin);
+    }
+};
 }  // namespace
 
 struct QuickPanel::Impl {
@@ -59,7 +444,7 @@ struct QuickPanel::Impl {
     bool pendingStartIcons = false;
     bool suppressPopupChar = false;
     bool shellMenuOpen = false;
-    unsigned fileSearchSeq = 0;
+    FileSearchCancel fileSearch;
     Target categoryFocus, menuFocus;
     POINT menuScreenPoint{};
     HIMC defaultIme = nullptr;
@@ -74,12 +459,28 @@ struct QuickPanel::Impl {
     std::shared_ptr<WifiSecret> secret;
     WifiNetwork joining;
     bool changing = false;
-    unsigned detailRequest = 0, brightnessRequest = 0;
+    bool openingNote = false;
+    bool updatePowerRequested = false;
+    unsigned detailRequest = 0;
+    // Separate completion port: a slow display never holds up radios or audio,
+    // and closing the panel does not discard a committed write or its result.
+    std::shared_ptr<Backend> light;
+    std::vector<BrightnessDisplay> screens;
+    std::vector<DisplayLevel> levels;
+    unsigned selectedScreen = 0;
+    bool discovering = false;
+    bool displayChosen = false;
+    PowerOptions cachedPower;
+    ULONGLONG powerChecked = 0;
+    unsigned powerRequest = 0;
+    std::optional<bool> lastAc;
     bool open = false, reduced = false, entering = false, visible = false, queued = false;
     double changedAt = 0, dismissed = -1;
+    NativeFlyoutTransition nativeFlyoutTransition{};
     unsigned dpi = 96;
     RECT destination{};
     bool sliding = false;
+    bool revealUpcoming = false;
     UINT releaseButton = WM_LBUTTONUP;
     POINT pressedAt{};
     int tileHoverPage = -1;
@@ -87,19 +488,50 @@ struct QuickPanel::Impl {
     std::optional<bool> darkOverride;
     Target keyFocus;
     TrayCatalog tray;
+    std::function<void(const TrayItem&)> trayAttention;
+    std::function<void(const std::vector<std::wstring>&)> trayPrograms;
+    bool programsQueued = false;
+    TrayNotices trayNotices;
     TrayDrag drag;
+    TrayHoverSession flyout;
+    std::vector<RetiringPreview> retiring;
+    UINT hoverInterval = 0;
+    ULONGLONG trayFocusLostAt = 0;
+    TrayFlyout menuWindow;
+    POINT trayPointer{};
     bool trayPending = false, trackingMenu = false, waitingForExit = false, tipShown = false;
     std::optional<UINT_PTR> deferredResults;
-    std::uint64_t lastClick = 0;
+    TrayClickGuard firstClick;
+    // The double-click interval protects input delivery. The launched window
+    // can keep focus independently while the pointer stays inside the grid.
+    struct TrayLaunch {
+        DWORD pid = 0;
+        std::wstring program;
+        ULONGLONG until = 0, left = 0;
+        HWND target = nullptr;
+        bool watching = false;
+        bool Match(HWND next) {
+            if (target) return next == target;
+            // Tool windows (including native tray popups) have their own
+            // dismissal rules, even when hosted by the same application.
+            if (!next || (GetWindowLongPtrW(next, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))) return false;
+            DWORD process = 0;
+            GetWindowThreadProcessId(next, &process);
+            if (!TrayOwner(next, process, pid, program)) return false;
+            target = next;
+            return true;
+        }
+    } trayLaunch;
     std::uint32_t dragPlace = 0;
-    ULONGLONG clickedAt = 0;
     float scrollStep = 0;
     POINT dragPoint{};
     unsigned ownerDpi() const { return std::max(1u, anchor.dpi); }
 
     ~Impl() {
-        tray.Stop();
         Hide();
+        ResetFlyout(true);
+        tray.Stop();
+        light.reset();
         backend.reset();
         surface.Detach();
         if (visual) DestroyWindow(visual);
@@ -137,13 +569,21 @@ struct QuickPanel::Impl {
         // Restore composition for application search only. Never expose network keys to the IME.
         defaultIme = ImmAssociateContext(hwnd, nullptr);
         backend = std::make_shared<Backend>(Results);
+        light = std::make_shared<Backend>(DisplayResults);
         return true;
     }
     void EndInput() {
         // ImmNotifyIME and ReleaseCapture may synchronously dispatch more
         // messages. Stop accepting input before unwinding the composition.
-        entering = pendingStartIcons = false;
+        trayFocusLostAt = 0;
+        entering = pendingStartIcons = updatePowerRequested = false;
         if (!std::exchange(open, false)) return;
+        KillTimer(hwnd, SliderFeedback);
+        revealUpcoming = false;
+        KillTimer(hwnd, TrayClickExpiry);
+        firstClick = {};
+        EndTrayLaunch();
+        tray.ClearAnchor();
         if (anchor.startGestures) anchor.startGestures->Closed();
         // Start and the temporary Dock reveal retreat together. The input
         // HWND remains visible until the composited exit animation settles.
@@ -159,7 +599,7 @@ struct QuickPanel::Impl {
         secret.reset();
         changing = trayPending = false;
         shellMenuOpen = false;
-        ++fileSearchSeq;
+        fileSearch.Cancel();
         drag.Finish(view.devices.tray, false);
         dragPlace = 0;
         scrollStep = 0;
@@ -186,10 +626,11 @@ struct QuickPanel::Impl {
         }
         surface.Reset();
         if (restore && anchor.expanded) anchor.expanded(false);
+        nativeFlyoutTransition.Clear();
         start = {};
+        trayNotices.clear();
         anchor = {};
         view = {};
-        lastClick = 0;
         perform = {};
         keyFocus = {};
     }
@@ -202,7 +643,7 @@ struct QuickPanel::Impl {
         secret.reset();
         changing = false;
         shellMenuOpen = false;
-        ++fileSearchSeq;
+        fileSearch.Cancel();
         if (deactivated && anchor.entry != Page::Start) dismissed = AnimationSeconds();
         if (reduced) { Hide(); return; }
         sliding = false;
@@ -211,6 +652,16 @@ struct QuickPanel::Impl {
         KillTimer(hwnd, ShellMenuGuard);
         KillTimer(hwnd, StartFileSearch);
         backend->Begin();
+        // At a work-area edge or after a DPI fit, the app strip may have no
+        // more room to grow backwards. Only retarget the closing composition.
+        if (anchor.returnCapsule && anchor.entry != Page::Start) {
+            const RECT current = anchor.returnCapsule();
+            MONITORINFO info{sizeof(info)};
+            if (!IsRectEmpty(&current) && MonitorFromRect(&current, MONITOR_DEFAULTTONULL) == monitor &&
+                GetMonitorInfoW(monitor, &info)) {
+                geometry.capsule = CapsuleRect(current, info.rcMonitor, geometry.scale);
+            }
+        }
         changedAt = AnimationSeconds();
         if (!surface.Present(view, geometry, true)) { Hide(); return; }
         SetTimer(hwnd, Settle, 280, nullptr);
@@ -219,6 +670,7 @@ struct QuickPanel::Impl {
         if (view.page != Page::Clock || (!initial && GetCapture() == hwnd)) return false;
         auto& page = view.clock;
         if (initial) {
+            openingNote = false;
             page.Open(anchor.todos);
             if (anchor.notifications) anchor.notifications->ShowDetails(true);
         }
@@ -228,6 +680,7 @@ struct QuickPanel::Impl {
         if (anchor.notifications) {
             const auto notes = anchor.notifications->Details();
             if (notes != page.notes) {
+                page.failedNote.reset();
                 page.notes = notes;
                 changed = true;
             }
@@ -236,6 +689,7 @@ struct QuickPanel::Impl {
         if (anchor.media.read && now >= page.nextTrackRead) {
             page.nextTrackRead = now + 850;
             auto track = anchor.media.read();
+            if (!anchor.media.open) track.canOpen = false;
             if (!(page.track == track)) {
                 page.track = std::move(track);
                 changed = true;
@@ -249,12 +703,44 @@ struct QuickPanel::Impl {
         return changed;
     }
     void SetStatus(const DockSnapshot& snapshot) {
+        const bool ac = snapshot.status.batteryAc;
+        if (lastAc && *lastAc != ac) {
+            // AC and DC have separate brightness policies. Do not reuse a
+            // cached policy to write a value for the other power source.
+            powerChecked = 0;
+            ++powerRequest;
+            for (std::size_t i = 0; i < screens.size(); ++i) {
+                if (screens[i].internal) levels[i].checked = 0;
+            }
+            if (open && (view.page == Page::Power || view.page == Page::Main)) {
+                ReadPower();
+                if (view.page == Page::Main) ReadBrightness();
+            }
+        }
+        lastAc = ac;
+        // Keep action positions frozen from opening the menu until dismissal.
+        if (view.menu.owner.command != Cmd::SessionMenu) view.updatePending = snapshot.updatePending;
+        const auto volume = view.status.audioVolume;
+        const auto muted = view.status.audioMuted;
         view.status = snapshot.status;
+        if (view.adjusting == Cmd::Volume && view.status.audioAvailable) {
+            view.status.audioVolume = volume;
+            view.status.audioMuted = muted;
+        }
         view.theme.accent = view.status.usageAccent;
         view.usage = snapshot.usage;
         view.networkName = snapshot.network;
         view.quiet = snapshot.quiet;
         view.focus = snapshot.focus;
+        if (ShowsTray() && TrayNoticesChanged(snapshot)) {
+            trayNotices = snapshot.trayNotices;
+            view.traySummary = TrayNoticeSummary(trayNotices, false);
+            if (drag.Started() || GetCapture() == hwnd) trayPending = true;
+            else {
+                ProjectTrayNotices(view.devices.tray, trayNotices);
+                RefreshHoveredTip();
+            }
+        }
     }
     bool Layout() {
         MONITORINFO info{sizeof(info)};
@@ -294,8 +780,7 @@ struct QuickPanel::Impl {
         const LONG x = fit(space.left, space.right - space.left, w, a.left, a.right, ax, !atIcon && horizontal);
         const LONG y = fit(space.top, space.bottom - space.top, h, a.top, a.bottom, ay, !atIcon && !horizontal);
         const RECT next{x, y, x + px(w), y + px(h)};
-        geometry = {{(a.left - screen.left)/scale, (a.top - screen.top)/scale,
-                     (a.right - a.left)/scale, (a.bottom - a.top)/scale},
+        geometry = {CapsuleRect(a, screen, scale),
                     {(x - screen.left)/scale, (y - screen.top)/scale, w, h},
                     static_cast<float>(roomX), static_cast<float>(roomY), scale, ax, ay, reduced, anchor.bounce};
         if (!visible && !SetWindowPos(visual, HWND_TOPMOST, screen.left, screen.top, roomX, roomY,
@@ -322,14 +807,21 @@ struct QuickPanel::Impl {
     bool ShowsTray() const {
         return view.page == Page::Background;
     }
+    bool TrayNoticesChanged(const DockSnapshot& snapshot) const {
+        return !std::equal(trayNotices.begin(), trayNotices.end(), snapshot.trayNotices.begin(),
+                           snapshot.trayNotices.end(), [](const auto& a, const auto& b) { return a.id == b.id; });
+    }
     void EnterTray() {
         KillTimer(hwnd, TrayInventory);
         if (!ShowsTray()) {
+            EndClick();
+            EndTrayLaunch();
             view.devices.tray.clear();
             return;
         }
         tray.RefreshExplorer();
         view.devices.tray = tray.Read(anchor.order);
+        ProjectTrayNotices(view.devices.tray, trayNotices);
         trayPending = false;
         // Only while the page is open. Some programs never send the proxy
         // a registration, even when Explorer receives updates and deletions.
@@ -340,27 +832,486 @@ struct QuickPanel::Impl {
         trayPending = false;
         KillTimer(hwnd, TrayRefresh);
         auto items = tray.Read(anchor.order);
+        if (firstClick.token && std::none_of(items.begin(), items.end(), [this](const auto& icon) {
+                return icon.registration == firstClick.token;
+            })) {
+            ExpireClick();
+            if (!open) return;
+        }
+        ProjectTrayNotices(items, trayNotices);
         const auto& previous = view.devices.tray;
         if (!std::equal(previous.begin(), previous.end(), items.begin(), items.end(),
                         [](const auto& a, const auto& b) { return a.SameIdentity(b); })) {
-            CancelTip();
-            if (view.hovered.command == Cmd::Tray) view.hovered = {};
+            // A different application's registration can change while the
+            // pointer is in the popup. Its owner is the token, not the slot.
+            const bool retained = flyout.token && std::any_of(items.begin(), items.end(), [this](const auto& item) {
+                return item.registration == flyout.token && item.pid == flyout.pid;
+            });
+            // An icon arriving elsewhere must not cancel the dwell timer under
+            // a stationary pointer. Never transfer that timer to a new owner.
+            const auto index = view.hovered.index;
+            const bool sameHover = view.hovered.command == Cmd::Tray && index < previous.size() &&
+                index < items.size() && previous[index].SameIdentity(items[index]);
+            if (!sameHover) {
+                CancelTip(retained);
+                if (view.hovered.command == Cmd::Tray) view.hovered = {};
+            } else if (previous[index].label != items[index].label ||
+                       previous[index].hoverText != items[index].hoverText) RefreshHoveredTip();
             if (keyFocus.command == Cmd::Tray) keyFocus = {};
+        } else if (view.hovered.command == Cmd::Tray && view.hovered.index < items.size()) {
+            const auto index = view.hovered.index;
+            if (previous[index].label != items[index].label || previous[index].hoverText != items[index].hoverText)
+                RefreshHoveredTip();
         }
         view.devices.tray = std::move(items);
         Invalidate();
     }
-    void CancelTip() {
+    void RefreshHoveredTip() {
+        if (tipShown && view.hovered.command == Cmd::Tray && !trackingMenu)
+            SetTimer(hwnd, TrayTip, TrayTipSwitchMs, nullptr);
+    }
+    using HoverPhase = TrayHoverSession::Phase;
+    void PruneRetiring(ULONGLONG now) {
+        retiring.erase(std::remove_if(retiring.begin(), retiring.end(),
+            [now](const RetiringPreview& entry) { return !entry.Alive(now); }), retiring.end());
+    }
+    bool IsRetiringWindow(HWND window) const {
+        if (!window) return false;
+        const HWND root = GetAncestor(window, GA_ROOT);
+        return std::any_of(retiring.begin(), retiring.end(),
+            [root](const RetiringPreview& entry) { return entry.Owns(root); });
+    }
+    std::uint64_t DepartingRegistration(HWND window) const {
+        if (!window) return 0;
+        const HWND root = GetAncestor(window, GA_ROOT);
+        if (flyout.Closing() && flyout.popup == root && flyout.Owns(root)) return flyout.token;
+        // A rapid return may have reclaimed the exact HWND. Only this live
+        // registration can interact with it again.
+        for (const auto& entry : retiring) {
+            if (entry.popup != root || !entry.Owns(root)) continue;
+            if (flyout.Active() && entry.token == flyout.token && flyout.Owns(root)) return 0;
+            return entry.token;
+        }
+        return 0;
+    }
+    bool DepartingPreview(HWND window) const { return DepartingRegistration(window) != 0; }
+    bool DepartingRim(HWND window, POINT cursor) const {
+        return DepartingPreview(window) &&
+            !IsPointOnPopupSurface(GetAncestor(window, GA_ROOT), window, cursor, dpi, true, true);
+    }
+    void RetireCurrentFlyout(ULONGLONG now) {
+        if (!flyout.popup || !flyout.popupPid) return;
+        flyout.LockExclusionToPopup();
+        if (!flyout.exclusion) return;
+        retiring.erase(std::remove_if(retiring.begin(), retiring.end(),
+            [hwndPopup = flyout.popup](const RetiringPreview& entry) { return entry.popup == hwndPopup; }),
+            retiring.end());
+        retiring.push_back({flyout.token, flyout.popup, flyout.popupPid, now,
+                            std::move(flyout.exclusion), flyout.hidePosted});
+        if (retiring.size() > 4) retiring.erase(retiring.begin());
+    }
+    bool WatchEvery(UINT ms) {
+        if (!hwnd) return false;
+        if (hoverInterval == ms) return true;
+        if (!SetTimer(hwnd, TrayHoverWatch, ms, nullptr)) return false;
+        hoverInterval = ms;
+        return true;
+    }
+    void UpdateHoverTimer() {
+        if (flyout.Active() || flyout.Closing()) return;
+        if (trayFocusLostAt && open && WatchEvery(32)) return;
+        if (!retiring.empty() && WatchEvery(250)) return;
+        if (hoverInterval && hwnd) KillTimer(hwnd, TrayHoverWatch);
+        hoverInterval = 0;
+    }
+    void ResetFlyout(bool clearRetiring = false) {
+        flyout = {};
+        if (clearRetiring) {
+            retiring.clear();
+            trayFocusLostAt = 0;
+        }
+        UpdateHoverTimer();
+    }
+    void StopFlyout(bool observeExit = false) {
+        const auto now = GetTickCount64();
+        if (flyout.Active()) {
+            const HWND established = flyout.lockedToPopup ? flyout.popup : nullptr;
+            flyout.FindPopupAndLock();
+            flyout.Enter(HoverPhase::Closing, now);
+            const bool sent = tray.Hover(flyout.token, TrayHover::Close, {});
+            if (sent && established && established == flyout.popup &&
+                flyout.owner == tray_preview::Owner::QQ && flyout.lockedToPopup &&
+                flyout.pid && flyout.popupPid == flyout.pid && flyout.Matches(flyout.popup))
+                flyout.closingQQCard = flyout.popup;
+        }
+        if (flyout.token && !trackingMenu && !firstClick.token) tray.ClearAnchor();
+        if (!flyout.Closing()) {
+            ResetFlyout();
+            return;
+        }
+        if (!observeExit && !flyout.popup) {
+            ResetFlyout();
+            return;
+        }
+        if (!WatchEvery(24)) {
+            RetireCurrentFlyout(now);
+            ResetFlyout();
+        }
+    }
+    // Wait briefly for an asynchronous Close so A and B do not overlap, but
+    // never block forever on a slow or close-ignoring application.
+    bool AwaitExit(bool returning = false) {
+        if (!flyout.Closing()) return false;
+        const auto now = GetTickCount64();
+        if (!flyout.popup) {
+            flyout.FindPopupAndLock();
+            if (flyout.popup && !returning) {
+                tray.Hover(flyout.token, TrayHover::Close, {});
+            }
+        }
+        RECT bounds{};
+        const bool visiblePopup = flyout.popup && flyout.Owns(flyout.popup) &&
+                                  VisibleWindowBounds(flyout.popup, bounds);
+        if (tray_preview::AwaitClose(now - flyout.phaseSince, flyout.popup != nullptr,
+                                    visiblePopup && IsWindowOnAnyMonitor(bounds), returning)) {
+            WatchEvery(24);
+            return true;
+        }
+        if (visiblePopup) RetireCurrentFlyout(now);
+        ResetFlyout();
+        return false;
+    }
+    void RetireQQCard(const TrayItem& next, POINT cursor, ULONGLONG now) {
+        if (!flyout.closingQQCard || !next.pid || next.registration == flyout.token ||
+            !tray_preview::ShouldRetireQQ(now - flyout.phaseSince, tray_preview::OwnerOf(next.program))) return;
+        // One attempt per Close. Never touch an unrelated window or a card
+        // first discovered after departure, even for a same-path process.
+        const HWND card = flyout.closingQQCard;
+        const auto foreground = GetForegroundWindow();
+        if (card != flyout.popup || !flyout.Owns(card) || !flyout.Matches(card) ||
+            firstClick.token || trayLaunch.watching || (foreground != hwnd && foreground != visual)) return;
+        const auto source = tray.Describe(flyout.token);
+        const auto target = tray.Describe(next.registration);
+        if (source.pid != flyout.pid || source.registration != flyout.token ||
+            target.pid != next.pid || target.registration != next.registration ||
+            _wcsicmp(target.program.c_str(), next.program.c_str()) ||
+            _wcsicmp(source.program.c_str(), flyout.program.c_str()) ||
+            _wcsicmp(source.program.c_str(), dock_sources::ExecutablePathForPid(source.pid).c_str())) return;
+        POINT latest{};
+        const auto under = SamplePointer(latest);
+        if ((under != hwnd && under != visual) || latest.x != cursor.x || latest.y != cursor.y ||
+            GetForegroundWindow() != foreground || GetTickCount64() - flyout.phaseSince >= 224) return;
+        flyout.closingQQCard = nullptr;
+        flyout.hidePosted = tray_preview::HideQQCard(card, source.pid, flyout.iconCenter, latest, dpi);
+    }
+    void CancelTip(bool moving = false) {
         if (hwnd) KillTimer(hwnd, TrayTip);
+        flyout.pending = 0;
         if (tipShown && hwnd && open && visible) SetTimer(hwnd, Settle, reduced ? 1 : 160, nullptr);
         tipShown = false;
+        if (!moving) StopFlyout(!open);
+        else if (flyout.Active() && !WatchEvery(16)) StopFlyout();
+    }
+    const TrayItem* HoveredIcon() const {
+        if (!open || !visible || !ShowsTray() || drag.Started() || trackingMenu || GetCapture() == hwnd ||
+            view.hovered.command != Cmd::Tray || view.hovered.index >= view.devices.tray.size()) return nullptr;
+        return &view.devices.tray[view.hovered.index];
+    }
+    void TextTip() {
+        if (surface.ShowTip(view, view.hovered)) {
+            tipShown = true;
+            SetTimer(hwnd, Settle, reduced ? 1 : 260, nullptr);
+        }
+    }
+    HWND SamplePointer(POINT& cursor) const {
+        if (anchor.trayPointerWindow) {
+            cursor = trayPointer;
+            return anchor.trayPointerWindow(cursor);
+        }
+        if (!GetCursorPos(&cursor)) return nullptr;
+        return WindowFromPoint(cursor);
+    }
+    void ShowTrayTip() {
+        KillTimer(hwnd, TrayTip);
+        if (open && visible && view.page == Page::Main && GetCapture() != hwnd &&
+            (view.hovered.command == Cmd::Displays || view.hovered.command == Cmd::Mixer)) {
+            TextTip();
+            return;
+        }
+        const auto* item = HoveredIcon();
+        if (!item) return;
+        POINT cursor{};
+        const HWND under = SamplePointer(cursor);
+        bool onIcon = false;
+        if (PtInRect(&destination, cursor) && (under == hwnd || under == visual || DepartingRim(under, cursor))) {
+            auto [lx, ly] = Local(cursor);
+            onIcon = surface.Hit(lx, ly) == view.hovered;
+        }
+        if (!onIcon) return;
+        if (flyout.Active() && flyout.token == item->registration) {
+            flyout.Enter(HoverPhase::Icon, GetTickCount64());
+            if (!flyout.popup) TextTip();
+            return;
+        }
+        if (flyout.Active()) StopFlyout(true);
+        // Returning to A before B opened reuses A without waiting for its
+        // asynchronous close. No pending B callback may fire afterwards.
+        if (AwaitExit(flyout.token == item->registration && flyout.pid == item->pid)) {
+            flyout.pending = item->registration;
+            WatchEvery(24);
+            return;
+        }
+        if (item->pid) {
+            std::vector<HWND> reusable;
+            for (auto& entry : retiring) {
+                if (entry.token != item->registration || !entry.popup) continue;
+                reusable.push_back(entry.popup);
+                if (entry.hidePosted && entry.popupPid == item->pid && entry.Owns(entry.popup) &&
+                    GetTickCount64() - entry.since < 500) {
+                    flyout.reclaimedCard = entry.popup;
+                    entry.hidePosted = false;
+                }
+            }
+            flyout.Prepare(*item, trayPointer, dpi, reusable);
+            SetTrayAnchor(*item, view.hovered, nullptr, &flyout);
+            // Keep the old exact exclusion while Move may create a different
+            // HWND. RetireCurrentFlyout deduplicates a reused window on exit.
+            const auto callbackPoint = flyout.CallbackPoint(trayPointer);
+            if (tray.Hover(flyout.token, TrayHover::Move, callbackPoint)) {
+                flyout.Enter(HoverPhase::Icon, flyout.started);
+                tray.Hover(flyout.token, TrayHover::Open, callbackPoint);
+                flyout.FindPopupAndLock();
+                if (WatchEvery(flyout.popup ? 80 : 16)) return;
+            }
+            StopFlyout();
+        }
+        if (!tipShown) TextTip();
+    }
+    bool HandoffToFlyout(HWND next) {
+        if (!open || !ShowsTray() || trackingMenu || GetCapture() == hwnd) return false;
+        if (DepartingPreview(next)) {
+            // A delayed activation must not rebind the current hover to the
+            // previous owner, nor keep resetting the focus-loss deadline.
+            if (!trayFocusLostAt) trayFocusLostAt = GetTickCount64();
+            return WatchEvery(16);
+        }
+        if (!flyout.Active()) return false;
+        // Cross-thread activation can precede the new HWND becoming visible.
+        // An already visible, unrelated window still dismisses immediately.
+        if (next && IsWindowVisible(next) && !flyout.TrackAndLock(next)) return false;
+        trayFocusLostAt = GetTickCount64();
+        return WatchEvery(16);
+    }
+    void WatchFlyout() {
+        const auto now = GetTickCount64();
+        PruneRetiring(now);
+
+        POINT cursor{};
+        const HWND under = open && ShowsTray() ? SamplePointer(cursor) : nullptr;
+        const bool overPanel = open && ShowsTray() && PtInRect(&destination, cursor) != FALSE;
+        Target panelHit{};
+        if (overPanel) {
+            auto [lx, ly] = Local(cursor);
+            panelHit = surface.Hit(lx, ly);
+        }
+        const TrayItem* panelTrayItem = (overPanel && panelHit.command == Cmd::Tray &&
+                                         panelHit.index < view.devices.tray.size())
+                                            ? &view.devices.tray[panelHit.index]
+                                            : nullptr;
+
+        const bool departing = overPanel && DepartingRim(under, cursor);
+        const bool onPanelWindow = under == hwnd || under == visual || departing;
+        // A fading preview can receive all pointer messages. Re-sample the
+        // actual cell beneath it, including a reversal while Close is pending.
+        const bool sameIcon = panelTrayItem && panelTrayItem->registration == flyout.token;
+        const bool coveredSwitch = departing && !sameIcon && !firstClick.token && now >= trayLaunch.until;
+        if (panelTrayItem && onPanelWindow && !trackingMenu && !drag.Started() && GetCapture() != hwnd &&
+            ((flyout.Closing() && (flyout.pending || coveredSwitch)) || (departing && flyout.Active() && sameIcon))) {
+            if (!(view.hovered == panelHit)) {
+                view.hovered = panelHit;
+                surface.Input(Feedback::Hover, view.Place(panelHit));
+            }
+            trayPointer = cursor;
+            if (flyout.Closing()) flyout.pending = panelTrayItem->registration;
+        }
+        const auto* item = HoveredIcon();
+        const bool overOtherTrayIcon = flyout.Active() && panelTrayItem &&
+                                       panelTrayItem->registration != flyout.token;
+
+        bool overPopup = false;
+        bool onCurrentIcon = flyout.Active() && item && item->registration == flyout.token &&
+                             onPanelWindow && panelHit == view.hovered;
+        if (flyout.Active() && !onCurrentIcon && under && !onPanelWindow) {
+            const bool isOwnedPopup =
+                (flyout.popup && GetAncestor(under, GA_ROOT) == flyout.popup && flyout.Owns(under)) ||
+                flyout.TrackAndLock(under);
+            if (isOwnedPopup) {
+                if (IsPointOnPopupSurface(flyout.popup, under, cursor, dpi, overPanel, overOtherTrayIcon)) {
+                    overPopup = true;
+                } else if (panelTrayItem && panelTrayItem->registration == flyout.token) {
+                    // Transparent border/shadow of the preview fell over its own icon.
+                    onCurrentIcon = true;
+                }
+            }
+        }
+
+        // A may retain foreground after Close while B is already open. Only
+        // a fresh hit on another registration can sustain that handoff.
+        if (trayFocusLostAt) {
+            auto active = GetForegroundWindow();
+            if (!active) active = GetActiveWindow();
+            const auto departingToken = DepartingRegistration(active);
+            const bool otherIcon = under && item && panelTrayItem == item &&
+                item->registration != departingToken &&
+                (onCurrentIcon || (flyout.Closing() && flyout.pending == item->registration && onPanelWindow));
+            const bool otherPreview = flyout.Active() && flyout.token != departingToken && overPopup;
+            const bool liveHandoff = departingToken && (otherIcon || otherPreview) &&
+                !drag.Started() && GetCapture() != hwnd;
+            const bool pointerKeepingPreview = flyout.Active() &&
+                (overPopup || onCurrentIcon || flyout.phase == HoverPhase::Crossing);
+            if (!open || active == hwnd || trackingMenu || trayLaunch.watching) {
+                trayFocusLostAt = 0;
+            } else if (liveHandoff) {
+                // Don't drop the identity after five seconds of legitimate use
+                // of B. Only the exact foreground preview can renew this lease.
+                for (auto& old : retiring)
+                    if (old.token == departingToken && old.popup == active) old.since = now;
+                trayFocusLostAt = now;
+            } else if (pointerKeepingPreview && !departingToken &&
+                       (flyout.Owns(active) || !active || !IsWindowVisible(active))) {
+                trayFocusLostAt = now;
+            } else if (now - trayFocusLostAt >= 320) {
+                Close(true);
+                return;
+            }
+        }
+
+        if (flyout.Closing()) {
+            const auto pending = flyout.pending;
+            const bool returning = item && pending == flyout.token && item->registration == pending &&
+                                   item->pid == flyout.pid && onPanelWindow && panelHit == view.hovered;
+            if (!returning && pending && item && item == panelTrayItem && item->registration == pending &&
+                (under == hwnd || under == visual)) RetireQQCard(*item, cursor, now);
+            if (AwaitExit(returning) || !pending) return;
+            const auto* next = HoveredIcon();
+            if (next && next->registration == pending) ShowTrayTip();
+            return;
+        }
+        if (!flyout.Active()) {
+            UpdateHoverTimer();
+            return;
+        }
+
+        const auto elapsed = now - flyout.started;
+        if (item && !onCurrentIcon && item->registration == flyout.token) {
+            view.hovered = {};
+            surface.Input(Feedback::Hover);
+            if (!overPopup && overOtherTrayIcon) {
+                view.hovered = panelHit;
+                trayPointer = cursor;
+                surface.Input(Feedback::Hover, view.Place(panelHit));
+                StopFlyout(true);
+                if (flyout.Closing()) {
+                    flyout.pending = panelTrayItem->registration;
+                    WatchEvery(24);
+                } else {
+                    SetTimer(hwnd, TrayTip, panelTrayItem->pid ? TrayNativeDwellMs : TrayTipDelayMs, nullptr);
+                }
+                return;
+            }
+            CancelTip(true);
+            if (!flyout.Active()) return;
+        }
+
+        if (flyout.popup) {
+            RECT bounds{};
+            if (!VisibleWindowBounds(flyout.popup, bounds)) {
+                flyout.popup = nullptr;
+                flyout.popupPid = 0;
+                flyout.PublishBroadExclusion();
+            }
+        }
+        if (!flyout.popup && (now >= flyout.nextProbe || !onCurrentIcon)) {
+            flyout.FindPopupAndLock();
+            flyout.nextProbe = now + (elapsed < 400 ? 16 : elapsed < 1000 ? 120 : 500);
+        }
+        // A queued hide can land just after A -> B -> A. Only refresh the
+        // reclaimed registration once, and only while it is still hovered.
+        if (flyout.reclaimedCard && (!onCurrentIcon || elapsed >= 500 ||
+            !IsWindowVisible(flyout.reclaimedCard))) {
+            const auto reclaimed = std::exchange(flyout.reclaimedCard, nullptr);
+            DWORD pid = 0;
+            if (onCurrentIcon && elapsed < 500 && !flyout.popup && !IsWindowVisible(reclaimed) &&
+                GetWindowThreadProcessId(reclaimed, &pid) && pid == flyout.pid &&
+                tray.Hover(flyout.token, TrayHover::Move, cursor))
+                tray.Hover(flyout.token, TrayHover::Open, cursor);
+        }
+        if (flyout.popup && tipShown) {
+            surface.Input(Feedback::Hover);
+            if (onCurrentIcon) surface.Input(Feedback::Hover, view.Place(view.hovered));
+            tipShown = false;
+            SetTimer(hwnd, Settle, reduced ? 1 : 160, nullptr);
+        }
+
+        if (overPopup) {
+            flyout.Enter(HoverPhase::Preview, now);
+            WatchEvery(24);
+        } else if (onCurrentIcon) {
+            flyout.Enter(HoverPhase::Icon, now);
+            if (!flyout.popup && !tipShown && elapsed >= 155) TextTip();
+            WatchEvery(flyout.popup || elapsed >= 400 ? 80 : 16);
+        } else if (overOtherTrayIcon) {
+            view.hovered = panelHit;
+            trayPointer = cursor;
+            surface.Input(Feedback::Hover, view.Place(panelHit));
+            StopFlyout(true);
+            if (flyout.Closing()) {
+                flyout.pending = panelTrayItem->registration;
+                WatchEvery(24);
+            } else {
+                SetTimer(hwnd, TrayTip, panelTrayItem->pid ? TrayNativeDwellMs : TrayTipDelayMs, nullptr);
+            }
+        } else if (flyout.CrossingToPreview(cursor, trayPointer, dpi)) {
+            flyout.Enter(HoverPhase::Crossing, now);
+            if (now - flyout.phaseSince < TrayCrossingGraceMs) WatchEvery(16);
+            else StopFlyout(true);
+        } else {
+            StopFlyout(true);
+        }
     }
     void EndTrayMenu() {
-        if (trackingMenu) KillTimer(hwnd, TrayMenu);
+        if (trackingMenu) {
+            KillTimer(hwnd, TrayMenu);
+            tray.ClearAnchor();
+            menuWindow = {};
+        }
         trackingMenu = waitingForExit = false;
     }
     void CheckTrayMenu(bool settled) {
         if (!trackingMenu || !open) return;
+        const auto elapsed = GetTickCount64() - menuWindow.started;
+        if (menuWindow.popup) {
+            if (menuWindow.Matches(menuWindow.popup)) return;
+            menuWindow.popup = nullptr;
+        }
+        // A context menu can be late, non-activating, or hosted by a different
+        // process. Do not let an intermediate WM_ACTIVATE consume the handoff.
+        if (elapsed < 950) {
+            if (!settled) return;
+            menuWindow.FindPopup();
+            if (menuWindow.popup) {
+                SetTimer(hwnd, TrayMenu, 160, nullptr);
+            } else SetTimer(hwnd, TrayMenu, elapsed < 180 ? 48 : 150, nullptr);
+            return;
+        }
+        const HWND foreground = GetForegroundWindow();
+        if (!foreground && elapsed < 1250) return;
+        if (menuWindow.token & explorer_tray::TokenFlag) {
+            // UIA's ShowContextMenu never started a Rust callback session.
+            // In particular, do not consume a previous icon's focus state.
+            EndTrayMenu();
+            return;
+        }
         const auto step = hd_tray_menu_step(hwnd, settled);
         if (step == MenuStep::KeepWaiting) return;
         if (step == MenuStep::TrackOwner) {
@@ -375,21 +1326,131 @@ struct QuickPanel::Impl {
             if (step == MenuStep::Restore) SetForegroundWindow(hwnd);
         }
     }
+    void SetTrayAnchor(const TrayItem& item, Target target, POINT* menuPoint = nullptr,
+                       TrayHoverSession* hover = nullptr) {
+        const auto* spot = view.Find(target);
+        if (!spot) { tray.ClearAnchor(); return; }
+        // Scroll clipping affects the hit area, but the full square tray
+        // cell remains the owner's anchor even at the edge of the viewport.
+        auto cell = *spot;
+        auto& r = cell.bounds;
+        if (r.height < r.width) {
+            if (r.y <= view.body.y + .01f) r.y -= r.width - r.height;
+            r.height = r.width;
+        }
+        RECT bounds = cell.ScreenRect(destination, dpi);
+        if (hover) hover->iconCenter = {bounds.left + (bounds.right - bounds.left) / 2,
+                                       bounds.top + (bounds.bottom - bounds.top) / 2};
+        if (hover && hover->owner == tray_preview::Owner::WeChat) {
+            MONITORINFO info{sizeof(info)};
+            if (GetMonitorInfoW(monitor, &info)) {
+                hover->hoverOffsetY = tray_preview::HoverOffsetY(hover->owner, bounds, info.rcWork, trayPointer, dpi);
+                OffsetRect(&bounds, 0, hover->hoverOffsetY);
+            }
+        } else if (menuPoint) {
+            MONITORINFO info{sizeof(info)};
+            if (GetMonitorInfoW(monitor, &info)) {
+                const auto menuRoom = SpaceInsideDock(info.rcWork, anchor.bar, anchor.edge, MulDiv(8, dpi, 96));
+                const auto moved = FitTrayMenu(bounds, menuRoom);
+                menuPoint->x += moved.left - bounds.left;
+                menuPoint->y += moved.top - bounds.top;
+                bounds = moved;
+            }
+        }
+        tray.SetAnchor(item, bounds);
+    }
+    void EndTrayLaunch() {
+        if (trayLaunch.watching) KillTimer(hwnd, TrayLaunchWatch);
+        trayLaunch = {};
+    }
+    bool HandoffToLaunch(HWND next) {
+        if (!open || !ShowsTray() || !trayLaunch.until || trackingMenu || GetCapture() == hwnd ||
+            (!trayLaunch.watching && GetTickCount64() > trayLaunch.until)) return false;
+        if (next && IsWindowVisible(next) && !trayLaunch.Match(GetAncestor(next, GA_ROOT))) return false;
+        if (!trayLaunch.watching) trayLaunch.watching = SetTimer(hwnd, TrayLaunchWatch, 125, nullptr) != 0;
+        if (trayLaunch.watching) firstClick.lostFocus = false;
+        return trayLaunch.watching;
+    }
+    void WatchTrayLaunch() {
+        if (!trayLaunch.watching || !open || GetCapture() == hwnd) return;
+        HWND active = GetForegroundWindow();
+        if (!active) active = GetActiveWindow();
+        if (active == hwnd) {
+            // WM_CANCELMODE can precede the actual activation by several frames.
+            if (trayLaunch.target || GetTickCount64() >= trayLaunch.until) EndTrayLaunch();
+            return;
+        }
+        const auto now = GetTickCount64();
+        if (DepartingPreview(active)) {
+            if (firstClick.Waiting(now)) return;
+        } else {
+            if (flyout.Active() && flyout.Owns(active)) return;
+            if (!active || !IsWindowVisible(active) || !trayLaunch.Match(active)) {
+                if (trayLaunch.target || !firstClick.Waiting(now)) Close(true);
+                return;
+            }
+        }
+        if (!trayLaunch.left || now - trayLaunch.left < 520) return;
+        POINT point{};
+        const HWND under = SamplePointer(point);
+        if (PtInRect(&destination, point) ||
+            (flyout.Active() && !DepartingPreview(under) && flyout.Owns(under))) return;
+        Close(true);
+    }
+    void EndClick(bool replacing = false) {
+        if (!firstClick.token) return;
+        KillTimer(hwnd, TrayClickExpiry);
+        firstClick = {};
+        if (!replacing && !flyout.token && !trackingMenu) tray.ClearAnchor();
+    }
+    void ExpireClick() {
+        const bool lost = firstClick.lostFocus;
+        EndClick();
+        if (lost && open && ShowsTray() && !trackingMenu && !flyout.popup &&
+            GetCapture() != hwnd && GetForegroundWindow() != hwnd) Close(true);
+    }
     void ClickTray(std::size_t index, TrayClick click, POINT point) {
         if (index >= view.devices.tray.size()) return;
+        CancelTip();
         const auto& item = view.devices.tray[index];
         const auto now = GetTickCount64();
-        if (click == TrayClick::Left && lastClick == item.registration && now - clickedAt < GetDoubleClickTime())
+        if (click == TrayClick::Left && firstClick.Second(item.registration, now))
             click = TrayClick::Double;
-        lastClick = click == TrayClick::Left ? item.registration : 0;
-        clickedAt = now;
+        const bool lost = firstClick.lostFocus;
+        EndClick(true);
+        EndTrayLaunch();
         EndTrayMenu();
+        SetTrayAnchor(item, {Cmd::Tray, static_cast<unsigned>(index)}, click == TrayClick::Right ? &point : nullptr);
+        // The app may activate synchronously on the first click. Give the
+        // second click a chance without delaying the first notification.
+        if (click == TrayClick::Left && item.registration) {
+            const auto delay = GetDoubleClickTime();
+            if (SetTimer(hwnd, TrayClickExpiry, delay, nullptr)) firstClick = {item.registration, now + delay};
+        }
+        if ((click == TrayClick::Left || click == TrayClick::Double) && (item.pid || !item.program.empty())) {
+            trayLaunch = {item.pid, item.program, now + std::max(1500u, GetDoubleClickTime())};
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&track);
+        }
         if (click == TrayClick::Right) {
             trackingMenu = true;
-            SetTimer(hwnd, TrayMenu, 500, nullptr);
+            menuWindow.contextMenu = true;
+            menuWindow.Begin(item, point, dpi);
+            SetTimer(hwnd, TrayMenu, 16, nullptr);
         }
-        if (!tray.Invoke(item, click, point) && open) {
+        const auto alert = item.alert;
+        const auto dismiss = anchor.dismissTrayNotice;
+        if (tray.Invoke(item, click, point)) {
+            if (alert && dismiss && (click == TrayClick::Left || click == TrayClick::Double)) dismiss(alert);
+            if (lost && click == TrayClick::Double && open) {
+                const HWND active = GetForegroundWindow();
+                if (active != hwnd && !HandoffToLaunch(active)) Close(true);
+            }
+        } else if (open) {
+            EndClick();
+            EndTrayLaunch();
             EndTrayMenu();
+            tray.ClearAnchor();
             RefreshTray();
         }
     }
@@ -398,7 +1459,7 @@ struct QuickPanel::Impl {
         if (!drag.Started()) {
             if (std::abs(point.x - pressedAt.x) < GetSystemMetricsForDpi(SM_CXDRAG, dpi) &&
                 std::abs(point.y - pressedAt.y) < GetSystemMetricsForDpi(SM_CYDRAG, dpi)) return;
-            lastClick = 0;
+            EndClick();
             CancelTip();
             dragPlace = view.Place(view.pressed);
             drag.Begin(view.devices.tray, view.pressed.index);
@@ -442,27 +1503,32 @@ struct QuickPanel::Impl {
         Invalidate();
     }
     void ReadSound() {
-        backend->Queue(hwnd, {}, [this] {
+        backend->Queue(hwnd, {}, [this, mixer = view.mixer || view.page == Page::Sound] {
             Devices state;
-            ReadAudioDevices(state);
-            return [this, data = std::move(state)]() mutable {
+            ReadAudioDevices(state, mixer);
+            return [this, data = std::move(state), mixer]() mutable {
                 if (!open) return;
-                ResetInteraction();
+                if (view.page == Page::Sound || (mixer && view.mixer)) ResetInteraction();
                 view.devices.output = std::move(data.output);
                 view.devices.outputs = std::move(data.outputs);
-                view.devices.mixer = std::move(data.mixer);
-                Resize();
+                if (mixer) view.devices.mixer = std::move(data.mixer);
+                if (view.page == Page::Sound) Resize();
+                else Invalidate();
             };
         });
     }
     void ReadPower() {
-        backend->Queue(hwnd, {}, [this] {
+        const auto request = ++powerRequest;
+        backend->Queue(hwnd, {}, [this, request] {
             auto power = ReadPowerOptions();
-            return [this, data = std::move(power)]() mutable {
-                if (!open) return;
-                ResetInteraction();
+            return [this, request, data = std::move(power)]() mutable {
+                if (!open || request != powerRequest) return;
+                cachedPower = data;
+                powerChecked = data.mode || !data.plans.empty() ? GetTickCount64() : 0;
+                if (view.page == Page::Power) ResetInteraction();
                 view.devices.power = std::move(data);
-                Resize();
+                if (view.page == Page::Power) Resize();
+                else Invalidate();
             };
         });
     }
@@ -606,6 +1672,7 @@ struct QuickPanel::Impl {
         Invalidate();
     }
     void Navigate(Page page) {
+        updatePowerRequested = false;
         KillTimer(hwnd, RefreshWifi);
         ++wirelessRequest;
         ++detailRequest;
@@ -618,7 +1685,12 @@ struct QuickPanel::Impl {
         view.reading = false;
         view.page = page;
         view.menu = {};
-        if (page == Page::Main) view.RestoreTiles(anchor.quickTileOrder);
+        view.sliderWheel = {};
+        view.adjusting = Cmd::Empty;
+        if (page == Page::Main) {
+            view.RestoreTiles(anchor.quickTileOrder);
+            ReadBrightness();
+        }
         view.category.clear();
         EnterTray();
         view.scroll = 0;
@@ -630,22 +1702,74 @@ struct QuickPanel::Impl {
         else if (page == Page::Power) ReadPower();
         LoadControls();
     }
-    void ReadBrightness() {
-        const auto id = ++brightnessRequest;
-        view.readingBrightness = true;
-        backend->Async(hwnd, [this, screen = monitor, id] {
-            const auto value = ScreenBrightness(screen);
-            return [this, value, id] {
-                if (!open || id != brightnessRequest) return;
-                view.readingBrightness = false;
-                view.devices.brightness = value;
-                Invalidate();
+    void PreferDisplay() {
+        if (displayChosen || screens.empty() || screens.front().internal) return;
+        for (unsigned i = 0; i < screens.size(); ++i) {
+            if (screens[i].monitor == monitor) { selectedScreen = i; return; }
+        }
+    }
+    void ShowDisplay() {
+        view.displayIndex = selectedScreen;
+        if (view.displayNames.size() != screens.size()) {
+            view.displayNames.clear();
+            for (const auto& display : screens) view.displayNames.push_back(display.name);
+        }
+        const auto* level = selectedScreen < levels.size() ? &levels[selectedScreen] : nullptr;
+        view.devices.brightness = level ? level->value : std::nullopt;
+        view.readingBrightness = level ? level->busy : discovering;
+    }
+    void TransferLevel(unsigned index) {
+        auto& level = levels[index];
+        if (level.busy) return;
+        const auto target = level.Begin();
+        light->Async(hwnd, [this, index, screen = screens[index].monitor, target] {
+            const auto result = ScreenBrightness(screen, target);
+            return [this, index, result, target] {
+                auto& completed = levels[index];
+                completed.Finish(result, GetTickCount64());
+                if (completed.pending) TransferLevel(index);
+                if (open && view.page == Page::Main && selectedScreen == index) {
+                    if (target && !result) view.message = L"显示器未接受亮度调节";
+                    ShowDisplay();
+                    Invalidate();
+                }
             };
         });
     }
+    void ReadBrightness(bool force = false) {
+        if (!screens.empty()) {
+            if (force || levels[selectedScreen].Due(GetTickCount64())) TransferLevel(selectedScreen);
+        } else if (!discovering) {
+            discovering = true;
+            light->Async(hwnd, [this, preferred = monitor] {
+                auto data = BrightnessDisplays(preferred);
+                return [this, data = std::move(data)]() mutable {
+                    discovering = false;
+                    screens = std::move(data);
+                    levels.resize(screens.size());
+                    PreferDisplay();
+                    if (open && view.page == Page::Main) {
+                        if (!screens.empty()) TransferLevel(selectedScreen);
+                        ShowDisplay();
+                        Invalidate();
+                    }
+                };
+            });
+        }
+        ShowDisplay();
+    }
+    void ResetDisplays() {
+        if (light) light->Begin(); // Reject results for reused HMONITOR handles.
+        screens.clear();
+        levels.clear();
+        selectedScreen = 0;
+        displayChosen = false;
+        discovering = false;
+        view.displayNames.clear();
+    }
     void Fetch() {
         ReadBrightness();
-        ReadPower();
+        if (!powerChecked || GetTickCount64() - powerChecked >= 15000) ReadPower();
         ReadSound();
         RefreshRadios();
         LoadControls();
@@ -666,6 +1790,8 @@ struct QuickPanel::Impl {
         const bool plan = target.command == Cmd::Plan;
         if (plan ? target.index >= view.devices.power.plans.size() : target.index >= 3) return;
         const auto id = plan ? view.devices.power.plans[target.index].id : GUID{};
+        powerChecked = 0;
+        ++powerRequest;
         backend->Queue(hwnd, target, [this, plan, id, index = target.index] {
             const bool ok = plan ? ApplyPowerPlan(id) : ApplyPowerMode(static_cast<PowerMode>(index));
             return [this, ok] {
@@ -772,21 +1898,45 @@ struct QuickPanel::Impl {
     void ProjectStart() {
         ResetInteraction();
         if (!view.HasPopup() && view.scroll > 0) surface.Scroll(view, -view.scrollLimit);
-        if (view.search.empty()) {
-            if (hwnd) KillTimer(hwnd, StartFileSearch);
-            ++fileSearchSeq;
+        if (start.filesQuery != view.search) {
+            fileSearch.Cancel();
+            fileSearch = FileSearchCancel{};
             start.files.clear();
-            start.filesQuery.clear();
-        } else if (start.filesQuery != view.search) {
-            if (hwnd) {
-                KillTimer(hwnd, StartFileSearch);
-                SetTimer(hwnd, StartFileSearch, 140, nullptr);
-            }
+            start.filesQuery = view.search;
+            KillTimer(hwnd, StartFileSearch);
+            view.fileReads = !view.search.empty() && SetTimer(hwnd, StartFileSearch, 140, nullptr) ? 2u : 0u;
         }
         start.Project(anchor, view);
         Invalidate();
     }
+    void SearchFiles() {
+        KillTimer(hwnd, StartFileSearch);
+        if (!open || view.page != Page::Start || view.search.empty() || !view.fileReads) return;
+        const auto stop = fileSearch;
+        for (const auto source : {FileSource::Folders, FileSource::Index}) {
+            backend->Async(hwnd, [this, source, stop, query = view.search] {
+                std::vector<StartFileResult> results;
+                try { results = SearchStartFiles(query, source, stop); } catch (...) {}
+                return [this, stop, data = std::move(results)]() mutable {
+                    if (stop.Cancelled() || !open || view.page != Page::Start || !view.fileReads) return;
+                    --view.fileReads;
+                    if (!data.empty()) {
+                        MergeStartFiles(start.files, std::move(data));
+                        ResetInteraction();
+                        start.Project(anchor, view);
+                    }
+                    Invalidate();
+                };
+            });
+        }
+    }
+    void ResumeResults() {
+        if (!deferredResults || GetCapture() == hwnd || (view.page == Page::Start && view.menu.Open())) return;
+        if (open) PostMessageW(hwnd, Results, *deferredResults, 0);
+        deferredResults.reset();
+    }
     void RefreshPopup(Target focus = {}) {
+        ResumeResults();
         if (view.HasPopup()) CancelComposition();
         ResetInteraction();
         if (view.page == Page::Start) ImmAssociateContext(hwnd, view.HasPopup() ? nullptr : defaultIme);
@@ -844,6 +1994,22 @@ struct QuickPanel::Impl {
         if (!view.Find(choice) || changing) return;
         if (view.menu.owner.command == Cmd::SessionMenu) {
             switch (choice.command) {
+            case Cmd::UpdateRestart: case Cmd::UpdateShutDown:
+                if (!view.updatePending) return;
+                // Revalidate on the MTA. Closing the panel invalidates this
+                // generation, so a late completion cannot power off the PC.
+                DismissPopup(false);
+                if (!open) return;
+                updatePowerRequested = true;
+                backend->Async(hwnd, [this, command = choice.command] {
+                    const bool pending = WindowsUpdatePending();
+                    return [this, command, pending] {
+                        if (!open || !std::exchange(updatePowerRequested, false)) return;
+                        Hide();
+                        ExecuteSessionCommand(hwnd, command, pending);
+                    };
+                });
+                return;
             case Cmd::SessionLock: case Cmd::SessionSleep: case Cmd::SessionSignOut:
             case Cmd::SessionRestart: case Cmd::SessionShutDown:
                 Hide();
@@ -871,8 +2037,10 @@ struct QuickPanel::Impl {
             const auto* app = start.Resolve(view, choice.index);
             const bool dockPinned = (view.start[choice.index].menuFlags & AppMenuFlags::DockPinned) != 0;
             view.menu = {};
-            const bool saved = app && !app->filePath.empty() && anchor.setDockPin &&
-                               anchor.setDockPin(app->filePath, !dockPinned);
+            const auto target = app ? app->DockTarget() : std::wstring{};
+            const auto save = anchor.setDockPin;
+            const bool saved = !target.empty() && save && save(target, !dockPinned);
+            if (!open || view.page != Page::Start) return;
             view.message = saved ? (dockPinned ? L"已从 Dock 取消固定" : L"已固定到 Dock")
                                  : L"未能更新 Dock 固定项";
             if (saved) start.Project(anchor, view);
@@ -1025,6 +2193,20 @@ struct QuickPanel::Impl {
         });
     }
     bool SearchActive() const { return open && view.page == Page::Start && !view.HasPopup(); }
+    void PasteSearch() {
+        if (!SearchActive() || composing || !OpenClipboard(hwnd)) return;
+        std::wstring text;
+        if (const auto data = GetClipboardData(CF_UNICODETEXT)) {
+            const auto size = std::min<std::size_t>(128, GlobalSize(data) / sizeof(wchar_t));
+            if (const auto* value = static_cast<const wchar_t*>(GlobalLock(data))) {
+                const auto* end = std::find_if(value, value + size, [](wchar_t c) { return c < L' '; });
+                text.assign(value, end);
+                GlobalUnlock(data);
+            }
+        }
+        CloseClipboard();
+        if (StartPage::CommitText(view, text)) ProjectStart();
+    }
     void CancelComposition() {
         highSurrogate = 0;
         if (!std::exchange(composing, false) && view.preedit.empty()) return;
@@ -1097,7 +2279,8 @@ struct QuickPanel::Impl {
         const auto target = MonitorFromRect(&next.capsule, MONITOR_DEFAULTTONEAREST);
         const auto page = next.background ? Page::Background : next.entry;
         next.entry = page;
-        const bool sameAnchor = monitor == target && SameRect(next.capsule, anchor.capsule) &&
+        const bool sameOwner = page != Page::Start && next.statusOwner && next.statusOwner == anchor.statusOwner;
+        const bool sameAnchor = monitor == target && (sameOwner || SameRect(next.capsule, anchor.capsule)) &&
                                 (page == Page::Start) == (anchor.entry == Page::Start);
         if (open && sameAnchor) {
             if (anchor.entry != page) {
@@ -1133,6 +2316,12 @@ struct QuickPanel::Impl {
             view.message = L"正在读取应用…";
         }
         view.page = page;
+        if (page == Page::Main) {
+            PreferDisplay();
+            if (powerChecked) view.devices.power = cachedPower;
+            ShowDisplay();
+            if (screens.empty()) view.readingBrightness = true;
+        }
         view.RestoreTiles(anchor.quickTileOrder);
         view.layout = anchor.layout;
         EnterTray();
@@ -1151,6 +2340,9 @@ struct QuickPanel::Impl {
         changedAt = AnimationSeconds();
         if (!Paint(true)) { Hide(); return false; }
         if (!open) return true;
+        // Sample native flyouts only once Smooth is ready to present, and only
+        // cancel matching anchor guards / latch transition after it is visible.
+        NativeFlyoutState nativeState = QueryNativeFlyoutState();
         visible = true;
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW);
         if (!open) return true;
@@ -1159,6 +2351,10 @@ struct QuickPanel::Impl {
         SetForegroundWindow(hwnd);
         if (!open) return true;
         if (!IsWindowVisible(hwnd) || !IsWindowVisible(visual)) { Hide(); return true; }
+        if (nativeState.overflow || nativeState.quickSettings) {
+            CancelNativeFlyoutGuards(nativeState);
+        }
+        nativeFlyoutTransition.BeginOpen(nativeState, GetForegroundWindow() == hwnd);
         if ((!resume || page == Page::Start) && anchor.expanded) anchor.expanded(true);
         if (page == Page::Main) Fetch();
         else if (page == Page::Start) LoadStart();
@@ -1171,6 +2367,9 @@ struct QuickPanel::Impl {
         queued = false;
         if (!open) return true;
         if ((!arranged && !Layout()) || !open || !surface.Present(view, geometry)) return false;
+        if (std::exchange(revealUpcoming, false) && view.page == Page::Clock && view.clock.agenda &&
+            view.clock.upcomingIndex >= 0)
+            surface.Scroll(view, view.clock.upcomingIndex * 40.f - view.scroll);
         pendingStartIcons = false;
         if (composing && SearchActive()) PositionCandidates();
         LoadIcons();
@@ -1199,22 +2398,20 @@ struct QuickPanel::Impl {
     }
     void Slider(Target t, int next) {
         next = std::clamp(next, 0, 100);
+        if (t.command == Cmd::Volume || t.command == Cmd::Brightness) {
+            view.adjusting = t.command;
+            SetTimer(hwnd, SliderFeedback, 1000, nullptr);
+            Invalidate();
+        }
         if (t.command == Cmd::Volume && view.status.audioAvailable) {
+            view.status.audioVolume = next;
+            view.status.audioMuted = next == 0;
             if (perform) perform(Cmd::Volume, next);
-        } else if (t.command == Cmd::Brightness && view.devices.brightness) {
+        } else if (t.command == Cmd::Brightness && view.devices.brightness && selectedScreen < levels.size()) {
             if (*view.devices.brightness == next) return;
-            view.devices.brightness = next;
-            const auto id = ++brightnessRequest;
-            backend->Queue(hwnd, t, [this, screen = monitor, next, id] {
-                const auto set = ScreenBrightness(screen, next);
-                return [this, set, id] {
-                    if (!open || id != brightnessRequest) return;
-                    view.readingBrightness = false;
-                    view.devices.brightness = set;
-                    if (!set) view.message = L"显示器未接受亮度调节";
-                    Invalidate();
-                };
-            });
+            levels[selectedScreen].Request(next);
+            TransferLevel(selectedScreen);
+            ShowDisplay();
         } else if (t.command == Cmd::Channel && t.index < view.devices.mixer.size()) {
             auto& app = view.devices.mixer[t.index];
             if (app.volume == next && !app.muted) return;
@@ -1252,7 +2449,10 @@ struct QuickPanel::Impl {
         case Cmd::CalendarToday: page.Today(); break;
         case Cmd::CalendarPick: if (!page.Pick(t.index)) return; break;
         case Cmd::CalendarExpand: page.expanded = !page.expanded; break;
-        case Cmd::ClockTab: page.agenda = t.index != 0; break;
+        case Cmd::ClockTab:
+            page.agenda = t.index != 0;
+            revealUpcoming = t.index == 2;
+            break;
         case Cmd::TimeSettings: Hide(); OpenPage(L"ms-settings:dateandtime"); return;
         case Cmd::NotificationAccess:
             if (dock_sources::RequestNotificationAccess()) {
@@ -1267,12 +2467,21 @@ struct QuickPanel::Impl {
             const auto* note = t.command == Cmd::NotesClear ? nullptr : page.notes->Find(t.index);
             if (!note && t.command != Cmd::NotesClear) return;
             if (note && t.command == Cmd::NoteOpen) {
-                backend->Async(hwnd, [this, id = note->appId] {
-                    const bool activated = dock_sources::ActivateNotificationApp(id);
-                    return [this, activated] {
-                        if (!open || view.page != Page::Clock) return;
-                        if (activated) Close();
-                        else InvokeClock({Cmd::NotificationCenter});
+                // The shell can take a moment to resolve a desktop sender.
+                // A repeated click must not start a second copy of the app.
+                if (std::exchange(openingNote, true)) return;
+                backend->Async(hwnd, [this, app = note->appId, id = note->id, created = note->created, epoch = detailRequest] {
+                    bool activated = false;
+                    try { activated = dock_sources::ActivateNotificationApp(app); } catch (...) {}
+                    return [this, activated, id, created, epoch] {
+                        if (!open || view.page != Page::Clock || epoch != detailRequest) return;
+                        openingNote = false;
+                        if (activated) { Close(); return; }
+                        const auto* current = view.clock.notes ? view.clock.notes->Find(id) : nullptr;
+                        if (current && current->created == created) {
+                            view.clock.failedNote = id;
+                            Invalidate();
+                        }
                     };
                 });
             } else anchor.notifications->Dismiss(*page.notes, note);
@@ -1293,6 +2502,17 @@ struct QuickPanel::Impl {
             return;
         }
         case Cmd::Transport:
+            if ((t.index == 3 || t.index == 4) && page.track.canOpen && anchor.media.open) {
+                const auto activate = anchor.media.open;
+                const auto track = page.track;
+                if (activate(track)) Close();
+                else if (open) {
+                    page.nextTrackRead = 0;
+                    page.track.canOpen = false;
+                    Invalidate();
+                }
+                return;
+            }
             if (anchor.media.control && !page.track.id.empty() && t.index <= static_cast<unsigned>(MediaButton::Next)) {
                 anchor.media.control(page.track, static_cast<MediaButton>(t.index));
                 page.nextTrackRead = 0;
@@ -1310,7 +2530,7 @@ struct QuickPanel::Impl {
         RefreshCalendar(keyFocus.command == Cmd::CalendarPick);
     }
     void Invoke(Target t, TrayClick click = TrayClick::Left, std::optional<POINT> point = std::nullopt) {
-        if (!open || t.IsSlider() || t.command == Cmd::Empty) return;
+        if (!open || updatePowerRequested || t.IsSlider() || t.command == Cmd::Empty) return;
         if (view.menu.Open()) {
             if (click == TrayClick::Left) ChooseMenu(t);
             return;
@@ -1342,8 +2562,19 @@ struct QuickPanel::Impl {
         case Cmd::MenuDockPin: case Cmd::MenuOpenLocation: case Cmd::MenuUninstall: case Cmd::MenuMoreOptions:
         case Cmd::SessionLock: case Cmd::SessionSleep: case Cmd::SessionSignOut: case Cmd::SessionRestart:
         case Cmd::SessionShutDown:
+        case Cmd::UpdateRestart: case Cmd::UpdateShutDown:
             return; // Never forward stale submenu actions to the Dock.
         case Cmd::StartSearch: keyFocus = {}; SetFocus(hwnd); return;
+        case Cmd::WindowsStart:
+            if (view.page == Page::Start && !view.HasPopup() && view.Find(t) && call) {
+                call(command, 0);
+                // The owner hides this panel before opening native Start.
+                if (open && view.page == Page::Start) {
+                    view.message = L"未能打开原生开始菜单";
+                    Invalidate();
+                }
+            }
+            return;
         case Cmd::ClearSearch: CancelComposition(); view.search.clear(); ProjectStart(); return;
         case Cmd::RefreshUsage:
             view.message.clear();
@@ -1369,7 +2600,7 @@ struct QuickPanel::Impl {
         case Cmd::Connect: if (secret) Join(joining); return;
         case Cmd::Back: if (secret) { CancelJoin(); return; } Navigate(anchor.background ? Page::Background : Page::Main); return;
         case Cmd::Screenshot: launch(L"ms-screenclip:"); return;
-        case Cmd::RetryBrightness: view.message.clear(); ReadBrightness(); break;
+        case Cmd::RetryBrightness: view.message.clear(); ReadBrightness(true); break;
         case Cmd::Picker: Hide(); PickScreenColor(hwnd); return;
         case Cmd::SoundPage: Navigate(Page::Sound); return;
         case Cmd::Power: Navigate(Page::Power); return;
@@ -1379,11 +2610,27 @@ struct QuickPanel::Impl {
         case Cmd::Mode: case Cmd::Plan: ChangePower(t); break;
         case Cmd::Network: ChooseNetwork(t); break;
         case Cmd::ChannelMute: MuteChannel(t); break;
+        case Cmd::SelectDisplay:
+            if (!view.displays || t.index >= screens.size()) return;
+            displayChosen = true;
+            selectedScreen = t.index;
+            view.sliderWheel = {};
+            view.adjusting = Cmd::Empty;
+            view.message.clear();
+            ReadBrightness();
+            [[fallthrough]];
+        case Cmd::Displays:
         case Cmd::Mixer:
             ResetInteraction();
-            view.mixer = !view.mixer;
+            view.displays = command == Cmd::Displays && !view.displays;
+            view.mixer = command == Cmd::Mixer && !view.mixer;
             view.scroll = 0;
-            if (!view.mixer && !changing) LoadControls();
+            if (view.mixer) {
+                view.devices.mixer.clear();
+                ReadSound();
+            }
+            else if (view.displays) ReadBrightness();
+            else if (!changing) LoadControls();
             break;
         case Cmd::Appearance: darkOverride = view.theme.dark = !view.theme.dark; break;
         case Cmd::Bluetooth: case Cmd::Wifi: {
@@ -1432,6 +2679,10 @@ struct QuickPanel::Impl {
         case Cmd::Option: InvokeControl(t); return;
         case Cmd::Lock: Hide(); LockWorkStation(); return;
         case Cmd::Quiet: case Cmd::Focus: case Cmd::Mute:
+            if (command == Cmd::Mute && view.adjusting == Cmd::Volume) {
+                view.adjusting = Cmd::Empty;
+                KillTimer(hwnd, SliderFeedback);
+            }
             if (call) call(command, command == Cmd::Focus && view.page == Page::Clock ? view.clock.minutes : 0);
             break;
         default:
@@ -1459,6 +2710,7 @@ struct QuickPanel::Impl {
             return; // No capture, so this gesture's button-up cannot click through.
         }
         if (message == WM_MOUSEMOVE) {
+            trayLaunch.left = 0;
             if (GetCapture() == hwnd && releaseButton == WM_LBUTTONUP &&
                 (view.MovingTile() || view.TileSlot(view.pressed) != PanelView::NoTile)) {
                 DragQuickTile(hit, point);
@@ -1470,13 +2722,30 @@ struct QuickPanel::Impl {
                 if (const auto* spot = view.Find(view.pressed)) Slider(view.pressed, spot->Percentage(x));
             }
             if (hit.command == Cmd::Empty && view.MenuDivider(x, y)) return;
+            if (hit.command == Cmd::Tray && !drag.Started() && GetCapture() != hwnd) {
+                trayPointer = point;
+                const auto now = GetTickCount64();
+                if (flyout.Active() && hit.index < view.devices.tray.size() &&
+                    view.devices.tray[hit.index].registration == flyout.token && now - flyout.lastMove >= 50 &&
+                    (point.x != flyout.point.x || point.y != flyout.point.y)) {
+                    flyout.point = point;
+                    flyout.lastMove = now;
+                    if (flyout.owner == tray_preview::Owner::WeChat)
+                        SetTrayAnchor(view.devices.tray[hit.index], hit, nullptr, &flyout);
+                    tray.Hover(flyout.token, TrayHover::Move, flyout.CallbackPoint(point));
+                }
+            }
             if (!drag.Started() && !(view.hovered == hit)) {
                 view.hovered = hit;
                 surface.Input(Feedback::Hover, view.Place(hit));
                 const UINT delay = tipShown ? TrayTipSwitchMs : TrayTipDelayMs;
-                CancelTip();
-                if (open && ShowsTray() && hit.command == Cmd::Tray && !trackingMenu && GetCapture() != hwnd)
-                    SetTimer(hwnd, TrayTip, delay, nullptr);
+                CancelTip(true);
+                if (open && ShowsTray() && hit.command == Cmd::Tray && !trackingMenu && GetCapture() != hwnd) {
+                    const auto* item = HoveredIcon();
+                    if (item && flyout.Active() && item->registration != flyout.token) StopFlyout(true);
+                    SetTimer(hwnd, TrayTip, item && item->pid ? TrayNativeDwellMs : delay, nullptr);
+                } else if (view.page == Page::Main && (hit.command == Cmd::Displays || hit.command == Cmd::Mixer))
+                    SetTimer(hwnd, TrayTip, 400, nullptr);
             }
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
             TrackMouseEvent(&track);
@@ -1509,6 +2778,7 @@ struct QuickPanel::Impl {
         }
     }
     void FocusTarget(Target t) {
+        CancelTip();
         if (view.page == Page::Start || view.menu.Open()) {
             if (!surface.Focus(view, t)) t = {};
             LoadIcons();
@@ -1599,6 +2869,10 @@ struct QuickPanel::Impl {
                 return;
             }
         } else if (view.page == Page::Start) {
+            if (key == 'V' && GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_MENU) >= 0) {
+                if (!repeat) PasteSearch();
+                return;
+            }
             if (key == VK_BACK) return; // WM_CHAR handles deletion, including UTF-16 pairs.
             if (key == VK_ESCAPE && !view.search.empty()) { view.search.clear(); ProjectStart(); return; }
             if (key == VK_RETURN && !view.Find(keyFocus)) {
@@ -1610,11 +2884,15 @@ struct QuickPanel::Impl {
             if (key == VK_SPACE && !spaceAction) return;
         }
         if (key == VK_ESCAPE || key == VK_BACK) {
+            if (view.page == Page::Main && (view.displays || view.mixer)) {
+                Invoke({view.displays ? Cmd::Displays : Cmd::Mixer});
+                return;
+            }
             if (open && view.page != anchor.entry) Navigate(anchor.entry);
             else if (key == VK_ESCAPE) Close();
             return;
         }
-        if (open && (key == VK_PRIOR || key == VK_NEXT) && view.page == Page::Main && !view.mixer) {
+        if (open && (key == VK_PRIOR || key == VK_NEXT) && view.ShowingTiles()) {
             TurnTiles(key == VK_NEXT ? 1 : -1);
             return;
         }
@@ -1648,6 +2926,17 @@ struct QuickPanel::Impl {
         if (!self) return DefWindowProcW(window, msg, w, l);
         switch (msg) {
         case TrayChanged:
+            if (!w && l == 1) {
+                // Membership changes are independent of icon repaint messages.
+                // Bound the delay even when many applications register in a row.
+                if (self->trayPrograms && !self->programsQueued)
+                    self->programsQueued = SetTimer(window, TrayPrograms, 32, nullptr) != 0;
+                return 0;
+            }
+            if (w && l && self->trayAttention) {
+                const auto item = self->tray.Describe(static_cast<std::uint64_t>(l));
+                if (item.registration && item.pid == w) self->trayAttention(item);
+            }
             if (!self->open || !self->ShowsTray()) return 0;
             self->trayPending = true;
             if (self->open && self->ShowsTray()) SetTimer(window, TrayRefresh, 32, nullptr);
@@ -1655,10 +2944,14 @@ struct QuickPanel::Impl {
         case Frame:
             if (!self->Paint()) self->Hide();
             return 0;
+        case DisplayResults:
+            if (self->light) self->light->Dispatch(w);
+            return 0;
         case Results:
             // Initial device queries can change the height and hit map.
             // Keep the layout stable until the pointer gesture has finished.
-            if (GetCapture() == window) self->deferredResults = w;
+            if (GetCapture() == window || (self->view.page == Page::Start && self->view.menu.Open()))
+                self->deferredResults = w;
             else if (self->backend) self->backend->Dispatch(w);
             return 0;
         case organizer_icon_ipc::ContextMenuFinishedMessage:
@@ -1666,25 +2959,21 @@ struct QuickPanel::Impl {
             KillTimer(window, ShellMenuGuard);
             return 0;
         case WM_TIMER:
+            if (w == TrayPrograms) {
+                KillTimer(window, TrayPrograms);
+                self->programsQueued = false;
+                if (self->trayPrograms) self->trayPrograms(self->tray.Programs());
+                return 0;
+            }
+            if (w == SliderFeedback) {
+                if (self->sliding) return 0;
+                KillTimer(window, SliderFeedback);
+                self->view.adjusting = Cmd::Empty;
+                self->Invalidate();
+                return 0;
+            }
             if (w == StartFileSearch) {
-                KillTimer(window, StartFileSearch);
-                if (self->open && self->view.page == Page::Start && !self->view.search.empty()) {
-                    const auto seq = ++self->fileSearchSeq;
-                    const auto query = self->view.search;
-                    self->backend->Async(window, [self, seq, query] {
-                        std::vector<StartFileResult> results;
-                        try { results = SearchStartFiles(query, 18); } catch (...) {}
-                        return [self, seq, query, data = std::move(results)]() mutable {
-                            if (!self->open || self->view.page != Page::Start ||
-                                seq != self->fileSearchSeq || self->view.search != query) return;
-                            self->start.files = std::move(data);
-                            self->start.filesQuery = query;
-                            self->start.Project(self->anchor, self->view);
-                            self->Invalidate();
-                            self->LoadIcons();
-                        };
-                    });
-                }
+                self->SearchFiles();
                 return 0;
             }
             if (w == ShellMenuGuard) {
@@ -1706,17 +2995,13 @@ struct QuickPanel::Impl {
                 return 0;
             }
             if (w == TrayMenu) { self->CheckTrayMenu(true); return 0; }
-            if (w == TrayTip) {
-                KillTimer(window, TrayTip);
-                if (self->open && self->visible && self->ShowsTray() && !self->drag.Started() &&
-                    !self->trackingMenu && GetCapture() != window && self->view.hovered.command == Cmd::Tray) {
-                    if (self->surface.ShowTip(self->view, self->view.hovered)) {
-                        self->tipShown = true;
-                        SetTimer(window, Settle, self->reduced ? 1 : 260, nullptr);
-                    }
-                }
+            if (w == TrayLaunchWatch) { self->WatchTrayLaunch(); return 0; }
+            if (w == TrayClickExpiry) {
+                if (!self->firstClick.Waiting(GetTickCount64())) self->ExpireClick();
                 return 0;
             }
+            if (w == TrayTip) { self->ShowTrayTip(); return 0; }
+            if (w == TrayHoverWatch) { self->WatchFlyout(); return 0; }
             if (w == TrayInventory) {
                 if (!self->open || !self->ShowsTray()) KillTimer(window, TrayInventory);
                 else if (!self->trackingMenu && GetCapture() != window) self->tray.RefreshExplorer();
@@ -1748,14 +3033,36 @@ struct QuickPanel::Impl {
         case WM_ACTIVATE:
             if (self->trackingMenu) self->CheckTrayMenu(false);
             else if (self->shellMenuOpen) {}
-            else if (LOWORD(w) == WA_INACTIVE &&
-                     (self->view.page != Page::Start || reinterpret_cast<HWND>(l) != self->visual)) self->Close(true);
+            else if (LOWORD(w) != WA_INACTIVE) {
+                self->trayFocusLostAt = 0;
+                self->firstClick.lostFocus = false;
+                self->nativeFlyoutTransition.NoteForeground();
+                if (self->trayLaunch.watching) self->EndTrayLaunch();
+            }
+            else if (self->HandoffToFlyout(reinterpret_cast<HWND>(l))) return 0;
+            else if (self->HandoffToLaunch(reinterpret_cast<HWND>(l))) return 0;
+            else if (self->ShowsTray() && self->firstClick.Waiting(GetTickCount64())) self->firstClick.lostFocus = true;
+            else if (self->view.page != Page::Start || reinterpret_cast<HWND>(l) != self->visual) self->Close(true);
             return 0;
         case WM_CANCELMODE:
+            if (self->trackingMenu) { self->CheckTrayMenu(false); return 0; }
             if (self->view.MovingTile() && GetCapture() == window) { ReleaseCapture(); return 0; }
+            if (self->HandoffToFlyout(nullptr) || self->HandoffToLaunch(nullptr)) return 0;
             [[fallthrough]];
-        case WM_CLOSE: case WM_DISPLAYCHANGE:
+        case WM_CLOSE:
             self->Hide(); return 0;
+        case WM_DISPLAYCHANGE:
+            self->ResetDisplays();
+            self->Hide(); return 0;
+        case WM_POWERBROADCAST:
+            if (w == PBT_APMRESUMEAUTOMATIC) {
+                self->ResetDisplays();
+                if (self->open && self->view.page == Page::Main) {
+                    self->ReadBrightness();
+                    self->Invalidate();
+                }
+            }
+            break;
         case WM_DPICHANGED:
             if (self->open && IsWindowVisible(window)) self->Hide();
             return 0;
@@ -1771,10 +3078,7 @@ struct QuickPanel::Impl {
                 self->Invalidate();
             }
             KillTimer(window, TrayScroll);
-            if (self->deferredResults) {
-                if (self->open) PostMessageW(window, Results, *self->deferredResults, 0);
-                self->deferredResults.reset();
-            }
+            self->ResumeResults();
             if (self->trayPending && self->open && self->ShowsTray()) SetTimer(window, TrayRefresh, 32, nullptr);
             self->scrollStep = 0;
             if (self->drag.Started()) {
@@ -1788,8 +3092,9 @@ struct QuickPanel::Impl {
             self->surface.Input(Feedback::Release);
             return 0;
         case WM_MOUSELEAVE:
+            if (self->trayLaunch.until && !self->trayLaunch.left) self->trayLaunch.left = GetTickCount64();
             self->view.hovered = {};
-            self->CancelTip();
+            self->CancelTip(true);
             self->surface.Input(Feedback::Hover);
             return 0;
         case WM_MBUTTONDOWN: case WM_MBUTTONUP:
@@ -1836,8 +3141,25 @@ struct QuickPanel::Impl {
                 }
             } else if (msg == WM_MOUSEHWHEEL) return 0;
             else if (hit.IsSlider()) {
-                if (const auto* spot = self->view.Find(hit)) self->Slider(hit, spot->value + (up ? 2 : -2));
+                const int steps = self->view.sliderWheel.Steps(hit, GET_WHEEL_DELTA_WPARAM(w));
+                if (!steps) return 0;
+                const auto& panel = self->view;
+                if (hit.command == Cmd::Volume) {
+                    if (!panel.status.audioMuted || steps > 0)
+                        self->Slider(hit, (panel.status.audioMuted ? 0 : panel.status.audioVolume) + steps);
+                }
+                else if (hit.command == Cmd::Brightness && panel.devices.brightness)
+                    self->Slider(hit, *panel.devices.brightness + steps);
+                else if (hit.command == Cmd::Channel && hit.index < panel.devices.mixer.size()) {
+                    const auto& app = panel.devices.mixer[hit.index];
+                    if (!app.muted || steps > 0) self->Slider(hit, (app.muted ? 0 : app.volume) + steps);
+                }
             } else if (!self->sliding && self->surface.Scroll(self->view, up ? -56.f : 56.f)) {
+                if (self->ShowsTray()) {
+                    self->ExpireClick();
+                    if (!self->open) return 0;
+                    self->tray.ClearAnchor();
+                }
                 self->keyFocus = self->view.hovered = {};
                 self->CancelTip();
                 self->surface.Input(Feedback::Hover);
@@ -1861,6 +3183,9 @@ struct QuickPanel::Impl {
             self->composing = false;
             self->view.preedit.clear();
             self->Invalidate();
+            return 0;
+        case WM_PASTE:
+            self->PasteSearch();
             return 0;
         case WM_CHAR:
             if (self->suppressPopupChar && (w == VK_BACK || w == VK_SPACE)) {
@@ -1891,15 +3216,23 @@ struct QuickPanel::Impl {
 };
 
 QuickPanel::QuickPanel() = default;
-bool QuickPanel::StartTray() {
+bool QuickPanel::StartTray(std::function<void(const TrayItem&)> attention,
+                           std::function<void(const std::vector<std::wstring>&)> programs) {
     if (!impl_) impl_ = std::make_unique<Impl>();
+    impl_->trayAttention = std::move(attention);
+    impl_->trayPrograms = std::move(programs);
     return impl_->Create() && impl_->tray.Start(impl_->hwnd, TrayChanged);
 }
 void QuickPanel::StopTray() {
     if (!impl_) return;
     if (impl_->visible) impl_->Hide();
+    impl_->ResetFlyout(true);
     impl_->tray.Stop();
+    impl_->trayAttention = {};
+    impl_->trayPrograms = {};
+    impl_->programsQueued = false;
     if (impl_->hwnd) {
+        KillTimer(impl_->hwnd, TrayPrograms);
         MSG stale{};
         while (PeekMessageW(&stale, impl_->hwnd, TrayChanged, TrayChanged, PM_REMOVE)) {}
     }
@@ -1909,6 +3242,7 @@ void QuickPanel::ToggleNative(const PanelAnchor& origin) {
     if (!impl_->Create()) return;
     // The OS may spend over a second waiting for Explorer. Serialize both
     // native flyouts off the UI thread and supersede unstarted requests.
+    if (impl_->open) impl_->Close();
     impl_->backend->Begin();
     impl_->backend->Queue(impl_->hwnd, {}, [origin]() -> std::function<void()> {
         auto r = origin.capsule;
@@ -1946,7 +3280,20 @@ void QuickPanel::Hide() {
     else if (impl_ && impl_->backend) impl_->backend->Begin();
 }
 bool QuickPanel::Visible() const { return impl_ && impl_->visible && IsWindowVisible(impl_->hwnd); }
-bool QuickPanel::Contains(POINT p) const { return Visible() && PtInRect(&impl_->destination, p); }
+bool QuickPanel::IsTrayPopup(HWND window) const {
+    return impl_ && (impl_->flyout.Owns(window) || impl_->IsRetiringWindow(window) ||
+                     (impl_->trackingMenu && impl_->menuWindow.Matches(window)));
+}
+bool QuickPanel::Contains(POINT p) const {
+    if (!Visible()) return false;
+    if (PtInRect(&impl_->destination, p)) return true;
+    if (!impl_->flyout.Active() && !impl_->trackingMenu) return false;
+    const HWND under = WindowFromPoint(p);
+    if (impl_->trackingMenu && impl_->menuWindow.Matches(under)) return true;
+    if (!impl_->flyout.Active() || !impl_->flyout.Owns(under)) return false;
+    const HWND root = GetAncestor(under, GA_ROOT);
+    return IsPointOnPopupSurface(root, under, p, impl_->dpi, false, false);
+}
 bool QuickPanel::DismissToStatus(HWND owner) {
     if (!owner || !Visible() || impl_->anchor.statusOwner != owner || !impl_->anchor.expanded ||
         impl_->anchor.entry == Page::Start) return false;
@@ -1964,13 +3311,23 @@ void QuickPanel::Update(const DockSnapshot& snapshot) {
     impl_->CheckTrayMenu(false);
     if (!impl_->open) return;
     if (window_layer::Suppressed(impl_->hwnd) ||
-        (AnimationSeconds() - impl_->changedAt > .2 && (IsTrayOverflowOpen() || IsQuickSettingsOpen()))) {
+        impl_->nativeFlyoutTransition.ShouldHide(
+            AnimationSeconds() - impl_->changedAt > .2, impl_->trackingMenu,
+            QueryNativeFlyoutState(), GetForegroundWindow())) {
         Hide();
         return;
     }
     const auto& old = impl_->view.status;
     const auto& next = snapshot.status;
     const bool paletteChanged = old.usageAccent != next.usageAccent;
+    if (impl_->ShowsTray()) {
+        if (!paletteChanged && !impl_->TrayNoticesChanged(snapshot)) return;
+        impl_->SetStatus(snapshot);
+        impl_->Invalidate();
+        return;
+    }
+    const bool powerChanged = impl_->view.menu.owner.command != Cmd::SessionMenu &&
+        impl_->view.updatePending != snapshot.updatePending;
     if (impl_->view.page == Page::Clock) {
         if (impl_->RefreshClock(snapshot) || paletteChanged || old.time != next.time || old.date != next.date ||
             impl_->view.quiet != snapshot.quiet || impl_->view.focus != snapshot.focus) {
@@ -1979,10 +3336,10 @@ void QuickPanel::Update(const DockSnapshot& snapshot) {
         }
         return;
     }
-    if (impl_->view.page == Page::Start && !paletteChanged) return;
+    if (impl_->view.page == Page::Start && !paletteChanged && !powerChanged) return;
     if (impl_->view.page == Page::Usage && impl_->view.usage.lines != snapshot.usage.lines)
         impl_->view.message.clear();
-    if (!paletteChanged && old.usageRings == next.usageRings &&
+    if (!paletteChanged && !powerChanged && old.usageRings == next.usageRings &&
         (impl_->view.page != Page::Usage || (impl_->view.usage.lines == snapshot.usage.lines &&
         impl_->view.usage.refreshing == snapshot.usage.refreshing &&
         impl_->view.usage.cliUnavailable == snapshot.usage.cliUnavailable)) && old.time == next.time && old.date == next.date && old.input == next.input &&

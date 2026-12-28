@@ -69,14 +69,22 @@ fn app_items(tile: &AppTile, slot: usize) -> Vec<Item> {
 
 fn items(st: &State, menu: Menu) -> Vec<Item> {
     match menu {
-        Menu::Power => vec![
-            Some((g::LOCK, "锁定", Command::SessionLock.at(0))),
-            Some(('\u{E708}', "睡眠", Command::SessionSleep.at(0))),
-            Some(('\u{F3B1}', "注销", Command::SessionSignOut.at(0))),
-            None,
-            Some(('\u{E777}', "重启", Command::SessionRestart.at(0))),
-            Some((g::POWER, "关机", Command::SessionShutDown.at(0))),
-        ],
+        Menu::Power => {
+            let mut rows = vec![
+                Some((g::LOCK, "锁定", Command::SessionLock.at(0))),
+                Some(('\u{E708}', "睡眠", Command::SessionSleep.at(0))),
+                Some(('\u{F3B1}', "注销", Command::SessionSignOut.at(0))),
+                None,
+            ];
+            if st.update_pending {
+                rows.push(Some(('\u{E895}', "更新并重启", Command::UpdateRestart.at(0))));
+                rows.push(Some(('\u{E895}', "更新并关机", Command::UpdateShutDown.at(0))));
+                rows.push(None);
+            }
+            rows.push(Some(('\u{E777}', "重启", Command::SessionRestart.at(0))));
+            rows.push(Some((g::POWER, "关机", Command::SessionShutDown.at(0))));
+            rows
+        }
         Menu::App(slot) => app_items(&st.start.tiles[slot], slot),
     }
 }
@@ -117,7 +125,10 @@ pub fn draw(ui: &mut Ui, menu: Menu) {
         let row = a.cut_top(ROW);
         ui.spot(row, label, 11., act);
         let mut text = row.inset(11., 0.);
-        ui.p.icon(glyph, text.cut_left(16.), 14., c.dim);
+        let ink = if matches!(act.command, Command::UpdateRestart | Command::UpdateShutDown) {
+            smooth_shapes::color::rgb(if c.dark { 0xffad46 } else { 0xc05e00 })
+        } else { c.dim };
+        ui.p.icon(glyph, text.cut_left(16.), 14., ink);
         text.cut_left(12.);
         ui.text(label, text, 13., 400, c.text);
     }

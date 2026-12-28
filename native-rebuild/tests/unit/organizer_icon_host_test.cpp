@@ -249,6 +249,8 @@ void VerifyShortcutPixels(const std::wstring& target,const std::wstring& fixture
     }
     const auto customFallback=files.directory/L"shell-unavailable-custom.lnk";
     const auto targetFallback=files.directory/L"shell-unavailable-target.lnk";
+    const auto broken=files.directory/L"missing-custom.lnk";
+    WriteShortcut(broken,iconPath.wstring(),(files.directory/L"removed.ico").wstring());
     WriteShortcut(customFallback,target,iconPath.wstring());
     WriteShortcut(targetFallback,iconPath.wstring(),L"");
     OrganizerIconExtractor unavailableShell(fixture);
@@ -259,6 +261,8 @@ void VerifyShortcutPixels(const std::wstring& target,const std::wstring& fixture
         "unavailable Shell factory falls back to the shortcut custom icon without an arrow");
     Check(fallbackTarget&&fallbackTarget->pixels==expected->pixels,
         "shortcut without an explicit icon falls back to its target without launching or resolving it");
+    const auto recovered=extractor.Read(broken.wstring(),cancelled,88);
+    Check(recovered&&recovered->pixels==expected->pixels,"broken custom icon uses target before a generic Shell tile");
     const auto folder=extractor.Read(files.directory.wstring(),cancelled,88);
     if(!folder) {
         Com<IShellItemImageFactory> image;HBITMAP bitmap=nullptr;

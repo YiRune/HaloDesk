@@ -1,6 +1,7 @@
-import {toggle} from './dom.js';
+import {escapeHTML as h,toggle} from './dom.js';
 import {settingsFrame,settingsGroup,settingsSelect,syncSettingsSelect,syncSettingsControlBusy,settingsReset} from './settings-frame.js';
 import {taskbarDisplayedPreferences} from './state.js';
+import {taskbarHidingBlockedByTransparency,taskbarResetBlockedByTransparency} from './system-feature-state.js';
 import {t} from './localization.js';
 
 const errors=()=>({
@@ -36,7 +37,17 @@ const errors=()=>({
 export function taskbarStatus(state) {
   if(state.taskbarStatus==='loading')return t('正在读取任务栏设置...','Loading taskbar settings...');
   if(state.taskbarStatus==='unavailable')return t('桌面宿主未连接，任务栏设置未应用','Desktop host disconnected. Taskbar settings have not been applied.');
-  if(state.taskbarStatus==='saving')return '';
+  if(state.taskbarStatus==='saving') {
+    if(state.taskbarPending?.enabled===true)return t('正在启用任务栏美化...','Enabling taskbar appearance...');
+    if(state.taskbarPending?.enabled===false)return t('正在关闭任务栏美化并恢复原设置...','Disabling taskbar appearance and restoring original settings...');
+    if(state.taskbarPending?.transparentTaskbar===false && state.taskbarPending?.autoHideTaskbar===false && state.taskbarPending?.hideBehavior==='auto-hide')
+      return t('正在恢复任务栏隐藏设置，暂不开启透明化...','Resetting taskbar hiding settings; keeping transparency off for now...');
+    if(state.taskbarPending?.transparentTaskbar===false)return t('正在关闭任务栏透明化...','Turning off taskbar transparency...');
+    if(state.taskbarPending?.transparentTaskbar===true)return t('正在开启任务栏透明化...','Turning on taskbar transparency...');
+    if(state.taskbarPending?.autoHideTaskbar===true)return t('正在应用任务栏隐藏...','Applying taskbar hiding...');
+    if(state.taskbarPending?.autoHideTaskbar===false)return t('正在关闭任务栏隐藏并等待系统响应...','Turning off taskbar hiding and waiting for Windows...');
+    return t('正在应用任务栏设置...','Applying taskbar settings...');
+  }
   const messages=errors();
   let message=messages[state.taskbarError] || '';
   const hiding=(state.taskbar.enabled && state.taskbar.autoHideTaskbar) || state.taskbar.autoHideDemand;
@@ -61,7 +72,11 @@ export function taskbarStatus(state) {
   }
   if(hiding && !hideApplied)return t('正在等待任务栏隐藏效果确认','Waiting for taskbar hiding confirmation.');
   if(hideApplied && !state.taskbar.enabled)return hideMessage;
-  if(state.taskbarStatus==='applied')return state.taskbar.enabled?t('任务栏设置已应用','Taskbar settings applied'):t('已关闭功能，原任务栏设置已恢复','Feature disabled. Original taskbar settings restored.');
+  if(state.taskbarStatus==='applied') {
+    if(state.taskbarResetKeptTransparencyOff && state.taskbar.enabled && !state.taskbar.transparentTaskbar)
+      return t('已恢复默认隐藏设置；为避免同时重启透明化导致等待超时，任务栏透明化保持关闭，如需透明请手动开启。','Hiding defaults restored. Taskbar transparency stays off to avoid a startup wait; turn it on manually if needed.');
+    return state.taskbar.enabled?t('任务栏设置已应用','Taskbar settings applied'):t('已关闭功能，原任务栏设置已恢复','Feature disabled. Original taskbar settings restored.');
+  }
   return '';
 }
 export function taskbarNotice(state,{previousStatus,hasInlineStatus=false}={}) {
@@ -72,23 +87,37 @@ export function taskbarNotice(state,{previousStatus,hasInlineStatus=false}={}) {
 }
 export function taskbarPage(state,tab='settings') {
   const p=taskbarDisplayedPreferences(state),busy=['saving','loading'].includes(state.taskbarStatus);
+  const blocked=taskbarHidingBlockedByTransparency(state);
+  const resetBlocked=taskbarResetBlockedByTransparency(state);
   const row=(label,action,value)=>`<div class="setting-row"><label>${label}</label>${toggle(value,label,`taskbar-${action}`,busy)}</div>`;
   const body=tab==='settings'?
     settingsGroup(row(t('任务栏透明化','Taskbar transparency'),'transparent',p.transparentTaskbar))+
     settingsGroup(row(t('自动隐藏任务栏（同步系统）','Automatically hide taskbar (synced with Windows)'),'autoHide',p.autoHideTaskbar)+
       `<div class="setting-row" data-taskbar-hide-behavior ${p.autoHideTaskbar?'':'hidden'}><label>${t('隐藏行为','Hiding behavior')}</label>${settingsSelect('taskbar-hide-behavior',t('隐藏行为','Hiding behavior'),p.hideBehavior,hideBehaviorOptions(),busy || !p.autoHideTaskbar)}</div>`)+
     `${settingsReset('taskbar-reset',busy)}`:
-    `<p>${t('自动隐藏：直接调用并与 Windows 系统“自动隐藏任务栏”开关双向同步，在系统或 HaloDesk 中任一处切换都会保持一致。完全隐藏：鼠标移到边缘也不显示任务栏，退出 HaloDesk 时自动恢复可见。','Auto-hide calls and stays synced with the native Windows auto-hide taskbar setting so both sides always match. Completely hidden keeps the taskbar hidden at the edge as well and restores visibility when HaloDesk exits.')}</p><p>${t('关闭此功能或退出 Lume 时，会恢复任务栏外观与完全隐藏前的可见性；系统级自动隐藏设置会保留你的当前选择。','Disabling the feature or exiting Lume restores taskbar appearance and visibility from complete hiding; the system auto-hide setting stays as you set it.')}</p><p>${t('恢复默认会开启任务栏透明化、关闭自动隐藏，隐藏行为恢复为自动隐藏，并保留当前功能启用状态。','Restoring defaults turns transparency on and auto-hide off, resets hiding behavior to auto-hide, and keeps the current feature enable state.')}</p>`;
-  return settingsFrame({title:t('任务栏美化','Taskbar appearance'),description:t('让 Windows 10 和 Windows 11 的任务栏保持透明。','Keep the Windows 10 and Windows 11 taskbar transparent.'),
+    `<p>${t('自动隐藏：直接调用并与 Windows 系统“自动隐藏任务栏”开关双向同步，在系统或 HaloDesk 中任一处切换都会保持一致。完全隐藏：鼠标移到边缘也不显示任务栏，退出 HaloDesk 时自动恢复可见。','Auto-hide calls and stays synced with the native Windows auto-hide taskbar setting so both sides always match. Completely hidden keeps the taskbar hidden at the edge as well and restores visibility when HaloDesk exits.')}</p><p>${t('关闭此功能或退出 Lume 时，会恢复任务栏外观与完全隐藏前的可见性；系统级自动隐藏设置会保留你的当前选择。','Disabling the feature or exiting Lume restores taskbar appearance and visibility from complete hiding; the system auto-hide setting stays as you set it.')}</p><p>${t('恢复默认会关闭自动隐藏并将隐藏行为恢复为自动隐藏，保留当前功能启用状态；若在关闭透明化后重置且会改变隐藏设置，任务栏透明化会保持关闭以避免同时重启等待，其余情况下会开启透明化。','Restoring defaults turns auto-hide off, resets hiding behavior to auto-hide, and keeps the current feature enable state. If transparency is off and resetting changes hiding settings, transparency stays off to avoid a startup wait; otherwise it is turned back on.')}</p>`;
+  const html=settingsFrame({title:t('任务栏美化','Taskbar appearance'),description:t('让 Windows 10 和 Windows 11 的任务栏保持透明。','Keep the Windows 10 and Windows 11 taskbar transparent.'),
     tab,body,scope:'taskbar',status:taskbarStatus(state),error:state.taskbarStatus==='error',backLabel:t('返回桌面美化','Back to desktop styles')});
+  let result=html;
+  if(blocked)result=result
+    .replace('data-action="taskbar-autoHide"','data-action="taskbar-autoHide" data-blocked-by-transparency="true"')
+    .replace('id="taskbar-hide-behavior"','id="taskbar-hide-behavior" data-blocked-by-transparency="true"');
+  if(resetBlocked)result=result
+    .replace('data-action="taskbar-reset"','data-action="taskbar-reset" data-blocked-by-transparency="true"');
+  return result;
 }
 const hideBehaviorOptions=()=>[['fully-hidden',t('完全隐藏','Completely hidden')],['auto-hide',t('自动隐藏','Auto-hide')]];
 export function syncTaskbarControls(root,state) {
   const busy=['saving','loading'].includes(state.taskbarStatus),p=taskbarDisplayedPreferences(state);
+  const blocked=taskbarHidingBlockedByTransparency(state);
   for(const [action,value] of [['toggle',p.enabled],['transparent',p.transparentTaskbar],['autoHide',p.autoHideTaskbar]]) {
     root.querySelectorAll(`[data-action="taskbar-${action}"]`).forEach(button=>{
       button.classList.toggle('checked',value);button.setAttribute('aria-checked',String(value));
       button.setAttribute('aria-busy',String(state.taskbarStatus==='saving'));
+      if(action==='autoHide'){
+        if(blocked)button.setAttribute('data-blocked-by-transparency','true');
+        else button.removeAttribute('data-blocked-by-transparency');
+      }
       syncSettingsControlBusy(button,busy);
     });
   }
@@ -96,12 +125,108 @@ export function syncTaskbarControls(root,state) {
   if(behaviorRow) {
     behaviorRow.hidden=!p.autoHideTaskbar;
     syncSettingsSelect(root,'taskbar-hide-behavior',p.hideBehavior,hideBehaviorOptions(),busy || !p.autoHideTaskbar,true);
+    const trigger=root.querySelector('#taskbar-hide-behavior');
+    if(trigger){
+      if(blocked){
+        trigger.setAttribute('data-blocked-by-transparency','true');
+        const list=trigger.nextElementSibling;
+        if(list)list.hidden=true;
+        trigger.setAttribute('aria-expanded','false');
+      } else trigger.removeAttribute('data-blocked-by-transparency');
+    }
   }
-  const reset=root.querySelector('[data-action="taskbar-reset"]');if(reset)syncSettingsControlBusy(reset,busy);
+  const reset=root.querySelector('[data-action="taskbar-reset"]');
+  if(reset){
+    if(taskbarResetBlockedByTransparency(state))reset.setAttribute('data-blocked-by-transparency','true');
+    else reset.removeAttribute('data-blocked-by-transparency');
+    syncSettingsControlBusy(reset,busy);
+  }
   const status=root.querySelector('[data-settings-scope="taskbar"] .status');
   if(status) {
     status.textContent=taskbarStatus(state);status.hidden=!status.textContent;
     status.setAttribute('role',state.taskbarStatus==='error'?'alert':'status');
     status.classList.toggle('error',state.taskbarStatus==='error');
   }
+}
+
+let activeTransparencyPrompt=null;
+let transparencyPromptKeyHandler=null;
+let transparencyPromptRestoreFocus=null;
+
+export function taskbarTransparencyPromptCopy() {
+  return {
+    title:t('无法更改隐藏设置','Cannot change hiding settings'),
+    body:t('请先关闭「任务栏透明化」，再更改任务栏隐藏设置。','Turn off "Taskbar transparency" before changing taskbar hiding settings.'),
+    confirm:t('知道了','OK'),
+    close:t('关闭','Close'),
+  };
+}
+
+export function closeTaskbarTransparencyPrompt() {
+  if(transparencyPromptKeyHandler){
+    window.removeEventListener('keydown',transparencyPromptKeyHandler,true);
+    transparencyPromptKeyHandler=null;
+  }
+  if(activeTransparencyPrompt){
+    activeTransparencyPrompt.remove();
+    activeTransparencyPrompt=null;
+  }
+  const target=transparencyPromptRestoreFocus;
+  transparencyPromptRestoreFocus=null;
+  if(target?.isConnected&&typeof target.focus==='function')target.focus();
+}
+
+export function showTaskbarTransparencyPrompt(restoreFocus=null) {
+  if(typeof document==='undefined'||!document?.body)return false;
+  if(activeTransparencyPrompt?.isConnected)return true;
+  const copy=taskbarTransparencyPromptCopy();
+  transparencyPromptRestoreFocus=restoreFocus||document.activeElement||null;
+  const overlay=document.createElement('div');
+  overlay.className='hd-whats-new-backdrop';
+  overlay.setAttribute('role','alertdialog');
+  overlay.setAttribute('aria-modal','true');
+  overlay.setAttribute('aria-labelledby','taskbar-transparency-prompt-title');
+  overlay.setAttribute('aria-describedby','taskbar-transparency-prompt-body');
+  overlay.setAttribute('data-taskbar-transparency-prompt','');
+  overlay.innerHTML=`
+    <div class="hd-whats-new" style="max-width:min(440px,100%)">
+      <header class="hd-whats-new__header">
+        <div>
+          <h2 id="taskbar-transparency-prompt-title">${h(copy.title)}</h2>
+        </div>
+        <button type="button" class="hd-whats-new__close" data-taskbar-prompt-close aria-label="${h(copy.close)}">×</button>
+      </header>
+      <div class="hd-whats-new__body">
+        <p id="taskbar-transparency-prompt-body" style="margin:0;font-size:14px;line-height:1.6">${h(copy.body)}</p>
+      </div>
+      <footer class="hd-whats-new__footer" style="justify-content:flex-end">
+        <button type="button" class="hd-whats-new__cta" data-taskbar-prompt-close data-taskbar-prompt-confirm>${h(copy.confirm)}</button>
+      </footer>
+    </div>
+  `;
+  overlay.addEventListener('click',event=>{
+    if(event.target===overlay||event.target.closest('[data-taskbar-prompt-close]'))closeTaskbarTransparencyPrompt();
+  });
+  transparencyPromptKeyHandler=event=>{
+    if(event.key==='Escape'){
+      event.preventDefault();event.stopPropagation();
+      closeTaskbarTransparencyPrompt();
+      return;
+    }
+    if(event.key==='Tab'){
+      const buttons=[...overlay.querySelectorAll('[data-taskbar-prompt-close]')];
+      if(!buttons.length)return;
+      const index=buttons.indexOf(document.activeElement);
+      if(index<0||(!event.shiftKey&&index===buttons.length-1)){
+        event.preventDefault();buttons[0].focus();
+      } else if(event.shiftKey&&index===0){
+        event.preventDefault();buttons[buttons.length-1].focus();
+      }
+    }
+  };
+  document.body.appendChild(overlay);
+  activeTransparencyPrompt=overlay;
+  window.addEventListener('keydown',transparencyPromptKeyHandler,true);
+  overlay.querySelector('[data-taskbar-prompt-confirm]')?.focus();
+  return true;
 }

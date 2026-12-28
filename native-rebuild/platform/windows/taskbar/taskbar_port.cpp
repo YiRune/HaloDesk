@@ -10,10 +10,13 @@
 #include <winternl.h>
 #include <cstring>
 #include <cwchar>
+#include <optional>
 
 namespace lume::platform::windows {
 using taskbar::Error;
 namespace {
+constexpr int AutoHideReadAttempts = 20;
+constexpr DWORD AutoHideReadIntervalMs = 50;
 template<class T> T Function(HMODULE module, const char* name) {
     const auto address = module ? GetProcAddress(module, name) : nullptr;
     T result = nullptr; static_assert(sizeof(result) == sizeof(address));
@@ -158,6 +161,7 @@ struct WindowsTaskbarPort::Impl {
         Release();
     }
     void Release() {
+        cancelledAutoHideWrite.reset();
         if (ownership) { ReleaseMutex(ownership); CloseHandle(ownership); ownership = nullptr; }
     }
     Error Acquire(bool transparency, taskbar::Mode& output) {
@@ -210,6 +214,7 @@ struct WindowsTaskbarPort::Impl {
     }
     TaskbarPaths paths;
     const std::atomic_bool& cancel;
+    std::optional<bool> cancelledAutoHideWrite;
     taskbar::Mode mode = taskbar::Mode::Unknown;
     Composition get = nullptr, set = nullptr;
     HANDLE ownership = nullptr;
@@ -225,12 +230,28 @@ Error WindowsTaskbarPort::ReadAutoHide(bool& value) {
     const auto window = FindExplorerTaskbar();
     if (!window) return Error::ReadAutoHide;
     APPBARDATA data{}; data.cbSize = sizeof(data); data.hWnd = window;
-    value = (SHAppBarMessage(ABM_GETSTATE, &data) & ABS_AUTOHIDE) != 0;
-    return Error::None;
+    // SETSTATE may still be in flight after cancellation. Returning the old
+    // bit here would let RestoreHiding discard its journal before the change.
+    for (int i = 0; i < AutoHideReadAttempts; ++i) {
+        if (i) Sleep(AutoHideReadIntervalMs);
+        const bool current = (SHAppBarMessage(ABM_GETSTATE, &data) & ABS_AUTOHIDE) != 0;
+        if (impl_->cancelledAutoHideWrite && current != *impl_->cancelledAutoHideWrite) continue;
+        impl_->cancelledAutoHideWrite.reset();
+        value = current;
+        return Error::None;
+    }
+    return Error::ReadAutoHide;
 }
 Error WindowsTaskbarPort::SetAutoHide(bool value) {
+    return WriteAutoHide(value, false);
+}
+Error WindowsTaskbarPort::RestoreAutoHide(bool value) {
+    return WriteAutoHide(value, true);
+}
+Error WindowsTaskbarPort::WriteAutoHide(bool value, bool restoring) {
     if (!impl_->paths.allowSystemEffects) return Error::SystemEffectsDisabled;
     if (!impl_->ownership) return Error::Busy;
+    if (impl_->cancelledAutoHideWrite) return Error::ApplyAutoHide;
     const auto window = FindExplorerTaskbar();
     if (!window) return Error::ApplyAutoHide;
     APPBARDATA data{}; data.cbSize = sizeof(data); data.hWnd = window;
@@ -240,10 +261,15 @@ Error WindowsTaskbarPort::SetAutoHide(bool value) {
     data.lParam = 0;
     // Windows 11 applies the change asynchronously: an immediate read can still
     // report the old state although the taskbar does change. Wait briefly.
-    for (int i = 0; i < 20; ++i) {
+    for (int i = 0; i < AutoHideReadAttempts; ++i) {
+        if (i) Sleep(AutoHideReadIntervalMs);
         if (((SHAppBarMessage(ABM_GETSTATE, &data) & ABS_AUTOHIDE) != 0) == value) return Error::None;
-        if (impl_->cancel) return Error::Cancelled;
-        Sleep(50);
+        // Exit cancels normal work and framework installation. The bounded
+        // readback of a value we already owned still needs to finish.
+        if (!restoring && impl_->cancel) {
+            impl_->cancelledAutoHideWrite = value;
+            return Error::Cancelled;
+        }
     }
     return Error::ApplyAutoHide;
 }

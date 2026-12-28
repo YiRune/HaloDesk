@@ -1,8 +1,12 @@
 #include <winsock2.h>
 #include <iptypes.h>
 #include "apps/shell/dock_session.h"
+#include "apps/shell/dock_ime_target.h"
+#include "core/dock/dock_launch.h"
+#include "platform/windows/dock/dock_foreground.h"
 #include "platform/windows/control_center/system_controls.h"
 #include "platform/windows/control_center/quick_panel.h"
+#include "platform/windows/control_center/tray_attention.h"
 #include "platform/windows/control_center/panel_feed.h"
 #include "platform/windows/control_center/panel_shortcut.h"
 #include "platform/windows/control_center/panel_shortcut_machine.h"
@@ -10,6 +14,7 @@
 #include "platform/windows/dock/dock_sources.h"
 #include "platform/windows/dock/dock_summon_edge.h"
 #include "platform/windows/shell_location.h"
+#include "platform/windows/taskbar/explorer_taskbar.h"
 #include "platform/windows/dock/dock_window.h"
 #include "platform/windows/lume_window_ids.h"
 #include "platform/windows/dock/launchpad_window.h"
@@ -68,6 +73,7 @@ constexpr UINT_PTR StatusTimer = 0x7bb;
 constexpr UINT_PTR NotificationFollowupTimer = 0x7bc;
 constexpr UINT_PTR VolumeHudTimer = 0x7bd;
 constexpr UINT_PTR FocusTimer = 0x7be;
+constexpr UINT_PTR RunningRefreshTimer = 0x7bf;
 constexpr UINT EdgeSummonDwellMs = 75;
 constexpr UINT SmartHidePollMs = 160;
 constexpr UINT StatusPollMs = 300;
@@ -299,20 +305,13 @@ bool CurrentDesktopAcceptsInput() {
 bool ExplorerTaskbarAt(POINT point) {
     const HWND hit = WindowFromPoint(point);
     const HWND tray = hit ? GetAncestor(hit, GA_ROOT) : nullptr;
-    if (!tray) return false;
-    wchar_t name[32]{};
-    if (!GetClassNameW(tray, name, 32) ||
-        (wcscmp(name, L"Shell_TrayWnd") && wcscmp(name, L"Shell_SecondaryTrayWnd"))) return false;
+    if (!IsExplorerTaskbar(tray)) return false;
     const auto exStyle = GetWindowLongPtrW(tray, GWL_EXSTYLE);
     if ((exStyle & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) == (WS_EX_LAYERED | WS_EX_TRANSPARENT)) {
         COLORREF key = 0; BYTE alpha = 255; DWORD flags = 0;
         if (GetLayeredWindowAttributes(tray, &key, &alpha, &flags) && (flags & LWA_ALPHA) && alpha == 0)
             return false;
     }
-    DWORD shellPid = 0, trayPid = 0;
-    GetWindowThreadProcessId(GetShellWindow(), &shellPid);
-    GetWindowThreadProcessId(tray, &trayPid);
-    if (!shellPid || trayPid != shellPid) return false;
     // When Windows native auto-hide taskbar is retracted, Shell_TrayWnd keeps a
     // 2px edge strip on screen (e.g. y=1438..1440). Treat only a visibly expanded
     // taskbar (> 8px inside the monitor) as blocking bottom-edge Dock summon.
@@ -341,7 +340,12 @@ struct DockSession::Impl {
     settings::IFileStore& files;
     dock::TextKey pathKey = dock_sources::PathKey, searchKey = dock_sources::SearchKey;
     dock::Preferences prefs;
+    bool nativeSystemTray = false;
     std::vector<std::string> targets;
+    dock::PendingDockLaunch pendingLaunch;
+    std::set<std::string> trayPrograms;
+    bool runningRefreshQueued = false;
+    std::map<std::string, std::string> startDockPins;
     std::vector<dock::Item> items;
     std::string load = "fresh", error;
     std::string lumePath;
@@ -355,6 +359,7 @@ struct DockSession::Impl {
     std::string launchpadHotkeyStr = "Alt+Space";
     bool launchpadHotkeyRegistered = false;
     bool launchpadDesktopValid = false;
+    std::optional<std::vector<dock::Entry>> firstPage;
     ULONG desktopWatchId = 0;
     HPOWERNOTIFY energySaverNotify = nullptr;
     HPOWERNOTIFY powerSavingNotify = nullptr;
@@ -378,9 +383,11 @@ struct DockSession::Impl {
     UINT_PTR restoreTimer = 0;
     unsigned restoreAttempts = 0;
     std::vector<std::string> launchpadDesktop;
+    control_center::TrayNotices trayNotices;
+    bool recheckAttention = false;
     std::map<std::string, ULONGLONG> attentionApps;
     std::map<std::string, ULONGLONG> attentionSources;
-    std::set<std::uint64_t> attentionWindows;
+    std::map<std::uint64_t, ULONGLONG> attentionWindows;
     dock_sources::SystemNotificationWatcher systemNotifications;
     ULONGLONG lastNotificationWakeAt = 0;
     unsigned notificationFollowups = 0;
@@ -391,8 +398,6 @@ struct DockSession::Impl {
     bool liveTrayPresenceReady = false;
     bool liveLightTheme = false;
     bool volumeHudActive = false;
-    bool hasUnmanagedTrayAttention = false;
-    std::wstring unmanagedTrayAttentionTooltip;
     ULONGLONG audioCheckedAt = 0, batteryCheckedAt = 0, networkCheckedAt = 0, themeCheckedAt = 0;
 
     struct TelemetryShared {
@@ -403,6 +408,8 @@ struct DockSession::Impl {
         bool wakeNow = false;
         bool wakeIme = false;
         bool wakeRunning = false;
+        bool requestDesktop = false;
+        std::optional<std::vector<std::string>> desktop;
         bool pendingMuteToggle = false;
         int pendingVolumeDelta = 0;
         int desiredVolume = -1;
@@ -412,13 +419,12 @@ struct DockSession::Impl {
         bool wantNetwork = true;
         bool wantIme = true;
         HWND target = nullptr;
-        HWND foregroundHwnd = nullptr;
+        DockImeTarget<HWND> imeTarget;
         dock_sources::LiveAudioStatus audio;
         dock_sources::LiveBatteryStatus battery;
         dock_sources::LiveNetworkStatus network;
         dock_sources::TrayAppPresence trayPresence;
         dock_sources::ImeStatus ime;
-        bool imeReady = false;
         RunningSnapshot runningApps;
         bool lightTheme = false;
         bool recycleBinEmpty = true;
@@ -447,7 +453,7 @@ struct DockSession::Impl {
         StopTelemetryWorker();
         auto state = std::make_shared<TelemetryShared>();
         state->target = helper;
-        state->foregroundHwnd = lastExternalForeground;
+        state->imeTarget.Select(lastExternalForeground);
         state->paused = gameIdle;
         state->wantAudio = prefs.showStatusVolume;
         state->wantBattery = prefs.showStatusBattery;
@@ -464,9 +470,11 @@ struct DockSession::Impl {
                 for (;;) {
                     bool wantAudio = true, wantBattery = true, wantNetwork = true, wantIme = true;
                     bool forceWake = false, forceIme = false, forceRunning = false;
+                    bool readDesktop = false;
                     bool doMuteToggle = false;
                     int volumeDelta = 0, desiredVolume = -1;
-                    HWND target = nullptr, fgHwnd = nullptr;
+                    HWND target = nullptr;
+                    DockImeTarget<HWND>::Ticket imeTicket;
                     {
                         std::unique_lock lock(state->mutex);
                         if (state->stop) break;
@@ -483,7 +491,7 @@ struct DockSession::Impl {
                             const auto waitMs = state->wantIme ? std::chrono::milliseconds(300) : std::chrono::milliseconds(1000);
                             state->cv.wait_for(lock, waitMs, [&] {
                                 return state->stop || state->paused || state->wakeNow || state->wakeIme ||
-                                       state->wakeRunning || state->HasAudioCommand();
+                                       state->wakeRunning || state->requestDesktop || state->HasAudioCommand();
                             });
                             if (state->stop) break;
                             if (state->paused && !state->HasAudioCommand() &&
@@ -492,6 +500,7 @@ struct DockSession::Impl {
                         forceWake |= std::exchange(state->wakeNow, false);
                         forceIme = std::exchange(state->wakeIme, false);
                         forceRunning = std::exchange(state->wakeRunning, false);
+                        if (!state->paused) readDesktop = std::exchange(state->requestDesktop, false);
                         doMuteToggle = std::exchange(state->pendingMuteToggle, false);
                         volumeDelta = std::exchange(state->pendingVolumeDelta, 0);
                         desiredVolume = std::exchange(state->desiredVolume, -1);
@@ -500,7 +509,7 @@ struct DockSession::Impl {
                         wantNetwork = state->wantNetwork;
                         wantIme = state->wantIme;
                         target = state->target;
-                        fgHwnd = state->foregroundHwnd;
+                        imeTicket = state->imeTarget.Capture();
                     }
                     const auto now = GetTickCount64();
                     bool anyChanged = false;
@@ -532,7 +541,7 @@ struct DockSession::Impl {
                             lastAudio = now;
                         }
                     }
-                    if (doAudio && !forceWake && !forceIme && !forceRunning && lastTheme != 0) {
+                    if (doAudio && !forceWake && !forceIme && !forceRunning && !readDesktop && lastTheme != 0) {
                         bool pushed = false;
                         {
                             std::lock_guard lock(state->mutex);
@@ -545,9 +554,10 @@ struct DockSession::Impl {
                     }
 
                     dock_sources::ImeStatus nextIme;
-                    bool doIme = wantIme && (forceWake || forceIme || !lastIme || now - lastIme >= 300ULL);
+                    const bool doIme = wantIme && imeTicket.window && IsWindow(imeTicket.window) &&
+                        (forceWake || forceIme || !lastIme || now - lastIme >= 300ULL);
                     if (doIme) {
-                        nextIme = dock_sources::ReadForegroundImeStatus(fgHwnd);
+                        nextIme = dock_sources::ReadForegroundImeStatus(imeTicket.window);
                         lastIme = now;
                     }
 
@@ -591,14 +601,13 @@ struct DockSession::Impl {
                         if (state->stop) break;
                         if (!state->ready) { state->ready = true; anyChanged = true; }
                         if (doIme) {
-                            if (!state->imeReady ||
-                                state->ime.isChinese != nextIme.isChinese ||
+                            const bool changed = state->ime.isChinese != nextIme.isChinese ||
                                 state->ime.capsLock != nextIme.capsLock ||
                                 state->ime.imeBadge != nextIme.imeBadge ||
                                 state->ime.shortLabel != nextIme.shortLabel ||
-                                state->ime.fullLabel != nextIme.fullLabel) {
+                                state->ime.fullLabel != nextIme.fullLabel;
+                            if (state->imeTarget.Publish(imeTicket, changed)) {
                                 state->ime = std::move(nextIme);
-                                state->imeReady = true;
                                 anyChanged = true;
                             }
                         }
@@ -649,6 +658,18 @@ struct DockSession::Impl {
                     if ((anyChanged || runningChanged) && target && IsWindow(target)) {
                         PostMessageW(target, TelemetryUpdated, 0, 0);
                     }
+                    // A cold desktop can involve redirected folders. Publish
+                    // time-sensitive status first, then warm the application grid.
+                    if (readDesktop) {
+                        auto paths = dock_sources::DesktopPaths();
+                        {
+                            std::lock_guard lock(state->mutex);
+                            if (state->stop) break;
+                            if (state->requestDesktop) continue; // changed again during enumeration
+                            state->desktop = std::move(paths);
+                        }
+                        if (target) PostMessageW(target, TelemetryUpdated, 0, 0);
+                    }
                 }
                 dock_sources::ResetLiveAudioCache();
                 if (needUninit) CoUninitialize();
@@ -657,7 +678,7 @@ struct DockSession::Impl {
             telemetryState.reset();
         }
     }
-    void SyncTelemetryOptions(bool wake = false, bool wakeIme = false, bool wakeRunning = false) {
+    void SyncTelemetryOptions(bool wake = false, bool crossedOtherWindow = false, bool wakeRunning = false) {
         if (!telemetryState) return;
         {
             std::lock_guard lock(telemetryState->mutex);
@@ -667,9 +688,9 @@ struct DockSession::Impl {
             telemetryState->wantBattery = prefs.showStatusBattery || panel;
             telemetryState->wantNetwork = prefs.showStatusNetwork || panel;
             telemetryState->wantIme = prefs.showImeIndicator;
-            telemetryState->foregroundHwnd = lastExternalForeground;
+            const bool imeChanged = telemetryState->imeTarget.Select(lastExternalForeground, crossedOtherWindow);
             if (wake) telemetryState->wakeNow = true;
-            if (wakeIme) telemetryState->wakeIme = true;
+            if (imeChanged && !gameIdle && telemetryState->wantIme) telemetryState->wakeIme = true;
             if (wakeRunning) telemetryState->wakeRunning = true;
         }
         telemetryState->cv.notify_one();
@@ -685,6 +706,7 @@ struct DockSession::Impl {
         }
         if (telemetryThread.joinable()) telemetryThread.join();
         telemetryState.reset();
+        liveImeReady = false;
         cachedRunningApps.reset();
     }
     void RefreshRecycleBinIcons() {
@@ -707,16 +729,26 @@ struct DockSession::Impl {
         if (!telemetryState) return;
         bool needRefresh = false;
         bool needRecycleIcons = false;
+        bool primeIcons = false;
         {
             std::lock_guard lock(telemetryState->mutex);
             if (!telemetryState->ready) return;
+            if (telemetryState->desktop) {
+                if (!launchpadDesktopValid && prefs.launchpadEnabled) {
+                    launchpadDesktop = std::move(*telemetryState->desktop);
+                    launchpadDesktopValid = true;
+                    firstPage.reset();
+                    primeIcons = true;
+                }
+                telemetryState->desktop.reset();
+            }
             liveLightTheme = telemetryState->lightTheme;
             liveAudio = telemetryState->audio;
             liveBattery = telemetryState->battery;
             liveNetwork = telemetryState->network;
             liveTrayPresence = telemetryState->trayPresence;
             liveTrayPresenceReady = true;
-            if (telemetryState->imeReady) {
+            if (telemetryState->imeTarget.Ready()) {
                 liveIme = telemetryState->ime;
                 liveImeReady = true;
             }
@@ -732,6 +764,7 @@ struct DockSession::Impl {
         if (needRecycleIcons) RefreshRecycleBinIcons();
         // Reproject the published snapshot. SettleTimer requests a new scan for real window events.
         if (needRefresh && helper) Refresh();
+        if (primeIcons && !firstPage && !gameIdle) UpdateIcons();
     }
     HWND helper = nullptr;
     HWND shellHookWindow = nullptr;
@@ -844,7 +877,7 @@ struct DockSession::Impl {
                     result.push_back({target, "HaloDesk", reinterpret_cast<std::uint64_t>(window), IsIconic(window) != FALSE});
                 return result;
             }
-            return dock_sources::ProgramWindowsFor(target);
+            return dock_sources::ProgramWindowsFor(target, item.kind == dock::Kind::Pinned && item.runningProgram.empty());
         };
         ports.focusWindow = [this](std::uint64_t handle) {
             EndSummon();
@@ -992,7 +1025,8 @@ struct DockSession::Impl {
                   return matches;
               },
               [this](const std::string& text) { return CopyUtf8ToClipboard(launchpad.Handle(), text); },
-              [this](dock::QuickCommandId cmd) { ExecuteQuickCommand(cmd); }}),
+              [this](dock::QuickCommandId cmd) { ExecuteQuickCommand(cmd); },
+              [this] { UpdateIcons(); }}),
           collectionPopup(i, PopupPorts(), LaunchpadWindow::Presentation::CollectionPopup) {
         std::wstring module(32768, L'\0');
         const auto moduleLength = GetModuleFileNameW(nullptr, module.data(), static_cast<DWORD>(module.size()));
@@ -1010,6 +1044,16 @@ struct DockSession::Impl {
         if (launchpadDesktopValid) return;
         launchpadDesktop = dock_sources::DesktopPaths();
         launchpadDesktopValid = true;
+        firstPage.reset();
+    }
+    void RequestDesktopPaths() {
+        if (!telemetryState || !prefs.launchpadEnabled || launchpadDesktopValid) return;
+        {
+            std::lock_guard lock(telemetryState->mutex);
+            telemetryState->desktop.reset();
+            telemetryState->requestDesktop = true;
+        }
+        telemetryState->cv.notify_one();
     }
     void ExecuteQuickCommand(dock::QuickCommandId cmd) {
         launchpad.Hide();
@@ -1124,6 +1168,8 @@ struct DockSession::Impl {
             return collection ? dock::CollectionItems(*collection, pathKey) : std::vector<dock::Entry>{};
         };
         p.icon = [this](const std::string& path) { return icons.Find(OrganizerWide(path)); };
+        p.visibility = [this] { UpdateIcons(); };
+        p.pageChanged = p.visibility;
         p.open = [this](const dock::Entry& entry) {
             OpenOrganizerTarget(OrganizerWide(entry.path));
         };
@@ -1264,6 +1310,13 @@ struct DockSession::Impl {
             if (!files.Exists(path)) continue;
             if (files.ReadBounded(path, dock::MaxPreferencesBytes, text) && dock::Decode(text, prefs, pathKey)) {
                 load = path == options.preferencesPath ? "loaded" : "recovered";
+                // t17 rejects unknown JSON keys. Keep its original control-center
+                // field and inherit it until the two providers are selected separately.
+                nativeSystemTray = prefs.nativeSystemPanel;
+                std::string tray;
+                const auto choice = options.preferencesPath + ".native-tray";
+                if (files.Exists(choice) && files.ReadBounded(choice, 16, tray) &&
+                    (tray == "windows" || tray == "smooth")) nativeSystemTray = tray == "windows";
                 bool dirty = false;
                 if (prefs.summonMode == dock::SummonMode::Edge) {
                     prefs.summonMode = dock::SummonMode::Shortcut;
@@ -1280,6 +1333,14 @@ struct DockSession::Impl {
             }
             load = "failed";
         }
+    }
+    bool SaveTrayChoice(bool native) {
+        if (options.preferencesPath.empty()) return false;
+        const auto path = options.preferencesPath + ".native-tray";
+        const auto temporary = path + ".tmp";
+        if (files.Write(temporary, native ? "windows" : "smooth") && files.Rename(temporary, path)) return true;
+        files.Remove(temporary);
+        return false;
     }
     bool Save(const dock::Preferences& value) {
         const auto& path = options.preferencesPath;
@@ -1385,6 +1446,7 @@ struct DockSession::Impl {
             {"systemTray", dock::SystemTrayAvailable && prefs.controlCenter},
             {"showNotificationArea", prefs.showNotificationArea},
             {"nativeSystemPanel", prefs.nativeSystemPanel},
+            {"nativeSystemTray", nativeSystemTray},
             {"showStatusNetwork", prefs.showStatusNetwork},
             {"showStatusVolume", prefs.showStatusVolume},
             {"showStatusBattery", prefs.showStatusBattery},
@@ -1438,23 +1500,32 @@ struct DockSession::Impl {
             }
         }
         if (!lumePath.empty()) paths.push_back(OrganizerWide(lumePath));
-        // Keep collection previews warm before the rest of a large launchpad.
-        for (const auto& collection : prefs.collections) {
-            const auto members = dock::CollectionItems(collection, pathKey);
-            for (std::size_t i = 0; i < std::min<std::size_t>(4, members.size()); ++i)
-                paths.push_back(OrganizerWide(members[i].path));
-        }
-        // Only pre-decode Launchpad items when Launchpad is actually visible,
-        // avoiding eager 47-icon decode at startup.
-        if (launchpad.Visible()) {
-            EnsureDesktopPaths();
-            for (const auto& entry : dock::LaunchpadItems(launchpadDesktop, prefs.added, prefs.order, pathKey, searchKey,
-                                                          {}, prefs.removed))
-                paths.push_back(OrganizerWide(entry.path));
-        }
-        if (collectionPopup.Visible() && !popupFolderPath.empty()) {
-            for (const auto& path : dock_sources::DirectoryEntriesNewestFirst(popupFolderPath, 64))
-                paths.push_back(OrganizerWide(path));
+        const auto append = [&](const std::vector<dock::Entry>& page) {
+            for (const auto& entry : page) {
+                if (entry.collection) {
+                    for (const auto& path : entry.previewPaths) paths.push_back(OrganizerWide(path));
+                } else if (!entry.path.empty() && entry.kind != dock::EntryKind::Command)
+                    paths.push_back(OrganizerWide(entry.path));
+            }
+        };
+        if (launchpad.Visible()) append(launchpad.PageEntries());
+        if (collectionPopup.Visible()) append(collectionPopup.PageEntries());
+        const auto visibleEnd = paths.size();
+        // Prefetch only the next page, or the saved first page before first
+        // open. These paths never displace a visible organizer tile.
+        if (!gameIdle && prefs.launchpadEnabled) {
+            if (launchpad.Visible()) append(launchpad.PageEntries(1));
+            else if (launchpadDesktopValid || !prefs.added.empty() || !prefs.collections.empty()) {
+                if (!firstPage) {
+                    // User-added items are already known before the first
+                    // desktop enumeration. Re-rank once the result arrives.
+                    const std::vector<std::string> pending;
+                    firstPage = dock::PageItems(dock::LaunchpadItems(launchpadDesktopValid ? launchpadDesktop : pending, prefs.added, prefs.order,
+                        pathKey, searchKey, prefs.collections, prefs.removed), 0);
+                }
+                append(*firstPage);
+            }
+            if (collectionPopup.Visible()) append(collectionPopup.PageEntries(1));
         }
         unsigned dpi = 96;
         for (std::size_t slot = 0; slot < projected.size(); ++slot)
@@ -1469,21 +1540,43 @@ struct DockSession::Impl {
         std::set<std::wstring> seen;
         std::vector<std::wstring> unique;
         unique.reserve(std::min(paths.size(), MaxIconPaths));
-        for (auto& path : paths) {
+        std::size_t visibleCount = 0;
+        for (std::size_t i = 0; i < paths.size(); ++i) {
+            auto& path = paths[i];
             if (!seen.insert(path).second) continue;
             if (unique.size() >= MaxIconPaths) break;
+            if (i < visibleEnd) ++visibleCount;
             unique.push_back(std::move(path));
         }
         const HWND target = helper;
-        if (!icons.SetPaths(unique, [target, pending = iconNotificationPending, alive = iconCallbackAlive] {
+        if (!icons.SetViewport(target, unique, visibleCount, [target, pending = iconNotificationPending, alive = iconCallbackAlive] {
                 if (!alive->load()) return;
                 if (!pending->exchange(true) && !PostMessageW(target, IconsUpdated, 0, 0)) pending->store(false);
             }, iconPixels))
             OutputDebugStringW(L"Lume Dock icon cache update rejected\n");
     }
     void ResolveTargets() {
+        firstPage.reset();
+        pendingLaunch = {};
         targets.clear();
-        for (const auto& path : prefs.pinned) targets.push_back(dock_sources::ShortcutTarget(path));
+        startDockPins.clear();
+        for (const auto& path : prefs.pinned) {
+            targets.push_back(dock_sources::ShortcutTarget(path));
+            // Reuse the normalized identities across projections and searches.
+            startDockPins.emplace(pathKey(path), path);
+            if (targets.back().rfind("shell:AppsFolder\\", 0) == 0)
+                startDockPins.emplace(pathKey(targets.back()), path);
+        }
+    }
+    // Virtual AppsFolder items are pinned via the same PIDL shortcuts as
+    // dragged Shell items. Resolve the saved path by identity, never by title.
+    std::optional<std::string> StartDockPin(const std::wstring& path) const {
+        if (stopped || !ready || path.empty()) return {};
+        const auto key = pathKey(OrganizerUtf8(path));
+        if (key.empty()) return {};
+        const auto found = startDockPins.find(key);
+        if (found != startDockPins.end()) return found->second;
+        return {};
     }
     std::size_t ResolveDockItem(std::size_t index) const {
         const auto displayed = ActiveDock().ItemAt(index);
@@ -1543,9 +1636,7 @@ struct DockSession::Impl {
             if (!liveBattery.available) effectivePrefs.showStatusBattery = false;
         }
         auto next = dock::DockItemsFor(effectivePrefs, targets, running, pathKey, lumePath, managerOpen);
-        ClearVisibleAttention();
-        const bool wechatTrayRunning = !options.verification && liveTrayPresenceReady && liveTrayPresence.wechat;
-        const bool qqTrayRunning = !options.verification && liveTrayPresenceReady && liveTrayPresence.qq;
+        PruneAttention();
         auto coveredBySet = [&](const std::set<std::string>& keys, const std::set<std::string>& sources,
                                 const std::string& key, const dock::Item* candidate) -> bool {
             if (!key.empty() && keys.count(key)) return true;
@@ -1563,23 +1654,24 @@ struct DockSession::Impl {
             return false;
         };
         std::set<std::string> dockOwnedKeys, dockOwnedSources;
-        std::set<std::uint64_t> dockOwnedWindows;
 
         // Pass 1 (Dock Main Area Priority): deduplicate across Pinned/Running/Window
         // so each alerting app displays at most 1 crisp top-right red dot.
         for (auto& item : next) {
             if (item.kind == dock::Kind::Lume) item.running = managerOpen;
-            if (item.kind == dock::Kind::Pinned && !item.running) {
-                if ((wechatTrayRunning && ItemMatchesAttentionSource(item, "wechat")) ||
-                    (qqTrayRunning && ItemMatchesAttentionSource(item, "qq"))) {
-                    item.running = true;
-                }
+            if (item.kind == dock::Kind::Pinned && !item.running && !options.verification) {
+                const auto key = pathKey(item.target.empty() ? item.path : item.target);
+                item.running = trayPrograms.count(key) != 0 || std::any_of(trayPrograms.begin(), trayPrograms.end(),
+                    [&](const auto& program) { return dock::InstallSubfolder(key, program); });
+                // The native Windows tray has no Smooth registration feed.
+                if (nativeSystemTray && liveTrayPresenceReady)
+                    item.running = (liveTrayPresence.wechat && ItemMatchesAttentionSource(item, "wechat")) ||
+                                   (liveTrayPresence.qq && ItemMatchesAttentionSource(item, "qq"));
             }
             if (item.kind == dock::Kind::Window && attentionWindows.count(item.window)) {
                 const auto key = pathKey(item.path);
                 if (!coveredBySet(dockOwnedKeys, dockOwnedSources, key, &item)) {
                     item.attention = true;
-                    dockOwnedWindows.insert(item.window);
                     if (!key.empty()) dockOwnedKeys.insert(key);
                 }
             } else if (item.kind == dock::Kind::Pinned || item.kind == dock::Kind::Running) {
@@ -1607,72 +1699,47 @@ struct DockSession::Impl {
             }
         }
 
-        // Pass 2 (Chevron ^ Fallback): only light up ^ if an alerting app is NOT on the Dock.
-        const bool prevUnmanaged = hasUnmanagedTrayAttention;
-        const std::wstring prevUnmanagedTip = unmanagedTrayAttentionTooltip;
-        bool unmanagedWechat = false, unmanagedQq = false, unmanagedOther = false;
-        auto isOwnedAnywhere = [&](const std::string& key, const std::string& source) -> bool {
-            if (!source.empty() && dockOwnedSources.count(source)) return true;
-            if (!key.empty()) {
-                if (dockOwnedKeys.count(key)) return true;
-                const auto stem = StemLower(key);
-                for (const auto& src : dockOwnedSources)
-                    if (MatchesAttentionSourceName(stem, src)) return true;
-            }
-            return false;
-        };
-        for (const auto& [source, _] : attentionSources) {
-            if (isOwnedAnywhere({}, source)) continue;
-            if (source == "wechat") unmanagedWechat = true;
-            else if (source == "qq") unmanagedQq = true;
-            else unmanagedOther = true;
-        }
-        for (const auto& [appKey, _] : attentionApps) {
-            if (isOwnedAnywhere(appKey, {})) continue;
-            const auto stem = StemLower(appKey);
-            if (MatchesAttentionSourceName(stem, "wechat")) unmanagedWechat = true;
-            else if (MatchesAttentionSourceName(stem, "qq")) unmanagedQq = true;
-            else unmanagedOther = true;
-        }
-        for (const auto hwndVal : attentionWindows) {
-            if (dockOwnedWindows.count(hwndVal)) continue;
-            DWORD pid = 0;
-            if (IsWindow(reinterpret_cast<HWND>(hwndVal)))
-                GetWindowThreadProcessId(reinterpret_cast<HWND>(hwndVal), &pid);
-            const auto exe = pid ? dock_sources::ExecutablePathForPid(pid) : std::wstring{};
-            const auto appKey = exe.empty() ? std::string{} : pathKey(OrganizerUtf8(exe));
-            if (!appKey.empty() && isOwnedAnywhere(appKey, {})) continue;
-            unmanagedOther = true;
-        }
-        hasUnmanagedTrayAttention = unmanagedWechat || unmanagedQq || unmanagedOther;
-        if (unmanagedWechat && unmanagedQq) unmanagedTrayAttentionTooltip = L"微信 / QQ 有新消息";
-        else if (unmanagedWechat) unmanagedTrayAttentionTooltip = L"微信有新消息";
-        else if (unmanagedQq) unmanagedTrayAttentionTooltip = L"QQ 有新消息";
-        else if (hasUnmanagedTrayAttention) unmanagedTrayAttentionTooltip = L"后台应用有新消息";
-        else unmanagedTrayAttentionTooltip.clear();
-
         // Explorer can hide one of the two layered Dock windows while
         // restarting its desktop host. Keep refreshing in that state so the
         // Dock re-shows and restacks instead of waiting for a process restart.
         const bool taskbarHiddenNow = options.taskbarFullyHidden && options.taskbarFullyHidden();
         if (!force && !moved && SameItems(next, items) && std::all_of(docks.begin(), docks.begin() + projected.size(),
                 [](const auto& window) { return window->LayersVisible(); })) {
-            if (hasUnmanagedTrayAttention != prevUnmanaged || unmanagedTrayAttentionTooltip != prevUnmanagedTip)
-                UpdateTrayStatus();
-            if (taskbarHiddenNow != lastSyncedTaskbarHidden) SyncMouseHookState(true, true);
+            if (taskbarHiddenNow != lastSyncedTaskbarHidden) SyncMouseHookState();
             if (inventoryChanged && notify) notify(State(), false);
             return true;
         }
         items = std::move(next);
+        bool keepSummon = false;
+        bool keepPendingEdge = false;
         if (moved) {
-            EndSummon();
+            // A taskbar reservation moves the work area within an unchanged
+            // monitor. Reflow the Dock without ending an active summon or
+            // cancelling/latching an edge trigger, even if another display
+            // changes during the transition.
+            const auto sameExceptWork = [](DisplayMonitor nextMonitor, const DisplayMonitor& before) {
+                nextMonitor.work = before.work;
+                return nextMonitor == before;
+            };
+            const bool workOnly = std::equal(desired.begin(), desired.end(), projected.begin(), projected.end(),
+                sameExceptWork);
+            keepSummon = workOnly || (summoned && summonedSlot < projected.size() &&
+                summonedSlot < desired.size() && sameExceptWork(desired[summonedSlot], projected[summonedSlot]));
+            keepPendingEdge = pendingEdgeSummon && *pendingEdgeSummon < projected.size() &&
+                *pendingEdgeSummon < desired.size() &&
+                sameExceptWork(desired[*pendingEdgeSummon], projected[*pendingEdgeSummon]);
+            if (!keepSummon) {
+                if (summoned) EndSummon();
+                else if (!keepPendingEdge) CancelEdgeSummon();
+                activeSlot = 0;
+            } else if (activeSlot >= desired.size()) {
+                activeSlot = summoned ? summonedSlot : 0;
+            }
             quickPanel.Hide(); collectionPopup.Hide(); launchpad.Hide();
-            activeSlot = 0;
         }
         while (docks.size() < desired.size()) docks.push_back(std::make_unique<DockWindow>(instance, Ports(docks.size())));
         for (std::size_t slot = desired.size(); slot < projected.size(); ++slot) docks[slot]->Stop();
         projected = std::move(desired);
-        if (moved) ResetSummonEdge();
         auto look = Look(prefs);
         for (std::size_t slot = 0; slot < projected.size(); ++slot) {
             look.monitor = projected[slot];
@@ -1681,6 +1748,7 @@ struct DockSession::Impl {
                 error = "runtime"; return false;
             }
         }
+        if (moved && !keepSummon && !keepPendingEdge) ResetSummonEdge();
         UpdateIcons();
         UpdateTrayStatus();
         SyncMouseHookState();
@@ -2093,33 +2161,74 @@ struct DockSession::Impl {
         }
         return CallNextHookEx(hookHandle, code, message, data);
     }
+    template<class Predicate>
+    bool EraseTrayNotices(Predicate remove) {
+        const auto old = trayNotices.size();
+        trayNotices.erase(std::remove_if(trayNotices.begin(), trayNotices.end(), remove), trayNotices.end());
+        return old != trayNotices.size();
+    }
+    void DismissTrayNotice(std::uint64_t id) {
+        const auto found = std::find_if(trayNotices.begin(), trayNotices.end(), [id](const auto& n) { return n.id == id; });
+        if (found == trayNotices.end()) return;
+        const auto notice = *found;
+        trayNotices.erase(found);
+        if (!notice.source.empty() && std::none_of(trayNotices.begin(), trayNotices.end(),
+                [&](const auto& n) { return n.source == notice.source; })) {
+            ClearAttentionSource(notice.source);
+        } else if (!notice.program.empty() && std::none_of(trayNotices.begin(), trayNotices.end(),
+                [&](const auto& n) { return n.program == notice.program; })) {
+            attentionApps.erase(pathKey(OrganizerUtf8(notice.program)));
+        }
+        UpdateTrayStatus();
+        if (helper) SetTimer(helper, SettleTimer, 15, nullptr);
+    }
     void ClearAllTrayAttention() {
-        if (attentionSources.empty() && attentionApps.empty() && attentionWindows.empty()) return;
+        if (trayNotices.empty() && attentionSources.empty() && attentionApps.empty() && attentionWindows.empty()) return;
+        trayNotices.clear();
         attentionSources.clear();
         attentionApps.clear();
         attentionWindows.clear();
         UpdateTrayStatus();
         if (helper) SetTimer(helper, SettleTimer, 15, nullptr);
     }
+    void ObserveImeForeground(HWND announced = nullptr) {
+        // An out-of-context foreground event may already be out of date.
+        // Polling uses this same path to repair a missed event exactly once.
+        const HWND fg = GetForegroundWindow();
+        // A delayed B event after A -> B -> A invalidates the first A
+        // without making B the target of the next sample.
+        const bool crossedOtherWindow = announced && announced != fg;
+        if (!fg || (fg == lastExternalForeground && !crossedOtherWindow) ||
+            OwnIgnoredForeground(fg) || quickPanel.IsTrayPopup(fg)) return;
+        lastExternalForeground = fg;
+        liveImeReady = false;
+        SyncTelemetryOptions(false, crossedOtherWindow);
+    }
     void UpdateTrayStatus() {
         if (!ready || (gameIdle && !summoned)) return;
-        if (const HWND fg = GetForegroundWindow(); fg && !OwnIgnoredForeground(fg))
-            lastExternalForeground = fg;
-        trayStatus = ReadLiveTrayStatus(lastExternalForeground,
-            (!options.verification && liveImeReady) ? &liveIme : nullptr);
+        ObserveImeForeground();
+        // Never replace a pending worker sample with synchronous cross-process
+        // IME messages on the UI thread, or with the previous window's mode.
+        if (telemetryState && !liveImeReady) {
+            liveIme = {};
+            liveIme.shortLabel = L"…";
+        }
+        trayStatus = ReadLiveTrayStatus(lastExternalForeground, telemetryState ? &liveIme : nullptr);
         if (helper && !options.verification && !gameIdle && !stopped) {
+            const auto resets = panelFeed.TakeResetCaptions();
             panelFeed.Poll(helper, PanelFeedReady);
+            if (!resets.empty() && options.onUsageReset) options.onUsageReset(resets);
             trayStatus.usagePercent = panelFeed.Usage().used;
             trayStatus.usageRings = panelFeed.Usage().rings;
             trayStatus.usageAccent = panelFeed.Accent();
         }
-        const bool autoCleared = ClearVisibleAttention();
-        if (attentionSources.empty() && attentionApps.empty() && attentionWindows.empty()) {
-            hasUnmanagedTrayAttention = false;
-            unmanagedTrayAttentionTooltip.clear();
-        }
-        trayStatus.trayHasAttention = hasUnmanagedTrayAttention;
-        trayStatus.trayAttentionTooltip = unmanagedTrayAttentionTooltip;
+        const bool autoCleared = PruneAttention();
+        // A taskbar flash on its own is common during logon. Only a message
+        // source or a blinking tray registration lights the background-apps
+        // indicator. Pinning the same app to the Dock does not consume it.
+        if (doNotDisturb) control_center::ForgetTrayPreviews(trayNotices);
+        trayStatus.trayHasAttention = !trayNotices.empty();
+        trayStatus.trayAttentionTooltip = control_center::TrayNoticeSummary(trayNotices, !doNotDisturb);
         trayStatus.clockNotificationCount = prefs.showClock ? systemNotifications.Count() : 0u;
         // All potentially blocking telemetry (audio COM, WLAN/adapters, battery, tray presence,
         // theme registry) is polled asynchronously on TelemetryWorker so the UI thread stays 0ms-blocked.
@@ -2168,40 +2277,33 @@ struct DockSession::Impl {
         if (quickPanel.Visible()) quickPanel.Update(PanelSnapshot());
         if (autoCleared && helper) SetTimer(helper, SettleTimer, 15, nullptr);
     }
-    bool ClearVisibleAttention() {
-        PruneAttention();
-        bool autoCleared = false;
-        for (const char* source : {"wechat", "qq"}) {
-            if (attentionSources.count(source) && dock_sources::IsAppVisibleOnScreen(source)) {
-                attentionSources.erase(source);
-                for (auto it = attentionApps.begin(); it != attentionApps.end();) {
-                    if (MatchesAttentionSourceName(StemLower(it->first), source)) it = attentionApps.erase(it);
-                    else ++it;
-                }
-                autoCleared = true;
-            }
-        }
-        return autoCleared;
-    }
-    void PruneAttention() {
-        constexpr ULONGLONG kAttentionTtlMs = 15ULL * 60ULL * 1000ULL;
+    bool PruneAttention() {
+        constexpr ULONGLONG ttl = 15ULL * 60ULL * 1000ULL;
         const auto now = GetTickCount64();
-        for (auto it = attentionWindows.begin(); it != attentionWindows.end();) {
-            if (!IsWindow(reinterpret_cast<HWND>(*it))) it = attentionWindows.erase(it);
-            else ++it;
-        }
-        // Keep tray-minimized apps (QQ/WeChat) lit until the user opens them or TTL expires.
-        for (auto it = attentionApps.begin(); it != attentionApps.end();) {
-            if (now >= it->second && now - it->second > kAttentionTtlMs) it = attentionApps.erase(it);
-            else ++it;
-        }
-        for (auto it = attentionSources.begin(); it != attentionSources.end();) {
-            if (now >= it->second && now - it->second > kAttentionTtlMs) it = attentionSources.erase(it);
-            else ++it;
-        }
+        const auto expired = [now, ttl](ULONGLONG time) { return now >= time && now - time > ttl; };
+        const auto prune = [](auto& entries, const auto& stale) {
+            const auto count = entries.size();
+            for (auto it = entries.begin(); it != entries.end();) {
+                if (stale(*it)) it = entries.erase(it);
+                else ++it;
+            }
+            return entries.size() != count;
+        };
+        const auto windows = prune(attentionWindows, [&](const auto& w) {
+            return expired(w.second) || !IsWindow(reinterpret_cast<HWND>(w.first));
+        });
+        const auto apps = prune(attentionApps, [&](const auto& app) { return expired(app.second); });
+        const auto sources = prune(attentionSources, [&](const auto& source) { return expired(source.second); });
+        const bool tray = EraseTrayNotices([&](const auto& notice) { return expired(notice.time); });
+        return windows || apps || sources || tray;
     }
     void ClearAttentionForItem(const dock::Item& item) {
-        bool changed = false;
+        bool changed = EraseTrayNotices([&](const auto& notice) {
+            if (!notice.source.empty() && ItemMatchesAttentionSource(item, notice.source)) return true;
+            if (notice.program.empty()) return false;
+            const auto key = pathKey(OrganizerUtf8(notice.program));
+            return key == pathKey(item.runningProgram) || key == pathKey(item.target) || key == pathKey(item.path);
+        });
         if (item.window) changed |= attentionWindows.erase(item.window) > 0;
         for (const auto* p : {&item.runningProgram, &item.target, &item.path}) {
             if (!p->empty()) changed |= attentionApps.erase(pathKey(*p)) > 0;
@@ -2214,63 +2316,96 @@ struct DockSession::Impl {
             if (helper) SetTimer(helper, SettleTimer, 15, nullptr);
         }
     }
-    void ClearAttentionForWindow(HWND hwnd) {
-        if (!hwnd) return;
+    bool EraseAttentionForWindow(HWND hwnd) {
+        if (!hwnd || (attentionWindows.empty() && attentionApps.empty() && attentionSources.empty() && trayNotices.empty()))
+            return false;
+        const HWND root = GetAncestor(hwnd, GA_ROOT);
+        const HWND fg = GetForegroundWindow();
+        const HWND fgRoot = fg ? GetAncestor(fg, GA_ROOT) : nullptr;
+        if (!root || root != fgRoot || OwnIgnoredForeground(root) ||
+            quickPanel.IsTrayPopup(root) || !control_center::IsAttentionTarget(root)) return false;
         bool changed = attentionWindows.erase(reinterpret_cast<std::uint64_t>(hwnd)) > 0;
+        if (root != hwnd) changed |= attentionWindows.erase(reinterpret_cast<std::uint64_t>(root)) > 0;
         DWORD pid = 0;
-        GetWindowThreadProcessId(hwnd, &pid);
+        GetWindowThreadProcessId(root, &pid);
         const auto exe = dock_sources::ExecutablePathForPid(pid);
-        if (!exe.empty()) {
-            const auto utf8 = OrganizerUtf8(exe);
-            const auto key = pathKey(utf8);
-            if (!key.empty()) changed |= attentionApps.erase(key) > 0;
-            const auto stem = StemLower(utf8);
+        const auto utf8 = exe.empty() ? std::string{} : OrganizerUtf8(exe);
+        const auto key = utf8.empty() ? std::string{} : pathKey(utf8);
+        const auto stem = utf8.empty() ? std::string{} : StemLower(utf8);
+        changed |= EraseTrayNotices([&](const auto& n) {
+            return control_center::TrayNoticeFrom(n, pid, exe) ||
+                (n.program.empty() && !stem.empty() && MatchesAttentionSourceName(stem, n.source));
+        });
+        if (!key.empty()) changed |= attentionApps.erase(key) > 0;
+        if (!stem.empty()) {
             if (MatchesAttentionSourceName(stem, "qq")) changed |= attentionSources.erase("qq") > 0;
             if (MatchesAttentionSourceName(stem, "wechat")) changed |= attentionSources.erase("wechat") > 0;
         }
-        if (changed) {
+        return changed;
+    }
+    void ClearAttentionForWindow(HWND hwnd) {
+        if (EraseAttentionForWindow(hwnd)) {
             UpdateTrayStatus();
             if (helper) SetTimer(helper, SettleTimer, 15, nullptr);
         }
     }
     void MarkAttentionWindow(HWND hwnd) {
         if (!hwnd || !IsWindow(hwnd)) return;
-        if (hwnd == GetForegroundWindow() && !IsIconic(hwnd)) return;
         DWORD pid = 0;
         GetWindowThreadProcessId(hwnd, &pid);
         if (!pid || pid == GetCurrentProcessId()) return;
+        NotifyAttention({}, pid, hwnd);
+    }
+    void NotifyAttention(std::string source, DWORD pid, HWND flash = nullptr,
+                         const control_center::TrayItem* icon = nullptr, std::wstring detail = {}) {
+        if (stopped || !ready || (source.empty() && !pid)) return;
+        // A visible but covered window, or a toast from the same process,
+        // is not evidence that the user read the message.
+        const auto fg = GetForegroundWindow();
+        if (fg && !quickPanel.IsTrayPopup(fg) && control_center::IsAttentionTarget(fg)) {
+            DWORD active = 0;
+            GetWindowThreadProcessId(fg, &active);
+            if (pid && active == pid) return;
+            if (!pid && active && MatchesAttentionSourceName(
+                    StemLower(OrganizerUtf8(dock_sources::ExecutablePathForPid(active))), source)) return;
+        }
         const auto now = GetTickCount64();
-        attentionWindows.insert(reinterpret_cast<std::uint64_t>(hwnd));
-        const auto exe = dock_sources::ExecutablePathForPid(pid);
+        if (flash) attentionWindows[reinterpret_cast<std::uint64_t>(flash)] = now;
+        const auto exe = icon ? icon->program : pid ? dock_sources::ExecutablePathForPid(pid) : std::wstring{};
         if (!exe.empty()) {
             const auto utf8 = OrganizerUtf8(exe);
             const auto key = pathKey(utf8);
             if (!key.empty()) attentionApps[key] = now;
-            const auto stem = StemLower(utf8);
-            if (MatchesAttentionSourceName(stem, "qq")) attentionSources["qq"] = now;
-            if (MatchesAttentionSourceName(stem, "wechat")) attentionSources["wechat"] = now;
+            if (source.empty()) {
+                const auto stem = StemLower(utf8);
+                if (MatchesAttentionSourceName(stem, "qq")) source = "qq";
+                else if (MatchesAttentionSourceName(stem, "wechat")) source = "wechat";
+            }
+        }
+        if (!source.empty()) attentionSources[source] = now;
+        if (icon || !source.empty()) {
+            control_center::TrayNotice n;
+            n.source = source;
+            n.pid = pid;
+            n.program = exe;
+            n.time = now;
+            if (icon) {
+                n.registration = icon->registration;
+                n.detail = icon->label;
+            } else if (!detail.empty() && !doNotDisturb) {
+                n.detail = std::move(detail);
+                n.preview = true;
+            }
+            control_center::RecordTrayNotice(trayNotices, std::move(n));
+            recheckAttention = true;
         }
         UpdateTrayStatus();
         if (helper) SetTimer(helper, SettleTimer, 15, nullptr);
     }
-    void NotifyAttention(const std::string& source, std::uint32_t pid) {
-        if (stopped || !ready || source.empty()) return;
-        const auto now = GetTickCount64();
-        attentionSources[source] = now;
-        if (pid) {
-            const auto exe = dock_sources::ExecutablePathForPid(pid);
-            if (!exe.empty()) {
-                const auto key = pathKey(OrganizerUtf8(exe));
-                if (!key.empty()) attentionApps[key] = now;
-            }
-        }
-        diag::Log("dock-attention", "notify source=" + source + " pid=" + std::to_string(pid));
-        UpdateTrayStatus();
-        if (helper) SetTimer(helper, SettleTimer, 10, nullptr);
-    }
     void ClearAttentionSource(const std::string& source) {
         if (stopped || !ready || source.empty()) return;
         bool changed = attentionSources.erase(source) > 0;
+        changed |= EraseTrayNotices([&](const auto& n) { return n.source == source; });
         for (auto it = attentionApps.begin(); it != attentionApps.end();) {
             if (MatchesAttentionSourceName(StemLower(it->first), source)) {
                 it = attentionApps.erase(it);
@@ -2280,7 +2415,7 @@ struct DockSession::Impl {
             }
         }
         for (auto it = attentionWindows.begin(); it != attentionWindows.end();) {
-            const HWND hwnd = reinterpret_cast<HWND>(*it);
+            const HWND hwnd = reinterpret_cast<HWND>(it->first);
             DWORD pid = 0;
             if (IsWindow(hwnd)) GetWindowThreadProcessId(hwnd, &pid);
             const auto exe = pid ? dock_sources::ExecutablePathForPid(pid) : std::wstring{};
@@ -2297,6 +2432,24 @@ struct DockSession::Impl {
             if (helper) SetTimer(helper, SettleTimer, 15, nullptr);
         }
     }
+    void QueueRunningRefresh() {
+        // A stream of hide/destroy messages must not keep moving the deadline.
+        if (helper && ready && !stopped && !gameIdle && !runningRefreshQueued)
+            runningRefreshQueued = SetTimer(helper, RunningRefreshTimer, 35, nullptr) != 0;
+    }
+    void TrayProgramsChanged(const std::vector<std::wstring>& programs) {
+        std::set<std::string> keys;
+        for (const auto& program : programs) {
+            const auto key = pathKey(OrganizerUtf8(program));
+            if (!key.empty()) keys.insert(key);
+        }
+        if (keys == trayPrograms) return;
+        trayPrograms = std::move(keys);
+        if (!ready || stopped || gameIdle) return;
+        // A window may have closed at the same time as the last tray icon.
+        QueueRunningRefresh();
+        if (cachedRunningApps) Refresh();
+    }
     static LRESULT CALLBACK ShellHookProc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         auto* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (message == WM_NCCREATE) {
@@ -2304,6 +2457,7 @@ struct DockSession::Impl {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
         }
         if (self && self->shellHookMessage && message == self->shellHookMessage) {
+            if (w == HSHELL_WINDOWDESTROYED || w == HSHELL_WINDOWCREATED) self->QueueRunningRefresh();
             if (w == HSHELL_FLASH) self->MarkAttentionWindow(reinterpret_cast<HWND>(l));
             else if (w == HSHELL_WINDOWACTIVATED || w == HSHELL_RUDEAPPACTIVATED)
                 self->ClearAttentionForWindow(reinterpret_cast<HWND>(l));
@@ -2382,6 +2536,9 @@ struct DockSession::Impl {
         }
     };
     void DestroyHelper(bool keepIcons = false) {
+        pendingLaunch = {};
+        runningRefreshQueued = false;
+        trayPrograms.clear();
         panelShortcut.Stop();
         panelFeed.Stop();
         quickPanel.Stop();
@@ -2406,15 +2563,15 @@ struct DockSession::Impl {
         DestroyShellHook();
         StopTelemetryWorker();
         systemNotifications.Stop();
+        trayNotices.clear();
         attentionApps.clear();
         attentionSources.clear();
         attentionWindows.clear();
-        hasUnmanagedTrayAttention = false;
-        unmanagedTrayAttentionTooltip.clear();
-        // Shared icon cache is owned process-wide; only Suspend() to drain worker cleanly.
+        // Other organizer windows can still be decoding icons.
         (void)keepIcons;
-        icons.Suspend();
+        icons.ReleaseViewport(helper);
         launchpadDesktop.clear();
+        firstPage.reset();
         launchpadDesktopValid = false;
         iconNotificationPending=std::make_shared<std::atomic_bool>(false);
         if (helper) { DestroyWindow(helper); helper = nullptr; }
@@ -2422,11 +2579,14 @@ struct DockSession::Impl {
     }
     static void CALLBACK ForegroundEvent(HWINEVENTHOOK, DWORD, HWND window, LONG, LONG, DWORD, DWORD) {
         if (!current || current->stopped || !current->helper || !window) return;
-        if (!OwnIgnoredForeground(window)) {
-            current->lastExternalForeground = window;
+        // The preview can still be active or the restored window cloaked
+        // when the first activation arrives. Recheck once on the existing tick.
+        current->recheckAttention = !current->trayNotices.empty();
+        if (!OwnIgnoredForeground(window) && !current->quickPanel.IsTrayPopup(window)) {
+            current->CheckPendingLaunch(window);
+            current->ObserveImeForeground(window);
             current->ClearAttentionForWindow(window);
             if (!current->gameIdle) {
-                current->SyncTelemetryOptions(false, true, false);
                 SetTimer(current->helper, StatusTimer, 40, nullptr);
                 const auto now = GetTickCount64();
                 if (current->prefs.showClock && now - current->lastNotificationWakeAt >= 350) {
@@ -2438,6 +2598,16 @@ struct DockSession::Impl {
     }
     static void CALLBACK WindowEvent(HWINEVENTHOOK, DWORD event, HWND window, LONG object, LONG child, DWORD, DWORD) {
         if (!current || current->gameIdle || !current->helper || object != OBJID_WINDOW || child != CHILDID_SELF || !window) return;
+        // DESTROY may arrive after GetAncestor has stopped recognizing the HWND.
+        if (event == EVENT_OBJECT_DESTROY || event == EVENT_OBJECT_HIDE) {
+            const auto& apps = current->cachedRunningApps;
+            if (apps && std::any_of(apps->begin(), apps->end(), [window](const auto& app) {
+                    return app.frontWindow == reinterpret_cast<std::uint64_t>(window);
+                })) {
+                current->QueueRunningRefresh();
+                return;
+            }
+        }
         if (GetAncestor(window, GA_PARENT) != GetDesktopWindow()) return;
         const bool minimize = event == EVENT_SYSTEM_MINIMIZESTART || event == EVENT_SYSTEM_MINIMIZEEND;
         SetTimer(current->helper, SettleTimer, minimize ? 40 : 250, nullptr);
@@ -2472,10 +2642,11 @@ struct DockSession::Impl {
         if (self && message == WM_HOTKEY && w == LaunchpadHotkeyId) { self->TriggerLaunchpad(); return 0; }
         if (self && message == DesktopChangedMessage) {
             self->launchpadDesktopValid = false;
+            self->firstPage.reset();
             if (self->launchpad.Visible()) {
                 self->launchpad.Refresh();
                 self->UpdateIcons();
-            }
+            } else self->RequestDesktopPaths();
             return 0;
         }
         if (self && message == WM_POWERBROADCAST && w == PBT_POWERSETTINGCHANGE && l != 0) {
@@ -2574,7 +2745,19 @@ struct DockSession::Impl {
             self->UpdateTrayStatus();
             return 0;
         }
+        if (self && message == WM_TIMER && w == RunningRefreshTimer) {
+            KillTimer(hwnd, RunningRefreshTimer);
+            self->runningRefreshQueued = false;
+            if (self->ready && !self->gameIdle && !self->stopped) {
+                if (self->telemetryState) self->SyncTelemetryOptions(false, false, true);
+                else self->Refresh();
+            }
+            return 0;
+        }
         if (self && message == WM_TIMER && w == StatusTimer) {
+            self->CheckPendingLaunch();
+            if (std::exchange(self->recheckAttention, false) && !self->trayNotices.empty() &&
+                self->EraseAttentionForWindow(GetForegroundWindow())) SetTimer(hwnd, SettleTimer, 15, nullptr);
             self->UpdateTrayStatus();
             if (self->panelTelemetry != self->quickPanel.Visible()) self->SyncTelemetryOptions();
             SetTimer(hwnd, StatusTimer, StatusPollMs, nullptr);
@@ -2607,18 +2790,22 @@ struct DockSession::Impl {
             return false;
         }
         ready = true;
-        if (value.nativeSystemPanel) {
-            panelShortcut.Stop();
+        if (value.nativeSystemPanel) panelShortcut.Stop();
+        if (nativeSystemTray) {
             quickPanel.StopTray();
+            trayPrograms.clear();
         }
         if (!Refresh(true)) return false;
-        if (!value.nativeSystemPanel && !options.verification && !quickPanel.StartTray()) {
+        if (!nativeSystemTray && !options.verification &&
+            !quickPanel.StartTray([this](const auto& icon) { NotifyAttention({}, icon.pid, nullptr, &icon); },
+                                  [this](const auto& programs) { TrayProgramsChanged(programs); })) {
             diag::Log("dock", "Unable to start Smooth notification area");
             if (applying) return false;
         }
         launchpad.SetBounce(value.bounce);
         collectionPopup.SetBounce(value.bounce);
         if (value.launchpadEnabled) {
+            RequestDesktopPaths();
             launchpad.SetMaterial(value.frosted, value.transparent, value.acrylic);
             launchpad.SetBackdropTransparent(value.launchpadTransparent);
             collectionPopup.SetMaterial(value.frosted, value.transparent, value.acrylic);
@@ -2641,6 +2828,7 @@ struct DockSession::Impl {
         SyncPanelShortcut();
         for (std::size_t i=0;i<projected.size();++i) docks[i]->RefreshDesktopLayer();
         if (idle) {
+            pendingLaunch = {};
             if (prefs.summonMode == dock::SummonMode::Edge) EndSummon();
             KillTimer(helper,PollTimer);
             KillTimer(helper,SettleTimer);
@@ -2710,11 +2898,14 @@ struct DockSession::Impl {
         applying = false;
         return ok;
     }
-    bool Apply(dock::Preferences next) {
+    bool Apply(dock::Preferences next, std::optional<bool> trayChoice = {}) {
         if (stopped || applying || !dock::Valid(next, pathKey)) return false;
         applying = true;
         const auto previous = prefs;
-        if (next.edge != prefs.edge || next.nativeSystemPanel != prefs.nativeSystemPanel) {
+        const bool previousTray = nativeSystemTray;
+        nativeSystemTray = trayChoice.value_or(previousTray);
+        const bool providerChanged = next.nativeSystemPanel != prefs.nativeSystemPanel || nativeSystemTray != previousTray;
+        if (next.edge != prefs.edge || providerChanged) {
             quickPanel.Hide();
             collectionPopup.Hide();
             launchpad.Hide();
@@ -2722,14 +2913,19 @@ struct DockSession::Impl {
         prefs = next;
         ResolveTargets();
         const bool ok = Runtime(next);
-        if (!ok || !Save(prefs)) {
+        // Save a concrete tray choice before changing the legacy combined bit.
+        // A failed main save must leave the previous choice intact on restart.
+        const bool choiceSaved = ok && (!providerChanged || SaveTrayChoice(nativeSystemTray));
+        if (!choiceSaved || !Save(prefs)) {
+            const bool restoredChoice = !choiceSaved || previousTray == nativeSystemTray || SaveTrayChoice(previousTray);
+            nativeSystemTray = previousTray;
             prefs = previous;
             ResolveTargets();
             const bool rollback = Runtime(previous);
             if (rollback) CancelRestore();
             else if (previous.enabled) ScheduleRestore();
             UpdateSummonTriggers(true);
-            error = rollback ? (ok ? "save" : "runtime") : "rollback";
+            error = rollback && restoredChoice ? (ok ? "save" : "runtime") : "rollback";
             applying = false;
             return false;
         }
@@ -2831,7 +3027,6 @@ struct DockSession::Impl {
         }
     }
     void OpenNotificationArea(std::size_t index) {
-        ClearAllTrayAttention();
         if (!options.verification) { OpenPanel(true, index); return; }
         if (!options.openNotificationAreaForTest) return;
         const auto icon = index == DockWindow::None ? ActiveDock().StatusBounds() : ActiveDock().IconBounds(index);
@@ -2847,13 +3042,12 @@ struct DockSession::Impl {
         }
         options.openNotificationAreaForTest(anchor);
     }
-    void ActivateManager(bool openIfClosed) {
+    void ActivateManager(bool openIfClosed, HWND foreground = GetForegroundWindow()) {
         const HWND managerHwnd = options.managerWindow ? options.managerWindow() : nullptr;
         const bool managerOpen = managerVisible && managerVisible();
         if (managerOpen && managerHwnd && IsWindow(managerHwnd)) {
-            const HWND foreground = GetForegroundWindow();
-            const bool inFront = !IsIconic(managerHwnd) &&
-                (foreground == managerHwnd || ((options.verification || !foreground) && GetActiveWindow() == managerHwnd));
+            const bool inFront = dock_sources::OwnsDockForeground(managerHwnd, foreground) ||
+                ((options.verification || !foreground) && dock_sources::OwnsDockForeground(managerHwnd, GetActiveWindow()));
             if (inFront) {
                 PostMessageW(managerHwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
                 return;
@@ -2921,12 +3115,18 @@ struct DockSession::Impl {
         const auto now = GetTickCount64();
         const int left = pausedMs ? -static_cast<int>((pausedMs + 999) / 1000) :
             focusEnds > now ? static_cast<int>((focusEnds - now + 999) / 1000) : 0;
-        return {trayStatus, liveNetwork.label, doNotDisturb, focusActive, panelFeed.Usage(), left, timerTotal};
+        return {trayStatus, liveNetwork.label, doNotDisturb, focusActive, panelFeed.Usage(), left, timerTotal,
+                panelFeed.UpdatePending(), trayNotices};
     }
     void PanelAction(control_center::Command command, int value) {
         if (stopped || !ready || gameIdle || activeSlot >= projected.size()) return;
         using Cmd = control_center::Command;
-        if (command == Cmd::RefreshUsage) {
+        if (command == Cmd::WindowsStart) {
+            if (options.verification || !SmoothStart()) return;
+            // The shortcut machine passes injected Win events to Explorer.
+            // The next physical press still belongs to Smooth.
+            OpenWindowsStart(false);
+        } else if (command == Cmd::RefreshUsage) {
             panelFeed.Poll(helper, PanelFeedReady, true);
             UpdateTrayStatus();
         } else if (command == Cmd::Volume) {
@@ -2986,6 +3186,8 @@ struct DockSession::Impl {
         const auto slot = activeSlot;
         control_center::PanelAnchor origin;
         const bool start = entry == control_center::Page::Start;
+        if (helper && (start || (entry == control_center::Page::Main && !background && !prefs.nativeSystemPanel)))
+            panelFeed.CheckUpdates(helper, PanelFeedReady, true);
         // Only a fresh keyboard invocation owns a temporary reveal. A second
         // Win release or a stale press must never summon a hidden Dock.
         const bool revealOnOpen = start && index == DockWindow::None && !startPress &&
@@ -3007,11 +3209,18 @@ struct DockSession::Impl {
         origin.edge = prefs.edge;
         origin.dpi = GetDpiForWindow(window.Handle());
         origin.background = background;
+        origin.dismissTrayNotice = [this](std::uint64_t id) { DismissTrayNotice(id); };
         origin.bounce = static_cast<unsigned>(prefs.bounce);
         if (!start && slot < statusLayouts.size()) origin.layout = statusLayouts[slot];
         if (IsRectEmpty(&origin.capsule) && index < items.size()) origin.capsule = window.IconBounds(index);
         if (IsRectEmpty(&origin.capsule)) origin.capsule = origin.bar;
-        if (entry == control_center::Page::Main && prefs.nativeSystemPanel) {
+        if (entry == control_center::Page::Main && (background ? nativeSystemTray : prefs.nativeSystemPanel)) {
+            // The overflow belongs to the chevron. Windows quick settings still
+            // use the whole status capsule for alignment on this monitor.
+            if (background && index < items.size()) {
+                const auto chevron = window.IconBounds(index);
+                if (!IsRectEmpty(&chevron)) origin.capsule = chevron;
+            }
             quickPanel.ToggleNative(origin);
             return;
         }
@@ -3049,20 +3258,20 @@ struct DockSession::Impl {
                 return true;
             };
             origin.isDockPinned = [this](const std::wstring& path) {
-                if (stopped || !ready || path.empty()) return false;
-                const auto key = pathKey(OrganizerUtf8(path));
-                if (key.empty()) return false;
-                for (const auto& pinned : prefs.pinned) {
-                    if (pathKey(pinned) == key) return true;
-                }
-                return false;
+                return StartDockPin(path).has_value();
             };
             origin.setDockPin = [this](const std::wstring& path, bool pin) {
-                if (applying || stopped || !ready || path.empty()) return false;
-                const auto utf8 = OrganizerUtf8(path);
-                if (utf8.empty()) return false;
+                if (applying || stopped || !ready || path.empty() || options.verification) return false;
+                auto savedPath = StartDockPin(path);
+                if (pin == savedPath.has_value()) return true;
+                if (pin) {
+                    if (prefs.pinned.size() >= dock::MaxPinned) return false;
+                    if (path.rfind(L"shell:AppsFolder\\", 0) == 0) savedPath = ShellLocationShortcut(path);
+                    else savedPath = OrganizerUtf8(path);
+                }
+                if (!savedPath || savedPath->empty()) return false;
                 auto next = prefs;
-                const auto change = pin ? dock::Pin(next, utf8, pathKey) : dock::Unpin(next, utf8, pathKey);
+                const auto change = pin ? dock::Pin(next, *savedPath, pathKey) : dock::Unpin(next, *savedPath, pathKey);
                 if (change == dock::Change::Unchanged) return true;
                 if (change != dock::Change::Changed) return false;
                 const bool saved = Apply(std::move(next));
@@ -3075,8 +3284,13 @@ struct DockSession::Impl {
             };
         } else {
             origin.statusOwner = window.Handle();
+            origin.returnCapsule = [this, slot] {
+                if (slot >= projected.size() || slot >= docks.size() || docks[slot]->IsAutoHidden()) return RECT{};
+                return docks[slot]->StatusBounds();
+            };
             origin.expanded = [this, slot](bool expanded) {
                 if (slot < docks.size()) docks[slot]->SetStatusExpanded(expanded);
+                if (!expanded && !trayNotices.empty()) recheckAttention = true;
                 if (!expanded && dismissOnStatusReturn && summoned && summonedSlot == slot) EndSummon();
             };
         }
@@ -3110,9 +3324,25 @@ struct DockSession::Impl {
         if (handled) SyncTelemetryOptions(true);
         else diag::Log("dock", "Unable to present Smooth control center");
     }
+    void CheckPendingLaunch(HWND announced = nullptr) {
+        if (pendingLaunch.pin.empty()) return;
+        if (!pendingLaunch.Active(GetTickCount64())) { pendingLaunch = {}; return; }
+        const HWND foreground = announced ? announced : GetForegroundWindow();
+        if (OwnIgnoredForeground(foreground)) return;
+        const HWND target = dock_sources::LaunchedForeground(pendingLaunch.target, foreground);
+        // Out-of-context activation events can arrive after an Alt+Tab.
+        // Consume the original request but never minimize the new foreground.
+        if (!target || !pendingLaunch.Arrived(GetTickCount64()) ||
+            !dock_sources::OwnsDockForeground(target, GetForegroundWindow())) return;
+        // Never block this STA on an application that is still starting.
+        ShowWindowAsync(target, SW_MINIMIZE);
+        QueueRunningRefresh();
+    }
     void Activate(std::size_t index) {
         if (index >= items.size()) return;
         const auto item = items[index];
+        const HWND foreground = GetForegroundWindow();
+        if (item.kind != dock::Kind::Pinned) pendingLaunch = {};
         if (item.attention) ClearAttentionForItem(item);
         if (item.kind != dock::Kind::Network && item.kind != dock::Kind::Volume &&
             item.kind != dock::Kind::Battery && item.kind != dock::Kind::NotificationArea &&
@@ -3159,24 +3389,35 @@ struct DockSession::Impl {
             return;
         case dock::Kind::Lume:
             launchpad.Hide();
-            ActivateManager(true);
+            ActivateManager(true, foreground);
             SetTimer(helper, SettleTimer, 600, nullptr);
             return;
         case dock::Kind::Pinned: {
             launchpad.Hide();
-            if (dock_sources::IsLocalDirectory(item.path) && GetKeyState(VK_SHIFT) >= 0) {
+            const bool newInstance = GetKeyState(VK_SHIFT) < 0;
+            const auto pin = pathKey(item.path);
+            if (newInstance) pendingLaunch = {};
+            else if (pendingLaunch.Repeat(pin, GetTickCount64())) {
+                CheckPendingLaunch();
+                if (pendingLaunch.withdraw && helper) SetTimer(helper, StatusTimer, 35, nullptr);
+                return;
+            }
+            if (dock_sources::IsLocalDirectory(item.path) && !newInstance) {
                 ShowFolderFlyout(item.path, index);
                 return;
             }
             const auto target = !item.runningProgram.empty() ? item.runningProgram :
                 item.orderIndex < targets.size() ? targets[item.orderIndex] : item.path;
-            if (GetKeyState(VK_SHIFT) < 0) {
+            if (newInstance) {
                 if (dock_sources::IsWindowsSettings(target)) OpenOrganizerTarget(L"ms-settings:");
                 else OpenDesktopApplication(OrganizerWide(item.path));
                 SetTimer(helper, SettleTimer, 500, nullptr);
                 return;
             }
-            if (!dock_sources::ActivateProgram(target)) {
+            // Resolve against the live task list even before the running
+            // strip catches up, including pins already lit by a tray icon.
+            if (!dock_sources::ActivateProgram(target, foreground, item.runningProgram.empty())) {
+                bool requested = false;
                 const char* traySource = ItemMatchesAttentionSource(item, "wechat") ? "wechat"
                     : ItemMatchesAttentionSource(item, "qq") ? "qq" : nullptr;
                 const bool trayRunning = traySource && (liveTrayPresenceReady
@@ -3184,12 +3425,16 @@ struct DockSession::Impl {
                     : dock_sources::IsTrayAppRunning(traySource));
                 if (traySource && !options.verification && options.openTrayApp && trayRunning) {
                     if (options.suppressTaskbarForStartMenu) options.suppressTaskbarForStartMenu();
-                    options.openTrayApp(traySource);
+                    requested = options.openTrayApp(traySource);
                 } else if (dock_sources::IsWindowsSettings(target)) {
-                    OpenOrganizerTarget(L"ms-settings:");
+                    requested = OpenOrganizerTarget(L"ms-settings:");
                 } else {
-                    OpenDesktopApplication(OrganizerWide(item.path));
+                    requested = OpenDesktopApplication(OrganizerWide(item.path));
                 }
+                const auto key = pathKey(target);
+                if (requested && ((key.size() > 4 && key.compare(key.size() - 4, 4, ".exe") == 0) ||
+                                  key.rfind("shell:appsfolder", 0) == 0))
+                    pendingLaunch = {pin, target, GetTickCount64()};
             }
             SetTimer(helper, SettleTimer, 600, nullptr);
             return;
@@ -3203,13 +3448,13 @@ struct DockSession::Impl {
             }
             // A running entry only switches windows. A stale entry or a focus
             // refusal must never start another instance.
-            if (IsLumePath(item.path)) ActivateManager(false);
-            else dock_sources::ActivateProgram(item.path);
+            if (IsLumePath(item.path)) ActivateManager(false, foreground);
+            else dock_sources::ActivateProgram(item.path, foreground);
             SetTimer(helper, SettleTimer, 600, nullptr);
             return;
         case dock::Kind::Window:
             launchpad.Hide();
-            dock_sources::ActivateWindow(item.window);
+            dock_sources::ActivateWindow(item.window, foreground);
             SetTimer(helper, SettleTimer, 40, nullptr);
             return;
         case dock::Kind::Separator: return;
@@ -3260,7 +3505,8 @@ struct DockSession::Impl {
             const auto& target = !item.runningProgram.empty() ? item.runningProgram :
                 !item.target.empty() ? item.target : item.path;
             if (target.empty() || IsLumePath(target)) return;
-            const auto windows = dock_sources::ProgramWindowsFor(target);
+            const auto windows = dock_sources::ProgramWindowsFor(target,
+                item.kind == dock::Kind::Pinned && item.runningProgram.empty());
             if (windows.size() < 2) return;
             const HWND fg = GetForegroundWindow();
             std::size_t cur = 0;
@@ -3391,6 +3637,7 @@ struct DockSession::Impl {
         if (item.kind == K::Pinned && IsManagedShellLocationShortcut(item.path)) {
             const auto target = OrganizerWide(item.target.empty() ? dock_sources::ShortcutTarget(item.path) : item.target);
             if (const auto* location = DockShellLocation(target)) return location;
+            if (target.rfind(L"shell:AppsFolder\\", 0) == 0) return target;
             PIDLIST_ABSOLUTE pidl = nullptr;
             Microsoft::WRL::ComPtr<IShellLinkW> link;
             Microsoft::WRL::ComPtr<IPersistFile> file;
@@ -3749,9 +3996,8 @@ struct DockSession::Impl {
             if (command == 101) { EndSummon(); ExecuteStartQuickCommand(111); return; }
             if (command == 102) { EndSummon(); dock_sources::SendWinChord('D'); return; }
             if (command == 103) {
-                EndSummon();
                 if (options.toggleSystemTaskbar) options.toggleSystemTaskbar();
-                else dock_sources::SendWinChord('T');
+                else { EndSummon(); dock_sources::SendWinChord('T'); }
                 return;
             }
             ApplyDockMenuCommand(command, std::nullopt);
@@ -4212,6 +4458,11 @@ struct DockSession::Impl {
             case PageCommand::DockSystemTrayOff: next.controlCenter = false; break;
             case PageCommand::DockNativeSystemPanelOn: next.nativeSystemPanel = true; break;
             case PageCommand::DockNativeSystemPanelOff: next.nativeSystemPanel = false; break;
+            case PageCommand::DockNativeSystemTrayOn:
+            case PageCommand::DockNativeSystemTrayOff: {
+                const bool saved = Apply(next, command == PageCommand::DockNativeSystemTrayOn);
+                return State(saved, saved);
+            }
             case PageCommand::DockNotificationAreaOn: next.showNotificationArea = true; break;
             case PageCommand::DockNotificationAreaOff: next.showNotificationArea = false; break;
             case PageCommand::DockStatusNetworkOn: next.showStatusNetwork = true; break;
@@ -4249,7 +4500,11 @@ struct DockSession::Impl {
             case PageCommand::DockLaunchpadThemeTransparent: next.launchpadTransparent = true; break;
             case PageCommand::DockStartMenuOn: next.showStartMenu = true; break;
             case PageCommand::DockStartMenuOff: next.showStartMenu = false; break;
-            case PageCommand::DockReset: ResetLook(next); break;
+            case PageCommand::DockReset: {
+                ResetLook(next);
+                const bool saved = Apply(next, false);
+                return State(saved, saved);
+            }
             default: return {};
             }
         }
@@ -4290,8 +4545,14 @@ bool DockSession::Running() const { return impl_->Running(); }
 HWND DockSession::Handle() const { return impl_->ActiveDock().Handle(); }
 void DockSession::SetGameIdle(bool idle) { impl_->SetGameIdle(idle); }
 void DockSession::Refresh() { impl_->Refresh(); }
-void DockSession::NotifyAttention(const std::string& source, std::uint32_t pid) { impl_->NotifyAttention(source, pid); }
+void DockSession::NotifyAttention(const std::string& source, std::uint32_t pid, std::wstring preview) {
+    impl_->NotifyAttention(source, pid, nullptr, nullptr, std::move(preview));
+}
+void DockSession::ForgetTrayPreviews() {
+    if (control_center::ForgetTrayPreviews(impl_->trayNotices)) impl_->UpdateTrayStatus();
+}
 void DockSession::ClearAttentionSource(const std::string& source) { impl_->ClearAttentionSource(source); }
+void DockSession::OpenUsage() { impl_->OpenPanel(false, DockWindow::None, control_center::Page::Usage); }
 bool DockSession::ToggleLaunchpad() { return impl_->ToggleLaunchpad(); }
 void DockSession::TriggerLaunchpad() { impl_->TriggerLaunchpad(); }
 void DockSession::SetDoNotDisturbCallback(std::function<void(bool)> onToggle, bool initialState) {

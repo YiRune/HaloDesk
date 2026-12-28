@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -389,7 +391,7 @@ void TestAppMenuFlags() {
     bool dockPinned = false;
     PanelAnchor anchor;
     anchor.isDockPinned = [&](const std::wstring& path) {
-        return dockPinned && path == win32.filePath;
+        return dockPinned && (path == win32.filePath || path == packaged.shellPath);
     };
     anchor.setDockPin = [](const std::wstring&, bool) { return true; };
     anchor.showShellMenu = [](HWND, POINT, const std::wstring&) { return true; };
@@ -404,11 +406,11 @@ void TestAppMenuFlags() {
           "both win32 and packaged apps exist in projection");
 
     const unsigned expectedWin32 = RunAsAdmin | DockPin | OpenLocation | Uninstall | MoreOptions;
-    const unsigned expectedPackaged = Uninstall | MoreOptions;
+    const unsigned expectedPackaged = DockPin | Uninstall | MoreOptions;
     Check(view.start[win32Slot].menuFlags == expectedWin32,
           "Project sets all Win32 menuFlags when unpinned on Dock");
     Check(view.start[pkgSlot].menuFlags == expectedPackaged,
-          "Project omits RunAsAdmin, DockPin and OpenLocation for packaged apps");
+          "AppsFolder applications can be pinned without exposing file-only actions");
 
     // OpenAppMenu refreshes menuFlags dynamically from anchor without re-projecting.
     dockPinned = true;
@@ -416,6 +418,10 @@ void TestAppMenuFlags() {
     Check(page.OpenAppMenu(view, win32Slot, &anchor) &&
               view.start[win32Slot].menuFlags == (expectedWin32 | DockPinned),
           "OpenAppMenu refreshes DockPinned flag for Win32 app");
+    view.menu = {};
+    Check(page.OpenAppMenu(view, pkgSlot, &anchor) &&
+              view.start[pkgSlot].menuFlags == (expectedPackaged | DockPinned),
+          "packaged app unpins by its Shell identity");
 
     // Without Dock pin and shell menu callbacks, those actions are omitted.
     view.menu = {};
@@ -433,10 +439,42 @@ void TestAppMenuFlags() {
     view.menu = {};
     anchor.showShellMenu = [](HWND, POINT, const std::wstring&) { return true; };
     page.Project(anchor, view);
-    Check(view.start[pkgSlot].menuFlags == expectedPackaged &&
+    Check(view.start[pkgSlot].menuFlags == (Uninstall | MoreOptions) &&
               (view.start[win32Slot].menuFlags & (DockPin | DockPinned)) == 0 &&
               (view.start[win32Slot].menuFlags & MoreOptions) != 0,
           "Project reflects current setDockPin and showShellMenu callbacks");
+}
+
+void TestLocalFileSearch() {
+    using namespace lume::platform::windows::control_center;
+    namespace fs = std::filesystem;
+    const auto root = fs::current_path() / (L"start-search-" + std::to_wstring(GetCurrentProcessId()));
+    const auto deep = root / L"one" / L"two" / L"three";
+    const auto report = deep / L"年报 Draft_01.txt";
+    if (!fs::create_directory(root)) { Check(false, "unique search fixture"); return; }
+    fs::create_directories(deep);
+    std::ofstream(report) << "test";
+    std::ofstream(root / L"年报 Draft_01.tmp") << "test";
+    auto files = SearchStartFolders(L"draft_01 年报", {root.wstring(), deep.wstring()});
+    Check(files.size() == 1 && files.front().path == report.wstring(), "nested, multi-word, deduplicated file search");
+    auto direct = SearchStartFiles(L"\"" + report.wstring() + L"\"", FileSource::Folders);
+    Check(direct.size() == 1 && direct.front().name == report.filename().wstring(), "pasted absolute path");
+    MergeStartFiles(files, std::move(direct));
+    Check(files.size() == 1, "same file from multiple sources appears once");
+    FileSearchCancel cancelled;
+    cancelled.Cancel();
+    Check(SearchStartFolders(L"年报", {root.wstring()}, cancelled).empty(), "cancel stale queries");
+    StartPage page;
+    page.files = std::move(files);
+    page.filesQuery = L"年报";
+    for (int i = 0; i < 50; ++i)
+        page.catalog.apps.push_back({std::to_wstring(i), L"年报应用", L"工具"});
+    PanelView view;
+    view.page = Page::Start;
+    view.search = page.filesQuery;
+    page.Project({}, view);
+    Check(page.ResolveFile(view, 8) && view.start.size() == 54, "files stay visible without dropping other apps");
+    fs::remove_all(root);
 }
 
 void TestEnhancedSearchAndFileResults() {
@@ -719,6 +757,7 @@ int main() {
     TestAppMenuIdentity();
     TestAppMenuFlags();
     TestEnhancedSearchAndFileResults();
+    TestLocalFileSearch();
     TestCategoryPreviewIconsAndEviction();
     TestIconBatchDedupLimitAndEviction();
     if (failures) return 1;

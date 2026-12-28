@@ -2,6 +2,7 @@
 // Restores the hidden-XAML scan, WIC bounds and action validation from the
 // pre-3ce6ae0 tray catalog. Registry history alone never creates a button.
 #include "platform/windows/control_center/tray_explorer.h"
+#include "platform/windows/control_center/tray_chevron_match.h"
 #include "platform/windows/taskbar/explorer_taskbar.h"
 #include <oleauto.h>
 #include <uiautomation.h>
@@ -250,7 +251,13 @@ bool Read(Inventory& out) {
     if (!pid || pid != Owner(GetShellWindow()) || !scan.Init(true)) return false;
     Inventory live;
     const auto collect = [&](Entry entry, IUIAutomationElement* node) {
-        for (const auto& old : live) if (old.SameTarget(entry)) return true;
+        for (const auto& old : live) {
+            if (old.SameTarget(entry)) return true;
+            // A descendant UIA element can be returned by both its outer and
+            // nested bridge in this one scan. Keep the original invocation host.
+            if (old.explorer == entry.explorer && old.id == entry.id &&
+                (IsChild(old.host, entry.host) || IsChild(entry.host, old.host))) return true;
+        }
         entry.item.label = CachedText(node, false);
         if (TrimLabel(entry.item.label).empty()) {
             entry.item.label = CachedText(node, true);
@@ -263,9 +270,9 @@ bool Read(Inventory& out) {
     const auto read = [&](HWND root) {
         const auto before = live.size();
         bool ok = false;
-        for (HWND child = FindWindowExW(root, nullptr, Bridge, nullptr); child;
-             child = FindWindowExW(root, child, Bridge, nullptr)) {
-            if (Owner(child) == pid && scan.Scan(child, pid, collect)) ok = true;
+        // Enumerate descendant bridges so nested XAML tray hosts are not missed.
+        for (HWND child : tray_chevron::FindChildBridges(root, pid)) {
+            if (scan.Scan(child, pid, collect)) ok = true;
         }
         // When the tray is hidden, only the XAML child may expose its icons.
         if (before == live.size() && scan.Scan(root, pid, collect)) ok = true;

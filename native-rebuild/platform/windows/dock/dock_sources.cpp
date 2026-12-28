@@ -1,4 +1,11 @@
 #include "platform/windows/dock/dock_sources.h"
+#include "core/dock/dock_launch.h"
+#include "platform/windows/app_window_identity.h"
+#include "platform/windows/dock/dock_foreground.h"
+#include "platform/windows/dock/shortcut_batch.h"
+#include "platform/windows/dock/tray_preview.h"
+#include "platform/windows/dock/tray_preview_policy.h"
+#include "platform/windows/control_center/qq_tray_wake.h"
 #include "platform/windows/organizer/organizer_drop_target.h"
 #include "platform/windows/organizer/organizer_text.h"
 #include "platform/windows/shell_location.h"
@@ -98,6 +105,26 @@ std::wstring Description(const std::wstring& path) {
     }
     return {};
 }
+std::mutex previewMutex;
+std::vector<std::weak_ptr<const TrayPreviewMatch>> previewMatches;
+bool IsTrayPreview(HWND window) {
+    std::vector<std::shared_ptr<const TrayPreviewMatch>> active;
+    {
+        std::lock_guard<std::mutex> lock(previewMutex);
+        auto out = previewMatches.begin();
+        for (const auto& entry : previewMatches) {
+            if (auto locked = entry.lock()) {
+                active.push_back(std::move(locked));
+                *out++ = entry;
+            }
+        }
+        previewMatches.erase(out, previewMatches.end());
+    }
+    for (const auto& match : active) {
+        if (match && (*match)(window)) return true;
+    }
+    return false;
+}
 bool TaskbarWindow(HWND window) {
     if (!IsWindowVisible(window)) return false;
     const auto extended = GetWindowLongPtrW(window, GWL_EXSTYLE);
@@ -106,14 +133,27 @@ bool TaskbarWindow(HWND window) {
     if ((extended & WS_EX_NOACTIVATE) && !(extended & WS_EX_APPWINDOW)) return false;
     DWORD cloaked = 0;
     if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return false;
-    if (!GetWindowTextLengthW(window)) return false;
+    // Apps can leave borderless preview caches WS_VISIBLE while parked
+    // entirely offscreen. Do not group those as tasks, even before hover.
+    // A minimized task also has offscreen bounds and must remain reachable.
+    const auto style = GetWindowLongPtrW(window, GWL_STYLE);
+    const bool composited = tray_preview::CompositedFlyout(style, extended);
+    if (composited || ((style & WS_POPUP) && !(style & (WS_CAPTION | WS_THICKFRAME)))) {
+        RECT bounds{};
+        if (GetWindowRect(window, &bounds) && tray_preview::Parked(style, extended, IsIconic(window) != FALSE,
+            !IsRectEmpty(&bounds) && MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL) != nullptr,
+            bounds, composited ? GetDpiForWindow(window) : 96u)) return false;
+    }
+    // Filter active and retiring tray previews before reading titles and before
+    // grouping windows by executable so a preview cannot displace a real task.
+    if (IsTrayPreview(window) || !GetWindowTextLengthW(window)) return false;
     wchar_t name[64]{};
     GetClassNameW(window, name, 64);
     for (const auto* shell : {L"Progman", L"WorkerW", L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"})
         if (!wcscmp(name, shell)) return false;
     DWORD pid = 0;
     GetWindowThreadProcessId(window, &pid);
-    return pid && pid != GetCurrentProcessId();
+    return pid && pid != GetCurrentProcessId() && IsWindowVisible(window);
 }
 using Microsoft::WRL::ComPtr;
 struct Window { HWND handle; std::string key, target, name; bool explorer; };
@@ -467,6 +507,16 @@ std::vector<std::string> StartMenuPaths() {
     return paths;
 }
 
+std::shared_ptr<const TrayPreviewMatch> ExcludeTrayPreview(TrayPreviewMatch match) {
+    control_center::qq_wake::previewMatch.store(&IsTrayPreview);
+    auto current = std::make_shared<const TrayPreviewMatch>(std::move(match));
+    std::lock_guard<std::mutex> lock(previewMutex);
+    previewMatches.erase(std::remove_if(previewMatches.begin(), previewMatches.end(),
+        [](const auto& entry) { return entry.expired(); }), previewMatches.end());
+    previewMatches.push_back(current);
+    return current;
+}
+
 std::wstring ExecutablePathForPid(DWORD pid) { return pid ? ImagePath(pid) : std::wstring{}; }
 
 ImeStatus ReadForegroundImeStatus(HWND target) {
@@ -616,14 +666,22 @@ bool ActivateInputMethod(const InputMethodOption& option, HWND target) {
     return ok;
 }
 
-bool SendWinChord(WORD vk) {
-    if (!NoModifierKeysHeld()) return false;
+static UINT SendKeyboardEvents(UINT count, INPUT* events) {
+    return SendInput(count, events, sizeof(INPUT));
+}
+
+static UINT SendWinChordEvents(WORD vk) {
+    if (!NoModifierKeysHeld() || GetAsyncKeyState(vk) < 0) return 0;
     INPUT input[4]{};
     input[0].type = INPUT_KEYBOARD; input[0].ki.wVk = VK_LWIN; input[0].ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
     input[1].type = INPUT_KEYBOARD; input[1].ki.wVk = vk;
     input[2].type = INPUT_KEYBOARD; input[2].ki.wVk = vk; input[2].ki.dwFlags = KEYEVENTF_KEYUP;
     input[3].type = INPUT_KEYBOARD; input[3].ki.wVk = VK_LWIN; input[3].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
-    return SendInput(4, input, sizeof(INPUT)) == 4;
+    return SendShortcutBatch(input, SendKeyboardEvents);
+}
+
+bool SendWinChord(WORD vk) {
+    return SendWinChordEvents(vk) == 4;
 }
 
 bool SwitchVirtualDesktop(int delta) {
@@ -760,7 +818,9 @@ std::vector<std::string> DirectoryEntriesNewestFirst(const std::string& folderPa
 
 bool SwitchKeyboardLayout(HWND target) {
     InvalidateTipCache();
-    if (SendWinChord(VK_SPACE)) return true;
+    const UINT sent = SendWinChordEvents(VK_SPACE);
+    // Once Space down was inserted, a second layout request can undo it.
+    if (sent >= 2) return sent == 4;
     if (const HWND resolved = ResolveImeTargetWindow(target))
         return PostMessageW(resolved, WM_INPUTLANGCHANGEREQUEST, INPUTLANGCHANGE_FORWARD, 0) != FALSE;
     return false;
@@ -796,7 +856,7 @@ bool ToggleForegroundIme(HWND target) {
     INPUT tap[2]{};
     tap[0].type = INPUT_KEYBOARD; tap[0].ki.wVk = VK_LSHIFT;
     tap[1].type = INPUT_KEYBOARD; tap[1].ki.wVk = VK_LSHIFT; tap[1].ki.dwFlags = KEYEVENTF_KEYUP;
-    return SendInput(2, tap, sizeof(INPUT)) == 2;
+    return SendShortcutBatch(tap, SendKeyboardEvents) == 2;
 }
 
 bool ToggleCapsLock() {
@@ -816,17 +876,30 @@ std::string ShortcutTarget(const std::string& path) {
         if (SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&file)))) {
             wchar_t target[MAX_PATH * 4]{};
             const bool loaded = SUCCEEDED(file->Load(wide.c_str(), STGM_READ));
-            if (loaded && SUCCEEDED(link->GetPath(target, ARRAYSIZE(target), nullptr, 0)) && target[0]) {
-                if (const auto normalized = organizer::NormalizeLocalPath(OrganizerUtf8(target))) result = *normalized;
-            } else if (loaded) {
+            const bool hasPath = loaded && SUCCEEDED(link->GetPath(target, ARRAYSIZE(target), nullptr, 0)) && target[0];
+            // A managed AppsFolder PIDL can also yield an executable path.
+            // Different entries can share that executable; keep the shell ID.
+            if (loaded && (!hasPath || IsManagedShellLocationShortcut(path))) {
                 PIDLIST_ABSOLUTE id = nullptr;
                 if (SUCCEEDED(link->GetIDList(&id)) && id) {
                     PWSTR parsing = nullptr;
                     if (SUCCEEDED(SHGetNameFromIDList(id, SIGDN_DESKTOPABSOLUTEPARSING, &parsing)) && parsing)
                         if (const auto* location = DockShellLocation(parsing)) result = OrganizerUtf8(location);
                     CoTaskMemFree(parsing);
+                    PIDLIST_ABSOLUTE apps = nullptr;
+                    if (result == path && SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_AppsFolder, 0, nullptr, &apps)) &&
+                        apps && ILIsParent(apps, id, TRUE)) {
+                        PWSTR child = nullptr;
+                        if (SUCCEEDED(SHGetNameFromIDList(id, SIGDN_PARENTRELATIVEPARSING, &child)) && child && *child)
+                            result = OrganizerUtf8(std::wstring(L"shell:AppsFolder\\") + child);
+                        CoTaskMemFree(child);
+                    }
+                    CoTaskMemFree(apps);
                 }
                 CoTaskMemFree(id);
+            }
+            if (hasPath && result == path) {
+                if (const auto normalized = organizer::NormalizeLocalPath(OrganizerUtf8(target))) result = *normalized;
             }
             file->Release();
         }
@@ -914,8 +987,25 @@ std::vector<dock::RunningApp> RunningApps() {
     return apps;
 }
 
-std::vector<dock::ProgramWindow> ProgramWindowsFor(const std::string& executable) {
-    const auto key = PathKey(executable);
+namespace {
+std::wstring PinnedAppId(const std::string& executable);
+bool MatchesAppId(HWND window, const std::wstring& id);
+
+struct ProgramSelector {
+    std::string key;
+    std::wstring id;
+    ProgramSelector(const std::string& executable, const std::vector<Window>& windows, bool launcher)
+        : key(PathKey(executable)), id(PinnedAppId(executable)) {
+        if (launcher && id.empty())
+            key = dock::ResolveLauncherKey(key, windows, [](const Window& w) -> const auto& { return w.key; });
+    }
+    bool Matches(const Window& w) const {
+        return id.empty() ? w.key == key : MatchesAppId(w.handle, id);
+    }
+};
+}
+
+std::vector<dock::ProgramWindow> ProgramWindowsFor(const std::string& executable, bool launcher) {
     // Each window keeps the place it first appeared in while it exists, so
     // thumbnails do not reshuffle when windows are activated.
     static std::map<HWND, std::uint64_t> since;
@@ -923,12 +1013,13 @@ std::vector<dock::ProgramWindow> ProgramWindowsFor(const std::string& executable
     std::vector<std::pair<std::uint64_t, dock::ProgramWindow>> ordered;
     std::map<HWND, std::uint64_t> still;
     const auto windows = Windows();
+    const ProgramSelector selector(executable, windows, launcher);
     std::lock_guard<std::mutex> lock(gProgramWindowsMutex);
     for (const auto& window : windows) {
         const auto found = since.find(window.handle);
         const auto sequence = found != since.end() ? found->second : nextSequence++;
         still[window.handle] = sequence;
-        if ((!executable.empty() && window.key != key) || ordered.size() >= 48) continue;
+        if ((!executable.empty() && !selector.Matches(window)) || ordered.size() >= 48) continue;
         wchar_t title[256]{};
         GetWindowTextW(window.handle, title, 256);
         ordered.push_back({sequence, {window.target, OrganizerUtf8(title), reinterpret_cast<std::uint64_t>(window.handle),
@@ -954,10 +1045,10 @@ bool FocusWindow(std::uint64_t handle) {
     return IsWindow(window) && BringForward(window);
 }
 
-bool ActivateWindow(std::uint64_t handle) {
+bool ActivateWindow(std::uint64_t handle, HWND foreground) {
     const auto window = reinterpret_cast<HWND>(handle);
     if (!IsWindow(window)) return false;
-    if (!IsIconic(window) && GetForegroundWindow() == window) return MinimizeFromDock(window);
+    if (OwnsDockForeground(window, foreground)) return MinimizeFromDock(window);
     return BringForward(window);
 }
 
@@ -988,23 +1079,82 @@ bool BringForward(HWND window) {
 }
 }  // namespace
 
-bool ActivateProgram(const std::string& executable) {
+namespace {
+std::wstring PinnedAppId(const std::string& executable) {
+    constexpr std::string_view prefix = "shell:AppsFolder\\";
+    return executable.rfind(prefix, 0) == 0 ? OrganizerWide(executable.substr(prefix.size())) : std::wstring{};
+}
+bool MatchesAppId(HWND window, const std::wstring& id) {
+    if (id.empty()) return false;
+    const auto explicitId = app_identity::WindowAumid(window);
+    if (!explicitId.empty()) return app_identity::Same(explicitId, id);
+    DWORD pid = 0;
+    return GetWindowThreadProcessId(window, &pid) && app_identity::Same(app_identity::ProcessAumid(pid), id);
+}
+}
+
+HWND LaunchedForeground(const std::string& executable, HWND foreground) {
+    if (!foreground || executable.empty()) return nullptr;
+    HWND window = GetAncestor(foreground, GA_ROOT);
+    // Follow a modal popup to its taskbar owner, never to a sibling task.
+    for (unsigned depth = 0; window && depth < 64; ++depth) {
+        if (!GetWindow(window, GW_OWNER) || (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_APPWINDOW)) break;
+        window = GetWindow(window, GW_OWNER);
+    }
+    if (!OwnsDockForeground(window, foreground) || !TaskbarWindow(window)) return nullptr;
+    const auto id = PinnedAppId(executable);
+    if (!id.empty()) return MatchesAppId(window, id) ? window : nullptr;
+    DWORD pid = 0;
+    if (!GetWindowThreadProcessId(window, &pid)) return nullptr;
+    auto image = ImagePath(pid);
+    if (_wcsicmp(std::filesystem::path(image).filename().c_str(), L"ApplicationFrameHost.exe") == 0)
+        image = HostedSettings(window, pid);
+    const auto path = organizer::NormalizeLocalPath(OrganizerUtf8(image));
+    if (!path) return nullptr;
+    const auto target = PathKey(executable);
+    const auto actual = PathKey(*path);
+    return actual == target || dock::InstallSubfolder(target, actual) ? window : nullptr;
+}
+
+bool ActivateProgram(const std::string& executable, HWND foreground, bool launcher) {
+    if (executable.empty()) return false;
     const auto key = PathKey(executable);
     const bool needsExplorer = key.find("explorer.exe") != std::string::npos ||
-                               key.rfind("shell::", 0) == 0 || key.rfind("shell:", 0) == 0;
-    std::vector<HWND> mine;
-    for (const auto& window : Windows(needsExplorer))
-        if (window.key == key) mine.push_back(window.handle);
-    if (mine.empty()) return false;
-    const HWND foreground = GetForegroundWindow();
-    const auto current = std::find(mine.begin(), mine.end(), foreground);
-    HWND target = mine.front();
-    if (current != mine.end()) {
-        if (mine.size() == 1) return MinimizeFromDock(foreground);
-        // EnumWindows is top-down: the next window is the one behind the current.
-        target = std::next(current) == mine.end() ? mine.front() : *std::next(current);
+        (key.rfind("shell:", 0) == 0 && PinnedAppId(executable).empty());
+    const auto windows = Windows(needsExplorer);
+    const ProgramSelector selector(executable, windows, launcher);
+    std::vector<HWND> group;
+    HWND active = nullptr, firstVisible = nullptr;
+    bool anyMinimized = false;
+    for (const auto& window : windows) {
+        if (!selector.Matches(window)) continue;
+        group.push_back(window.handle);
+        if (IsIconic(window.handle)) anyMinimized = true;
+        else if (!firstVisible) firstVisible = window.handle;
+        if (OwnsDockForeground(window.handle, foreground)) active = window.handle;
     }
-    return BringForward(target);
+    if (group.empty()) return false;
+    // Decide once, before any ShowWindow call changes the foreground. Work
+    // from back to front, keeping the active window and its modal popup last.
+    const HWND lead = active ? active : firstVisible ? firstVisible : group.front();
+    const bool minimize = active && !anyMinimized;
+    for (auto it = group.rbegin(); it != group.rend(); ++it) {
+        const HWND member = *it;
+        if (member == lead || !IsWindowVisible(member)) continue;
+        if (minimize) {
+            ShowWindow(member, SW_SHOWMINNOACTIVE);
+        } else {
+            if (IsIconic(member)) {
+                WINDOWPLACEMENT placement{sizeof(WINDOWPLACEMENT)};
+                const bool maximized = GetWindowPlacement(member, &placement) &&
+                                       (placement.flags & WPF_RESTORETOMAXIMIZED);
+                ShowWindow(member, maximized ? SW_RESTORE : SW_SHOWNOACTIVATE);
+            }
+            SetWindowPos(member, HWND_TOP, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+    }
+    return minimize ? MinimizeFromDock(lead) : BringForward(lead);
 }
 
 bool CloseProgram(const std::string& executable) {
@@ -1108,38 +1258,6 @@ ULONG WatchDesktop(HWND window, UINT message) {
 
 void StopWatching(ULONG registration) {
     if (registration) SHChangeNotifyDeregister(registration);
-}
-
-bool IsAppVisibleOnScreen(std::string_view source) {
-    if (source != "wechat" && source != "qq") return false;
-    struct Probe {
-        std::string_view source;
-        bool visible = false;
-    } probe{source, false};
-    EnumWindows([](HWND hwnd, LPARAM data) -> BOOL {
-        auto& p = *reinterpret_cast<Probe*>(data);
-        if (!IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
-        if (GetAncestor(hwnd, GA_ROOT) != hwnd) return TRUE;
-        DWORD cloaked = 0;
-        if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return TRUE;
-        RECT rc{};
-        if (!GetWindowRect(hwnd, &rc) || (rc.right - rc.left) < 200 || (rc.bottom - rc.top) < 200) return TRUE;
-        DWORD pid = 0;
-        GetWindowThreadProcessId(hwnd, &pid);
-        if (!pid) return TRUE;
-        const auto exe = ImagePath(pid);
-        if (exe.empty()) return TRUE;
-        const auto slash = exe.find_last_of(L"\\/");
-        std::wstring file = slash == std::wstring::npos ? exe : exe.substr(slash + 1);
-        std::transform(file.begin(), file.end(), file.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
-        const bool match = p.source == "wechat"
-            ? (file == L"weixin.exe" || file == L"wechat.exe")
-            : (file == L"qq.exe" || file == L"ntqq.exe");
-        if (!match) return TRUE;
-        p.visible = true;
-        return FALSE;
-    }, reinterpret_cast<LPARAM>(&probe));
-    return probe.visible;
 }
 
 TrayAppPresence ReadTrayAppPresence() {

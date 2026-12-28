@@ -28,7 +28,9 @@ pub(super) fn tray_icon(ui: &mut Ui, i: usize, q: Rect) {
     s.alt = Command::Tray.at(i);
     s.tip = Some(s.label.clone());
     if ui.st.tray[i].id == 0 {
-        ui.picture(&IconRef::Tray(i), q.center(TRAY_ICON_SIZE, TRAY_ICON_SIZE));
+        let icon = q.center(TRAY_ICON_SIZE, TRAY_ICON_SIZE);
+        ui.picture(&IconRef::Tray(i), icon);
+        if ui.st.tray[i].alert { crate::tray_grid::badge(ui.p, &ui.c, icon); }
     }
 }
 fn brightness(st: &State, ctx: Ctx) -> Option<&Screen> {
@@ -68,7 +70,8 @@ pub fn draw(ui: &mut Ui, q: Quick) {
         Quick::Main => main(ui, a),
         Quick::Background => {
             let mut a = a;
-            ui.text("后台应用", a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, ui.c.dim);
+            let title = if ui.st.tray_summary.is_empty() { "后台应用" } else { &ui.st.tray_summary };
+            ui.text(title, a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, ui.c.dim);
             a.cut_bottom(8.0);
             if ui.st.tray.is_empty() {
                 ui.center("暂无后台应用", a, 13.0, 400, ui.c.dim);
@@ -208,10 +211,10 @@ fn main(ui: &mut Ui, mut a: Rect) {
     let saver = st.battery.is_some_and(|b| b.saver) || st.mode == Some(Mode::Efficiency);
     wide(ui, row[1], if saver { g::LEAF } else { g::SPEED }, "电源", plan, saver, Command::Power.at(0), Some(Command::Power.at(2)));
     a.cut_top(12.0);
-    let (display, level) = slider_row(&mut a);
+    let (display, selector) = slider_row(&mut a);
+    let current = st.display_names.iter().find(|d| d.1).map(|d| d.0.as_str());
     if let Some(s) = brightness(st, ui.ctx) {
-        ui.center(&percent(s.level), level, 12.0, 600, c.dim);
-        ui.slider(display, s.level, Some(g::SUN), "亮度", Command::Brightness.at(0));
+        ui.slider(display, s.level, Some(g::SUN), current.unwrap_or("亮度"), Command::Brightness.at(0));
     } else {
         ui.p.fill(display, 19.0, c.card);
         let mut row = display.inset(12.0, 0.0);
@@ -219,10 +222,13 @@ fn main(ui: &mut Ui, mut a: Rect) {
         let text = if st.reading_brightness { "正在读取亮度…" } else { "显示器亮度不可用" };
         ui.text(text, row, 12.5, 500, c.dim);
         if !st.reading_brightness {
-            ui.center("重试", level, 12.5, 500, c.accent);
-            ui.spot(rect(display.x, display.y, level.right() - display.x, display.h), "重新读取亮度", 19.0, Command::RetryBrightness.at(0));
+            ui.right("重试", row, 12.5, 500, c.accent);
+            ui.spot(display, "重新读取亮度", 19.0, Command::RetryBrightness.at(0));
         }
     }
+    let select = ui.icon_button(selector, if st.displays { g::UP } else { g::DOWN }, "选择显示器", Command::Displays.at(0));
+    select.role = Role::Toggle(st.displays);
+    select.tip = Some(current.map_or_else(|| "选择显示器".into(), |name| format!("调节亮度 · {name}")));
     a.cut_top(10.0);
     let (volume, button) = slider_row(&mut a);
     ui.slider(volume, if st.sound.muted { 0.0 } else { st.sound.volume }, Some(volume_glyph(st)), "音量", if st.sound.available { Command::Volume.at(0) } else { Command::AudioSettings.at(0) });
@@ -235,7 +241,11 @@ fn main(ui: &mut Ui, mut a: Rect) {
 
     // Use the tile area so the volume control stays under the pointer.
     let mut tiles = a.cut_top(152.0);
-    if st.mixer {
+    if st.displays {
+        ui.text("选择要调节亮度的显示器", tiles.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
+        tiles.cut_bottom(12.0);
+        ui.out.body = Some((tiles, st.display_names.len().max(1) as f32 * 48.0));
+    } else if st.mixer {
         ui.text(label, tiles.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
         tiles.cut_bottom(12.0);
         ui.out.body = Some((tiles, session_height(st)));
@@ -489,6 +499,15 @@ pub fn body(ui: &mut Ui, q: Quick) {
         Quick::Start => crate::start::body(ui, a),
         Quick::Clock => crate::home::body(ui),
         Quick::Usage => crate::usage::body(ui, a),
+        Quick::Main if st.displays => {
+            if st.display_names.is_empty() {
+                ui.center(if st.reading_brightness { "正在查找显示器…" } else { "未找到可独立调节的显示器" },
+                          a.cut_top(44.0), 13.0, 500, c.dim);
+            }
+            for (i, (name, selected)) in st.display_names.iter().enumerate() {
+                choice(ui, a.cut_top(48.0).inset(0.0, 3.0), name, *selected, Command::SelectDisplay.at(i));
+            }
+        }
         Quick::Main if st.mixer => sessions(ui, a),
         Quick::Main => shortcuts(ui, a),
         _ => {}

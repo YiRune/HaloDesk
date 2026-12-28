@@ -762,11 +762,16 @@ void CheckExpandedWidgets(){
           "vertical wheel over an overflowing to-do card scrolls its rows without changing island pages");
     WheelAt(before,120,85,-WHEEL_DELTA);window.Settle();
     SaveFrame(window.Frame(),L"expanded-todos-scrolled.png");
-    int scrolledRowY=-1;
-    for(int y=55;y<120&&toggledTodo.empty();y+=3){Click(before,30,y);if(!toggledTodo.empty())scrolledRowY=y;}
-    const std::vector<std::string> visibleScrolledTodos{"todo-scroll-3","todo-scroll-4","todo-scroll-5","todo-scroll-6"};
-    Check(std::find(visibleScrolledTodos.begin(),visibleScrolledTodos.end(),toggledTodo)!=visibleScrolledTodos.end(),
-          "a visible scrolled to-do row can still be checked");
+    // The list starts at 30 + 28 DIP. Probing from y=55 clicks
+    // empty space and starts a collapse before the checkbox is reached.
+    // Two 36-DIP steps scroll three 24-DIP rows. With completed items last,
+    // the first visible checkbox must now belong to todo-scroll-4.
+    constexpr int scrolledRowY=30+28+11;
+    Click(before,18+7,scrolledRowY);
+    if(toggledTodo!="todo-scroll-4")
+        std::cerr<<"todo scroll target="<<toggledTodo<<" expanded="<<window.Expanded()<<'\n';
+    Check(window.Expanded()&&toggledTodo=="todo-scroll-4",
+          "the first scrolled to-do checkbox toggles the exact visible task");
     Click(before,60,scrolledRowY);
     Check(editedTodo==toggledTodo,"the scrolled to-do row can still be edited");
     for(int step=0;step<10;++step)WheelAt(before,120,85,-WHEEL_DELTA);
@@ -1797,6 +1802,77 @@ void Scenario(){
               !ReadCompact(W::Battery,values,weather,metrics,false).available&&
               !ReadCompact(W::Cpu,values,weather,metrics,false).available,
               "missing weather battery and stale performance samples never fabricate readings");
+        {
+            // Pure demand, throttling, prune-on-disable, and disk dirty-check regressions.
+            Check(CompactDemandFor(W::Clock,W::None,false,false)==CompactDemand{false,false}&&
+                  CompactDemandFor(W::Clock,W::Calendar,false,false)==CompactDemand{false,false}&&
+                  CompactDemandFor(W::Disk,W::Clock,false,false)==CompactDemand{false,true}&&
+                  CompactDemandFor(W::Power,W::None,false,false)==CompactDemand{true,false}&&
+                  CompactDemandFor(W::Battery,W::Clock,false,false)==CompactDemand{true,false}&&
+                  CompactDemandFor(W::Disk,W::Battery,true,false)==CompactDemand{false,false}&&
+                  CompactDemandFor(W::Disk,W::Clock,true,true)==CompactDemand{true,false},
+                  "compact sampling demand strictly follows visible widgets and expanded mode");
+            struct ProbeState {
+                unsigned powerCalls=0,diskCalls=0;
+                double diskValue=42.0,batteryValue=80.0;
+            } state;
+            CompactProbes probes;
+            probes.context=&state;
+            probes.readPower=[](void* ctx,bool& hasBattery,bool& plugged,bool& charging,
+                                std::optional<double>& battery)->bool {
+                auto& s=*static_cast<ProbeState*>(ctx);
+                ++s.powerCalls;hasBattery=true;plugged=false;charging=false;battery=s.batteryValue;return true;
+            };
+            probes.readDisk=[](void* ctx)->std::optional<double> {
+                auto& s=*static_cast<ProbeState*>(ctx);
+                ++s.diskCalls;return s.diskValue;
+            };
+            CompactData sampled;
+            sampled.Refresh({false,false},0,&probes);
+            sampled.Refresh({false,false},1000,&probes);
+            sampled.Refresh({false,false},20000,&probes);
+            Check(state.powerCalls==0&&state.diskCalls==0&&!sampled.disk&&!sampled.battery,
+                  "clock-only sampling never queries power or system disk");
+            sampled.Refresh({false,true},20200,&probes);
+            Check(state.diskCalls==1&&state.powerCalls==0&&sampled.disk&&*sampled.disk==42.0,
+                  "first switch to disk samples immediately regardless of prior refresh timestamp");
+            state.diskValue=55.0;
+            sampled.Refresh({false,true},35199,&probes);
+            Check(state.diskCalls==1&&*sampled.disk==42.0,"disk sample respects 15s throttle");
+            sampled.Refresh({false,true},35200,&probes);
+            Check(state.diskCalls==2&&*sampled.disk==55.0,"disk sample refreshes once 15s elapsed");
+            sampled.Refresh({false,false},36000,&probes);
+            sampled.Refresh({false,true},37000,&probes);
+            Check(state.diskCalls==2&&*sampled.disk==55.0,"transient non-disk refresh preserves fresh cache");
+            state.diskValue=61.0;
+            sampled.Refresh({false,true},50200,&probes);
+            Check(state.diskCalls==3&&*sampled.disk==61.0,"resume after >=15s fetches fresh disk data");
+            state.diskValue=64.0;
+            sampled.Prune({false,false});
+            Check(!sampled.disk&&!sampled.diskSampled,"disabling disk clears cached reading");
+            sampled.Refresh({false,true},50500,&probes);
+            Check(state.diskCalls==4&&*sampled.disk==64.0,"re-enabling disk immediately reads fresh data");
+            sampled.Refresh({true,false},50500,&probes);
+            Check(state.powerCalls==1&&state.diskCalls==4&&sampled.battery&&*sampled.battery==80.0,
+                  "power demand samples independently without re-querying disk");
+            state.batteryValue=79.0;
+            sampled.Refresh({true,false},51499,&probes);
+            Check(state.powerCalls==1&&*sampled.battery==80.0,"power sample respects 1s throttle");
+            sampled.Refresh({true,false},51500,&probes);
+            Check(state.powerCalls==2&&*sampled.battery==79.0,"power sample refreshes after 1s");
+            CompactData zeroTick;
+            zeroTick.Refresh({true,true},0,&probes);
+            Check(state.powerCalls==3&&state.diskCalls==5,"timestamp zero still samples once cleanly");
+            zeroTick.Refresh({true,true},500,&probes);
+            Check(state.powerCalls==3&&state.diskCalls==5,"timestamp zero still throttles subsequent reads");
+            Check(!CompactDiskChanged(std::nullopt,std::nullopt)&&
+                  CompactDiskChanged(std::nullopt,39.0)&&
+                  !CompactDiskChanged(39.1,39.4)&&
+                  CompactDiskChanged(39.4,39.6)&&
+                  !CompactDiskChanged(std::numeric_limits<double>::quiet_NaN(),std::nullopt)&&
+                  !CompactDiskChanged(std::numeric_limits<double>::infinity(),std::nullopt),
+                  "disk dirty check tracks displayed rounded percentage changes only");
+        }
     }
     std::uint64_t now=1000;
     dynamic_island::Model model;model.StartFocus(now);Check(model.RemainingSeconds()==1500,"25 minute timer");

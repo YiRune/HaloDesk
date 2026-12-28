@@ -7,6 +7,7 @@
 #include "support/dock_layout.h"
 #include "platform/windows/dock/launchpad_window.h"
 #include "platform/windows/widget_ui/desktop_level.h"
+#include "platform/windows/dock/dock_foreground.h"
 #include "platform/windows/dock/dock_sources.h"
 #include "platform/windows/organizer/organizer_drop_target.h"
 #include "platform/windows/organizer/organizer_text.h"
@@ -44,6 +45,52 @@ HWND FixtureWindow(const wchar_t* className) {
     return search.found;
 }
 void Check(bool ok, const char* text) { if (!ok) { std::cerr << "FAIL: " << text << '\n'; ++failures; } }
+void DockForegroundOwnership() {
+    using dock_sources::OwnsDockForeground;
+    const HINSTANCE instance = GetModuleHandleW(nullptr);
+    const auto make = [&](DWORD ex, const wchar_t* title, DWORD style, HWND parent) {
+        return CreateWindowExW(ex, L"STATIC", title, style, 0, 0, 120, 80, parent, nullptr, instance, nullptr);
+    };
+    const HWND target = make(0, L"Target", WS_OVERLAPPEDWINDOW | WS_VISIBLE, nullptr);
+    const HWND child = make(0, L"Child", WS_CHILD | WS_VISIBLE, target);
+    const HWND grandChild = make(0, L"GrandChild", WS_CHILD | WS_VISIBLE, child);
+    const HWND popup = make(WS_EX_TOOLWINDOW, L"Popup", WS_POPUP | WS_VISIBLE, target);
+    const HWND nestedPopup = make(WS_EX_TOOLWINDOW, L"NestedPopup", WS_POPUP | WS_VISIBLE, popup);
+    const HWND popupChild = make(0, L"PopupChild", WS_CHILD | WS_VISIBLE, popup);
+    const HWND otherMain = make(0, L"OtherMain", WS_OVERLAPPEDWINDOW | WS_VISIBLE, nullptr);
+    const HWND appWindow = make(WS_EX_APPWINDOW, L"OwnedAppWindow", WS_POPUP | WS_VISIBLE, target);
+    const HWND appWindowChild = make(0, L"AppWindowChild", WS_CHILD | WS_VISIBLE, appWindow);
+    const HWND appWindowPopup = make(WS_EX_TOOLWINDOW, L"AppWindowPopup", WS_POPUP | WS_VISIBLE, appWindow);
+    Check(target && child && grandChild && popup && nestedPopup && popupChild &&
+          otherMain && appWindow && appWindowChild && appWindowPopup,
+          "create synthetic foreground ownership windows");
+    if (target && child && grandChild && popup && nestedPopup && popupChild &&
+        otherMain && appWindow && appWindowChild && appWindowPopup) {
+        Check(!OwnsDockForeground(nullptr, target) && !OwnsDockForeground(target, nullptr) &&
+              !OwnsDockForeground(nullptr, nullptr), "null handles do not own foreground");
+        Check(OwnsDockForeground(target, target), "visible non-minimized target owns itself");
+        Check(OwnsDockForeground(target, child) && OwnsDockForeground(target, grandChild),
+              "child and grandchild windows belong to target");
+        Check(OwnsDockForeground(target, popup) && OwnsDockForeground(target, nestedPopup) &&
+              OwnsDockForeground(target, popupChild),
+              "owned popups and their children belong to target");
+        Check(!OwnsDockForeground(target, otherMain),
+              "independent same-PID main window does not belong to target");
+        Check(!OwnsDockForeground(target, appWindow) &&
+              !OwnsDockForeground(target, appWindowChild) &&
+              !OwnsDockForeground(target, appWindowPopup),
+              "WS_EX_APPWINDOW owned window and its descendants stay independent");
+        ShowWindow(target, SW_MINIMIZE);
+        Check(!OwnsDockForeground(target, target) && !OwnsDockForeground(target, popup),
+              "minimized target does not own foreground");
+        ShowWindow(target, SW_HIDE);
+        Check(!OwnsDockForeground(target, target) && !OwnsDockForeground(target, child),
+              "hidden target does not own foreground");
+    }
+    for (HWND w : {appWindowPopup, appWindowChild, appWindow, otherMain, popupChild, nestedPopup, popup, grandChild, child, target}) {
+        if (w) DestroyWindow(w);
+    }
+}
 void SmoothMotion() {
     using namespace lume::smooth;
     dock_motion::Carrier local, distant;
@@ -495,6 +542,10 @@ void SystemItemDrops() {
         Check(enterAndDrop(popup.Handle(),{(bounds.left+bounds.right)/2,(bounds.top+bounds.bottom)/2},[]{}),
             "the open Dock collection accepts a direct Windows system-item drop");
         Check(!pinned.empty()&&received==pinned,"the open collection receives the same shell location as the Dock");
+        popup.Hide();
+        Check(!IsWindowVisible(popup.Handle()) ||
+              SendMessageW(popup.Handle(), WM_NCHITTEST, 0, MAKELPARAM(bounds.left, bounds.top)) == HTTRANSPARENT,
+              "closing a Dock collection yields input to the Dock");
         popup.Stop();
     }
     Pump(400);
@@ -577,6 +628,9 @@ int main(int argc, char** argv) {
     Check(dock.Show(items, false), "dock shows");
     // The SC_CLOSE handler can foreground Explorer. Never target a shell
     // outside the fixture if the station exposes one on the private desktop.
+    if (isolated) {
+        DockForegroundOwnership();
+    }
     if (isolated && GetShellWindow()) {
         SendMessageW(dock.Handle(), WM_CLOSE, 0, 0);
         Check(IsWindow(dock.Handle()) != FALSE, "external WM_CLOSE keeps the isolated widget open");
@@ -659,6 +713,42 @@ int main(int argc, char** argv) {
     SendMessageW(dock.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, IconAt(dock, 2));
     SendMessageW(dock.Handle(), WM_LBUTTONUP, 0, IconAt(dock, 2));
     Check(activated == 2, "left click activates the item under the pointer");
+    if (isolated) {
+        // Keep the *screen* point, since the layered HWND moves on every resize.
+        const auto original = dock.IconBounds(2);
+        const POINT point{(original.left + original.right) / 2, (original.top + original.bottom) / 2};
+        const auto atOriginal = [&] {
+            POINT client = point;
+            ScreenToClient(dock.Handle(), &client);
+            return MAKELPARAM(client.x, client.y);
+        };
+        const auto stillHere = [&] {
+            const auto current = dock.IconBounds(2);
+            return std::abs((current.left + current.right) / 2 - point.x) <= 1;
+        };
+        auto grownItems = items;
+        grownItems.push_back({Kind::Running, "C:/Apps/background.exe", "Background", true});
+        Check(dock.Show(grownItems, false), "publish a new running app under a stationary click");
+        Pump(135);
+        Check(stillHere(), "first running slot cannot push the clicked application aside");
+        grownItems.push_back({Kind::Running, "C:/Apps/second.exe", "Second", true});
+        Check(dock.Show(grownItems, false), "publish a second running app during the animation");
+        Pump(500);
+        Check(stillHere() && !dock.Animating(), "clicked icon stays put as the new running slots settle");
+        activated = DockWindow::None;
+        SendMessageW(dock.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, atOriginal());
+        SendMessageW(dock.Handle(), WM_LBUTTONUP, 0, atOriginal());
+        Check(activated == 2, "same screen point activates the same app, never its neighbour");
+        activated = DockWindow::None;
+        SendMessageW(dock.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, atOriginal());
+        Check(dock.Show(items, false), "running apps can disappear between press and release");
+        SendMessageW(dock.Handle(), WM_LBUTTONUP, 0, atOriginal());
+        Check(activated == 2 && stillHere(), "a refresh during the second press preserves its target");
+        SendMessageW(dock.Handle(), WM_MOUSEMOVE, 0, IconAt(dock, 3));
+        SendMessageW(dock.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, IconAt(dock, 3));
+        SendMessageW(dock.Handle(), WM_LBUTTONUP, 0, IconAt(dock, 3));
+        Check(activated == 3, "a deliberate move can immediately activate the neighbouring app");
+    }
     // Rest centres (screen pixels) for computing drag distances.
     SendMessageW(dock.Handle(), WM_MOUSELEAVE, 0, 0);
     Pump(800);
@@ -899,6 +989,27 @@ int main(int argc, char** argv) {
             SendMessageW(usageDock.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, center);
             SendMessageW(usageDock.Handle(), WM_LBUTTONUP, 0, center);
             Check(usageClicks == before + 1 && otherClicks == 0, "ring click opens only usage on each edge");
+
+            // The panel owns the status pixels until its return animation ends.
+            // A newly visible application must grow the other side of the bar.
+            Pump(450);
+            const auto along = [vertical](RECT r) { return vertical ? r.top : r.left; };
+            const auto start = along(usageDock.StatusBounds());
+            usageDock.SetStatusExpanded(true);
+            auto more = itemsWithClock;
+            more.insert(more.begin() + 1, Item{Kind::Running, "C:/Apps/background.exe", "Background", true});
+            Check(usageDock.Show(more, usageLook), "show running app during status expansion");
+            Check(std::abs(along(usageDock.StatusBounds()) - start) <= 1, "no first-frame status jump");
+            Pump(500);
+            Check(std::abs(along(usageDock.StatusBounds()) - start) <= 1, "expanded status stays on its anchor");
+            Check(usageDock.Show(itemsWithClock, usageLook), "remove running app during status expansion");
+            Check(std::abs(along(usageDock.StatusBounds()) - start) <= 1, "removal preserves status anchor");
+            Check(usageDock.Show(more, usageLook), "restore running app while still expanded");
+            Pump(500);
+            usageDock.SetStatusExpanded(false);
+            Check(std::abs(along(usageDock.StatusBounds()) - start) <= 1, "return starts on the original capsule");
+            Pump(650);
+            Check(along(usageDock.StatusBounds()) > start + 2, "Dock recenters after capsule handback");
         }
         usageDock.Stop();
     }
@@ -1188,9 +1299,14 @@ int main(int argc, char** argv) {
     SendMessageW(launchpad.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, click);
     SendMessageW(launchpad.Handle(), WM_LBUTTONUP, 0, click);
     Check(opened == "C:\\Items\\special.txt" && !launchpad.Visible() && visibility == 2, "click opens the item and closes");
+    Check(!animate || ((GetWindowLongPtrW(launchpad.Handle(), GWL_EXSTYLE) & WS_EX_TRANSPARENT) &&
+          SendMessageW(launchpad.Handle(), WM_NCHITTEST, 0, MAKELPARAM(open.left, open.top)) == HTTRANSPARENT),
+          "closing Launchpad returns the pointer before crossing its Dock icon");
     Pump(600);
     Check(!IsWindowVisible(launchpad.Handle()), "the close animation ends hidden");
     Check(launchpad.Show(RECT{}, false), "reopens");
+    Check(!(GetWindowLongPtrW(launchpad.Handle(), GWL_EXSTYLE) & WS_EX_TRANSPARENT),
+          "reopening restores pointer input");
     Check(launchpad.SearchHandle() == createdSearch && !IsWindowVisible(createdSearch),
           "reopening retains the lazily created EDIT hidden until interaction");
     if (animate) SendMessageW(launchpad.Handle(), WM_CHAR, L's', 0);

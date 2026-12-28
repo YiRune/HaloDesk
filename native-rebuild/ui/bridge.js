@@ -456,7 +456,7 @@ export function createBridge(webview = globalThis.window?.chrome?.webview) {
             (action==='material' && ['none','liquid-glass','frosted-glass','acrylic'].includes(value)))))) ||
         (kind === "ready" && parts.length === 1) ||
         (kind === 'dock' && ((parts.length===2 && action==='reset') ||
-          (parts.length===3 && ((['enabled','reflection','showRunning','runningPreview','showStartMenu','launchpadEnabled','systemTray','showNotificationArea','nativeSystemPanel','showStatusNetwork','showStatusVolume','showStatusBattery','showImeIndicator','showClock','topmost','summonEnabled','summonCapture'].includes(action) && typeof value==='boolean') ||
+          (parts.length===3 && ((['enabled','reflection','showRunning','runningPreview','showStartMenu','launchpadEnabled','systemTray','showNotificationArea','nativeSystemPanel','nativeSystemTray','showStatusNetwork','showStatusVolume','showStatusBattery','showImeIndicator','showClock','topmost','summonEnabled','summonCapture'].includes(action) && typeof value==='boolean') ||
             (action==='startMenuAction' && ['smooth','launchpad','windows'].includes(value)) ||
             (action==='bounce' && validDockBounce(value)) ||
             (action==='screen' && integerIn(value,0,64)) ||

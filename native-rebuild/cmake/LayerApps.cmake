@@ -4,6 +4,17 @@
 
 add_executable(LumeShell WIN32 apps/shell/main.cpp platform/windows/lume_app.rc)
 set_target_properties(LumeShell PROPERTIES OUTPUT_NAME "HaloDesk")
+if(DEFINED LUME_TEST_ID AND NOT LUME_TEST_ID STREQUAL "")
+  if(NOT LUME_TEST_ID MATCHES "^v[0-9]+[.][0-9]+[.][0-9]+-t[0-9][0-9]+$" OR
+     NOT LUME_TEST_ID MATCHES "^v${PROJECT_VERSION}-t")
+    message(FATAL_ERROR "Invalid HaloDesk test ID")
+  endif()
+  file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/generated/test_version.h"
+       CONTENT "#define LUME_TEST_ID \"@LUME_TEST_ID@\"\n" @ONLY)
+  set_property(SOURCE platform/windows/lume_app.rc APPEND PROPERTY COMPILE_DEFINITIONS LUME_TEST_BUILD)
+  # The shell and shutdown helper compile the same version resource.
+  set_property(SOURCE platform/windows/lume_app.rc APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_BINARY_DIR}/generated")
+endif()
 
 # Metadata alone does not register identity. A trusted signed identity package
 # can be supplied to the installer for normal per-user registration.

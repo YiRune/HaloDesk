@@ -18,9 +18,11 @@ enum class Command {
     Privacy, Network, Output, Mode, Plan, ChannelMute, Appearance,
     TilePage, RetryBrightness, Connect, CancelConnect, Pair, Airplane, Hotspot,
     Vpn, EnergySaver, Nearby, Captions, Project, Rotation, Option, Microphone,
-    RefreshUsage, LaunchApp, StartSearch, ClearSearch, StartPin, OpenCategory, CloseCategory,
+    RefreshUsage, LaunchApp, StartSearch, ClearSearch, StartPin, OpenCategory, CloseCategory, WindowsStart,
+    Displays, SelectDisplay,
     DismissPopup = 70, MenuLaunch, MenuPin, SessionLock, SessionSleep, SessionSignOut, SessionRestart, SessionShutDown,
     CategoryTitle, MenuRunAsAdmin = 79, MenuDockPin, MenuOpenLocation, MenuUninstall, MenuMoreOptions,
+    UpdateRestart, UpdateShutDown,
     CalendarStep = 90, CalendarZoom, CalendarToday, CalendarPick, CalendarExpand, ClockTab,
     TimeSettings, FocusMinutes, NotificationCenter, NotificationAccess, NotificationPrivacy,
     NoteOpen, NoteDismiss, NotesClear, TaskToggle, TaskEdit, TaskAdd,
@@ -42,6 +44,26 @@ struct Spot {
     int value = 0;
     std::uint32_t place = 0;
     int Percentage(float x) const;
+    RECT ScreenRect(const RECT& panel, unsigned dpi) const;
+};
+struct SliderWheel {
+    Target last;
+    int remainder = 0;
+    int Steps(Target target, int delta) {
+        if (!(target == last) || (delta < 0) != (remainder < 0)) remainder = 0;
+        last = target;
+        remainder += delta;
+        const int steps = remainder / WHEEL_DELTA;
+        remainder %= WHEEL_DELTA;
+        return steps;
+    }
+};
+struct TrayClickGuard {
+    std::uint64_t token = 0;
+    ULONGLONG until = 0;
+    bool lostFocus = false;
+    bool Waiting(ULONGLONG now) const { return token && now < until; }
+    bool Second(std::uint64_t id, ULONGLONG now) const { return id == token && Waiting(now); }
 };
 struct DetailOption {
     std::wstring label;
@@ -86,6 +108,7 @@ struct PanelView {
     ClockPage clock;
     UsageSummary usage;
     std::wstring search, category;
+    unsigned fileReads = 0;
     // Uncommitted IME input is displayed separately and never sent to the app index.
     std::wstring preedit;
     unsigned preeditCursor = 0;
@@ -93,10 +116,18 @@ struct PanelView {
     PanelMenu menu;
     bool HasPopup() const { return menu.Open() || !category.empty(); }
     bool synced = false;
+    bool updatePending = false;
+    std::wstring traySummary;
     float PanelWidth() const;
     DockSystemTrayStatus status;
     DockStatusLayout layout;
     bool quiet = false, focus = false, mixer = false, reading = false;
+    bool displays = false;
+    bool ShowingTiles() const { return page == Page::Main && !mixer && !displays; }
+    std::vector<std::wstring> displayNames;
+    unsigned displayIndex = 0;
+    Command adjusting = Command::Empty;
+    SliderWheel sliderWheel;
     Page page = Page::Main;
     std::wstring networkName;
     unsigned tilePage = 0;

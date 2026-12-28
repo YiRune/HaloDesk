@@ -13,7 +13,7 @@ pub fn key(st: &State, w: &What) -> Key {
     if *w == What::Quick(Quick::Clock) {
         return (w.clone(), st.clock.agenda, st.clock.expanded as u32);
     }
-    (w.clone(), st.mixer, st.tile_page)
+    (w.clone(), st.mixer, if st.displays { 2 } else { st.tile_page })
 }
 pub fn change(old: &Key, new: &Key) -> Change {
     if old.0 != new.0 { Change::Page }

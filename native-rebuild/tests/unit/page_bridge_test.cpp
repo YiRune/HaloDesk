@@ -47,6 +47,13 @@ void TestExactVersionedCommands() {
            static_cast<int>(PageCommand::DockNativeSystemPanelOn) > static_cast<int>(PageCommand::DockStatusBatteryOff) &&
            static_cast<int>(PageCommand::DockNativeSystemPanelOff) == static_cast<int>(PageCommand::DockNativeSystemPanelOn) + 1,
            "Dock nativeSystemPanel commands parse canonically and append after existing enum ranges");
+    Expect(ParsePageCommand(L"v1|dock|nativeSystemTray|true") == PageCommand::DockNativeSystemTrayOn &&
+           ParsePageCommand(L"v1|dock|nativeSystemTray|false") == PageCommand::DockNativeSystemTrayOff &&
+           ParsePageCommand(L"v1|dock|nativeSystemTray|True") == PageCommand::Invalid &&
+           ParsePageCommand(L"v1|dock|nativeSystemTray|1") == PageCommand::Invalid &&
+           ParsePageCommand(L"v1|dock|nativeSystemTray|true|false") == PageCommand::Invalid &&
+           static_cast<int>(PageCommand::DockNativeSystemTrayOn) > static_cast<int>(PageCommand::DockBounceLast),
+           "native tray uses its own strict commands outside the bounce range");
     for (const auto* message : {L"v1|dock|nativeSystemPanel", L"v1|dock|nativeSystemPanel|True",
                                 L"v1|dock|nativeSystemPanel|1", L"v1|dock|nativeSystemPanel|false|extra",
                                 L"v1|dock|startMenuAction|Smooth", L"v1|dock|startMenuAction|smooth|extra"}) {
@@ -100,6 +107,39 @@ void TestExactVersionedCommands() {
     const auto reset=lume::ui::TaskbarPreferencesForPage(PageCommand::TaskbarReset,*hidden);
     Expect(reset&&reset->hideBehavior==lume::taskbar::HideBehavior::AutoHide&&!reset->enabled&&
            reset->transparentTaskbar&&!reset->autoHideTaskbar,"reset enables transparency and disables auto-hide");
+    Expect(lume::taskbar::CanChangeTaskbarHiding({false,true,false,lume::taskbar::HideBehavior::AutoHide})&&
+           lume::taskbar::CanChangeTaskbarHiding({false,false,false,lume::taskbar::HideBehavior::AutoHide})&&
+           lume::taskbar::CanChangeTaskbarHiding({true,false,false,lume::taskbar::HideBehavior::AutoHide})&&
+           !lume::taskbar::CanChangeTaskbarHiding({true,true,false,lume::taskbar::HideBehavior::AutoHide}),
+           "hiding changes require transparency off only when taskbar beautification is enabled");
+    using lume::taskbar::HideBehavior;
+    Expect(!lume::taskbar::TaskbarResetBlockedByTransparency({false,true,true,HideBehavior::FullyHidden})&&
+           !lume::taskbar::TaskbarResetBlockedByTransparency({true,true,false,HideBehavior::AutoHide})&&
+           lume::taskbar::TaskbarResetBlockedByTransparency({true,true,true,HideBehavior::AutoHide})&&
+           lume::taskbar::TaskbarResetBlockedByTransparency({true,true,false,HideBehavior::FullyHidden})&&
+           lume::taskbar::TaskbarResetBlockedByTransparency({true,true,true,HideBehavior::FullyHidden})&&
+           !lume::taskbar::TaskbarResetBlockedByTransparency({true,false,true,HideBehavior::FullyHidden}),
+           "taskbar reset is blocked only when enabled, transparent, and hiding would change");
+    const auto resetKeepOffFull=lume::ui::TaskbarPreferencesForPage(
+        PageCommand::TaskbarReset,{true,false,true,HideBehavior::FullyHidden});
+    Expect(resetKeepOffFull&&resetKeepOffFull->enabled&&!resetKeepOffFull->transparentTaskbar&&
+           !resetKeepOffFull->autoHideTaskbar&&resetKeepOffFull->hideBehavior==HideBehavior::AutoHide,
+           "resetting enabled full-hide with transparency off keeps transparency off");
+    const auto resetKeepOffAuto=lume::ui::TaskbarPreferencesForPage(
+        PageCommand::TaskbarReset,{true,false,true,HideBehavior::AutoHide});
+    Expect(resetKeepOffAuto&&resetKeepOffAuto->enabled&&!resetKeepOffAuto->transparentTaskbar&&
+           !resetKeepOffAuto->autoHideTaskbar&&resetKeepOffAuto->hideBehavior==HideBehavior::AutoHide,
+           "resetting enabled auto-hide with transparency off keeps transparency off");
+    const auto resetKeepOffBehavior=lume::ui::TaskbarPreferencesForPage(
+        PageCommand::TaskbarReset,{true,false,false,HideBehavior::FullyHidden});
+    Expect(resetKeepOffBehavior&&resetKeepOffBehavior->enabled&&!resetKeepOffBehavior->transparentTaskbar&&
+           !resetKeepOffBehavior->autoHideTaskbar&&resetKeepOffBehavior->hideBehavior==HideBehavior::AutoHide,
+           "resetting enabled full-hide behavior with transparency off keeps transparency off");
+    const auto resetNormal=lume::ui::TaskbarPreferencesForPage(
+        PageCommand::TaskbarReset,{true,false,false,HideBehavior::AutoHide});
+    Expect(resetNormal&&resetNormal->enabled&&resetNormal->transparentTaskbar&&
+           !resetNormal->autoHideTaskbar&&resetNormal->hideBehavior==HideBehavior::AutoHide,
+           "resetting enabled default hiding still restores transparency");
     for (int delay = 3; delay <= 60; ++delay) {
         const auto message = L"v1|icons|delay|" + std::to_wstring(delay);
         Expect(ParsePageCommand(message) ==

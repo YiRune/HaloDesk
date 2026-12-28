@@ -12,6 +12,7 @@ public:
     void Release() override;
     taskbar::Error ReadAutoHide(bool&) override;
     taskbar::Error SetAutoHide(bool) override;
+    taskbar::Error RestoreAutoHide(bool) override;
     taskbar::Error ReadVisibility(std::vector<taskbar::Visibility>&) override;
     taskbar::Error Hide(const taskbar::Visibility&) override;
     taskbar::Error Hide(const taskbar::Visibility&, bool cloakOnly) override;
@@ -28,6 +29,7 @@ public:
     taskbar::Error StopCore(bool recoverPreviousProcess) override;
     std::uintptr_t ExitSignal() const override;
 private:
+    taskbar::Error WriteAutoHide(bool value, bool restoring);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

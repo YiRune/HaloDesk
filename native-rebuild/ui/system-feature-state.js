@@ -7,10 +7,10 @@ export const initialSystemFeatureState = () => ({
   taskbar:{enabled:false,running:false,transparentTaskbar:true,autoHideTaskbar:false,hideBehavior:'auto-hide',
     applying:false,pendingRecovery:false,taskbars:0,mode:"unavailable",effectStatus:'inactive',taskbarType:'unknown',stage:'',hresult:0,
     registeredTaskbars:0,backgrounds:0,appliedTaskbars:0,hideApplied:false,effectiveAutoHide:false,fullyHidden:false,autoHideDemand:false},
-  taskbarStatus:"loading",taskbarError:"",taskbarLoadStatus:"fresh",taskbarRevision:0,taskbarRequestRevision:null,taskbarPending:null,
+  taskbarStatus:"loading",taskbarError:"",taskbarLoadStatus:"fresh",taskbarRevision:0,taskbarRequestRevision:null,taskbarPending:null,taskbarResetKeptTransparencyOff:false,
 });
 export const unavailableSystemFeatureState = () => ({
-  taskbarStatus:'unavailable',taskbarRequestRevision:null,taskbarPending:null,
+  taskbarStatus:'unavailable',taskbarRequestRevision:null,taskbarPending:null,taskbarResetKeptTransparencyOff:false,
   iconsStatus:'unavailable',
 });
 
@@ -20,6 +20,30 @@ export function taskbarDisplayedPreferences(state) {
   return state.taskbarStatus==='saving' && state.taskbarPending
     ? {...state.taskbar,...state.taskbarPending} : state.taskbar;
 }
+// Changing taskbar hiding requires turning off taskbar transparency first
+// when the taskbar beautification feature is enabled. Disabled beautification
+// must not be blocked by an unrelated default transparentTaskbar=true value.
+export function taskbarHidingBlockedByTransparency(state) {
+  return Boolean(state?.taskbar?.enabled && state?.taskbar?.transparentTaskbar);
+}
+export function taskbarResetChangesHiding(state) {
+  const p=state?.taskbar;
+  return Boolean(p && (p.autoHideTaskbar || p.hideBehavior!=='auto-hide'));
+}
+export function taskbarResetBlockedByTransparency(state) {
+  return taskbarHidingBlockedByTransparency(state) && taskbarResetChangesHiding(state);
+}
+export function taskbarResetPreservesTransparencyOff(state) {
+  const p=state?.taskbar;
+  return Boolean(p?.enabled && !p.transparentTaskbar && taskbarResetChangesHiding(state));
+}
+export function taskbarResetTargetPreferences(state) {
+  return {
+    transparentTaskbar:!taskbarResetPreservesTransparencyOff(state),
+    autoHideTaskbar:false,
+    hideBehavior:'auto-hide',
+  };
+}
 
 // undefined leaves routing to another feature; stale host revisions return the
 // same object so callers can preserve their normal no-op behavior.
@@ -27,15 +51,16 @@ export function reduceSystemFeatureState(state,event) {
   if(event.type==='request') {
     if(event.scope==='taskbar') {
       const property={enabled:'enabled',transparent:'transparentTaskbar',autoHide:'autoHideTaskbar'}[event.key];
-      const pending=event.key==='reset'?{transparentTaskbar:true,autoHideTaskbar:false,hideBehavior:'auto-hide'}:
+      const keptTransparencyOff=event.key==='reset' && taskbarResetPreservesTransparencyOff(state);
+      const pending=event.key==='reset'?taskbarResetTargetPreferences(state):
         event.key==='hideBehavior'&&['auto-hide','fully-hidden'].includes(event.value)?{hideBehavior:event.value}:
         property&&typeof event.value==='boolean'?{[property]:event.value}:null;
-      return {...state,taskbarStatus:'saving',taskbarRequestRevision:state.taskbarRevision,taskbarPending:pending};
+      return {...state,taskbarStatus:'saving',taskbarRequestRevision:state.taskbarRevision,taskbarPending:pending,taskbarResetKeptTransparencyOff:keptTransparencyOff};
     }
     if(event.scope==='icons')return {...state,iconsStatus:'saving'};
   }
   if(event.type==='unavailable') {
-    if(event.scope==='taskbar')return {...state,taskbarStatus:'unavailable',taskbarRequestRevision:null,taskbarPending:null};
+    if(event.scope==='taskbar')return {...state,taskbarStatus:'unavailable',taskbarRequestRevision:null,taskbarPending:null,taskbarResetKeptTransparencyOff:false};
     if(event.scope==='icons')return {...state,iconsStatus:'unavailable'};
   }
   if(event.type==='host') {
@@ -47,7 +72,9 @@ export function reduceSystemFeatureState(state,event) {
       const pending=m.applying || (state.taskbarRequestRevision!==null && m.revision<=state.taskbarRequestRevision && !failed);
       const confirmed=(!m.enabled||!m.transparentTaskbar||m.effectStatus==='applied') &&
         (!((m.enabled&&m.autoHideTaskbar)||m.autoHideDemand)||m.hideApplied===true);
-      const completed=state.taskbarRequestRevision!==null && m.revision>state.taskbarRequestRevision && !pending && !failed && confirmed && m.loadStatus==="loaded";
+      const pendingMatches=!state.taskbarPending ||
+        Object.entries(state.taskbarPending).every(([key,value])=>m[key]===value);
+      const completed=state.taskbarRequestRevision!==null && m.revision>state.taskbarRequestRevision && !pending && !failed && confirmed && pendingMatches && m.loadStatus==="loaded";
       const {enabled,running,transparentTaskbar,autoHideTaskbar,hideBehavior,applying,pendingRecovery,taskbars,mode}=m;
       // Hold the confirmed values only while the page's own request is in
       // flight. A host-side apply (startup Restore) reports the real
@@ -60,6 +87,7 @@ export function reduceSystemFeatureState(state,event) {
         hideApplied:m.hideApplied===true,effectiveAutoHide:m.effectiveAutoHide===true,fullyHidden:m.fullyHidden===true,autoHideDemand:m.autoHideDemand===true},
         taskbarRevision:m.revision,taskbarRequestRevision:pending?state.taskbarRequestRevision:null,
         taskbarPending:pending?state.taskbarPending:null,
+        taskbarResetKeptTransparencyOff:(pending||completed)?Boolean(state.taskbarResetKeptTransparencyOff):false,
         taskbarError:m.error,taskbarLoadStatus:m.loadStatus,
         taskbarStatus:pending?"saving":failed?"error":completed?"applied":"idle"};
     }
