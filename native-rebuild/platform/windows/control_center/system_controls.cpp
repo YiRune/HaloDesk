@@ -331,7 +331,7 @@ void StartOverflowAnchorGuard(HWND overflow, POINT anchor, TrayPlacement placeme
             tlsAnchorGuard = nullptr;
             DWORD expected = selfTid;
             if (overflowGuardThreadId.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) {
-                overflowGuardTarget.store(nullptr, std::memory_order_release);
+                ClearAnchorGuardTarget(overflowGuardTarget, overflow);
             }
         }).detach();
     } catch (...) {}
@@ -517,7 +517,7 @@ void StartQuickSettingsAnchorGuard(HWND hwnd, RECT anchor, TrayPlacement placeme
             tlsAnchorGuard = nullptr;
             DWORD expected = selfTid;
             if (quickSettingsGuardThreadId.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) {
-                quickSettingsGuardTarget.store(nullptr, std::memory_order_release);
+                ClearAnchorGuardTarget(quickSettingsGuardTarget, hwnd);
             }
         }).detach();
     } catch (...) {}
@@ -720,23 +720,13 @@ NativeFlyoutState QueryNativeFlyoutState() {
 }
 
 void CancelNativeFlyoutGuards(NativeFlyoutState& state) {
-    if (state.overflow) {
-        std::uint64_t expected = state.overflowGeneration;
-        if (overflowGuardTarget.load(std::memory_order_acquire) == state.overflow &&
-            overflowAnchorGeneration.compare_exchange_strong(expected, expected + 1, std::memory_order_acq_rel)) {
-            state.overflowGeneration = expected + 1;
-            overflowGuardTarget.store(nullptr, std::memory_order_release);
-            WakeGuardThread(overflowGuardThreadId);
-        }
+    if (CancelAnchorGuardSlot(overflowGuardTarget, overflowAnchorGeneration,
+                              state.overflow, state.overflowGeneration)) {
+        WakeGuardThread(overflowGuardThreadId);
     }
-    if (state.quickSettings) {
-        std::uint64_t expected = state.quickSettingsGeneration;
-        if (quickSettingsGuardTarget.load(std::memory_order_acquire) == state.quickSettings &&
-            quickSettingsAnchorGeneration.compare_exchange_strong(expected, expected + 1, std::memory_order_acq_rel)) {
-            state.quickSettingsGeneration = expected + 1;
-            quickSettingsGuardTarget.store(nullptr, std::memory_order_release);
-            WakeGuardThread(quickSettingsGuardThreadId);
-        }
+    if (CancelAnchorGuardSlot(quickSettingsGuardTarget, quickSettingsAnchorGeneration,
+                              state.quickSettings, state.quickSettingsGeneration)) {
+        WakeGuardThread(quickSettingsGuardThreadId);
     }
 }
 

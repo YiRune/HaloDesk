@@ -4,8 +4,8 @@ This file is the shared handbook for all coding agents (OpenAI Codex / ChatGPT, 
 
 ## 1. Project Overview & Key Paths
 
-- **Product**: HaloDesk — native Windows 10/11 x64 C++20 Win32 / Direct2D / WebView2 desktop shell (Dock, Launchpad, Dynamic Island, Desktop Widgets & Organizer, Taskbar Runtime, Wireless Battery).
-- **Current Released Version**: `v2.4.0` (`main`, GitHub repo `https://github.com/YiRune/HaloDesk`).
+- **Product**: HaloDesk — native Windows 10/11 x64 C++17 Win32 / Direct2D / WebView2 desktop shell (Dock, Launchpad, Dynamic Island, Desktop Widgets & Organizer, Taskbar Runtime, Wireless Battery).
+- **Current Released Version**: `v2.5.0` (`main`, GitHub repo `https://github.com/YiRune/HaloDesk`).
 - **Repository Root**: `D:\lume_se`
   - C++ & UI source: `D:\lume_se\native-rebuild\`
   - Release build output: `D:\lume_se\build-artifacts\native-rebuild\release\`
@@ -41,6 +41,13 @@ This file is the shared handbook for all coding agents (OpenAI Codex / ChatGPT, 
      - Dock blank-area actions (wheel virtual-desktop switch / right-click quick menu — user has not yet decided whether to keep or remove).
 
 ---
+
+## 本地测试版约定（2026-12-28）
+
+- 每次交付测试版必须分配唯一且递增的版本号（如 `v2.3.0-t17`），不可覆盖旧编号。更新日志必须说明本次变化、验证结果和仍需实机确认的内容。测试版本号独立于正式发版号。
+- 每版归档源码提交与快照、运行文件、UI 清单、逐文件 SHA-256 和更新日志。交付前校验本版和上一可用版，演练独立目录恢复。归档不完整、校验失败或无法恢复时不部署。
+- 使用当前修复工作区的 `native-rebuild/tools/test-version.ps1` 管理测试版，目录位于共享仓库根的 `build-artifacts/test-versions`。恢复须用已校验的版本、先备份、正常退出并验证启动。沿用管理员 PowerShell 7 和用户数据保护规则。禁止用旧 main 的产物、单个 EXE 或强杀进程代替恢复。
+- 统一由当前对话集成和验证，项目同时最多三个子工作树。优先复用，交接时先核对版本记录、工作区和未提交改动。
 
 ## 3. Build, Test & Verification Rules
 
@@ -94,9 +101,9 @@ This file is the shared handbook for all coding agents (OpenAI Codex / ChatGPT, 
 
 ---
 
-## 5. Multi-Agent Workflow (Orca: Codex Primary + Antigravity Collaborator)
+## 5. Orca 执行分工（2026-12-28）
 
-- **Preferred Split**:
-  - **Codex (Primary)**: Feature implementation, refactoring, local Release build & C++ / UI test execution.
-  - **Antigravity (Reviewer / Polish)**: Diff review against the invariants above, Win32 edge-case debugging, `ui/whats-new.js` updates, and release verification when requested.
+- **Codex (Primary)** plans the work, assigns separate file scopes, reviews the diffs and owns integration, the shared Release build and final verification.
+- 本项目使用 GPT-6.3（`gpt-6.3-astra`，中等思考）执行排查、开发、测试和复核。仅最简单的任务可交给 Helium。最多三个执行者并行，主控另计。由主控决定子工作树和会话安排，优先续用已有会话，每棵工作树同一时刻只安排一个执行者写代码。
+- 主控在集成工作树统一构建和验收。运行已编译的测试时可并行调查和编写下一项改动。其他工作树不得写入该构建目录。独立改动验证后逐项合入，交付前从同一提交清理重编并完成静默回归。
 - **Communication**: Keep updates concise, factual, and verified against actual builds/tests; use PowerShell 7 (`pwsh`) syntax for user-facing commands.

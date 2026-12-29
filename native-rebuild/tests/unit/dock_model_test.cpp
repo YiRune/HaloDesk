@@ -295,6 +295,7 @@ int main() {
               "system tray is fixed and cannot be removed by dragging");
         std::string encoded;
         Preferences reopened;
+        tray.embedTrayInControlCenter = false;
         tray.controlCenter = false;
         Check(Encode(tray, encoded) && Decode(encoded, reopened, key) && !reopened.controlCenter,
               "control center visibility survives save and restart");
@@ -311,6 +312,9 @@ int main() {
               old.showImeIndicator && old.showClock && !old.startMenuUsesLaunchpad &&
               DockItemsFor(old, {}, {}, key).back().kind == Kind::Clock,
               "files from before the new status bar items default them on with clock at far right and Windows Start default");
+        Check(Preferences{}.embedTrayInControlCenter && old.embedTrayInControlCenter,
+              "new and legacy preferences embed the tray by default");
+        old.embedTrayInControlCenter = false;
         const auto both = DockItemsFor(old, {}, {}, key);
         Check(both.size() == 10 && both[3].kind == Kind::Separator && both[4].kind == Kind::NotificationArea &&
               both[5].kind == Kind::Network && both[6].kind == Kind::Volume && both[7].kind == Kind::Battery &&
@@ -333,6 +337,33 @@ int main() {
                           invalid + "}", reopened, key) && !reopened.nativeSystemPanel,
                   "nativeSystemPanel rejects non-boolean values without mutating preferences");
         old.nativeSystemPanel = false;
+        Check(Encode(old, encoded) && Decode(encoded, reopened, key) && !reopened.embedTrayInControlCenter,
+              "explicit tray opt-out survives reopening");
+        old.embedTrayInControlCenter = true;
+        Check(Encode(old, encoded) && encoded.find("\"embedTrayInControlCenter\":true") != std::string::npos &&
+              Decode(encoded, reopened, key) && reopened.embedTrayInControlCenter,
+              "enabled embedTrayInControlCenter is explicitly encoded and round-trips");
+        reopened.embedTrayInControlCenter = false;
+        for (const auto* invalid : {"0", "1", "\"true\"", "null", "[]", "{}"})
+            Check(!Decode(std::string(R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[],"embedTrayInControlCenter":)") +
+                          invalid + "}", reopened, key) && !reopened.embedTrayInControlCenter,
+                  "embedTrayInControlCenter rejects non-boolean values without mutating preferences");
+        old.embedTrayInControlCenter = true;
+        old.nativeSystemPanel = false;
+        old.showNotificationArea = true;
+        const auto hasNotificationArea = [](const std::vector<Item>& list) {
+            return std::any_of(list.begin(), list.end(), [](const Item& item) { return item.kind == Kind::NotificationArea; });
+        };
+        Check(!hasNotificationArea(DockItemsFor(old, {}, {}, key)) && old.showNotificationArea,
+              "embedTrayInControlCenter hides NotificationArea without mutating showNotificationArea");
+        old.nativeSystemPanel = true;
+        Check(hasNotificationArea(DockItemsFor(old, {}, {}, key)),
+              "nativeSystemPanel restores NotificationArea even when embedTrayInControlCenter is true");
+        old.nativeSystemPanel = false;
+        old.embedTrayInControlCenter = false;
+        Check(hasNotificationArea(DockItemsFor(old, {}, {}, key)),
+              "disabling embedTrayInControlCenter restores NotificationArea");
+        old.showNotificationArea = false;
         old.showStatusNetwork = false;
         old.showStatusVolume = false;
         old.showStatusBattery = false;

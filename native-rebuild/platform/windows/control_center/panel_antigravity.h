@@ -12,9 +12,14 @@ namespace lume::platform::windows::control_center {
 // shell delegates to a one-shot HaloDeskIconHost over a private, PID-checked pipe.
 // Caller runs this on a background MTA worker and handles throttling.
 std::vector<UsageWindow> ReadAntigravityUsage();
+std::vector<UsageWindow> ReadOrcaAccountsUsage();
 
 // Pure JSON parser for `agy usage --json` output. Exposed for deterministic
 // synthetic unit tests without executing any external process.
 std::vector<UsageWindow> ParseAntigravityUsage(std::string_view json, std::int64_t seen);
+
+// Pure JSON parser for `orca account list --json` output. Exposed for deterministic
+// synthetic unit tests without executing any external process.
+std::vector<UsageWindow> ParseOrcaAccountsUsage(std::string_view json, std::int64_t seen);
 
 }  // namespace lume::platform::windows::control_center

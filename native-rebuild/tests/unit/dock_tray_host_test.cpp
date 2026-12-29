@@ -142,6 +142,7 @@ struct WindowInbox {
     unsigned changeCount = 0;
     unsigned programChangeCount = 0;
     std::vector<CallbackEvent> callbacks;
+    RECT doubleClickAnchor{};
     HWND popup = nullptr;
     unsigned ignored = 0;
     unsigned hoverQueries = 0;
@@ -199,15 +200,18 @@ LRESULT CALLBACK TestWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
                 SetWindowPos(inbox->popup, insertAfter, x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
             };
-            if (inbox->popup && (LOWORD(lParam) == WM_MOUSEMOVE || LOWORD(lParam) == NIN_POPUPOPEN)) {
+            if (LOWORD(lParam) == WM_LBUTTONDBLCLK ||
+                (inbox->popup && (LOWORD(lParam) == WM_MOUSEMOVE || LOWORD(lParam) == NIN_POPUPOPEN))) {
                 NOTIFYICONIDENTIFIER id{};
                 id.cbSize = sizeof(id);
                 id.hWnd = hwnd;
                 id.uID = inbox->legacyPreview ? static_cast<UINT>(wParam) : HIWORD(lParam);
                 RECT rect{};
                 if (SUCCEEDED(Shell_NotifyIconGetRect(&id, &rect)) && !IsRectEmpty(&rect)) {
+                    if (LOWORD(lParam) == WM_LBUTTONDBLCLK) inbox->doubleClickAnchor = rect;
                     const POINT pt{static_cast<short>(LOWORD(wParam)), static_cast<short>(HIWORD(wParam))};
-                    if (inbox->legacyPreview || PtInRect(&rect, pt)) ++inbox->hoverQueries;
+                    if (LOWORD(lParam) != WM_LBUTTONDBLCLK && (inbox->legacyPreview || PtInRect(&rect, pt)))
+                        ++inbox->hoverQueries;
                     // A legacy callback carries only an icon ID. This owner
                     // cannot open a preview without a successful rectangle query.
                     if (inbox->legacyPreview && LOWORD(lParam) == WM_MOUSEMOVE)
@@ -1356,6 +1360,20 @@ void TestInventory() {
     auto conflict = labels[3];
     auto other = std::make_shared<WidgetBitmap>(*pixels);
     other->pixels[0] = 0xff790000;
+    for (const auto* stem : {L"qq", L"ntqq", L"wechat", L"weixin"}) {
+        native::Inventory initial(1);
+        initial.front().source = std::wstring(L"app:") + stem + L":1";
+        initial.front().item.image = pixels;
+        native::Prepare(initial, {});
+        auto updated = initial;
+        updated.front().item.image = other;
+        native::Prepare(updated, initial);
+        const auto& chat = updated.front().item;
+        const bool qq = !wcscmp(stem, L"qq") || !wcscmp(stem, L"ntqq");
+        Check(chat.program == std::wstring(stem) + L".exe" && (chat.registration & native::TokenFlag) &&
+              chat.SameIdentity(initial.front().item) && chat.image == (qq ? pixels : other),
+              "UIA chat stems route to default invocation and only QQ keeps stable artwork");
+    }
     Check(!native::MatchArtwork(conflict, other, L"app:unrelated:1") && !conflict.item.image,
           "different pixels do not pick an arbitrary installation");
     native::Prepare(labels, {});
@@ -1702,6 +1720,30 @@ int RunChildScenario() {
               return HasV4Callback(appInbox.callbacks, 101u, WM_LBUTTONDBLCLK, doublePt);
           }),
           "version-4 Double click delivers WM_LBUTTONDBLCLK callback");
+    Check(appInbox.callbacks.size() == 3 && LOWORD(appInbox.callbacks.front().lParam) == WM_MOUSEMOVE &&
+          LOWORD(appInbox.callbacks.back().lParam) == WM_LBUTTONUP,
+          "an ordinary second click never replays the first down/up pair");
+
+    // Keep the private test registration and simulate the chat owner metadata
+    // that routes a single panel gesture through the standalone open ABI.
+    auto chat = updatedAlpha;
+    for (const auto* path : {L"QQ.exe", L"ntqq.exe", L"WeChat.exe", L"Weixin.exe"}) {
+        chat.program = path;
+        appInbox.callbacks.clear();
+        appInbox.doubleClickAnchor = {};
+        catalog.SetAnchor(chat, negAnchor);
+        Check(catalog.Invoke(chat, TrayClick::Double, leftPt), "standalone chat open succeeds");
+        catalog.ClearAnchor();
+        Check(EqualRect(&appInbox.doubleClickAnchor, &negAnchor) && FAILED(getIconRect(appHwnd, 101u).first),
+              "chat callback can query the live anchor before immediate cleanup");
+        const UINT expected[]{WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP};
+        Check(appInbox.callbacks.size() == std::size(expected) &&
+              std::equal(std::begin(expected), std::end(expected), appInbox.callbacks.begin(),
+                  [&](UINT msg, const CallbackEvent& event) {
+                      return LOWORD(event.lParam) == msg && HIWORD(event.lParam) == 101 &&
+                          event.wParam == MAKEWPARAM(leftPt.x, leftPt.y);
+                  }), "complete v4 double click without an extra selection or popup");
+    }
 
     const POINT middlePt{350, 510};
     appInbox.callbacks.clear();

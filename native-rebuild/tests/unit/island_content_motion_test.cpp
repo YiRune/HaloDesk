@@ -91,6 +91,9 @@ void Scenario(IslandShape shape){
     window.Expand(true);window.Settle();
     const auto reference=window.Frame();RECT settled{};GetWindowRect(window.Handle(),&settled);
     Check(!reference.pixels.empty(),"settled native content is available");
+    Check((settled.right-settled.left)<=Px(window.Handle(),596) &&
+          (settled.bottom-settled.top)<=Px(window.Handle(),182),
+          "the full stack fits its two-column target before spring capture");
     window.Expand(false);window.Settle();
     const bool record=GetEnvironmentVariableW(L"LUME_ISLAND_CONTENT_FRAMES",nullptr,0)!=0;
     std::vector<RecordedFrame> recorded;
@@ -115,7 +118,7 @@ void Scenario(IslandShape shape){
             // exactly one. Width continues its independent spring/bounce.
             if(current.bottom-current.top<=settled.bottom-settled.top+1)continue;
             const auto frame=window.Frame();
-            const auto pixels=CompareContent(frame,current,reference,settled,Px(window.Handle(),30),Px(window.Handle(),30));
+            const auto pixels=CompareContent(frame,current,reference,settled,Px(window.Handle(),24),Px(window.Handle(),24));
             Check(pixels.tested>1000,"actual card text and graphics are sampled during the bounce");
             worstDifferent=std::max(worstDifferent,pixels.different);
             if(std::abs((current.right-current.left)-(settled.right-settled.left))>3)++changingWidth;
@@ -153,10 +156,10 @@ bool AlmanacOpenScenario(IslandBounce bounce){
     const auto reference=window.Frame();RECT settled{};GetWindowRect(window.Handle(),&settled);
     const auto canvasDpi=static_cast<unsigned>(std::lround(GetDpiForWindow(window.Handle())*1.2f));
     const auto pixel=[&](float dip){return static_cast<int>(std::lround(dip*canvasDpi/96.f));};
-    // The screenshot's clock/music/calendar/system row, sampled only inside
-    // the stationary calendar so real clock/performance updates are excluded.
-    const RECT area{settled.left+pixel(494),settled.top+pixel(56),
-                    settled.left+pixel(686),settled.top+pixel(196)};
+    // Sample strictly inside the Smart Stack right column (x=304..570,
+    // y=13..169 in the 596x182 shell) with margin for shell rebound.
+    const RECT area{settled.left+pixel(320),settled.top+pixel(28),
+                    settled.left+pixel(512),settled.top+pixel(148)};
     window.Expand(false);window.Settle();
     std::vector<RecordedFrame> recorded;
     const bool record=GetEnvironmentVariableW(L"LUME_ISLAND_CONTENT_FRAMES",nullptr,0)!=0;

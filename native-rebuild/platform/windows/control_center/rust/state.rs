@@ -22,7 +22,8 @@ pub enum Command {
     CalendarStep = 90, CalendarZoom, CalendarToday, CalendarPick, CalendarExpand, ClockTab,
     TimeSettings, FocusMinutes, NotificationCenter, NotificationAccess, NotificationPrivacy,
     NoteOpen, NoteDismiss, NotesClear, TaskToggle, TaskEdit, TaskAdd,
-    Transport, TimerStart, TimerPause, TimerEnd
+    Transport, TimerStart, TimerPause, TimerEnd, ToggleUsageCard = 111, BackgroundPage = 112,
+    MediaSeek = 113, MediaSource = 114
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
@@ -76,8 +77,30 @@ pub struct AppTile {
     pub image: Option<Rc<Bitmap>>,
 }
 pub struct Limit { pub title: String, pub reset: String, pub used: f32 }
+pub struct UsageMetric {
+    pub label: String,
+    pub reset: String,
+    pub used: f32,
+    pub detail: bool,
+    pub expired: bool,
+}
+pub struct UsageCard {
+    pub index: usize,
+    pub title: String,
+    pub active_account: bool,
+    pub multi_account: bool,
+    pub expanded: bool,
+    pub has_details: bool,
+    pub metrics: Vec<UsageMetric>,
+}
 #[derive(Default)]
-pub struct Usage { pub rings: [Option<f32>; 3], pub refreshing: bool, pub cli_unavailable: bool, pub lines: Vec<Limit> }
+pub struct Usage {
+    pub rings: [Option<f32>; 3],
+    pub refreshing: bool,
+    pub cli_unavailable: bool,
+    pub lines: Vec<Limit>,
+    pub cards: Vec<UsageCard>,
+}
 #[derive(Default)]
 pub struct Start {
     pub query: String, pub preedit: String, pub cursor: usize,
@@ -92,6 +115,10 @@ pub struct State {
     pub menu: Option<(Menu, f32, f32)>,
     pub update_pending: bool,
     pub tray_summary: String,
+    pub embed_tray: bool,
+    pub embed_tray_row: u32,
+    pub embed_tray_drag: Option<usize>,
+    pub background_from_main: bool,
     pub usage: Usage, pub start: Start, pub page: Quick,
     pub tile_page: u32, pub reading_brightness: bool, pub password_length: Option<usize>,
     pub options: Vec<(String, Option<bool>)>, pub toggles: Vec<(u32, bool)>,

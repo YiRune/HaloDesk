@@ -11,9 +11,15 @@ pub struct Cell {
 }
 pub struct Task { pub title: String, pub time: String, pub done: bool }
 #[derive(Default)]
-pub struct Note { pub id: usize, pub app: String, pub title: String, pub body: String, pub time: String }
+pub struct Note {
+    pub id: usize, pub app: String, pub title: String, pub body: String, pub time: String,
+    pub icon: Option<Rc<Bitmap>>,
+}
 pub struct Track {
     pub can_open: bool,
+    pub can_seek: bool,
+    pub source_count: u32,
+    pub source_name: String,
     pub title: String, pub artist: String, pub cover: Option<Rc<Bitmap>>, pub tint: Option<Color>,
     pub playing: bool, pub prev: bool, pub next: bool, pub position: i32, pub duration: i32,
 }
@@ -86,9 +92,17 @@ pub fn draw(ui: &mut Ui) {
     a.cut_top(6.);
     let cal = a.cut_bottom(if h.expanded { 320. } else { 34. });
     a.cut_bottom(8.);
-    if h.agenda && h.tasks.is_empty() {
+    let height = if h.agenda { h.tasks.len() as f32 * 40. } else { h.notes.len() as f32 * 62. };
+    // Keep empty/access states in the same clipped body as populated tabs.
+    ui.out.body = Some((a, if height == 0. { a.h } else { height }));
+    calendar(ui, cal);
+}
+
+fn empty_list(ui: &mut Ui, mut a: Rect) {
+    let (h, c) = (&ui.st.clock, ui.c);
+    if h.agenda {
         ui.empty(a, g::TODO, "当天没有待办", &h.summary);
-    } else if !h.agenda && h.notes.is_empty() {
+    } else {
         match h.access {
             0 => ui.center("正在读取通知…", a, 13., 400, c.dim),
             1 => ui.empty(a, g::BELL, "没有新通知", "享受安静的时光"),
@@ -103,11 +117,7 @@ pub fn draw(ui: &mut Ui) {
                 ui.button(b, None, action, cmd.at(0));
             }
         }
-    } else {
-        let height = if h.agenda { h.tasks.len() as f32 * 40. } else { h.notes.len() as f32 * 62. };
-        ui.out.body = Some((a, height));
     }
-    calendar(ui, cal);
 }
 
 fn media(ui: &mut Ui, r: Rect, t: &Track) {
@@ -119,20 +129,48 @@ fn media(ui: &mut Ui, r: Rect, t: &Track) {
     if let Some(k) = &t.cover { ui.p.image(k, cover, 13., 1.); }
     else { ui.p.fill(cover, 13., c.track); ui.p.icon('\u{E8D6}', cover, 30., c.dim); }
     a.cut_left(14.);
-    let top = a.cut_top(40.);
+    let mut top = a.cut_top(40.);
     if t.can_open {
         // Distinct targets keep keyboard focus and pointer feedback local.
         ui.spot(cover, "打开当前播放器", 13., Cmd::Transport.at(3));
+    }
+    let has_source = !t.source_name.is_empty() || t.source_count > 1;
+    let pill = if has_source {
+        let base = if t.source_name.is_empty() { "媒体" } else { t.source_name.as_str() };
+        let label = if t.source_count > 1 { format!("{base} ⇄") } else { base.to_string() };
+        let max_w = (top.w * 0.48).clamp(52., 112.);
+        let w = (ui.p.measure(&label, 11., 500) + 14.).min(max_w);
+        let slot = top.cut_right(w);
+        top.cut_right(6.);
+        Some((rect(slot.x, slot.y + 1., slot.w, 20.), label))
+    } else {
+        None
+    };
+    if t.can_open {
         ui.spot(top, "打开当前播放器", 8., Cmd::Transport.at(4));
     }
     ui.text(&t.title, rect(top.x, top.y, top.w, 21.), 14.5, 600, c.text);
     ui.text(if t.artist.is_empty() { "未知艺术家" } else { &t.artist }, rect(top.x, top.y + 20., top.w, 18.), 12.5, 400, c.dim);
+    if let Some((pill_rect, label)) = pill {
+        ui.p.fill(pill_rect, 10., c.track);
+        ui.center(&label, pill_rect.inset(5., 0.), 11., 500, c.text);
+        let tip = if t.source_count > 1 { "切换播放器" } else { "打开当前播放器" };
+        let s = ui.spot(pill_rect, tip, 10., Cmd::MediaSource.at(0));
+        s.tip = Some(tip.to_string());
+    }
     let keys = a.cut_bottom(32.);
     if t.duration > 0 {
         let bar = rect(a.x, a.y + 8., a.w, 4.);
         let v = (t.position as f32 / t.duration as f32).clamp(0., 1.);
         ui.p.fill(bar, 2., c.track);
         ui.p.fill(rect(bar.x, bar.y, (bar.w * v).max(4.), 4.), 2., tint);
+        if t.can_seek {
+            let knob_x = (bar.x + bar.w * v).clamp(bar.x + 5., bar.right() - 5.);
+            ui.p.circle(knob_x, bar.cy(), 5., tint);
+            let s = ui.spot(rect(bar.x, bar.cy() - 9., bar.w, 18.), "拖动或点击调整播放进度", 6., Cmd::MediaSeek.at(0));
+            s.role = Role::Slider;
+            s.value = v;
+        }
         let mut times = keys;
         ui.text(&countdown(t.position), times.cut_left(56.), 11.5, 400, c.dim);
         ui.right(&countdown(t.duration), times.cut_right(56.), 11.5, 400, c.dim);
@@ -180,19 +218,23 @@ fn timer(ui: &mut Ui, r: Rect) {
 pub fn body(ui: &mut Ui) {
     let (h, c) = (&ui.st.clock, ui.c);
     let mut a = ui.p.area();
+    if (h.agenda && h.tasks.is_empty()) || (!h.agenda && h.notes.is_empty()) {
+        return empty_list(ui, a);
+    }
     if h.agenda {
         for (i, task) in h.tasks.iter().enumerate() {
             let mut r = a.cut_top(40.).inset(4., 2.);
-            if !ui.p.sees(r) { continue; }
             let b = r.cut_left(32.).center(18., 18.);
-            if task.done {
-                ui.p.fill(b, 6., c.accent);
-                ui.p.icon(g::CHECK, b, 11., c.on_accent);
-            } else { ui.p.stroke(b, 6., 1.6, c.faint); }
+            // Every cached strip must export the same logical hit map.
             if h.writable {
                 ui.spot(b.center(30., 30.), &task.title, 9., Cmd::TaskToggle.at(i)).role = Role::Toggle(task.done);
                 ui.spot(r, "编辑待办", 10., Cmd::TaskEdit.at(i));
             }
+            if !ui.p.sees(r) { continue; }
+            if task.done {
+                ui.p.fill(b, 6., c.accent);
+                ui.p.icon(g::CHECK, b, 11., c.on_accent);
+            } else { ui.p.stroke(b, 6., 1.6, c.faint); }
             if !task.time.is_empty() {
                 let next = h.upcoming.as_ref().is_some_and(|(at, _)| *at == i);
                 ui.right(&task.time, r.cut_right(74.), 12., if next { 600 } else { 400 }, if next { c.accent } else { c.dim });
@@ -203,12 +245,18 @@ pub fn body(ui: &mut Ui) {
     }
     for n in &h.notes {
         let mut r = a.cut_top(62.);
-        if !ui.p.sees(r) { continue; }
         let close = r.cut_right(32.).center(28., 28.);
         ui.spot(r.inset(0., 1.), &n.title, 12., Cmd::NoteOpen.at(n.id));
-        ui.icon_button(close, g::CLOSE, "关闭通知", Cmd::NoteDismiss.at(n.id));
+        ui.spot(close, "关闭通知", close.h / 2., Cmd::NoteDismiss.at(n.id));
+        if !ui.p.sees(r) { continue; }
+        ui.p.icon(g::CLOSE, close, 15., c.dim);
         r.cut_left(8.);
-        letter(ui.p, &c, if n.app.is_empty() { &n.title } else { &n.app }, r.cut_left(34.).center(32., 32.));
+        let icon = r.cut_left(34.).center(32., 32.);
+        if let Some(image) = &n.icon {
+            ui.p.image(image, icon, 0., 1.);
+        } else {
+            letter(ui.p, &c, if n.app.is_empty() { &n.title } else { &n.app }, icon);
+        }
         r.cut_left(10.);
         ui.right(&n.time, rect(r.right() - 60., r.y + 8., 56., 16.), 11.5, 400, c.faint);
         ui.text(if n.title.is_empty() { &n.app } else { &n.title }, rect(r.x, r.y + 6., r.w - 64., 20.), 13., 600, c.text);
@@ -258,5 +306,131 @@ pub fn grid(ui: &mut Ui) {
             } else { ui.center(&d.label, q, 14., 600, ink); }
             ui.spot(q, &d.label, 12., Cmd::CalendarPick.at(row * columns + col)).role = Role::Radio(d.selected);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::*;
+    use smooth_shapes::color::{rgb, Palette};
+
+    fn state_with_track(track: Track) -> State {
+        State {
+            clock: Clock {
+                title: "2026年12月".into(),
+                greeting: "下午好".into(),
+                date: "12月29日".into(),
+                track: Some(track),
+                minutes: 25,
+                ..Clock::default()
+            },
+            quick_tiles: Vec::new(),
+            menu: None,
+            update_pending: false,
+            tray_summary: String::new(),
+            embed_tray: false,
+            embed_tray_row: 0,
+            embed_tray_drag: None,
+            background_from_main: false,
+            usage: Usage::default(),
+            start: Start::default(),
+            page: Quick::Clock,
+            tile_page: 0,
+            reading_brightness: false,
+            password_length: None,
+            options: Vec::new(),
+            toggles: Vec::new(),
+            pal: Palette::new(true, rgb(0x7aa2f7), 0.62),
+            net: Net {
+                name: String::new(), online: false, wireless: false, bars: 0,
+                wifi: None, bluetooth: None, blocked: false, networks: Vec::new(), devices: Vec::new(),
+            },
+            sound: Sound {
+                available: false, volume: 0.0, muted: false, device: usize::MAX,
+                devices: Vec::new(), sessions: Vec::new(),
+            },
+            battery: None,
+            screens: Vec::new(),
+            mode: None,
+            plans: Vec::new(),
+            tray: Vec::new(),
+            quiet: false,
+            focus: false,
+            mixer: false,
+            message: String::new(),
+            displays: false,
+            display_names: Vec::new(),
+            adjusting: 0,
+            date: String::new(),
+            time: "16:00".into(),
+            ime: String::new(),
+            input: String::new(),
+            battery_time: String::new(),
+            layout: crate::snapshot::StatusLayout::default(),
+        }
+    }
+
+    #[test]
+    fn music_card_exports_seek_slider_and_source_switcher_spots() {
+        let _queue = crate::Queue::current().expect("dispatcher queue");
+        let gfx = smooth_compose::Gfx::new().expect("headless gfx");
+        let ctx = Ctx { apps: 0, monitor: 0, w: 384.0, h: 640.0 };
+
+        let seekable = state_with_track(Track {
+            can_open: true,
+            can_seek: true,
+            source_count: 2,
+            source_name: "Spotify".into(),
+            title: "Long Track Title For Trim".into(),
+            artist: "Artist".into(),
+            cover: None,
+            tint: None,
+            playing: true,
+            prev: true,
+            next: true,
+            position: 45,
+            duration: 180,
+        });
+        let mut spots = Vec::new();
+        gfx.offscreen(384, 640, 1.0, |p| {
+            let mut ui = Ui::new(p, &seekable, ctx);
+            draw(&mut ui);
+            spots = ui.out.spots;
+        }).expect("offscreen draw seekable");
+        let seek = spots.iter().find(|s| s.act == Cmd::MediaSeek.at(0)).expect("seek spot");
+        assert_eq!(seek.role, Role::Slider);
+        assert!(seek.r.h >= 18.0);
+        assert!((seek.value - 0.25).abs() < 0.01);
+        let source = spots.iter().find(|s| s.act == Cmd::MediaSource.at(0)).expect("source spot");
+        assert_eq!(source.label, "切换播放器");
+        assert_eq!(source.tip.as_deref(), Some("切换播放器"));
+        let title_spot = spots.iter().find(|s| s.act == Cmd::Transport.at(4)).expect("open title spot");
+        assert!(title_spot.r.right() <= source.r.x + 0.5);
+
+        let fixed = state_with_track(Track {
+            can_open: true,
+            can_seek: false,
+            source_count: 1,
+            source_name: "网易云音乐".into(),
+            title: "Live Radio".into(),
+            artist: "Station".into(),
+            cover: None,
+            tint: None,
+            playing: true,
+            prev: false,
+            next: false,
+            position: 10,
+            duration: 120,
+        });
+        let mut spots_fixed = Vec::new();
+        gfx.offscreen(384, 640, 1.0, |p| {
+            let mut ui = Ui::new(p, &fixed, ctx);
+            draw(&mut ui);
+            spots_fixed = ui.out.spots;
+        }).expect("offscreen draw non-seekable");
+        assert!(spots_fixed.iter().all(|s| s.act.command != Cmd::MediaSeek));
+        let single_source = spots_fixed.iter().find(|s| s.act == Cmd::MediaSource.at(0)).expect("single source spot");
+        assert_eq!(single_source.label, "打开当前播放器");
     }
 }

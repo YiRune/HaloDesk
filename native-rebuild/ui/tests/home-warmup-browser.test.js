@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {createBrowserHarness} from './component-settings-browser.mjs';
+import {createBrowserHarness,dismissReleaseGuide} from './component-settings-browser.mjs';
 
 function fixture(){
   const listeners=new Set(),commands=[];
@@ -35,7 +35,7 @@ function fixture(){
   }};
 }
 
-test('home retains loaded cover nodes, restores the remembered slide and preheats only ten images',{
+test('overview keeps the settings shell and ignores retired wallpaper data without loading remote covers',{
   skip:process.env.LUME_UI_BROWSER_TESTS!=='1',timeout:45000,
 },async()=>{
   const output=fileURLToPath(new URL('../../../build-artifacts/page-warmup-dock-20261105/home-browser',import.meta.url));
@@ -49,38 +49,34 @@ test('home retains loaded cover nodes, restores the remembered slide and preheat
   });
   try{
     await page.addInitScript(fixture);await page.goto(harness.origin);
-    await page.waitForFunction(()=>document.querySelector('.preview.current img')?.naturalWidth>0);
-    assert.match(await page.locator('.preview.current img').getAttribute('src'),/warm-3.jpg$/,'first paint uses the remembered cover');
-    await page.evaluate(()=>{window.firstCover=document.querySelector('.preview.current img');window.homeFixture.catalog();});
-    await page.locator('.HomeHero [data-wallpaper-id="warm-3"]').waitFor();
-    assert.equal(await page.evaluate(()=>window.firstCover===document.querySelector('.preview.current img')),true,
-      'catalog arrival preserves the already decoded first cover');
-    await page.waitForFunction(()=>performance.getEntriesByType('resource').filter(entry=>entry.name.includes('/hero-thumbnails/')).length>=10);
-    assert.equal(new Set(requests).size,10,'only the ten home covers are warmed');
-    assert.ok(requests.every(url=>url.endsWith('.jpg')&&url.includes('/hero-thumbnails/')),'no wallpaper video is downloaded');
-    await page.evaluate(()=>{window.homeRoot=document.querySelector('.HomeRoot');window.homeImage=document.querySelector('.preview.current img');
-      for(let i=0;i<4;i++)window.homeFixture.snapshot();});
-    assert.deepEqual(await page.evaluate(()=>({root:window.homeRoot===document.querySelector('.HomeRoot'),
-      image:window.homeImage===document.querySelector('.preview.current img')})),{root:true,image:true});
-    const before=requests.length;
-    await page.locator('[data-view="desktopBeauty"]').click();
-    await page.locator('[data-view="home"]').click();
-    assert.deepEqual(await page.evaluate(()=>({root:window.homeRoot===document.querySelector('.HomeRoot'),
-      image:window.homeImage===document.querySelector('.preview.current img'),decoded:document.querySelector('.preview.current img').naturalWidth>0})),
-      {root:true,image:true,decoded:true},'returning to home reattaches its existing loaded image');
+    await dismissReleaseGuide(page);
+    const overview=page.locator('.hd-status-strip');
+    await overview.waitFor();
+    assert.equal(await page.locator('.hd-grid--modules [role="switch"]').count(),4);
+    assert.equal(await page.locator('.hd-grid:not(.hd-grid--modules) [role="switch"]').count(),8);
+    await page.evaluate(()=>{
+      window.initialShell=document.querySelector('.hd-shell');
+      window.initialSearch=document.querySelector('.SearchInput');
+      window.initialOverview=document.querySelector('.hd-status-strip');
+      homeFixture.catalog();
+      for(let i=0;i<4;i++)homeFixture.snapshot();
+    });
+    assert.ok(await page.evaluate(()=>window.initialOverview===document.querySelector('.hd-status-strip')));
+    await page.locator('.hd-nav [data-view="widgets"]').click();
+    assert.equal(await page.locator('.hd-card [role="switch"]').count(),13);
+    await page.locator('.hd-nav [data-workspace="overview"]').click();
+    await overview.waitFor();
+    assert.ok(await page.evaluate(()=>window.initialShell===document.querySelector('.hd-shell')&&
+      window.initialSearch===document.querySelector('.SearchInput')));
     await page.evaluate(()=>window.homeFixture.visibility(false,1));
-    await page.waitForTimeout(150);assert.equal(requests.length,before,'hidden manager starts no image requests');
+    await page.waitForTimeout(150);
     await page.evaluate(()=>window.homeFixture.visibility(true,2));
-    await page.waitForTimeout(150);assert.equal(requests.length,before,'showing the same page keeps its warmed images');
-    await page.locator('[data-dot="7"]').click();
-    await page.locator('.HomeHero [data-wallpaper-id="warm-7"]').waitFor();
+    await page.waitForTimeout(150);
     await page.reload();
-    await page.waitForFunction(()=>document.querySelector('.preview.current img')?.naturalWidth>0);
-    assert.match(await page.locator('.preview.current img').getAttribute('src'),/warm-7.jpg$/,'new document remembers the last cover before catalog arrival');
+    await overview.waitFor();
     await page.evaluate(()=>window.homeFixture.catalog());
-    await page.locator('.HomeHero [data-wallpaper-id="warm-7"]').waitFor();
+    assert.equal(await page.locator('.HomeHero,[data-wallpaper-id]').count(),0);
+    assert.deepEqual(requests,[],'no cover or video requests from retired home state');
     assert.deepEqual(errors,[]);
-    await page.screenshot({path:path.join(output,'home-warmed.png'),animations:'disabled'});
-    harness.report.viewports.push({width:1536,passed:true,warmedCovers:10,retainedImage:true,restoredSlide:7});
   }finally{await context.close();await harness.close();}
 });

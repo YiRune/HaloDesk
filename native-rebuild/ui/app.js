@@ -6,13 +6,14 @@ import {mountSettingsRanges} from './settings-range.js';
 import {mountInteractionMotion} from './interaction-motion.js';
 import {
   initialState,
+  settingsRoute,
   reduce,
   createClockPreviewTimer,
   createVisibilityCleanup,
 } from "./state.js";
 import { mountTitlebar } from "./titlebar.js";
 import {
-  catalog,
+  catalog, workspaceShell, syncWorkspace,
   syncMusicDesktopControls,
   search,
   unavailablePage,
@@ -40,12 +41,16 @@ import { createNoticeController } from "./notice.js";
 import { setLanguage, t } from "./localization.js";
 import { createThemeController } from "./halodesk-theme.js";
 
+import {settingById} from './settings-index.js';
+import {mountSettingsSearch, focusSetting} from './settings-search.js';
+
 const bridge = createBridge();
 let state = initialState(),
   musicDesktopState = {enabled:false,pending:false},
   unavailableTitle = "",
   tab = "settings",
   applicationSettingsSection = "general",
+  pillar = "overview",
   workspaceTab = "overview",
   widgetFilter = "all",
   lastRenderedView = "",
@@ -55,6 +60,8 @@ let state = initialState(),
 const content = document.querySelector("#content"),
   app = document.querySelector("#app"),
   notice = document.querySelector("#notice");
+content.innerHTML = workspaceShell();
+const pageHost = content.querySelector(".hd-page");
 const mountResizeHandles = () => {
   if (!app || app.querySelector(".hd-resize-handles")) return;
   const wrap = document.createElement("div");
@@ -88,7 +95,10 @@ const theme = createThemeController({
   win: window,
   onChange: () => {
     applicationSettings.syncTheme?.();
-    if (initialized && ["home", "desktopBeauty", "widgets", "search"].includes(state.view)) render();
+    if (initialized) {
+      if (["home", "desktopBeauty", "widgets", "search"].includes(state.view)) render();
+      else syncChrome();
+    }
   },
 });
 const interactionMotion = mountInteractionMotion(app);
@@ -179,28 +189,123 @@ const titlebar = mountTitlebar(
   notify,
   { onSettings: showApplicationSettings },
 );
-const applicationSettings = mountApplicationSettings(content, {
+const applicationSettings = mountApplicationSettings(pageHost, {
   bridge,
   theme,
-  changePage: interactionMotion.changePage,
-  onBack: () => dispatch({ type: "back" }),
+  changePage: update => {
+    const current = ++generation;
+    pendingSetting = null;
+    interactionMotion.changePage(() => {
+      if (generation !== current) return;
+      applicationSettingsSection = update().dataset.settingsSection;
+      unmountChoice.refresh();
+    });
+  },
+  onBack: goBack,
   onLanguage: (language) => {
     setLanguage(language);
     document.documentElement.lang = language;
     titlebar.setLanguage(language);
     if (initialized && state.view !== "applicationSettings") render();
+    else if (initialized) syncChrome();
   },
 });
 function showApplicationSettings(section = "general") {
-  applicationSettingsSection = ["general", "performance", "about"].includes(section) ? section : "general";
-  if (state.view === "applicationSettings") applicationSettings.show(applicationSettingsSection);
-  else dispatch({ type: "navigate", view: "applicationSettings" });
+  navigate({view: "applicationSettings", section});
 }
-function openMusicDesktopSettings() {
-  tab = 'settings';
-  if (state.view === 'musicDesktop') render();
-  else dispatch({ type: 'navigate', view: 'musicDesktop' });
-  if (!musicDesktopState.pending) musicDesktopController.load();
+
+const globalSearch = mountSettingsSearch(content, navigate, openSetting, () => { pendingSetting = null; });
+let generation = 0, pendingSetting;
+const scrollAreas = () => [...pageHost.querySelectorAll(
+  ".hd-content, .settings-body, .application-settings__panel:not([hidden]), .island-home__main, .island-appearance__scroll"
+)];
+function currentRoute() {
+  const active = document.activeElement;
+  const focus = active.matches(".SearchInput") || active.closest("#settings-matches") ? ".SearchInput" :
+    ["data-open", "data-setting-link", "data-tab", "data-workspace", "data-view"].map(name =>
+      active.hasAttribute(name) ? `[${name}="${active.getAttribute(name)}"]` : "").find(Boolean);
+  return {view: state.view, tab, pillar, workspaceTab, widgetFilter, query: state.query,
+    section: pageHost.querySelector(".application-settings")?.dataset.settingsSection,
+    style: state.islandStyleWidget, scroll: scrollAreas().map(area => area.scrollTop), focus,
+    input: content.querySelector(".SearchInput").value};
+}
+
+function openSetting(id) {
+  const entry = settingById(id);
+  if (!entry) return;
+  const {view, material} = entry.target;
+  const chosen = chosenMaterial(view === "musicDesktop" ? "music" : view);
+  const inactive = material ? material !== chosen :
+    id.endsWith(".glass.reset") && !["liquid-glass", "acrylic", "frosted-glass"].includes(chosen);
+  if (inactive) {
+    const picker = settingById(view + ".material");
+    const name = material === "acrylic" ? t("亚克力", "Acrylic") : material === "frosted-glass" ?
+      t("磨砂玻璃", "Frosted glass") : material ? t("液态玻璃", "Liquid glass") : t("玻璃材质", "a glass material");
+    navigate({...picker.target, hint: t(`选择${name}后即可调整此项。`, `Select ${name} to adjust this option.`)});
+  } else navigate(entry.target);
+}
+
+function locateSetting() {
+  if (!pendingSetting || pendingSetting.generation !== generation) return;
+  const {entry, hint} = pendingSetting;
+  const status = entry.target.scope === "island-notifications" ? state.islandNotificationsStatus :
+    entry.target.view === "clock" ? state.status : state[entry.target.view + "Status"];
+  if (status === "loading" || status === "saving") return;
+  pendingSetting = null;
+  focusSetting(pageHost, entry, hint);
+}
+
+function navigate(destination, mode = "push") {
+  const route = settingsRoute(destination);
+  const serial = ++generation;
+  const previous = currentRoute();
+  const {view, section} = route;
+  if (mode === "back") state = reduce(state, {type: "back"});
+  else if (mode === "host") {
+    const history = view === "desktopBeauty" ? [] : ["icons", "taskbar", "dock", "dynamicIsland"].includes(view)
+      ? ["desktopBeauty"] : ["desktopBeauty", "widgets"];
+    state = {...state, view, history: state.view === view ? state.history : history};
+  } else if (mode === "push" && (state.view !== view || route.anchor || route.query || route.pillar !== pillar)) {
+    state = reduce(state, {type: "navigate", view, query: route.query, previous});
+  }
+  if (state.view !== view) return;
+  pendingSetting = null;
+  closeTaskbarTransparencyPrompt();
+  globalSearch.close();
+  tab = route.tab;
+  pillar = route.pillar;
+  workspaceTab = route.workspaceTab;
+  widgetFilter = route.widgetFilter || widgetFilter;
+  if (view === "applicationSettings") applicationSettingsSection = section;
+  if (view === "dynamicIsland" && islandStyleWidgets.includes(section)) state = {...state, islandStyleWidget: section};
+  if (mode === "back") {
+    state = {...state, query: route.query ?? state.query, islandStyleWidget: route.style ?? state.islandStyleWidget};
+    globalSearch.restore(route.input || "");
+  } else if (route.query !== undefined) globalSearch.restore(route.query);
+
+  const update = () => {
+    if (serial !== generation) return;
+    render();
+    if (view === "musicDesktop" && !musicDesktopState.pending) musicDesktopController.load();
+    if (view === "dynamicIsland" && tab === "notifications")
+      sendIslandNotificationCommand({version: 1, scope: "island-notifications", action: "snapshot"});
+    if (route.anchor) {
+      pendingSetting = {generation: serial, entry: settingById(route.anchor), hint: route.hint};
+      locateSetting();
+    } else if (mode === "back") {
+      scrollAreas().forEach((area, i) => { area.scrollTop = route.scroll?.[i] || 0; });
+      if (route.focus) content.querySelector(route.focus)?.focus({preventScroll: true});
+    } else if (view === "dynamicIsland" && islandStyleWidgets.includes(section)) {
+      pageHost.querySelector("[data-island-styles]")?.scrollIntoView?.({block: "nearest"});
+    }
+  };
+  // Local tab changes retain the editor context. Install the selected tab
+  // synchronously and let render() animate its body and selection indicator.
+  if (mode === "host" || (mode === "replace" && route.tab !== previous.tab)) update();
+  else interactionMotion.changePage(update);
+}
+function goBack() {
+  navigate(state.history.at(-1) || "overview", "back");
 }
 function dispatch(event) {
   const previousState = state;
@@ -211,11 +316,12 @@ function dispatch(event) {
     if (event.type === 'host' && state.islandNotificationsStatus !== 'saving') {
       clearTimeout(islandNotificationTimeout); islandNotificationTimeout = null;
     }
-    syncIslandNotifications(content, state); unmountChoice.refresh(); return;
+    syncIslandNotifications(content, state); unmountChoice.refresh(); locateSetting(); return;
   }
   if ((event.type === 'host' && event.message.type === 'dynamicIsland-state') ||
       (['request', 'unavailable'].includes(event.type) && event.scope === 'dynamicIsland')) {
     syncIslandControls(content, state);
+    locateSetting();
     if (['error', 'unavailable', 'recovered'].includes(state.dynamicIslandStatus) &&
         !content.querySelector('[data-settings-scope="dynamicIsland"]')) showNotice(islandStatus(state));
     return;
@@ -225,16 +331,15 @@ function dispatch(event) {
     return;
   }
   if (event.type === "host" && event.message.type === "resource-snapshot") return;
-  if (componentSettings.receive(event, previousState, state)) return;
+  if (componentSettings.receive(event, previousState, state)) { locateSetting(); return; }
   if (event.type === "host" && event.message.type === "window") {
     app.classList.toggle("fullscreen", state.fullscreen);
     titlebar.update(state.fullscreen);
-  } else if (state !== previousState) {
-    if (event.type === "navigate" || event.type === "back") {
-      closeTaskbarTransparencyPrompt();
-      interactionMotion.changePage(render);
-    } else render();
-  }
+  } else if (state !== previousState) render();
+}
+function syncChrome() {
+  syncWorkspace(content, {...state, musicDesktop: musicDesktopState}, {themeResolved: theme.getResolved()},
+    pillar, state.view === "search" ? t("搜索结果", "Search results") : undefined, "", state.view === "search");
 }
 function render() {
   interactionMotion.capture();
@@ -242,31 +347,29 @@ function render() {
   if (state.view !== "applicationSettings") applicationSettings.hide();
   app.classList.toggle("fullscreen", state.fullscreen);
   titlebar.update(state.fullscreen);
+  const options = {root: content, workspaceTab, widgetFilter, themeResolved: theme.getResolved()};
+  const model = {...state, musicDesktop: musicDesktopState};
+  if (!["home", "desktopBeauty", "widgets", "search"].includes(state.view)) syncChrome();
   switch (state.view) {
     case "applicationSettings":
       applicationSettings.show(applicationSettingsSection);
       break;
     case "home":
-      workspaceTab = "overview";
-      content.innerHTML = catalog({ ...state, musicDesktop: musicDesktopState }, false, { workspaceTab, themeResolved: theme.getResolved() });
-      break;
     case "desktopBeauty":
-      content.innerHTML = catalog({ ...state, musicDesktop: musicDesktopState }, false, { workspaceTab, themeResolved: theme.getResolved() });
-      break;
     case "widgets":
-      content.innerHTML = catalog({ ...state, musicDesktop: musicDesktopState }, true, { widgetFilter, themeResolved: theme.getResolved() });
+      pageHost.innerHTML = catalog(model, state.view === "widgets", options);
       break;
     case "musicDesktop":
-      content.innerHTML = musicDesktopPage(musicDesktopState, tab);
+      pageHost.innerHTML = musicDesktopPage(musicDesktopState, tab);
       break;
     case "search":
-      content.innerHTML = search({ ...state, musicDesktop: musicDesktopState }, { themeResolved: theme.getResolved() });
+      pageHost.innerHTML = search(model, options);
       break;
     default: {
       const page = componentSettings.render(state.view, state, tab);
-      if (page !== undefined) { content.innerHTML = page; break; }
+      if (page !== undefined) { pageHost.innerHTML = page; break; }
       const item = [...modules, ...widgets].find(item => item.title === unavailableTitle);
-      content.innerHTML = unavailablePage(item ? localizedItem(item).title
+      pageHost.innerHTML = unavailablePage(item ? localizedItem(item).title
         : unavailableTitle === "此功能" ? t("此功能", "This feature") : unavailableTitle);
     }
   }
@@ -283,6 +386,7 @@ function render() {
     }
   }
   componentSettings.syncScopes(['dock', 'dynamicIsland', ...(state.view === 'weather' ? ['weather'] : [])], state);
+  if (state.view === 'dynamicIsland' && tab === 'notifications') syncIslandNotifications(content, state);
   glass.sync();
   unmountChoice.refresh();
   updateVisibility();
@@ -352,14 +456,13 @@ content.addEventListener("click", (event) => {
   const button = event.target.closest("button");
   if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') return;
   notices.dismiss();
-  if (button.dataset.workspace) {
-    workspaceTab = button.dataset.workspace === "beauty" ? "beauty" : "overview";
-    tab = "settings";
-    if (state.view === "desktopBeauty") interactionMotion.changePage(render);
-    else dispatch({ type: "navigate", view: "desktopBeauty" });
+  if (button.dataset.settingLink) {
+    openSetting(button.dataset.settingLink);
+  } else if (button.dataset.workspace) {
+    if (button.dataset.workspace === "controlCenter") openSetting("dock.systemTray");
+    else navigate(button.dataset.workspace);
   } else if (button.dataset.widgetFilter) {
-    widgetFilter = button.dataset.widgetFilter === "enabled" ? "enabled" : "all";
-    interactionMotion.changePage(render);
+    navigate({view: "widgets", widgetFilter: button.dataset.widgetFilter}, "replace");
   } else if (button.dataset.action === "toggle-settings-info") {
     const panel = content.querySelector("[data-settings-info]");
     if (panel) {
@@ -372,23 +475,15 @@ content.addEventListener("click", (event) => {
   } else if (button.dataset.action === "open-app-settings") {
     showApplicationSettings("general");
   } else if (button.dataset.view) {
-    tab = button.dataset.view === "todayTodo" ? "todo" : button.dataset.view === "dock" ? "dock" : "settings";
-    dispatch({ type: "navigate", view: button.dataset.view });
+    navigate(button.dataset.view);
   } else if (button.dataset.action === "back") {
-    tab = "settings";
-    dispatch({ type: "back" });
+    goBack();
   } else if (button.dataset.open) {
-    const id = button.dataset.open;
-    if (id === "music") openMusicDesktopSettings();
-    else if (["widgets", "clock", "calendar", "performance", "deviceBattery", "pomodoro", "countdown", "moments", "spectrum", "almanac", "todayTodo", "weather", "organizer", "icons", "taskbar", "dock", "dynamicIsland"].includes(id)) {
-      if (id === "dynamicIsland") tab = "home";
-      else if (id === "todayTodo") tab = "todo";
-      else if (id === "dock") tab = "dock";
-      else tab = "settings";
-      dispatch({ type: "navigate", view: id });
-    } else {
-      unavailableTitle = [...modules, ...widgets].find((i) => i.id === id)?.title || "此功能";
-      dispatch({ type: "navigate", view: "unavailable" });
+    const item = [...modules, ...widgets].find(item => item.id === button.dataset.open);
+    if (item && !item.hidden) navigate(item.id);
+    else {
+      unavailableTitle = item?.title || "此功能";
+      navigate("unavailable");
     }
   } else if (button.dataset.islandStyleWidget) {
     if (islandStyleWidgets.includes(button.dataset.islandStyleWidget)) {
@@ -400,6 +495,9 @@ content.addEventListener("click", (event) => {
   } else if (button.dataset.islandCalendarStyle) {
     const style = button.dataset.islandCalendarStyle;
     if (['default', 'chinese-almanac'].includes(style) && style !== (state.dynamicIsland.calendarStyle ?? 'default')) request('dynamicIsland', 'calendarStyle', style);
+  } else if (button.dataset.islandMusicStyle) {
+    const style = button.dataset.islandMusicStyle;
+    if (['modern', 'vinyl'].includes(style) && style !== (state.dynamicIsland.musicStyle ?? 'modern')) request('dynamicIsland', 'musicStyle', style);
   } else if (button.dataset.islandCountdownStyle) {
     const style = button.dataset.islandCountdownStyle;
     if (['standard', 'violet'].includes(style) && style !== (state.dynamicIsland.countdownStyle ?? 'standard')) request('dynamicIsland', 'countdownStyle', style);
@@ -407,7 +505,11 @@ content.addEventListener("click", (event) => {
     const style = button.dataset.islandBatteryStyle;
     if (['cards', 'rings', 'bars'].includes(style) && style !== (state.dynamicIsland.batteryStyle ?? 'cards')) request('dynamicIsland', 'batteryStyle', style);
   } else if (button.dataset.islandPreference) {
+    if (componentCommands.islandPreference?.(button.dataset)) return;
     const key = button.dataset.islandPreference;
+    if (key === 'glowStyle' && ['aurora', 'subtle', 'none'].includes(button.dataset.value) && button.dataset.value !== (state.dynamicIsland.glowStyle || 'aurora')) {
+      request('island', key, button.dataset.value);
+    }
     if (['material', 'size', 'animationSpeed', 'bounce'].includes(key) && state.dynamicIsland[key] !== button.dataset.value) request('dynamicIsland', key, button.dataset.value);
   } else if (button.dataset.islandScreen !== undefined) {
     const screen = Number(button.dataset.islandScreen);
@@ -451,17 +553,7 @@ content.addEventListener("click", (event) => {
   } else if (componentCommands.action(button.dataset.action)) return;
   else if (button.dataset.action === "music-toggle" || button.dataset.musicAction === "desktop-enabled")
     musicDesktopController.setEnabled(!musicDesktopState.enabled);
-  else if (button.dataset.action === "clear") {
-    const input = button.closest("form").querySelector("input");
-    input.value = "";
-    input.focus();
-    button.hidden = true;
-  } else if (button.dataset.tab) {
-    closeTaskbarTransparencyPrompt();
-    tab = button.dataset.tab;
-    interactionMotion.changePage(render);
-    if (state.view === 'dynamicIsland' && tab === 'notifications') sendIslandNotificationCommand({ version: 1, scope: 'island-notifications', action: 'snapshot' });
-  }
+  else if (button.dataset.tab) navigate({view: state.view, tab: button.dataset.tab}, "replace");
 });
 app.addEventListener("pointerdown", (event) => {
   if (event.button !== 0 || !isWindowDragTarget(event.target)) return;
@@ -478,14 +570,6 @@ content.addEventListener("input", (event) => {
     return;
   }
   if (componentCommands.input(event.target)) return;
-  if (event.target.matches(".SearchInput"))
-    event.target.closest("form").querySelector(".SearchClear").hidden = !event.target.value;
-});
-content.addEventListener("submit", (event) => {
-  if (!event.target.matches(".ModuleSearch")) return;
-  event.preventDefault();
-  const query = event.target.querySelector("input").value.trim();
-  if (query) dispatch({ type: "navigate", view: "search", query });
 });
 content.addEventListener("change", (event) => {
   if (event.target.id === 'dock-edge') {
@@ -513,26 +597,9 @@ const unsubscribe = bridge.subscribe((message) => {
   if (message.type === 'todo-board-state') { todoBoards.receive(message); return; }
   if (applicationSettings.handleMessage(message)) return;
   if (message.type === "navigate") {
-    if (message.page === "applicationSettings") {
-      showApplicationSettings(message.section);
-      return;
-    }
-    if (message.page === "music") {
-      if (message.section === "desktop") openMusicDesktopSettings();
-      return;
-    }
-    const targetPage = message.page === "home" ? "desktopBeauty" : message.page;
-    const isIsland = targetPage === 'dynamicIsland';
-    const showIslandNotifications = isIsland && message.section === 'notifications';
-    const showIslandStyle = isIsland && message.section && !showIslandNotifications;
-    tab = isIsland ? (showIslandNotifications ? 'notifications' : 'home') : targetPage === "todayTodo" ? "todo" : targetPage === "dock" ? "dock" : "settings";
-    if (showIslandStyle) state = { ...state, islandStyleWidget: message.section };
-    if (state.view !== targetPage) {
-      state = { ...state, view: targetPage, history: targetPage === "desktopBeauty" ? [] : ["icons", "taskbar", "dock", "dynamicIsland"].includes(targetPage) ? ["desktopBeauty"] : ["desktopBeauty", "widgets"] };
-    }
-    render();
-    if (showIslandNotifications) sendIslandNotificationCommand({ version: 1, scope: 'island-notifications', action: 'snapshot' });
-    if (showIslandStyle) content.querySelector('[data-island-styles]')?.scrollIntoView({ block: 'nearest' });
+    if (message.page === "music" && message.section !== "desktop") return;
+    navigate({view: message.page, section: message.section},
+      ["applicationSettings", "music"].includes(message.page) ? "push" : "host");
   } else if (message.type === "visibility") {
     state = reduce(state, { type: "host", message });
     updateVisibility();
@@ -551,6 +618,7 @@ const unsubscribe = bridge.subscribe((message) => {
 window.addEventListener("beforeunload", () => {
   closeTaskbarTransparencyPrompt();
   closeWhatsNew(false);
+  globalSearch.dispose();
   glass.dispose();
   clearTimeout(islandNotificationTimeout); unmountIslandNotifications();
   interactionMotion.dispose();

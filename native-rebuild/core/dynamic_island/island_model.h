@@ -29,10 +29,15 @@ struct Media {
     // An external player's position is measured, even if its total is unknown.
     // A missing timeline must never be replaced by a clock started by Lume.
     bool positionKnown = false;
+    bool canSeek = false;
+    bool canOpen = false;
+    unsigned sourceCount = 0;
+    std::wstring sourceName;
 };
 enum class Action { Toggle, Previous, Next, Focus, CancelFocus, Settings, Close, Tick, ExpansionChanged,
                     MaterialNone, MaterialLiquid, MaterialFrosted, Reset, WeatherSettings, PerformanceSettings, MaterialAcrylic,
-                    FocusPresetNext, FocusPresetPrev, FocusDuration5, FocusDuration15, FocusDuration25, FocusDuration45 };
+                    FocusPresetNext, FocusPresetPrev, FocusDuration5, FocusDuration15, FocusDuration25, FocusDuration45,
+                    OpenMediaSource, NextMediaSource, ToggleMusicLyrics };
 
 // Current weather as the island needs it: a bounded projection of the weather
 // component's reading. The island never fetches, locates or stores weather.

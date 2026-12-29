@@ -2,6 +2,7 @@
 #include "platform/windows/control_center/tray_catalog.h"
 #include "platform/windows/control_center/qq_tray_wake.h"
 #include "platform/windows/control_center/tray_explorer.h"
+#include "platform/windows/control_center/tray_hover_preview.h"
 #include "platform/windows/taskbar/explorer_taskbar.h"
 #include <atomic>
 #include <cwctype>
@@ -37,7 +38,7 @@ qq_wake::Result hd_tray_wake_qq(void*, DWORD, int, int);
 void hd_tray_read(void*, void*, void (*)(void*, const Row&));
 void hd_tray_programs(void*, void*, void (*)(void*, const wchar_t*, std::size_t));
 void hd_tray_describe(void*, std::uint64_t, void*, void (*)(void*, const Row&));
-bool hd_tray_invoke(void*, std::uint64_t, TrayClick, int, int);
+bool hd_tray_invoke(void*, std::uint64_t, unsigned, int, int);
 bool hd_tray_hover(void*, std::uint64_t, TrayHover, int, int);
 void hd_tray_set_anchor(void*, std::uint64_t, int, int, int, int);
 void hd_tray_clear_anchor(void*);
@@ -144,8 +145,13 @@ void Prepare(Inventory& current, const Inventory& previous) {
     std::unordered_map<std::string, unsigned> occurrences;
     for (auto& entry : current) {
         auto& item = entry.item;
-        if (entry.source.rfind(L"app:", 0) == 0 && entry.source.rfind(L':') > 4)
+        if (entry.source.rfind(L"app:", 0) == 0 && entry.source.rfind(L':') > 4) {
             item.program = entry.source.substr(4, entry.source.rfind(L':') - 4);
+            // Explorer supplies a stem. Recover the chat owner for routing
+            // UIA's default action without ever opening a registry path.
+            auto name = item.program + L".exe";
+            if (tray_preview::OwnerOf(name) != tray_preview::Owner::Other) item.program = std::move(name);
+        }
         const auto trimmed = TrimLabel(item.label);
         // Explorer can prefix the application caption with a space when
         // there is no tooltip. Preserve that evidence before trimming it.
@@ -160,7 +166,10 @@ void Prepare(Inventory& current, const Inventory& previous) {
             entry.directImage = old->directImage;
             entry.directToken = old->directToken;
             if (item.program.empty()) item.program = old->item.program;
-            if (!item.image) item.image = old->item.image;
+            // UIA only has an IconSnapshot. Keep its first artwork on the
+            // same QQ node; Merge prefers the live executable icon if known.
+            if (!item.image || (old->item.image && tray_preview::OwnerOf(item.program) == tray_preview::Owner::QQ))
+                item.image = old->item.image;
         }
         item.registration = same ? old->item.registration : TokenFlag | next.fetch_add(1);
         const auto key = entry.source.empty() ? L"explorer|" + Title(item.label) : entry.source;
@@ -370,7 +379,12 @@ bool TrayCatalog::Invoke(const TrayItem& item, TrayClick click, POINT screen) co
     if (!host_ || !item.registration) return false;
     if (item.registration & explorer_tray::TokenFlag)
         return InvokeExplorer(host_, item.registration, click);
-    return hd_tray_invoke(host_->smooth, item.registration, click, screen.x, screen.y);
+    // Chat activation is a single panel gesture; ordinary Double callbacks
+    // follow an already delivered Left. Keep the two wire actions distinct.
+    constexpr unsigned openChat = 4; // hd_tray_invoke -> Click::Open
+    const auto action = click == TrayClick::Double && tray_preview::OwnerOf(item.program) != tray_preview::Owner::Other
+        ? openChat : static_cast<unsigned>(click);
+    return hd_tray_invoke(host_->smooth, item.registration, action, screen.x, screen.y);
 }
 
 bool TrayCatalog::Hover(std::uint64_t registration, TrayHover event, POINT screen) const {

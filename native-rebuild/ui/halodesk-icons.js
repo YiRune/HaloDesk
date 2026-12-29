@@ -7,6 +7,8 @@ const svg = (inner, className = "hd-icon") =>
 
 const iconPaths = {
   // Navigation & UI
+  controlCenter: `<rect x="2" y="4" width="20" height="6" rx="3"/><circle cx="7" cy="7" r="1" fill="currentColor"/><rect x="2" y="14" width="20" height="6" rx="3"/><circle cx="17" cy="17" r="1" fill="currentColor"/>`,
+  notifications: `<path d="M5 10a7 7 0 0 1 14 0c0 4 2 5 2 7H3c0-2 2-3 2-7ZM10 20q2 2 4 0"/>`,
   overview: `<rect x="3" y="3" width="7.5" height="9" rx="2"/><rect x="13.5" y="3" width="7.5" height="5" rx="2"/><rect x="13.5" y="11" width="7.5" height="10" rx="2"/><rect x="3" y="15" width="7.5" height="6" rx="2"/>`,
   beauty: `<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z"/>`,
   widgets: `<rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><circle cx="17" cy="17" r="4"/>`,

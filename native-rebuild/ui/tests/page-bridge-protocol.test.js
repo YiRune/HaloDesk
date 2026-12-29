@@ -48,6 +48,14 @@ const pageSends = parts => {
   const ok = createBridge({postMessage: value => sent.push(value)}).send(...parts);
   return ok ? sent[0] : null;
 };
+test('island glowStyle sends only the three supported wire values',()=>{
+  for(const value of ['aurora','subtle','none'])
+    assert.equal(pageSends(['island','glowStyle',value]),'v1|island|glowStyle|'+value);
+  for(const value of ['','unknown','Aurora','none|extra',false,null,undefined])
+    assert.equal(pageSends(['island','glowStyle',value]),null);
+  assert.equal(pageSends(['island','glowStyle','none','extra']),null);
+});
+
 const toParts = message => message.split('|').slice(1)
   .map(part => part === 'true' ? true : part === 'false' ? false : part);
 

@@ -33,7 +33,7 @@ function fixture({language}){
           busy:false,error:'',update:{status:'idle',version:'',progress:0}});
         emit(current);window.expandedFixture.navigate();
       });
-      else if(typeof command==='string'&&/^v1\|dynamicIsland\|(expandedLayout|clockStyle|calendarStyle|countdownStyle|material)\|[^|]+$/.test(command)){
+      else if(typeof command==='string'&&/^v1\|dynamicIsland\|(expandedLayout|clockStyle|musicStyle|calendarStyle|countdownStyle|material)\|[^|]+$/.test(command)){
         if(pending!==null)throw Error('duplicate setting save');
         const [,,key,value]=command.split('|');pending={key,value:key==='expandedLayout'?Number(value):value};
       }
@@ -66,7 +66,7 @@ test('expanded widgets and static styles preserve ordering, acknowledgements and
         for(const widget of ['music','calendar-weather','todos','system','countdown','device-battery','clock']){
           await page.locator(`[data-island-style-widget="${widget}"]`).click();
           assert.equal(await page.locator(`[data-island-style-widget="${widget}"]`).getAttribute('aria-pressed'),'true');
-          assert.equal(await page.locator('[data-island-style-card]').count(),widget==='clock'?6:widget==='calendar-weather'?2:widget==='countdown'?2:widget==='device-battery'?3:1);
+          assert.equal(await page.locator('[data-island-style-card]').count(),widget==='clock'?6:widget==='music'||widget==='calendar-weather'?2:widget==='countdown'?2:widget==='device-battery'?3:1);
           if(widget==='countdown'){
             assert.equal(await page.locator('.island-countdown-preview').count(),2);
             assert.equal(await page.locator('[data-island-countdown-date]').count(),0);
@@ -133,6 +133,12 @@ test('expanded widgets and static styles preserve ordering, acknowledgements and
         if(width===1536&&language==='zh-CN')await page.locator('[data-island-styles]').screenshot({path:path.join(output,'countdown-all-styles.png'),animations:'disabled'});
         await page.evaluate(()=>window.expandedFixture.navigate('music'));
         assert.equal(await page.locator('[data-island-style-widget="music"]').getAttribute('aria-pressed'),'true');
+        const vinyl=page.locator('[data-island-music-style="vinyl"]');
+        await vinyl.click();
+        assert.equal(await vinyl.getAttribute('aria-pressed'),'false');
+        await page.evaluate(()=>window.expandedFixture.reply());
+        assert.equal(await vinyl.getAttribute('aria-pressed'),'true');
+        assert.equal(await page.evaluate(()=>window.expandedFixture.current()),1,'music style preserves the enabled widget layout');
         await page.locator('[data-island-style-widget="countdown"]').click();
         if(width===1536&&language==='zh-CN')await page.screenshot({path:path.join(output,'countdown-standard-preview.png')});
         await page.locator('[data-island-style-widget="calendar-weather"]').click();
@@ -227,7 +233,8 @@ test('expanded widgets and static styles preserve ordering, acknowledgements and
         await performance.press('Alt+ArrowRight');await page.evaluate(()=>window.expandedFixture.reply());
         assert.equal(await page.evaluate(()=>window.expandedFixture.style()),'progress');
         await page.locator('[data-island-preference="material"][data-value="frosted-glass"]').click();await page.evaluate(()=>window.expandedFixture.reply());
-        await page.locator('[data-tab="settings"]').click();assert.equal(await page.locator('#dynamicIsland-layer').count(),1);
+        assert.equal(await page.locator('#dynamicIsland-layer').count(),1);
+        await page.locator('[data-tab="settings"]').click();
         const info=page.locator('[data-action="toggle-settings-info"]');
         await info.click();assert.ok(await page.locator('[data-settings-info]').isVisible());
         await info.click();

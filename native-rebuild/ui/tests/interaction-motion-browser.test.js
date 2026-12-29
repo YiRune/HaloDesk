@@ -107,7 +107,7 @@ test('real entry: navigation, confirmed segments and anchored menus',{
         await page.evaluate(()=>window.motionHost.reply(true));
         assert.equal(await page.locator('[data-island-preference="material"][data-value="frosted-glass"]').getAttribute('aria-pressed'),'true');
         assert.equal(await page.locator('[data-island-preview-mode]').count(),0);
-        await page.locator('[data-tab="settings"]').click();
+        await page.locator('[data-tab="home"]').click();
         const trigger=page.locator('#dynamicIsland-layer');await trigger.click();
         const menu=page.locator('#dynamicIsland-layer-options');
         const opening=await menu.evaluate(element=>{

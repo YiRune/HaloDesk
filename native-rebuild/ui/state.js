@@ -61,7 +61,7 @@ export const initialState = () => ({
   organizerLoadStatus:"fresh",
   organizerMaterialStatus:"inactive",
   ...initialSystemFeatureState(),
-  dock:{enabled:false,running:false,material:"liquid-glass",reflection:false,...dockReflectionDefaults,screen:1,screenCount:1,showRunning:true,runningPreview:false,showStartMenu:true,startMenuAction:'smooth',bounce:dockBounceDefault,launchpadEnabled:true,edge:'bottom',systemTray:false,showNotificationArea:true,nativeSystemPanel:false,nativeSystemTray:false,showStatusNetwork:true,showStatusVolume:true,showStatusBattery:true,showImeIndicator:true,showClock:true,topmost:false,summonEnabled:false,summonMode:dockSummonModeDefault,summonShortcutCode:dockSummonShortcutDefault,summonHotkeyRegistered:false,iconScale:100,position:50,positionMode:'center',positionOffset:0,bottomOffset:0,iconSpacing:10,launchpadScale:100,launchpadIconScale:100,launchpadTheme:'dark',pinned:0,added:0},
+  dock:{enabled:false,running:false,material:"liquid-glass",reflection:false,...dockReflectionDefaults,screen:1,screenCount:1,showRunning:true,runningPreview:false,showStartMenu:true,startMenuAction:'smooth',bounce:dockBounceDefault,launchpadEnabled:true,edge:'bottom',systemTray:false,showNotificationArea:true,nativeSystemPanel:false,nativeSystemTray:false,embedTrayInControlCenter:true,showStatusNetwork:true,showStatusVolume:true,showStatusBattery:true,showImeIndicator:true,showClock:true,topmost:false,summonEnabled:false,summonMode:dockSummonModeDefault,summonShortcutCode:dockSummonShortcutDefault,summonHotkeyRegistered:false,iconScale:100,position:50,positionMode:'center',positionOffset:0,bottomOffset:0,iconSpacing:10,launchpadScale:100,launchpadIconScale:100,launchpadTheme:'dark',pinned:0,added:0},
   dockStatus:"loading",dockError:"",dockLoadStatus:"fresh",dockMaterialStatus:"inactive",
   ...initialIslandState(),
   status: "loading",
@@ -98,27 +98,56 @@ const views = [
   "unavailable",
 ];
 const normalizeView = view =>
-  ["home", "wallpaperLocal", "wallpaperOfficial", "wallpaperDetail"].includes(view) ? "desktopBeauty" : view;
+  ["home", "beauty", "overview", "wallpaperLocal", "wallpaperOfficial", "wallpaperDetail"].includes(view) ? "desktopBeauty" : view;
+// Workspace aliases and host deep links all resolve to existing editors.
+export function settingsRoute(destination) {
+  const route = typeof destination === "string" ? {view: destination} : destination;
+  let {view, tab, section, pillar} = route;
+  if (view === "controlCenter") {
+    view = "dock";
+    pillar = "controlCenter";
+  }
+  if (view === "notifications" || (view === "dynamicIsland" && section === "notifications")) {
+    view = "dynamicIsland";
+    tab = "notifications";
+    section = "";
+  }
+  if (view === "music") view = "musicDesktop";
+  const workspaceTab = view === "beauty" || route.workspaceTab === "beauty" ? "beauty" : "overview";
+  view = normalizeView(view);
+  tab ||= view === "dynamicIsland" ? "home" : view === "todayTodo" ? "todo" : "settings";
+  if (view === "applicationSettings" && !["general", "performance", "about"].includes(section)) section = "general";
+  if (!pillar) {
+    if (view === "desktopBeauty") pillar = workspaceTab;
+    else if (view === "icons" || view === "taskbar") pillar = "beauty";
+    else if (view === "dynamicIsland" && tab === "notifications") pillar = "notifications";
+    else if (["dynamicIsland", "dock", "applicationSettings"].includes(view)) pillar = view;
+    else pillar = "widgets";
+  }
+  return {...route, view, tab, section, workspaceTab, pillar};
+}
+
 export function reduce(state, event) {
   const featureState=reduceIslandState(state,event) ?? reduceSystemFeatureState(state,event);
   if(featureState!==undefined)return featureState;
   switch (event.type) {
     case "navigate": {
       const nextView = normalizeView(event.view);
-      if (nextView === "musicDesktop" && state.view === "musicDesktop") return state;
-      if (nextView === "desktopBeauty" && state.view === "desktopBeauty" && event.query === undefined) return state;
+      if (!event.previous && nextView === "musicDesktop" && state.view === "musicDesktop") return state;
+      if (!event.previous && nextView === "desktopBeauty" && state.view === "desktopBeauty" && event.query === undefined) return state;
       return views.includes(nextView)
         ? {
             ...state,
             view: nextView,
-            history: [...state.history, state.view],
+            history: [...state.history, event.previous ?? state.view],
             query: event.query ?? state.query,
           }
         : state;
     }
     case "back":
       {
-        const view=normalizeView(state.history.at(-1) || "desktopBeauty");
+        const previous = state.history.at(-1);
+        const view = normalizeView(previous?.view || previous || "desktopBeauty");
         return {
         ...state,
         view,
@@ -161,7 +190,7 @@ export function reduce(state, event) {
         return {...state,dock:{enabled,running,material,reflection,screen:m.screen??1,screenCount:m.screenCount??1,...(m.screenNames?{screenNames:m.screenNames}:{}),
           reflectionRatio:m.reflectionRatio??dockReflectionDefaults.reflectionRatio,
           reflectionTransparency:m.reflectionTransparency??dockReflectionDefaults.reflectionTransparency,
-          showRunning:m.showRunning??true,runningPreview:m.runningPreview??false,showStartMenu:m.showStartMenu??true,startMenuAction:m.startMenuAction??'smooth',bounce:m.bounce??dockBounceDefault,launchpadEnabled:m.launchpadEnabled??true,edge:m.edge??'bottom',systemTray,showNotificationArea:m.showNotificationArea??true,nativeSystemPanel:m.nativeSystemPanel??false,nativeSystemTray:m.nativeSystemTray??m.nativeSystemPanel??false,showStatusNetwork:m.showStatusNetwork??true,showStatusVolume:m.showStatusVolume??true,showStatusBattery:m.showStatusBattery??true,showImeIndicator:m.showImeIndicator??true,showClock:m.showClock??true,topmost:m.topmost??false,summonEnabled:m.summonEnabled??false,summonMode:m.summonMode??dockSummonModeDefault,summonShortcutCode:m.summonShortcutCode??dockSummonShortcutDefault,summonHotkeyRegistered:m.summonHotkeyRegistered??false,iconScale,position,positionMode:m.positionMode??'center',positionOffset:m.positionOffset??0,bottomOffset,iconSpacing,launchpadScale:m.launchpadScale??100,launchpadIconScale:m.launchpadIconScale??100,launchpadTheme:m.launchpadTheme??'dark',pinned,added},
+          showRunning:m.showRunning??true,runningPreview:m.runningPreview??false,showStartMenu:m.showStartMenu??true,startMenuAction:m.startMenuAction??'smooth',bounce:m.bounce??dockBounceDefault,launchpadEnabled:m.launchpadEnabled??true,edge:m.edge??'bottom',systemTray,showNotificationArea:m.showNotificationArea??true,nativeSystemPanel:m.nativeSystemPanel??false,nativeSystemTray:m.nativeSystemTray??m.nativeSystemPanel??false,embedTrayInControlCenter:m.embedTrayInControlCenter??true,showStatusNetwork:m.showStatusNetwork??true,showStatusVolume:m.showStatusVolume??true,showStatusBattery:m.showStatusBattery??true,showImeIndicator:m.showImeIndicator??true,showClock:m.showClock??true,topmost:m.topmost??false,summonEnabled:m.summonEnabled??false,summonMode:m.summonMode??dockSummonModeDefault,summonShortcutCode:m.summonShortcutCode??dockSummonShortcutDefault,summonHotkeyRegistered:m.summonHotkeyRegistered??false,iconScale,position,positionMode:m.positionMode??'center',positionOffset:m.positionOffset??0,bottomOffset,iconSpacing,launchpadScale:m.launchpadScale??100,launchpadIconScale:m.launchpadIconScale??100,launchpadTheme:m.launchpadTheme??'dark',pinned,added},
           dockError:m.error,dockLoadStatus:m.loadStatus,dockMaterialStatus:m.materialStatus,
           dockStatus:pending?"saving":failed?"error":m.saved?"saved":m.loadStatus==="recovered"?"recovered":"idle"};
       }

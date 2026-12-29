@@ -60,12 +60,13 @@ int main() {
         Check(state["loaded"] == "fresh" && state["revision"] == 0 && files.writes == 0,
             "opening the page does not create or mutate settings");
         const auto defaults = state["preferences"];
-        Check(defaults.size() == 25 && defaults["updateEnabled"] == true && defaults["messageCooldownSeconds"] == 30 &&
+        Check(defaults.size() == 27 && defaults["updateEnabled"] == true && defaults["messageCooldownSeconds"] == 30 &&
             defaults["batteryLowEnabled"] == true && defaults["batteryLowThreshold"] == 20 &&
             defaults["batteryTieredAlerts"] == true && defaults["batteryFullEnabled"] == true &&
-            defaults["batteryConnectEnabled"] == true && !defaults.contains("careEnabled") && !defaults.contains("weatherEnabled") &&
+            defaults["batteryConnectEnabled"] == true && defaults["systemTakeoverEnabled"] == true &&
+            defaults["notificationBubbleMode"] == "auto" && !defaults.contains("careEnabled") && !defaults.contains("weatherEnabled") &&
             !defaults.contains("messagesEnabled") && defaults["offWorkTime"] == "18:00" && defaults["offWorkStyle"] == "default",
-            "current shape has direct child settings, battery alert defaults, an 18:00 work time and the unchanged default style");
+            "current shape has direct child settings, battery alert defaults, takeover defaults, an 18:00 work time and the unchanged default style");
         for (const auto* key : {"waterEnabled", "standEnabled", "sleepEnabled", "offWorkEnabled", "weatherSevere",
                 "weatherRain", "weatherTemperatureDrop", "messagesQQ", "messagesWeChat", "messagePreview"})
             Check(defaults[key] == false, "all reminder and message choices start off independently of legacy chat values");
@@ -96,6 +97,8 @@ int main() {
             legacy.erase("batteryTieredAlerts");
             legacy.erase("batteryFullEnabled");
             legacy.erase("batteryConnectEnabled");
+            legacy.erase("systemTakeoverEnabled");
+            legacy.erase("notificationBubbleMode");
             for (const auto* key : {"waterEnabled", "standEnabled", "sleepEnabled", "weatherSevere",
                     "weatherRain", "weatherTemperatureDrop", "messagesQQ", "messagesWeChat", "messagePreview"}) legacy[key] = true;
             legacy["careEnabled"] = (mask & 1) != 0;
@@ -140,7 +143,8 @@ int main() {
             if (item.key() == "updateEnabled" || item.key() == "messageCooldownSeconds" ||
                 item.key() == "batteryLowEnabled" || item.key() == "batteryLowThreshold" ||
                 item.key() == "batteryTieredAlerts" || item.key() == "batteryFullEnabled" ||
-                item.key() == "batteryConnectEnabled") continue;
+                item.key() == "batteryConnectEnabled" || item.key() == "systemTakeoverEnabled" ||
+                item.key() == "notificationBubbleMode") continue;
             auto partial = defaults; partial.erase(item.key()); badShape(partial);
         }
         {
@@ -165,14 +169,19 @@ int main() {
                 Set(previous, "batteryLowEnabled", false)["saved"] == true &&
                 Set(previous, "batteryTieredAlerts", false)["saved"] == true &&
                 Set(previous, "batteryFullEnabled", false)["saved"] == true &&
-                Set(previous, "batteryConnectEnabled", false)["saved"] == true,
-                "battery alert settings enforce bounds and save cleanly");
+                Set(previous, "batteryConnectEnabled", false)["saved"] == true &&
+                Set(previous, "systemTakeoverEnabled", false)["saved"] == true &&
+                Set(previous, "notificationBubbleMode", "smooth")["saved"] == true &&
+                Set(previous, "notificationBubbleMode", "invalid")["saved"] == false &&
+                Set(previous, "systemTakeoverEnabled", "yes")["saved"] == false,
+                "battery alert and takeover settings enforce bounds and save cleanly");
             IslandNotificationPreferences reopened(previousFiles, "previous.json");
             Check(!reopened.Snapshot().updateEnabled && reopened.Snapshot().messageCooldownSeconds == 45 &&
                 !reopened.Snapshot().batteryLowEnabled && reopened.Snapshot().batteryLowThreshold == 40 &&
                 !reopened.Snapshot().batteryTieredAlerts && !reopened.Snapshot().batteryFullEnabled &&
-                !reopened.Snapshot().batteryConnectEnabled,
-                "explicit update opt-out, cooldown and battery alert preferences survive reopening");
+                !reopened.Snapshot().batteryConnectEnabled && !reopened.Snapshot().systemTakeoverEnabled &&
+                reopened.Snapshot().notificationBubbleMode == "smooth",
+                "explicit update opt-out, cooldown, battery alert and takeover preferences survive reopening");
         }
         for (const auto* key : {"careEnabled", "weatherEnabled", "messagesEnabled"}) {
             auto hybrid = defaults; hybrid[key] = true; badShape(hybrid);

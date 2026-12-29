@@ -139,18 +139,18 @@ test('Dock running-area switch uses the real page, acknowledgement and saved sta
           'the compact option row has no explanatory subtitle');
         const optionBox=await toggle.evaluate(button=>{const frame=getComputedStyle(button.closest('.settings-group__body'));
           return {radius:frame.borderRadius,background:frame.backgroundColor,checked:getComputedStyle(button).backgroundColor};});
-        assert.equal(optionBox.radius,'18px');
+        assert.equal(optionBox.radius,'22px');
         assert.equal(optionBox.background,'rgb(21, 25, 35)');
         assert.equal(optionBox.checked,'rgb(56, 189, 248)');
         const groups=await page.locator('[data-settings-scope="dock"] .settings-group__body').evaluateAll(boxes=>boxes.map(box=>
           [...box.querySelectorAll('[data-action^="dock-"],[data-dock-material],[data-dock-summon-shortcut]')].map(control=>
             control.dataset.action||control.dataset.dockMaterial||'shortcut')).filter(group=>group.length));
         assert.deepEqual(groups,[
-          ['dock-show-start-menu','dock-show-running','dock-system-tray','dock-show-notification-area',
-           'dock-show-status-network','dock-show-status-volume','dock-show-status-battery','dock-show-ime-indicator','dock-show-clock'],
-          ['liquid-glass','frosted-glass','acrylic','none'],['dock-reflection'],
-          ['dock-launchpad-enabled'],
+          ['dock-show-running'],['dock-show-start-menu','dock-launchpad-enabled'],
           ['dock-summon-enabled','shortcut','dock-summon-clear'],
+          ['liquid-glass','frosted-glass','acrylic','none'],['dock-reflection'],
+          ['dock-system-tray','dock-show-notification-area'],
+          ['dock-show-status-network','dock-show-status-volume','dock-show-status-battery','dock-show-ime-indicator','dock-show-clock'],
         ]);
         const style=page.locator('[data-dock-running-style]');
         const icons=style.getByRole('button',{name:language==='en'?'Icon':'图标',exact:true});
@@ -183,8 +183,13 @@ test('Dock running-area switch uses the real page, acknowledgement and saved sta
         assert.ok(await page.locator('.settings-group__body > .setting-row:visible:not(:has([data-setting-range]))').evaluateAll(rows=>rows.every(row=>{
           const [label,control]=row.children;
           const left=label.getBoundingClientRect(),right=control.getBoundingClientRect();
+          if(row.matches('[data-dock-start-action-row]')&&matchMedia('(max-width:900px)').matches){
+            const bounds=row.getBoundingClientRect();
+            return getComputedStyle(row).flexDirection==='column'&&right.top>=left.bottom+9&&
+              right.left>=bounds.left-1&&right.right<=bounds.right+1&&right.bottom<=bounds.bottom+1;
+          }
           return left.right<right.left&&Math.abs(left.top+left.height/2-right.top-right.height/2)<2;
-        })),'labels and controls fit on opposite sides of every row');
+        })),'labels and controls fit side by side or stack in the compact Start row');
         assert.ok(await page.locator('[data-dock-material]').evaluateAll(buttons=>buttons.every(button=>button.scrollWidth<=button.clientWidth)));
         await frosted.click();
         assert.equal(await page.evaluate(()=>runningAreaFixture.pending),'v1|dock|material|frosted-glass');
@@ -194,7 +199,7 @@ test('Dock running-area switch uses the real page, acknowledgement and saved sta
         const geometry=await toggle.evaluate(button=>{
           const row=button.closest('.setting-row'),next=row.nextElementSibling;
           const current=row.getBoundingClientRect(),after=next.getBoundingClientRect(),control=button.getBoundingClientRect();
-          return {next:next.matches('[data-dock-running-style]')&&next.nextElementSibling.querySelector('[data-action]')?.dataset.action==='dock-system-tray',
+          return {next:next.matches('[data-dock-running-style]')&&next.nextElementSibling===null,
             below:after.top>=current.bottom-1,fits:control.left>=0&&control.right<=innerWidth};
         });
         assert.deepEqual(geometry,{next:true,below:true,fits:true});

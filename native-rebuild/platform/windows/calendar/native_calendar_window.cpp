@@ -94,7 +94,7 @@ bool NativeCalendarWindow::Start(bool preservePosition) {
     window_=CreateWindowExW(WS_EX_LAYERED|WS_EX_TOOLWINDOW,kClass,L"HaloDesk Calendar",WS_POPUP,profile.x,profile.y,1,1,nullptr,nullptr,instance_,this);
     if(!window_){renderer_.reset();return false;}
     if(!window_layer::Register(window_,window_layer::Kind::Desktop)){Stop();return false;}
-    SetPropW(window_,lume::window_ids::DesktopWidgetProp,reinterpret_cast<HANDLE>(1));SetPropW(window_,widget_snap::Capability,reinterpret_cast<HANDLE>(1));dpi_=GetDpiForWindow(window_);if(!dpi_)dpi_=96;
+    SetPropW(window_,lume::window_ids::DesktopWidgetProp,reinterpret_cast<HANDLE>(1));SetPropW(window_,widget_snap::Capability,reinterpret_cast<HANDLE>(1));
     const bool restored=RestoreTopologyLayout(false);
     if(!ApplyBounds(!preservePosition)||!Paint()){Stop();return false;}
     confirmedBounds_=CurrentBounds();
@@ -127,17 +127,18 @@ bool NativeCalendarWindow::ApplyBounds(bool clamp,const calendar::Profile* bound
     if(!window_)return false;
     auto profile=bounds?*bounds:*preferences_.Active();
     MONITORINFO i{};i.cbSize=sizeof(i);POINT position{profile.x,profile.y};
-    const HMONITOR currentMonitor=MonitorFromWindow(window_,MONITOR_DEFAULTTONEAREST);
     HMONITOR monitor=nullptr;
     if(profile.hasPosition){
-        const int estW=std::max(1,MulDiv(profile.width,static_cast<int>(dpi_),96));
-        const int estH=std::max(1,MulDiv(profile.height,static_cast<int>(dpi_),96));
+        // Estimate the overlap using the saved origin's current scale, even after a topology change.
+        const auto estimateDpi=static_cast<int>(EffectiveDpiForMonitor(MonitorFromPoint(position,MONITOR_DEFAULTTONEAREST)));
+        const int estW=std::max(1,MulDiv(profile.width,estimateDpi,96));
+        const int estH=std::max(1,MulDiv(profile.height,estimateDpi,96));
         const RECT approx{position.x,position.y,position.x+estW,position.y+estH};
         monitor=MonitorFromRect(&approx,MONITOR_DEFAULTTONEAREST);
     } else {
         monitor=MonitorFromWindow(window_,MONITOR_DEFAULTTOPRIMARY);
     }
-    if(monitor&&(clamp||monitor!=currentMonitor)){const unsigned targetDpi=EffectiveDpiForMonitor(monitor);if(targetDpi)dpi_=targetDpi;}
+    dpi_=EffectiveDpiForMonitor(monitor);
     const bool fit=(clamp||!profile.hasPosition)&&GetMonitorInfoW(monitor,&i);
     if(fit&&!profile.hasPosition) {
         // First placement: the default size shrinks on small displays, and
@@ -311,6 +312,8 @@ bool NativeCalendarWindow::RestoreTopologyLayout(bool commitSync) {
 }
 void NativeCalendarWindow::HandleDisplayEnvironmentChanged(bool fromSettleTimer) {
     if(!window_||stopping_||dragging_||sizing_)return;
+    // An earlier WM_DPICHANGED suggestion may belong to a display that just disappeared.
+    dpiPending_=false;
     const bool restored=!layoutKey_.empty()&&RestoreTopologyLayout(true);
     const auto confirmed=confirmedBounds_;
     if(ApplyBounds(true,confirmed?&*confirmed:nullptr)){

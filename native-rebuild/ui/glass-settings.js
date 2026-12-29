@@ -11,34 +11,34 @@ const store={
   tab:'material',  // The group on show, kept across pages.
   saved:true,
 };
-const groups=()=>[
-  ['material',t('玻璃材质','Glass material'),[
-    ['refThickness',t('折射厚度','Thickness')],['refDistance',t('背景距离','Backdrop gap')],
-    ['refFactor',t('折射系数','Refractive index')],['refDispersion',t('色散增益','Dispersion')],
-    ['tint',t('色调','Tint')],['tintAlpha',t('色调浓度','Tint strength')],
-    ['blurRadius',t('模糊半径','Blur radius')],['blurEdge',t('模糊边缘','Blur edges')]]],
-  ['lighting',t('光照','Lighting'),[
-    ['glareAngle',t('光照角度','Light angle')],['glareFactor',t('高光强度','Highlight intensity')],
-    ['glareRange',t('高光范围','Highlight range')],['glareHardness',t('高光硬度','Highlight hardness')],
-    ['glareConvergence',t('高光聚拢度','Highlight concentration')],
-    ['glareOppositeFactor',t('高光对侧强度','Opposite side highlight')]]],
-  ['reflection',t('反射','Reflection'),[
-    ['fresnelFactor',t('菲涅尔强度','Fresnel intensity')],['fresnelRange',t('菲涅尔范围','Fresnel range')],
-    ['fresnelHardness',t('菲涅尔硬度','Fresnel hardness')]]],
-  ['darkEdge',t('暗边','Dark edge'),[
-    ['darkEdgeFactor',t('强度 (%)','Intensity (%)')],['darkEdgeWidth',t('宽度 (px)','Width (px)')],
-    ['darkEdgeRange',t('截止范围 (%)','Coverage (%)')],['darkEdgeFade',t('渐隐比例 (%)','Fade (%)')],
-    ['darkEdgeSoftness',t('边宽柔化 (px)','Softness (px)')],['darkEdgeLighting',t('受光权重 (%)','Light mix (%)')]]],
-  ['shadow',t('阴影','Shadow'),[
-    ['shadowFactor',t('阴影强度','Shadow intensity')],['shadowExpand',t('阴影扩散','Shadow spread')],
-    ['shadowX',t('阴影位置 X','Shadow offset X')],['shadowY',t('阴影位置 Y','Shadow offset Y')]]],
+export const groups=(label=t)=>[
+  ['material',label('玻璃材质','Glass material'),[
+    ['refThickness',label('折射厚度','Thickness')],['refDistance',label('背景距离','Backdrop gap')],
+    ['refFactor',label('折射系数','Refractive index')],['refDispersion',label('色散增益','Dispersion')],
+    ['tint',label('色调','Tint')],['tintAlpha',label('色调浓度','Tint strength')],
+    ['blurRadius',label('模糊半径','Blur radius')],['blurEdge',label('模糊边缘','Blur edges')]]],
+  ['lighting',label('光照','Lighting'),[
+    ['glareAngle',label('光照角度','Light angle')],['glareFactor',label('高光强度','Highlight intensity')],
+    ['glareRange',label('高光范围','Highlight range')],['glareHardness',label('高光硬度','Highlight hardness')],
+    ['glareConvergence',label('高光聚拢度','Highlight concentration')],
+    ['glareOppositeFactor',label('高光对侧强度','Opposite side highlight')]]],
+  ['reflection',label('反射','Reflection'),[
+    ['fresnelFactor',label('菲涅尔强度','Fresnel intensity')],['fresnelRange',label('菲涅尔范围','Fresnel range')],
+    ['fresnelHardness',label('菲涅尔硬度','Fresnel hardness')]]],
+  ['darkEdge',label('暗边','Dark edge'),[
+    ['darkEdgeFactor',label('强度 (%)','Intensity (%)')],['darkEdgeWidth',label('宽度 (px)','Width (px)')],
+    ['darkEdgeRange',label('截止范围 (%)','Coverage (%)')],['darkEdgeFade',label('渐隐比例 (%)','Fade (%)')],
+    ['darkEdgeSoftness',label('边宽柔化 (px)','Softness (px)')],['darkEdgeLighting',label('受光权重 (%)','Light mix (%)')]]],
+  ['shadow',label('阴影','Shadow'),[
+    ['shadowFactor',label('阴影强度','Shadow intensity')],['shadowExpand',label('阴影扩散','Shadow spread')],
+    ['shadowX',label('阴影位置 X','Shadow offset X')],['shadowY',label('阴影位置 Y','Shadow offset Y')]]],
 ];
-const frostRows=()=>[['frostTint',t('取色强度','Colour pick-up')],['frostBlur',t('模糊','Blur')],['frostBrightness',t('亮度','Brightness')]];
-const acrylicRows=()=>[
-  ['acrylicColor',t('色调','Tint')],
-  ['acrylicOpacity',t('色调浓度 (%)','Tint strength (%)')],
-  ['acrylicBlur',t('壁纸模糊 (%)','Wallpaper blur (%)')],
-  ['acrylicGrain',t('颗粒强度 (%)','Grain intensity (%)')],
+export const frostRows=(label=t)=>[['frostTint',label('取色强度','Colour pick-up')],['frostBlur',label('模糊','Blur')],['frostBrightness',label('亮度','Brightness')]];
+export const acrylicRows=(label=t)=>[
+  ['acrylicColor',label('色调','Tint')],
+  ['acrylicOpacity',label('色调浓度 (%)','Tint strength (%)')],
+  ['acrylicBlur',label('壁纸模糊 (%)','Wallpaper blur (%)')],
+  ['acrylicGrain',label('颗粒强度 (%)','Grain intensity (%)')],
 ];
 const acrylicTitle=()=>t('亚克力材质','Acrylic');
 const progress=(key,value)=>{const [min,max]=glassRanges[key];return (value-min)/(max-min)*100;};
@@ -68,13 +68,12 @@ export function glassSettingsSection(component) {
   const shape=cornerComponents.includes(component)?`<section class="glass-settings" data-glass-settings="${component}" data-glass-shape><div class="glass-settings__head"><h2>${t('外形','Shape')}</h2></div><div class="glass-settings__panel"><div class="glass-settings__grid">${row(component,'cornerRadius',t('圆角 (px)','Corner radius (px)'),values)}</div></div></section>`:'';
   return shape+`<section class="glass-settings" data-glass-settings="${component}" hidden><div class="glass-settings__head"><h2 data-glass-title>${t('液态玻璃','Liquid glass')}</h2><button type="button" class="reset settings-reset-button" data-glass-reset aria-label="${h(reset)}" title="${h(reset)}"><span class="settings-reset-button__text">${t('恢复默认','Restore defaults')}</span></button></div>`+
     `<p class="glass-settings__note glass-settings__note--error" data-glass-status role="status"${store.saved?' hidden':''}>${t('未能保存，当前调整只在本次运行期间有效。','Could not save; the changes last only until HaloDesk closes.')}</p>`+
-    // One panel: the groups are tabs along its top, and the group on show
-    // lays its controls out in two columns.
+    `<details class="hd-material-details"><summary>${t('高级材质设置','Advanced material settings')}</summary>`+
     `<div class="glass-settings__panel" data-glass-groups><div class="glass-settings__tabs" role="tablist">${groups().map(([id,label])=>
       `<button type="button" role="tab" data-glass-tab="${id}" aria-selected="${store.tab===id}">${h(label)}</button>`).join('')}</div>${groups().map(([id,label,rows])=>
       `<div class="glass-settings__grid" role="tabpanel" aria-label="${h(label)}" data-glass-group="${id}"${store.tab===id?'':' hidden'}>${rows.map(([key,text])=>row(component,key,text,values)).join('')}</div>`).join('')}</div>`+
     `<div class="glass-settings__panel" data-glass-frost hidden><div class="glass-settings__grid">${frostRows().map(([key,text])=>row(component,key,text,values)).join('')}</div></div>`+
-    `<div class="glass-settings__panel" data-glass-acrylic hidden><div class="glass-settings__grid">${acrylicRows().map(([key,text])=>row(component,key,text,values)).join('')}</div></div></section>`;
+    `<div class="glass-settings__panel" data-glass-acrylic hidden><div class="glass-settings__grid">${acrylicRows().map(([key,text])=>row(component,key,text,values)).join('')}</div></div></details></section>`;
 }
 
 // send(action,fields) posts one "glass-settings" command.

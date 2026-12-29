@@ -1,19 +1,28 @@
 #include "core/ui/smooth_motion.h"
 #include "platform/windows/app_window_identity.h"
-#include "platform/windows/control_center/quick_panel.h"
+#include "platform/windows/control_center/quick_panel_impl.h"
+#include "platform/windows/control_center/panel_backend.h"
 #include "platform/windows/control_center/panel_session_menu.h"
 #include "platform/windows/control_center/system_controls.h"
 #include "platform/windows/control_center/tray_chevron_match.h"
+#include "platform/windows/control_center/tray_explorer.h"
 #include "platform/windows/control_center/tray_hover_preview.h"
 #include "platform/windows/dock/tray_preview_policy.h"
 #include "platform/windows/dynamic_island/island_motion.h"
 #include <objbase.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <future>
 #include <stdexcept>
 #include <utility>
+
+namespace lume::platform::windows::control_center::quick_panel_internal {
+std::optional<TrayClick> HideAndOpenTrayAction(const PanelView&, const TrayItem&, TrayClick);
+}
 
 namespace {
 using namespace lume::platform::windows;
@@ -256,6 +265,48 @@ void Draw(SmoothSurface& surface, PanelView& view, unsigned dpi) {
             Check(spot.Percentage(r.x - 10) == 0 && spot.Percentage(r.x + r.width / 2) == 50 &&
                   spot.Percentage(r.x + r.width + 10) == 100, "slider range");
     }
+}
+
+void TestStartDisplaySwitch(SmoothSurface& surface) {
+    PanelView view;
+    view.page = Page::Start;
+    PanelAnchor anchor;
+    anchor.entry = Page::Start;
+    anchor.dpi = 96;
+    // Keep the same host, page and screen resolution. The anchor deliberately
+    // reports the preceding display's scale, as during a projection switch.
+    bool first = true;
+    for (const unsigned live : {168u, 96u, 144u, 96u, 168u}) {
+        const LONG left = live == 144 ? -2560 : 0;
+        const RECT screen{left, 0, left + 2560, 1600};
+        anchor.capsule = {left + 1256, 1510, left + 1304, 1558};
+        const auto placement = quick_panel_internal::PlacePanel(anchor, view, screen, live, first);
+        Check(placement && placement->dpi == live && placement->geometry.scale == live / 96.f,
+              "Start uses the current monitor DPI even at unchanged resolution");
+        const auto& dst = placement->destination;
+        Check(dst.right - dst.left == std::lround(view.PanelWidth() * live / 96.f) &&
+              dst.bottom - dst.top == std::lround(view.Height() * live / 96.f) &&
+              dst.left >= screen.left && dst.right <= screen.right && dst.bottom < anchor.capsule.top,
+              "Start input region follows the new display and clears the Dock");
+        Check(surface.Present(view, placement->geometry), "rescale Start on the existing compositor");
+        WidgetRect bounds{};
+        Check(surface.Tick(bounds) >= 0 && std::abs(bounds.x - (dst.left - left)) < .1f &&
+              std::abs(bounds.y - dst.top) < .1f && std::abs(bounds.width - (dst.right - dst.left)) <= .51f &&
+              std::abs(bounds.height - (dst.bottom - dst.top)) <= .51f, "glass matches new input bounds immediately");
+        const auto* search = view.Find({Command::StartSearch});
+        Check(search != nullptr, "search survives display switch");
+        float x = search->bounds.x + search->bounds.width / 2, y = search->bounds.y + search->bounds.height / 2;
+        Check(surface.Hit(x, y) == search->target, "Start hit testing uses the new scale");
+        first = false;
+        anchor.dpi = live;
+    }
+    const auto fallback = quick_panel_internal::PlacePanel(anchor, view, {0, 0, 2560, 1600}, 0, true);
+    Check(fallback && fallback->dpi == anchor.dpi, "use anchor only when monitor DPI is unavailable");
+    anchor.capsule = {300, 650, 348, 698};
+    const auto fit = quick_panel_internal::PlacePanel(anchor, view, {0, 0, 800, 720}, 168, true);
+    Check(fit && fit->dpi < 168 && fit->destination.top >= 0 && fit->destination.bottom < anchor.capsule.top,
+          "fit Start to the available space on a smaller display");
+    surface.Reset();
 }
 
 void TestPowerMenu(SmoothSurface& surface, PanelView& view, unsigned dpi) {
@@ -714,6 +765,38 @@ void TestTrayDragMotion(SmoothSurface& surface, PanelView view) {
     Check(surface.Present(view, reduced), "tray reduced release present");
     Check(surface.Tick(bounds) == 0, "tray reduced motion settles immediately");
 
+    view.page = Page::Main;
+    view.mixer = view.displays = false;
+    view.embedTray = true;
+    view.embedTrayRow = 0;
+    const auto embedded = Geometry(view, 144, false);
+    Check(surface.Present(view, embedded), "embedded drag baseline");
+    SettleExpansion(surface);
+    const auto* first = view.Find({Command::Tray, 0});
+    Check(first && first->place, "embedded slot available");
+    const auto origin = *first;
+    const auto held = view.devices.tray.front().registration;
+    drag.Begin(view.devices.tray, 0);
+    surface.Input(Feedback::TrayDrag, origin.place, origin.bounds.x + 19.f, origin.bounds.y + 19.f);
+    Check(view.ScrollEmbedTray(-WHEEL_DELTA) && surface.ScrollEmbedded(view), "wheel during embedded drag");
+    const auto* shifted = view.Find({Command::Tray, 8});
+    Check(shifted && SameRect(shifted->bounds, origin.bounds) && !view.Find({Command::Tray, 0}),
+          "embedded wheel updates global hit map without repaint");
+    auto x = origin.bounds.x + 19.f;
+    auto y = origin.bounds.y + 59.f;
+    Check(surface.Hit(x, y) == Target{Command::Tray, 16}, "hit exposed row while dragging");
+    surface.Input(Feedback::TrayDrag, origin.place, x, y);
+    Check(drag.Preview(view.devices.tray, 16) && surface.Present(view, embedded), "embedded cross-row preview");
+    drag.Finish(view.devices.tray, true);
+    surface.Input(Feedback::TrayDrag, 0, x, y);
+    Check(surface.Present(view, embedded) && view.devices.tray[16].registration == held &&
+          surface.Tick(bounds) > 0, "embedded landing uses the held registration");
+    SettleExpansion(surface);
+    view.mixer = true;
+    Draw(surface, view, 144);
+    Check(!view.Find({Command::Tray, 8}) && !view.ScrollEmbedTray(WHEEL_DELTA),
+          "inline mixer releases the embedded grid and owns its scroll");
+
     // Legacy items with registration == 0 still fall back cleanly to static rendering.
     PanelView legacy;
     legacy.page = Page::Background;
@@ -884,6 +967,9 @@ void TestClock(SmoothSurface& surface, unsigned dpi) {
     cover->width = cover->height = 48;
     cover->pixels.assign(48 * 48, 0xff305ac3u);
     page.track.cover = cover;
+    // Exercise both the BGRA sender image and the missing-image fallback
+    // without changing notification IDs, line heights or hit targets.
+    notes->items.front().icon = cover;
     if (dpi == 144) {
         const auto target = Geometry(v, dpi, false);
         Check(surface.Present(v, target), "media arrival animates the open clock");
@@ -936,6 +1022,10 @@ void TestPanel() {
     Check(!wheel.Steps(sound, -60) && !wheel.Steps(light, -60) && wheel.Steps(light, -60) == -1 &&
           !wheel.Steps(light, -40) && !wheel.Steps(light, 80) && wheel.Steps(light, 40) == 1,
           "precision wheel resets across targets and direction changes");
+    wheel = {};
+    Check(!wheel.Steps(sound, 40) && !wheel.Steps(sound, 40) && wheel.Steps(sound, 40) == 1 &&
+          !wheel.Steps(sound, 80) && !wheel.Steps(sound, -60) && wheel.Steps(sound, -300) == -3,
+          "Dock and panel volume share fractional, reversed and coalesced wheel detents");
     DisplayLevel builtIn, external;
     Check(builtIn.Due(500) && !builtIn.Begin() && !builtIn.Due(500), "one initial panel read");
     builtIn.Finish(53, 501);
@@ -959,13 +1049,18 @@ void TestPanel() {
           "native tray hit rectangle converts negative screen origin and scaled bounds");
     TestTrayIdentity();
     QuickPanel panel;
-    Check(!panel.Toggle({}, {}, {}) && !panel.Visible(), "missing anchor");
+    PanelAnchor missing;
+    bool opening = false;
+    missing.opening = [&] { opening = true; };
+    Check(!panel.Toggle(missing, {}, {}) && !panel.Visible() && !panel.IsOpen() && !opening,
+          "a missing anchor cannot dismiss a toast or block later notifications");
     // This HWND is never shown or activated. The actual Rust view lays out all hit targets.
     const auto window = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TOOLWINDOW |
         WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP, 0, 0, 1400, 1440, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     Check(window && SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA), "composition host");
     SmoothSurface surface;
     Check(surface.Attach(window), "attach Smooth compositor");
+    TestStartDisplaySwitch(surface);
     TestCapsule(surface);
     for (const auto dpi : {96u, 144u, 192u}) TestQuickTileOrder(surface, dpi);
     surface.Reset();
@@ -1099,6 +1194,34 @@ void TestPanel() {
         Draw(surface, view, dpi);
         Check(view.Find({Command::Tray, 0}) && view.Find({Command::Tray, 16}) &&
               !view.Find({Command::Back}), "Dock opens the draggable grid directly");
+        view.backgroundFromMain = true;
+        Draw(surface, view, dpi);
+        Check(view.Find({Command::Back}) && view.Find({Command::Tray, 16}),
+              "embedded tray navigation exposes Back without clipping the full grid");
+        view.backgroundFromMain = false;
+        view.page = Page::Main;
+        view.embedTray = true;
+        const auto fullTray = view.devices.tray;
+        for (const unsigned count : {0u, 1u, 8u, 9u, 17u, 1u, 0u}) {
+            view.devices.tray.assign(fullTray.begin(), fullTray.begin() + count);
+            view.embedTrayRow = 0;
+            Draw(surface, view, dpi);
+            Check(view.Find({Command::BackgroundPage}) == nullptr &&
+                  (view.Find({Command::Tray, 0}) != nullptr) == (count > 0) &&
+                  (view.Find({Command::Tray, 8}) != nullptr) == (count > 8) &&
+                  !view.Find({Command::Tray, 16}) && view.Find({Command::Volume}) && view.Find({Command::Settings}),
+                  "embedded tray refresh replaces hit targets without BackgroundPage button");
+        }
+        view.devices.tray = fullTray;
+        view.embedTrayRow = 1;
+        Draw(surface, view, dpi);
+        Check(view.Find({Command::BackgroundPage}) == nullptr &&
+              !view.Find({Command::Tray, 0}) &&
+              view.Find({Command::Tray, 8}) != nullptr &&
+              view.Find({Command::Tray, 16}) != nullptr,
+              "embedded tray scroll shifts rendered global tray indices");
+        view.embedTrayRow = 0;
+        view.embedTray = false;
 
         view.page = Page::Sound;
         view.scroll = 0;
@@ -1165,6 +1288,56 @@ void TestPanel() {
         Check(surface.Scroll(view, view.scrollLimit), "usage page scrolls");
         Draw(surface, view, dpi);
         Check(view.scroll > 0, "usage page scrolled offset");
+
+        // Grouped compact expandable usage cards (Orca-style).
+        auto usageCards = std::make_shared<std::vector<UsageCard>>();
+        usageCards->push_back({
+            L"Codex", L"Codex", true, false, 40,
+            {{L"5小时", L"2小时后重置", 40, false}, {L"7天", L"5天后重置", 15, false}},
+            {}
+        });
+        usageCards->push_back({
+            L"Antigravity|active", L"反重力 · active", true, true, 72,
+            {{L"5小时", L"4小时12分后重置", 72, false}, {L"7天", L"6天后重置", 30, false}},
+            {
+                {L"Gemini · 5小时", L"4小时12分后重置", 72, false},
+                {L"Claude · 5小时", L"已重置", 0, true},
+                {L"Flash · 5小时", L"未消耗", 0, false}
+            }
+        });
+        usageCards->push_back({
+            L"Antigravity|inactive", L"反重力 · inactive", false, true, 88,
+            {{L"5小时", L"1小时后重置", 88, false}},
+            {
+                {L"Gemini · 5小时", L"1小时后重置", 88, false},
+                {L"Claude · 5小时", L"未消耗", 0, false}
+            }
+        });
+        view.usage = {};
+        view.usage.cards = usageCards;
+        view.expandedUsageCards.clear();
+        view.scroll = 0;
+        Draw(surface, view, dpi);
+        Check(!view.Find({Command::ToggleUsageCard, 0}), "codex card without details has no toggle spot");
+        const auto* toggleActive = view.Find({Command::ToggleUsageCard, 1});
+        const auto* toggleInactive = view.Find({Command::ToggleUsageCard, 2});
+        Check(toggleActive && toggleInactive, "cards with details expose ToggleUsageCard spots");
+        const float collapsedLimit = view.scrollLimit;
+        Check(collapsedLimit < 40.f, "three collapsed compact cards are compact");
+        view.expandedUsageCards.push_back(L"Antigravity|active");
+        Draw(surface, view, dpi);
+        Check(view.Find({Command::ToggleUsageCard, 1}) != nullptr,
+              "expanded card keeps toggle spot");
+        const float expandedLimit = view.scrollLimit;
+        Check(expandedLimit > collapsedLimit, "expanding a card increases content height");
+        if (expandedLimit > 0.f) {
+            Check(surface.Scroll(view, expandedLimit), "expanded usage card list scrolls cleanly");
+            Draw(surface, view, dpi);
+            Check(view.scroll > 0, "expanded usage card list scrolled offset");
+        }
+        Check(view.Find({Command::ToggleUsageCard, 2}) != nullptr,
+              "scrolled view exposes inactive card toggle spot");
+        view.expandedUsageCards.clear();
         view.usage = {};
         view.scroll = 0;
 
@@ -1342,16 +1515,290 @@ void TestPanel() {
 }
 } // namespace
 
+void TestCancelAnchorGuard() {
+    const HWND kOld = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(0x401));
+    const HWND kNew = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(0x402));
+
+    // Exact target and generation match cancels the guard and clears target.
+    std::atomic<HWND> target{kOld};
+    std::atomic<std::uint64_t> generation{10};
+    std::uint64_t stateGen = 10;
+    Check(CancelAnchorGuardSlot(target, generation, kOld, stateGen),
+          "matching target and generation must cancel guard");
+    Check(generation.load() == 11 && stateGen == 11 && target.load() == nullptr,
+          "cancelled guard must advance generation and clear matching target");
+
+    // Generation mismatch leaves both generation and target untouched.
+    target.store(kOld);
+    generation.store(12);
+    stateGen = 11;
+    Check(!CancelAnchorGuardSlot(target, generation, kOld, stateGen),
+          "stale generation must not cancel guard");
+    Check(generation.load() == 12 && stateGen == 11 && target.load() == kOld,
+          "stale generation must not modify slot state");
+
+    // Target mismatch (concurrently started newer guard) must not be clobbered.
+    target.store(kNew);
+    generation.store(12);
+    stateGen = 12;
+    Check(!CancelAnchorGuardSlot(target, generation, kOld, stateGen),
+          "mismatched target must not cancel newer guard");
+    Check(generation.load() == 12 && stateGen == 12 && target.load() == kNew,
+          "mismatched target must not clobber newer guard target");
+
+    // Null expected target is a no-op.
+    stateGen = 12;
+    Check(!CancelAnchorGuardSlot(target, generation, nullptr, stateGen),
+          "null target must not cancel guard");
+    Check(generation.load() == 12 && stateGen == 12 && target.load() == kNew,
+          "null target must leave guard untouched");
+
+    // Teardown CAS clears only when the slot still holds this guard's target.
+    ClearAnchorGuardTarget(target, kOld);
+    Check(target.load() == kNew,
+          "teardown CAS must not clobber newer guard target");
+    ClearAnchorGuardTarget(target, kNew);
+    Check(target.load() == nullptr,
+          "teardown CAS must clear matching guard target");
+}
+
+void TestBackendSupersedeBehavior() {
+    auto backend = std::make_shared<Backend>(WM_APP + 1);
+    std::promise<void> started;
+    std::promise<void> release;
+    auto startedFuture = started.get_future();
+    auto releaseFuture = release.get_future().share();
+    std::atomic<int> cancelledRan{0};
+    std::atomic<int> freshRan{0};
+    std::promise<void> freshDone;
+    auto freshDoneFuture = freshDone.get_future();
+
+    // Park the worker thread inside an initial job so subsequent queued jobs
+    // remain deterministically pending until Begin() runs.
+    backend->Queue(nullptr, {}, [startedPtr = &started, releaseFuture]() -> std::function<void()> {
+        startedPtr->set_value();
+        releaseFuture.wait();
+        return {};
+    });
+    Check(startedFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+          "backend worker should start blocking job");
+
+    // A pending Command::Empty job simulates a queued ToggleNative request.
+    backend->Queue(nullptr, {}, [&cancelledRan]() -> std::function<void()> {
+        cancelledRan.fetch_add(1, std::memory_order_release);
+        return {};
+    });
+    // Begin() (as called by a delayed Hide() from a pending Settle timer) must
+    // erase queued Command::Empty jobs.
+    backend->Begin();
+
+    // A ToggleNative job queued after Hide()+Begin() must still run cleanly.
+    backend->Queue(nullptr, {}, [&freshRan, donePtr = &freshDone]() -> std::function<void()> {
+        freshRan.fetch_add(1, std::memory_order_release);
+        donePtr->set_value();
+        return {};
+    });
+    release.set_value();
+    Check(freshDoneFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+          "post-Begin native toggle job should execute");
+    Check(cancelledRan.load(std::memory_order_acquire) == 0,
+          "delayed Begin must cancel superseded Command::Empty job");
+    Check(freshRan.load(std::memory_order_acquire) == 1,
+          "job queued after Begin must execute exactly once");
+}
+
+void TestTrayMenuExit() {
+    using quick_panel_internal::MenuStep;
+    using quick_panel_internal::TrayMenuExit;
+    TrayMenuExit wait;
+    Check(wait.Begin(4000) && TrayMenuExit::PollMs == 100, "menu exit polling starts after popup teardown");
+    const auto token = explorer_tray::TokenFlag | 42;
+    std::vector<TrayItem> items{{token, L"Client", {}, "one", 7}, {token + 1, L"Client", {}, "two", 7}};
+    for (ULONGLONG elapsed : {100ull, 120ull, 600ull, 800ull, 999ull}) {
+        const auto now = 4000 + elapsed;
+        Check(!wait.Begin(now) && !wait.Settled(now), "activation messages never restart or shorten the exit grace");
+        Check(TrayMenuExit::Explorer(false, wait.Settled(now), TrayMenuExit::Missing(items, token)) ==
+              MenuStep::WaitForExit, "a live registration does not close the panel during graceful exit");
+    }
+    items.erase(items.begin());
+    Check(TrayMenuExit::Explorer(false, wait.Settled(4800), TrayMenuExit::Missing(items, token)) ==
+          MenuStep::Restore, "removing the clicked icon restores the panel even with another icon of the same PID");
+    Check(wait.Settled(5000) && TrayMenuExit::Explorer(false, true, true) == MenuStep::Restore &&
+          TrayMenuExit::Explorer(false, true, false) == MenuStep::Close,
+          "at the deadline only a live icon and intentional focus change close the panel");
+    Check(TrayMenuExit::Explorer(true, true, false) == MenuStep::Clear &&
+          TrayMenuExit::Explorer(true, true, true) == MenuStep::Clear,
+          "a panel already in front needs no additional activation");
+    wait = {};
+    Check(!wait.Settled(6000) && wait.Begin(6000), "a new menu never inherits an earlier exit deadline");
+}
+
+void TestEmbeddedTrayClicks() {
+    using quick_panel_internal::HideAndOpenTrayAction;
+    PanelView view;
+    view.embedTray = true;
+    TrayItem item;
+    for (const auto* program : {L"QQ.exe", L"NTQQ.exe", L"WeChat.exe", L"Weixin.exe"}) {
+        view.page = Page::Main;
+        item.program = program;
+        item.registration = 42;
+        Check(HideAndOpenTrayAction(view, item, TrayClick::Left) == TrayClick::Double &&
+              HideAndOpenTrayAction(view, item, TrayClick::Double) == TrayClick::Double,
+              "embedded chat activation hides Main and requests a standalone double click");
+        Check(!HideAndOpenTrayAction(view, item, TrayClick::Right) &&
+              !HideAndOpenTrayAction(view, item, TrayClick::Middle),
+              "embedded context menu and middle click keep normal dispatch");
+        item.registration |= explorer_tray::TokenFlag;
+        Check(HideAndOpenTrayAction(view, item, TrayClick::Left) == TrayClick::Left &&
+              !HideAndOpenTrayAction(view, item, TrayClick::Right),
+              "Explorer-only chat icons hide Main and invoke the default action once");
+        view.page = Page::Background;
+        view.embedTray = false;
+        Check(HideAndOpenTrayAction(view, item, TrayClick::Left) == TrayClick::Left &&
+              HideAndOpenTrayAction(view, item, TrayClick::Double) == TrayClick::Left,
+              "background Explorer chat buttons invoke the default action once");
+        item.registration = 42;
+        Check(HideAndOpenTrayAction(view, item, TrayClick::Left) == TrayClick::Double &&
+              HideAndOpenTrayAction(view, item, TrayClick::Double) == TrayClick::Double &&
+              !HideAndOpenTrayAction(view, item, TrayClick::Right) &&
+              !HideAndOpenTrayAction(view, item, TrayClick::Middle),
+              "background chat activation hides the panel even with embedding disabled");
+        view.embedTray = true;
+        Check(HideAndOpenTrayAction(view, item, TrayClick::Left) == TrayClick::Double,
+              "background chat activation is independent of the embedding preference");
+    }
+    view.page = Page::Main;
+    view.embedTray = false;
+    Check(!HideAndOpenTrayAction(view, item, TrayClick::Left), "direct open requires the embedded tray");
+    view.embedTray = true;
+    item.program = L"Other.exe";
+    item.label = L"QQ";
+    Check(!HideAndOpenTrayAction(view, item, TrayClick::Left),
+          "ordinary apps keep their first click until activation regardless of the tooltip");
+}
+
+void TestMainEmbedTray() {
+    static_assert(static_cast<unsigned>(Command::BackgroundPage) == 112u);
+    PanelView view;
+    view.page = Page::Main;
+    Check(!view.embedTray, "PanelView::embedTray defaults to false");
+    const float baseHeight = view.Height();
+
+    view.embedTray = true;
+    const float emptyEmbedHeight = view.Height();
+    Check(emptyEmbedHeight > baseHeight, "embedTray increases Main height when empty");
+
+    view.devices.tray.resize(3);
+    const float oneRowHeight = view.Height();
+    Check(oneRowHeight > emptyEmbedHeight, "embedTray grows for one row of tray icons");
+
+    view.devices.tray.resize(12);
+    const float twoRowHeight = view.Height();
+    Check(twoRowHeight > oneRowHeight, "embedTray grows for two rows of tray icons");
+
+    view.devices.tray.resize(24);
+    Check(view.Height() == twoRowHeight, "embedTray caps height at two rows");
+    Check(view.EmbedTrayMaxRow() == 1, "24 items in 8x2 grid have max row 1");
+    Check(!view.ScrollEmbedTray(WHEEL_DELTA), "wheel up at row 0 stays clamped");
+    Check(view.embedTrayRow == 0, "embedTrayRow remains 0");
+    Check(view.ScrollEmbedTray(-WHEEL_DELTA) && view.embedTrayRow == 1, "wheel down scrolls to row 1");
+    Check(!view.ScrollEmbedTray(-WHEEL_DELTA) && view.embedTrayRow == 1, "wheel down at max row stays clamped");
+    Check(view.ScrollEmbedTray(WHEEL_DELTA) && view.embedTrayRow == 0, "wheel up scrolls back to row 0");
+
+    view.embedTrayRow = 1;
+    view.devices.tray.resize(5);
+    Check(view.EmbedTrayMaxRow() == 0, "5 items have max row 0");
+    Check(view.ScrollEmbedTray(-WHEEL_DELTA) && view.embedTrayRow == 0, "shrinking tray resets embedTrayRow");
+
+    view.body = {16.f, 200.f, 352.f, 152.f};
+    view.devices.tray.resize(18);
+    Check(view.InEmbedTray(40.f, 380.f), "point inside embedded tray card is detected");
+    Check(view.InEmbedTray(0.f, 0.f, {Command::Tray, 2}), "Command::Tray hit counts as embedded tray");
+    Check(!view.InEmbedTray(40.f, 250.f), "point inside quick tiles is outside embedded tray");
+
+    Check(!view.AllowsTrayHoverPreview(), "Page::Main disables tray hover preview even with embedTray");
+    view.embedTray = false;
+    Check(!view.AllowsTrayHoverPreview(), "Page::Main disables tray hover preview without embedTray");
+    view.page = Page::Background;
+    Check(view.AllowsTrayHoverPreview(), "Page::Background keeps tray hover preview enabled");
+
+    // Red-dot alert projection remains active for embedded tray items.
+    view.page = Page::Main;
+    view.embedTray = true;
+    view.devices.tray.resize(2);
+    view.devices.tray[0].program = L"C:\\Apps\\Chat.exe";
+    view.devices.tray[1].program = L"C:\\Apps\\Other.exe";
+    TrayNotices notices;
+    view.devices.tray[0].registration = 1;
+    view.devices.tray[1].registration = 2;
+    RecordTrayNotice(notices, {1, 0, view.devices.tray[0].program, L"Chat", L"New message"});
+    ProjectTrayNotices(view.devices.tray, notices);
+    Check(view.devices.tray[0].alert && !view.devices.tray[1].alert,
+          "embedded tray preserves unread red-dot alert projection");
+
+    // Drag-to-reorder on embedded tray works with global indices (including embedTrayRow > 0).
+    view.devices.tray.resize(18);
+    for (std::size_t i = 0; i < view.devices.tray.size(); ++i) {
+        view.devices.tray[i].program = L"C:\\Apps\\App" + std::to_wstring(i) + L".exe";
+        view.devices.tray[i].registration = static_cast<std::uint64_t>(i + 100);
+        view.devices.tray[i].orderKey = "app:" + std::to_string(i);
+    }
+    view.embedTrayRow = 1;
+    TrayDrag drag;
+    drag.Begin(view.devices.tray, 8);
+    view.embedTrayDrag = 8;
+    Check(drag.Preview(view.devices.tray, 16), "embedded tray drag previews move across shifted row");
+    view.embedTrayDrag = 16;
+    const auto merged = MergeTrayOrder({}, view.devices.tray);
+    drag.Finish(view.devices.tray, true);
+    view.embedTrayDrag = -1;
+    Check(merged.size() == 18 && merged[16] == "app:8",
+          "embedded tray drag persists moved global order key");
+}
+
+void TestMediaSeekAndSourceProtocol() {
+    static_assert(static_cast<unsigned>(Command::MediaSeek) == 113u);
+    static_assert(static_cast<unsigned>(Command::MediaSource) == 114u);
+    Check((Target{Command::MediaSeek}).IsSlider(), "MediaSeek is a slider target");
+    Check(!(Target{Command::MediaSource}).IsSlider(), "MediaSource is not a slider target");
+
+    MediaTrack a;
+    a.session = 7;
+    a.id = "track-1";
+    a.title = L"Track";
+    a.duration = 180;
+    a.position = 30;
+    a.canSeek = true;
+    a.sourceCount = 2;
+    a.sourceName = L"Spotify";
+    MediaTrack b = a;
+    Check(a == b, "identical MediaTrack compares equal");
+    b.canSeek = false;
+    Check(!(a == b), "MediaTrack equality checks canSeek");
+    b = a;
+    b.sourceCount = 1;
+    Check(!(a == b), "MediaTrack equality checks sourceCount");
+    b = a;
+    b.sourceName = L"Music";
+    Check(!(a == b), "MediaTrack equality checks sourceName");
+}
+
 int main() {
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 2;
     int result = 0;
     try {
         TestMotion();
         TestNativeFlyoutTransition();
+        TestCancelAnchorGuard();
+        TestBackendSupersedeBehavior();
         TestTrayPreviewTransition();
         TestTrayPreviewHandoff();
         TestNotificationIdentity();
         TestTrayChevronMatch();
+        TestTrayMenuExit();
+        TestEmbeddedTrayClicks();
+        TestMainEmbedTray();
+        TestMediaSeekAndSourceProtocol();
         TestPanel();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

@@ -81,12 +81,6 @@ void ClickMiddle(HWND window) {
     const auto point = MAKELPARAM((area.right - area.left) / 2, (area.bottom - area.top) / 2);
     SendMessageW(window, WM_LBUTTONDOWN, 0, point); SendMessageW(window, WM_LBUTTONUP, 0, point);
 }
-void ClickHistory(HWND window, int x, int y) {
-    const auto dpi = static_cast<int>(std::lround(GetDpiForWindow(window) * 1.2f));
-    const auto point = MAKELPARAM(MulDiv(x, dpi, 96), MulDiv(y, dpi, 96));
-    SendMessageW(window, WM_LBUTTONDOWN, 0, point);
-    SendMessageW(window, WM_LBUTTONUP, 0, point);
-}
 void Advance(shell::DynamicIslandSession& session, shell::IslandReminderTick& context, unsigned minutes) {
     for (unsigned i = 0; i < minutes; ++i) {
         context.nowMs += Minute;
@@ -121,6 +115,25 @@ HWND OnlyNotificationDispatcher() {
     Check(dispatchers.size() == 1, "an enabled messaging session owns exactly one message-only dispatcher");
     Check(!IsWindowVisible(dispatchers.front()), "the receiver dispatcher never becomes a visible desktop surface");
     return dispatchers.front();
+}
+void CheckVerificationTakeover() {
+    Files files;
+    platform::windows::dock_sources::SystemNotificationWatcher history;
+    shell::DynamicIslandSessionOptions options;
+    options.preferencesPath = "verify-takeover.json";
+    options.verification = true;
+    options.notificationHistory = &history;
+    options.notificationContext = [] { return shell::IslandReminderTick{}; };
+    shell::DynamicIslandSession session(GetModuleHandleW(nullptr), options, &files);
+    session.RecoverNotificationSettings();
+    Check(session.Restore(), "verification restores without system takeover");
+    Saved(session, "systemTakeoverEnabled", true);
+    Saved(session, "notificationBubbleMode", "smooth");
+    session.NotifyTimerElapsed();
+    Check(!session.TakeoverActive() && NotificationDispatchers().empty() &&
+        history.Details()->access == platform::windows::dock_sources::SystemNotes::Access::Unavailable,
+        "verification ignores takeover side effects even after a successful save");
+    session.Shutdown();
 }
 void CheckNotificationDispatcher() {
     Check(NotificationDispatchers().empty(), "no earlier notification dispatcher outlives its session");
@@ -343,6 +356,8 @@ void CheckUsageResetNotice() {
     options.notificationContext = [&] { return context; };
     options.monotonicMillis = [&] { return context.nowMs; };
     options.notificationAllowed = [&] { return !context.locked; };
+    bool focusActive = false;
+    options.focusActive = [&] { return focusActive; };
     options.openUsage = [&] { ++opened; };
     const std::string path = "usage-island-reminder-history.json";
     shell::DynamicIslandSession session(GetModuleHandleW(nullptr), options, &files);
@@ -358,33 +373,31 @@ void CheckUsageResetNotice() {
     session.SetDoNotDisturb(false);
     session.PollNotifications();
     Check(!files.Exists(path), "disabled, locked and quiet usage reminders are never replayed");
+    focusActive = true;
+    session.NotifyUsageReset({L"Focus"});
+    session.PollNotifications();
+    focusActive = false;
+    session.PollNotifications();
+    Check(!Overlay(session.Handle()), "Calendar Focus drops the popup even when Quiet is off");
     session.NotifyUsageReset({L"Codex", L"Antigravity"});
     session.PollNotifications();
-    Check(files.Exists(path), "the island presents the queued usage reminder");
-    if (files.Exists(path)) {
-        const auto history = Json::parse(files.values.at(path))["entries"];
-        Check(history.size() == 1 && history[0]["kind"] == "usage-reset" &&
-            history[0]["body"].get<std::string>().find("Codex") != std::string::npos,
-            "simultaneous resets produce one usage history row");
-        Pump(200);
-        ClickMiddle(session.Handle());
-        Check(opened == 1, "clicking the usage notice opens the usage panel once");
-    }
+    Check(!files.Exists(path), "usage reminders never write island history");
+    Pump(200);
+    ClickMiddle(session.Handle());
+    Check(opened == 1, "clicking the usage notice opens the usage panel once");
 }
-void CheckReminderHistory() {
+void CheckTransientReminders() {
     Files files;
     shell::IslandReminderTick context;
     context.localDay = 20000;
     context.minuteOfDay = 12 * 60;
     unsigned opened = 0;
-    std::string openedTask;
     shell::DynamicIslandSessionOptions options;
     options.preferencesPath = "history-island.json";
     options.notificationContext = [&] { return context; };
     options.monotonicMillis = [&] { return context.nowMs; };
     options.notificationAllowed = [&] { return !context.locked; };
     options.openUpdateSettings = [&] { ++opened; };
-    options.todos.openTask = [&](const std::string& task) { openedTask = task; };
     const std::string path = "history-island-reminder-history.json";
     {
         shell::DynamicIslandSession session(GetModuleHandleW(nullptr), options, &files);
@@ -398,80 +411,20 @@ void CheckReminderHistory() {
         context.locked = false;
         Check(session.UpdateRemindersEnabled() && session.ShowUpdateNotice("9.3.0"),
             "an enabled island presents update reminders by default");
-        const auto history = Json::parse(files.values.at(path));
-        Check(history["entries"].size() == 1 && history["entries"][0]["kind"] == "update" &&
-            history["entries"][0]["body"].get<std::string>().find("9.3.0") != std::string::npos,
-            "one actual update popup creates one durable history row");
-        Check(!session.ShowUpdateNotice("9.3.1") && Json::parse(files.values.at(path)) == history,
-            "a busy island defers the next update without recording it");
+        Check(!session.ShowUpdateNotice("9.3.1"), "an active update is not replaced");
         Pump(200);
         ClickMiddle(session.Handle());
-        Check(opened == 1, "clicking the update popup opens the update settings callback once");
-        Saved(session, "updateEnabled", false);
-        Check(!session.UpdateRemindersEnabled() && !session.ShowUpdateNotice("9.3.1"),
-            "turning off update reminders blocks future popups");
-        Saved(session, "waterIntervalMinutes", 15);
-        Saved(session, "waterEnabled", true);
-        Advance(session, context, 15);
-        const auto updated = Json::parse(files.values.at(path));
-        Check(updated["entries"].size() == 2 && updated["entries"][0]["kind"] == "water" &&
-            updated["entries"][1] == history["entries"][0], "history includes the newest care reminder first");
-    }
-    {
-        shell::DynamicIslandSession session(GetModuleHandleW(nullptr), options, &files);
-        Check(session.Restore() && !session.UpdateRemindersEnabled(), "restart restores the reminder preferences");
-        const auto history = Json::parse(files.values.at(path));
-        Saved(session, "updateEnabled", true);
-        Check(session.ShowUpdateNotice("9.3.1"), "enabling update reminders allows the next popup");
-        const auto updated = Json::parse(files.values.at(path));
-        Check(updated["entries"].size() == 3 && updated["entries"][0]["kind"] == "update" &&
-            updated["entries"][1] == history["entries"][0] && updated["entries"][2] == history["entries"][1],
-            "reopening the island reloads history and keeps it when appending a new reminder");
-        session.HandlePage(PageCommand::IslandDisable);
+        Check(opened==1,"the transient update opens settings");
         session.RecordPomodoroReminder(pomodoro::Phase::Focus);
-        session.RecordPomodoroReminder(pomodoro::Phase::ShortBreak);
-        const auto withPomodoro = Json::parse(files.values.at(path))["entries"];
-        Check(withPomodoro.size() == 5 && withPomodoro[0]["kind"] == "pomodoro" &&
-            withPomodoro[1]["kind"] == "pomodoro" && withPomodoro[0]["title"] != withPomodoro[1]["title"],
-            "audible focus and rest completions can be recorded with the island closed");
-        session.RecordTodoReminder(L"Calendar task", L"12:30", "task-17");
-        Check(Json::parse(files.values.at(path))["entries"][0]["taskId"] == "task-17",
-            "new to-do history preserves the task destination");
+        session.RecordTodoReminder(L"Task",L"12:30","task");
+        Check(!files.Exists(path),"transient reminders do not persist a second history");
     }
-    auto older = Json::parse(files.values.at(path));
-    const auto oldRow = older["entries"].back();
-    while (older["entries"].size() < 25) older["entries"].push_back(oldRow);
-    files.values[path] = older.dump();
+    files.values[path]="legacy data";
     {
         shell::DynamicIslandSession session(GetModuleHandleW(nullptr), options, &files);
-        Check(session.Restore(), "restore an existing oversized history");
-        const auto trimmed = Json::parse(files.values.at(path))["entries"];
-        Check(trimmed.size() == 20 && trimmed[0] == older["entries"][0] &&
-            trimmed[19] == older["entries"][19], "migration keeps the newest twenty rows and prunes the file");
-        session.RecordTodoReminder(L"Newest", L"12:31", "task-18");
-        const auto appended = Json::parse(files.values.at(path))["entries"];
-        Check(appended.size() == 20 && appended[0]["taskId"] == "task-18" && appended[19] == trimmed[18],
-            "adding a twenty-first reminder evicts the oldest");
-        session.Open();
-        Pump(320);
-        ClickHistory(session.Handle(), 54, 14);  // History follows the home icon.
-        Pump(250);
-        RECT client{};
-        Check(GetClientRect(session.Handle(), &client) != FALSE, "expanded history has a client area");
-        const auto dpi = static_cast<int>(std::lround(GetDpiForWindow(session.Handle()) * 1.2f));
-        const int panelWidth = MulDiv(client.right, 96, dpi);
-        files.fail = true;
-        ClickHistory(session.Handle(), panelWidth - 39, 92);
-        Check(Json::parse(files.values.at(path))["entries"] == appended && openedTask.empty(),
-            "a failed deletion leaves the record in storage and does not open it");
-        files.fail = false;
-        ClickHistory(session.Handle(), panelWidth - 39, 92);
-        const auto remaining = Json::parse(files.values.at(path))["entries"];
-        Check(remaining.size() == 19 && remaining[0]["taskId"] == "task-17" && openedTask.empty(),
-            "deleting one row removes just that entry durably");
-        Pump(200);
-        ClickHistory(session.Handle(), 100, 92);
-        Check(openedTask == "task-17", "clicking the remaining to-do opens the task restored from history");
+        Check(session.Restore(), "existing profiles restore without reading retired history");
+        session.RecordPomodoroReminder(pomodoro::Phase::ShortBreak);
+        Check(files.values.at(path)=="legacy data","retired history is left untouched");
     }
 }
 void Scenario() {
@@ -628,9 +581,10 @@ void Scenario() {
     }
     Check(defaultVoiceCalls == 0, "ordinary care, weather and default work reminders never request voice playback");
     CheckSquidwardPresentation(policy);
+    CheckVerificationTakeover();
     CheckNotificationDispatcher();
     CheckUsageResetNotice();
-    CheckReminderHistory();
+    CheckTransientReminders();
     layer::Stop(); layer::contextReader = {}; CoUninitialize();
 }
 } // namespace

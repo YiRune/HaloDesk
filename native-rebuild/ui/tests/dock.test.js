@@ -90,7 +90,7 @@ test('dock state reducer tracks saving, results and errors',()=>{
   let state=reduce(initialState(),{type:'request',scope:'dock',key:'enabled',value:true});
   assert.equal(state.dockStatus,'saving');
   state=reduce(state,{type:'host',message:snapshot({enabled:true,running:true,pinned:2,result:'applied',saved:true,loadStatus:'loaded'})});
-  assert.equal(state.dockStatus,'saved');assert.deepEqual(state.dock,{screen:1,screenCount:1,enabled:true,running:true,material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,showRunning:true,runningPreview:false,showStartMenu:true,startMenuAction:'smooth',bounce:1,launchpadEnabled:true,edge:'bottom',systemTray:false,showNotificationArea:true,nativeSystemPanel:false,nativeSystemTray:false,showStatusNetwork:true,showStatusVolume:true,showStatusBattery:true,showImeIndicator:true,showClock:true,topmost:false,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,iconScale:100,position:50,positionMode:'center',positionOffset:0,bottomOffset:0,iconSpacing:10,launchpadScale:100,launchpadIconScale:100,launchpadTheme:'dark',pinned:2,added:0});
+  assert.equal(state.dockStatus,'saved');assert.deepEqual(state.dock,{screen:1,screenCount:1,enabled:true,running:true,material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,showRunning:true,runningPreview:false,showStartMenu:true,startMenuAction:'smooth',bounce:1,launchpadEnabled:true,edge:'bottom',systemTray:false,showNotificationArea:true,nativeSystemPanel:false,nativeSystemTray:false,embedTrayInControlCenter:true,showStatusNetwork:true,showStatusVolume:true,showStatusBattery:true,showImeIndicator:true,showClock:true,topmost:false,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,iconScale:100,position:50,positionMode:'center',positionOffset:0,bottomOffset:0,iconSpacing:10,launchpadScale:100,launchpadIconScale:100,launchpadTheme:'dark',pinned:2,added:0});
   state=reduce(state,{type:'host',message:snapshot({error:'limit'})});
   assert.equal(state.dockStatus,'error');assert.match(dockStatus(state),/上限/);
   assert.equal(reduce(initialState(),{type:'unavailable',scope:'all'}).dockStatus,'unavailable');
@@ -347,7 +347,7 @@ test('Dock settings place control center after running apps and omit launchpad c
   const settings=dockPage(state,'settings');
   assert.match(settings,/data-settings-scope="dock"/);
   assert.match(settings,/id="dock-material"/);
-  assert.equal([...settings.matchAll(/class="settings-group__body"/g)].length,7);
+  assert.equal([...settings.matchAll(/class="settings-group__body"/g)].length,9);
   assert.match(settings,/data-action="dock-reflection"/);
   for(const value of ['liquid-glass','frosted-glass','none'])
     assert.ok(settings.includes(`data-dock-material="${value}" aria-pressed="${value==='frosted-glass'}"`));
@@ -355,7 +355,7 @@ test('Dock settings place control center after running apps and omit launchpad c
   assert.doesNotMatch(settings,/data-dock-summary/);
   const runAt=settings.indexOf('data-action="dock-show-running"'),centerAt=settings.indexOf('data-action="dock-system-tray"');
   const summonAt=settings.indexOf('data-action="dock-summon-enabled"');
-  assert.ok(runAt>=0&&runAt<centerAt&&centerAt<summonAt,'control center follows the running-area setting');
+  assert.ok(runAt>=0&&runAt<summonAt&&summonAt<centerAt,'control center follows the running-area setting');
   assert.match(settings,/class="dock-shortcut-field"/);
   assert.match(settings,/data-dock-summon-shortcut[^>]*>Win \+ Insert<\/button>/);
   assert.match(settings,/data-action="dock-summon-clear"/);
@@ -366,8 +366,8 @@ test('Dock settings place control center after running apps and omit launchpad c
   assert.match(dock,/data-action="dock-reflection"/);
   assert.match(dock,/id="dock-reflection-ratio"[^>]+value="50"[^>]+disabled/);
   assert.match(dock,/id="dock-reflection-transparency"[^>]+value="50"[^>]+disabled/);
-  assert.match(dock,/id="dock-icon-scale"[\s\S]*id="dock-screen-label"[\s\S]*id="dock-material"[\s\S]*data-action="dock-launchpad-enabled"[\s\S]*id="dock-launchpad-scale"[\s\S]*id="dock-launchpad-icon-scale"[\s\S]*data-action="dock-reset"/);
-  assert.match(settings,/id="dock-screen-label"[\s\S]*id="dock-material"[\s\S]*data-action="dock-launchpad-enabled"[\s\S]*id="dock-launchpad-scale"[\s\S]*id="dock-launchpad-icon-scale"/);
+  assert.match(dock,/id="dock-icon-scale"[\s\S]*id="dock-screen-label"[\s\S]*data-action="dock-launchpad-enabled"[\s\S]*id="dock-launchpad-scale"[\s\S]*id="dock-launchpad-icon-scale"[\s\S]*id="dock-material"[\s\S]*data-action="dock-reset"/);
+  assert.match(settings,/id="dock-screen-label"[\s\S]*data-action="dock-launchpad-enabled"[\s\S]*id="dock-launchpad-scale"[\s\S]*id="dock-launchpad-icon-scale"[\s\S]*id="dock-material"/);
   assert.equal(dockPage(state,'launchpad'),settings);
   assert.equal(validDockState(snapshot({launchpadEnabled:0})),false);
   assert.equal(reduce(initialState(),{type:'host',message:snapshot({launchpadEnabled:false})}).dock.launchpadEnabled,false);
@@ -505,4 +505,39 @@ test('Dock layout settings send validated values and keep their state',()=>{
   assert.ok(page.indexOf('id="dock-position-offset"')<page.indexOf('id="dock-bottom-offset"'));
   assert.match(page,/data-dock-position-offset-row[^>]*>/);
   assert.match(page,/id="dock-bottom-offset"/);
+});
+
+test('embedded tray defaults on and available only with both Smooth providers',()=>{
+  const sent=[],bridge=createBridge({postMessage:value=>sent.push(value)});
+  const key='embedTrayInControlCenter';
+  assert.equal(initialState().dock[key],true);
+  assert.equal(reduce(initialState(),{type:'host',message:snapshot()}).dock[key],true);
+  assert.equal(reduce(initialState(),{type:'host',message:snapshot({[key]:false})}).dock[key],false);
+  for(const value of ['true',null,1]){
+    assert.equal(validHostMessage(snapshot({[key]:value})),false);
+    assert.equal(bridge.send('dock',key,value),false);
+  }
+  for(const value of [true,false]) assert.ok(bridge.send('dock',key,value));
+  assert.deepEqual(sent,['v1|dock|embedTrayInControlCenter|true','v1|dock|embedTrayInControlCenter|false']);
+  try {
+    for(const [language,label] of [['zh-CN','控制中心内嵌系统托盘'],['en','Embed System Tray in Control Center']]){
+      setLanguage(language);
+      for(const nativeSystemPanel of [false,true])for(const nativeSystemTray of [false,true]){
+        const message=snapshot({nativeSystemPanel,nativeSystemTray,[key]:true});
+        assert.ok(validHostMessage(message));
+        const state=reduce(initialState(),{type:'host',message});
+        assert.equal(state.dock[key],true);
+        const button=dockPage(state,'settings').match(/<button[^>]*data-action="embedTrayInControlCenter"[^>]*>/)[0];
+        assert.ok(button.includes(label));
+        assert.match(button,/aria-checked="true"/);
+        assert.equal(button.includes(' disabled'),nativeSystemPanel||nativeSystemTray);
+        const page=dockPage(state,'settings');
+        const trayButton=page.match(/<button[^>]*data-action="dock-show-notification-area"[^>]*>/)[0];
+        const embedActive=!nativeSystemPanel&&!nativeSystemTray;
+        assert.equal(trayButton.includes(' disabled'),embedActive);
+        const hint=page.match(/<small data-dock-notification-area-hint[^>]*>/)[0];
+        assert.equal(hint.includes(' hidden'),!embedActive);
+      }
+    }
+  } finally {setLanguage('zh-CN');}
 });

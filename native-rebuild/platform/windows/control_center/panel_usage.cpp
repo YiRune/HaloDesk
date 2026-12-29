@@ -671,6 +671,36 @@ std::vector<UsageWindow> ParseClaudeStatusLimits(std::string_view json, std::int
     return windows;
 }
 
+std::wstring FormatResetCountdown(std::int64_t resetsAt, std::int64_t now, double used) {
+    if (resetsAt <= 0) {
+        return used <= 0.001 ? L"未消耗" : L"重置时间未知";
+    }
+    if (resetsAt <= now) {
+        return L"已重置";
+    }
+    const std::int64_t diff = resetsAt - now;
+    if (diff < 60) {
+        return L"<1分后重置";
+    }
+    if (diff < 3600) {
+        return std::to_wstring(diff / 60) + L"分后重置";
+    }
+    if (diff < 86400) {
+        const std::int64_t hours = diff / 3600;
+        const std::int64_t minutes = (diff % 3600) / 60;
+        if (minutes > 0) {
+            return std::to_wstring(hours) + L"小时" + std::to_wstring(minutes) + L"分后重置";
+        }
+        return std::to_wstring(hours) + L"小时后重置";
+    }
+    const std::int64_t days = diff / 86400;
+    const std::int64_t hours = (diff % 86400) / 3600;
+    if (hours > 0) {
+        return std::to_wstring(days) + L"天" + std::to_wstring(hours) + L"小时后重置";
+    }
+    return std::to_wstring(days) + L"天后重置";
+}
+
 std::vector<UsageWindow> ReadUsage() {
     std::size_t budgetRemaining = kMaxTotalReadBytes;
     std::vector<UsageWindow> all;

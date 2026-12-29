@@ -5,6 +5,7 @@
 #include <objbase.h>
 #include <objidl.h>
 #include <gdiplus.h>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -89,13 +90,27 @@ int main(int argc,char** argv){
         Check(almanac.width&&almanac.height&&almanac.pixels.pixels!=original.pixels.pixels&&!window.Handle(),"real island renderer selects the new card without creating a window");
         for(const auto size:{IslandSize::Small,IslandSize::Standard,IslandSize::Large}){
             display.size=size;const auto frame=window.Preview(display,true);
-            Check(frame.pixels.pixels.size()==static_cast<std::size_t>(frame.width)*frame.height&&frame.height>frame.width*.8f,"all island sizes retain the complete calendar card");
+            const auto px=[&](float dip){return static_cast<unsigned>(std::lround(dip*frame.contentScale));};
+            Check(frame.width==px(352)&&frame.height==px(182)&&
+                  frame.pixels.pixels.size()==static_cast<std::size_t>(frame.width)*frame.height,
+                  "all island sizes fit the almanac in a single expanded card");
+            // The inset paper face stays square and fully visible on its dark card.
+            unsigned left=frame.width,top=frame.height,right=0,bottom=0;
+            for(unsigned y=0;y<frame.height;++y)for(unsigned x=0;x<frame.width;++x){
+                const auto pixel=frame.pixels.pixels[static_cast<std::size_t>(y)*frame.width+x];
+                if(((pixel>>16)&255)<238||((pixel>>8)&255)<235||(pixel&255)<224)continue;
+                left=std::min(left,x);right=std::max(right,x);
+                top=std::min(top,y);bottom=std::max(bottom,y);
+            }
+            Check(right>left&&bottom>top&&right-left>=px(138)&&bottom-top>=px(120)&&
+                  left>px(90)&&right+px(90)<frame.width&&top>px(12)&&bottom+px(12)<frame.height,
+                  "paper face has visible margins and keeps its complete date and almanac content");
         }
         display.size=IslandSize::Standard;
         const auto single=window.Preview(display,true);
-        display.expandedWidgets={dynamic_island::ExpandedWidget::Clock,dynamic_island::ExpandedWidget::CalendarWeather,dynamic_island::ExpandedWidget::Music};
+        display.expandedWidgets={dynamic_island::ExpandedWidget::CalendarWeather,dynamic_island::ExpandedWidget::Clock,dynamic_island::ExpandedWidget::Music};
         const auto combined=window.Preview(display,true);
-        Check(combined.width>single.width&&combined.height==single.height&&!window.Handle(),"mixed widget row centers shorter modules beside the complete almanac");
+        Check(combined.width>single.width&&combined.height==single.height&&!window.Handle(),"music and almanac share the two-column shell");
         if(!output.empty()){
             Save(single.pixels,output/L"island-almanac-single.png");
             Save(combined.pixels,output/L"island-almanac-combined.png");

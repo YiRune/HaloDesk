@@ -93,7 +93,7 @@ export const widgets = [
   },
 ];
 
-const englishItems = {
+export const englishItems = {
   todayTodo:["Today’s tasks","Manage today’s tasks on your desktop: complete, edit or delete them."],
   taskbar: ["Taskbar appearance", "Transparent taskbar"],
   icons: ["Icon hiding", "Double-click the desktop to hide icons"],

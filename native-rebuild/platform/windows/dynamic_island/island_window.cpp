@@ -1,5 +1,6 @@
 #include "platform/windows/dynamic_island/island_window.h"
 #include "platform/windows/dynamic_island/island_motion.h"
+#include "platform/windows/dynamic_island/media_timeline.h"
 #include "core/ui/smooth_motion.h"
 #include "platform/windows/dynamic_island/island_helpers.h"
 #include "platform/windows/dynamic_island/compact_widgets.h"
@@ -32,12 +33,14 @@
 #include <objidl.h>
 #include <gdiplus.h>
 #include <dwmapi.h>
+#include <shellscalingapi.h>
 #include <shellapi.h>
 #include <windowsx.h>
 #include <wincodec.h>
 #include <wincrypt.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <deque>
 #include <cmath>
@@ -52,19 +55,16 @@ namespace lume::platform::windows {
 namespace {
 constexpr wchar_t ClassName[] = L"LumeWindowsDynamicIsland";
 constexpr UINT_PTR TickTimer = 1, HoverTimer = 3, CollapseTimer = 4, BarsTimer = 5, IdleTimer = 6, NoticeTimer = 7,
-    HudTimer = 16;
-constexpr UINT ForegroundMessage = WM_APP + 0x6e2, OutsideMessage = WM_APP + 0x6e3, FrameMessage = WM_APP + 0x6e4,
+    HudTimer = 16, SheenTimer = 17, EdgeReleaseTimer = 18;
+constexpr UINT EnvironmentMessage = WM_APP + 0x6e2, OutsideMessage = WM_APP + 0x6e3, FrameMessage = WM_APP + 0x6e4,
                PerformanceMessage = WM_APP + 0x6e5;
 // Base sizes in DIP before the size option scales them.
 constexpr float IdleWidth = 120, IdleHeight = 30;
 constexpr float CompactWidth = 236, CompactHeight = 34;
 constexpr float HoverGrowWidth = 12, HoverGrowHeight = 3;
-constexpr float ExpandedWidth = 372, ExpandedHeight = 182;
+constexpr float ExpandedWidth = 352, ExpandedHeight = 182;
 constexpr float PageWidth = 404, PageHeight = 208;  // Reminder page.
 constexpr float ReminderHeight = 228;
-constexpr float HistoryWidth = 460, HistoryHeight = 286;
-constexpr float HistoryTop = 62, HistoryBottom = 20, HistoryRowHeight = 64, HistoryRowStep = 70;
-constexpr int HistoryTabHit = 153, HistoryBackHit = 154, HistoryRowHit = 170;
 constexpr float NoticeWidth = 340, NoticeHeight = 62;
 constexpr UINT NoticeMilliseconds = 9000;
 constexpr UINT NotificationMilliseconds = 10000;
@@ -76,6 +76,8 @@ constexpr float CanvasWidth = 1536, CanvasHeight = 440;
 constexpr std::uint32_t Green = 0x30d158;
 constexpr float TopMargin = 8;
 constexpr unsigned IslandMarkResource = 6209;
+constexpr int MusicArtHit = 4, MusicSourceHit = 5, MusicSeekHit = 6, MusicLyricsHit = 7;
+constexpr int FocusPauseHit=706;
 constexpr int FocusPresetHitFirst=702; // 702..705 = 5m, 15m, 25m, 45m
 // Auto-hide: how long without activity before tucking, and what stays visible.
 constexpr ULONGLONG IdleDelay = 3000, LeaveDelay = 1200;
@@ -83,7 +85,7 @@ constexpr float TuckedSliver = 6;
 constexpr std::size_t MaxArtworkBytes = 2 * 1024 * 1024;
 using Microsoft::WRL::ComPtr;
 
-float Scale(IslandSize size) { return size == IslandSize::Small ? .86f : size == IslandSize::Large ? 1.4f : 1.2f; }
+float IslandScale(const IslandDisplay& options) { return static_cast<float>(EffectiveSizePercent(options)) / 100.f; }
 
 calendar::Date Today() {
     SYSTEMTIME now{};
@@ -187,27 +189,50 @@ std::shared_ptr<const WidgetBitmap> DecodeArtwork(const std::string& value) {
         return {};
     return bitmap;
 }
-// A lively accent taken from the artwork for the spectrum, like iOS.
-std::uint32_t Accent(const std::shared_ptr<const WidgetBitmap>& cover) {
-    constexpr std::uint32_t fallback = 0x30d158;
-    if (!cover || cover->pixels.empty()) return fallback;
-    double r = 0, g = 0, b = 0, weight = 0;
-    for (const auto pixel : cover->pixels) {
-        const double a = (pixel >> 24) / 255.0;
-        if (a < .5) continue;
-        const double pr = ((pixel >> 16) & 255) / a, pg = ((pixel >> 8) & 255) / a, pb = (pixel & 255) / a;
-        const double high = std::max({pr, pg, pb}), low = std::min({pr, pg, pb});
-        const double w = .05 + (high - low) / 255.0;  // Favour saturated pixels.
-        r += pr * w; g += pg * w; b += pb * w; weight += w;
+struct AuroraPalette {
+    std::uint32_t primary = 0x7c8db5, secondary = 0x5a6b8a, bridge = 0x6b7c9f;
+};
+
+// Let the dominant hue set the temperature of the entire shell.
+// Hue is measured in sixths of a turn. WIC returns premultiplied BGRA.
+AuroraPalette ExtractAuroraPalette(const WidgetBitmap& cover) {
+    struct Cluster { double weight = 0, hue = 0, saturation = 0; };
+    std::array<Cluster, 24> clusters{};
+    for (const auto pixel : cover.pixels) {
+        const double alpha = pixel >> 24;
+        if (alpha < 128) continue;
+        const double r = (pixel >> 16) & 255, g = (pixel >> 8) & 255, b = pixel & 255;
+        const double high = std::max({r,g,b}), chroma = high - std::min({r,g,b});
+        if (high < .14 * alpha || chroma < .09 * alpha) continue;
+        double hue = high == r ? (g-b)/chroma : high == g ? 2+(b-r)/chroma : 4+(r-g)/chroma;
+        if (hue < 0) hue += 6;
+        const double saturation = chroma / high;
+        if (saturation < .16) continue;
+        const double weight = std::min(chroma, .5 * alpha);
+        auto& cluster = clusters[static_cast<std::size_t>(hue * 4) % clusters.size()];
+        cluster.weight += weight;
+        cluster.hue += hue * weight;
+        cluster.saturation += saturation * weight;
     }
-    if (weight <= 0) return fallback;
-    r /= weight; g /= weight; b /= weight;
-    const double high = std::max({r, g, b}), low = std::min({r, g, b});
-    if (high - low < 24) return 0xffffff;  // Grey artwork: white bars.
-    // Brighten so the bars read on black.
-    const double boost = 235.0 / std::max(1.0, high);
-    const auto channel = [&](double v) { return static_cast<std::uint32_t>(std::clamp(v * boost, 0.0, 255.0)); };
-    return (channel(r) << 16) | (channel(g) << 8) | channel(b);
+    const auto& primary = *std::max_element(clusters.begin(), clusters.end(),
+        [](const auto& a, const auto& b) { return a.weight < b.weight; });
+    if (!primary.weight) return {};
+    const double hue = primary.hue / primary.weight;
+    // Compress chroma and cool the tail by at most 33 degrees toward indigo.
+    const double saturation = primary.saturation / primary.weight;
+    const double arc = std::clamp(std::remainder(4.25 - hue, 6.), -.55, .55);
+    const auto tint = [&](double distance) {
+        const double h = hue + arc * distance + 6;
+        const double s = .34 + (.16 - .08 * distance) * saturation;
+        const double value = 190 - 22 * distance;
+        const auto channel = [&](double offset) {
+            const double k = std::fmod(h + offset, 6.);
+            const double dip = std::clamp(std::min(k, 4 - k), 0., 1.);
+            return static_cast<std::uint32_t>(std::lround(value * (1 - s * dip)));
+        };
+        return (channel(5) << 16) | (channel(3) << 8) | channel(1);
+    };
+    return {tint(0), tint(1), tint(.5)};
 }
 
 // Smooth contributors, GPL-3.0-only. Adapted 2026-12-26 from Smooth 54532c4,
@@ -240,6 +265,52 @@ smooth::Spring SizeCurve(const Spring& axis, const IslandDisplay& display) {
 
 std::vector<IslandMonitor> ConnectedIslandMonitors() { return ConnectedDisplayMonitors(); }
 
+IslandStack ArrangeIslandStack(const std::vector<dynamic_island::ExpandedWidget>& widgets, bool hasMedia) {
+    using W=dynamic_island::ExpandedWidget;
+    IslandStack result;
+    if (widgets.empty()) return result;
+    auto remaining=widgets;
+    if (hasMedia && dynamic_island::HasExpandedWidget(widgets,W::Music)) result.anchor=W::Music;
+    else for (auto candidate:{W::Clock,W::CalendarWeather,W::Todos,W::Focus,W::System,W::DeviceBattery,W::Countdown,W::Music}) {
+        if (dynamic_island::HasExpandedWidget(widgets,candidate)) { result.anchor=candidate; break; }
+    }
+    if (!result.anchor) return result;
+    remaining.erase(std::remove(remaining.begin(),remaining.end(),*result.anchor),remaining.end());
+    // Reserve natural partners first. A compact widget without its partner
+    // can still share a page with another orphan in the user's order.
+    const auto partner=[](W item) {
+        switch(item) {
+        case W::System: return W::DeviceBattery;
+        case W::DeviceBattery: return W::System;
+        case W::Focus: return W::Countdown;
+        case W::Countdown: return W::Focus;
+        default: return item;
+        }
+    };
+    std::optional<std::size_t> orphan;
+    while (!remaining.empty()) {
+        const auto item=remaining.front();
+        remaining.erase(remaining.begin());
+        const auto mate=partner(item);
+        if (mate!=item) {
+            const auto found=std::find(remaining.begin(),remaining.end(),mate);
+            if (found!=remaining.end()) {
+                result.pages.push_back({item,mate});
+                remaining.erase(found);
+                continue;
+            }
+            if (orphan) {
+                result.pages[*orphan].second=item;
+                orphan.reset();
+                continue;
+            }
+            orphan=result.pages.size();
+        }
+        result.pages.push_back({item,{}});
+    }
+    return result;
+}
+
 struct IslandWindow::Impl {
     HINSTANCE instance;
     Act act;
@@ -250,12 +321,21 @@ struct IslandWindow::Impl {
     std::optional<IslandMonitor> targetMonitor;
     IslandPresentation view;
     std::unique_ptr<WidgetCanvas> canvas;
+    std::unique_ptr<WidgetCanvas> motionCanvas;
+    std::shared_ptr<const WidgetBitmap> motionBitmap;
+    std::optional<island_motion::Key> motionPage;
+    std::uint64_t contentRevision = 0, motionRevision = 0;
+    float motionWidth = 0, motionHeight = 0;
+    unsigned motionDpi = 0;
     LayeredSurface surface;
+    unsigned surfaceLiveW = 0, surfaceLiveH = 0;
     WidgetBitmap bitmap;
     IslandShapeMask shapeMask;
     std::unique_ptr<Impl> preview;
     std::shared_ptr<const WidgetBitmap> cover;
-    std::string coverKey;
+    AuroraPalette aurora, auroraFrom;
+    double auroraLastFrame = 0, cardFadeAt = 0;
+    float auroraWave = 1;
     std::uint32_t accent = 0x30d158;
     bool expanded = false, hoverExpanded = false, hovered = false, suppressed = false, visible = false;
     int pressed = -1, hoverHit = -1;
@@ -311,22 +391,14 @@ struct IslandWindow::Impl {
         std::function<void()> shown{};
         std::function<void()> dismiss{};
         bool update = false;
+        std::shared_ptr<const WidgetBitmap> appIcon{}, faceIcon{};
+        bool faceRound = false;
+        unsigned burstCount = 1;
+        double pulseAt = 0;
     };
     std::optional<Notice> notice;
     bool notificationDetail = false;
     float notificationScroll = 0, notificationContentHeight = 0;
-    std::shared_ptr<const std::vector<IslandHistoryEntry>> history;
-    std::function<bool(std::uint64_t)> openHistoryEntry;
-    std::function<void(std::uint64_t)> deleteHistoryEntry;
-    float historyScroll = 0;
-    std::uint64_t historyDetail = 0;
-    float historyDetailScroll = 0, historyDetailHeight = 0;
-    struct HistoryAction {
-        WidgetRect bounds;
-        std::uint64_t id;
-        bool remove;
-    };
-    std::vector<HistoryAction> historyActions;
     std::vector<Notice> reminders;  // Newest first, at most MaxReminders.
     std::deque<Notice> queued;      // Notices waiting for the current one to finish.
     NotificationIconCache notificationIcons;
@@ -334,13 +406,23 @@ struct IslandWindow::Impl {
     bool deviceBatteryBrandColors = false;
     mutable std::string notificationDisplayStatus;
     std::function<bool()> notificationAllowed;
-    bool transientLayer = false;
+    bool transientLayer = false, verification = false, edgeSummoned = false, edgeRetreat = false;
+    bool sheenRunning = false;
+    ULONGLONG edgeLeaveAt = 0;
     int pageDirection = 0;          // +1 slides in from the right, -1 from the left.
     std::vector<WidgetRect> reminderRows;
     struct WorkspaceHit { WidgetRect rect; int action; std::optional<IslandTodo> todo; };
     struct WorkspaceWidgetHit { WidgetRect rect; dynamic_island::ExpandedWidget widget; };
     std::vector<WorkspaceHit> workspaceHits;
     std::vector<WorkspaceWidgetHit> workspaceWidgets;
+    std::function<void(double)> seekMedia;
+    std::function<void()> toggleFocusPause;
+    bool musicLyricsVisible = true;
+    bool musicSeekDragging = false;
+    double musicSeekPreview = 0.0;
+    bool spinVinyl = false;
+    float vinylAngleDeg = 0.f;
+    double vinylFrameAt = 0;
     // Calendar module: the shown month and selected day reset to today on
     // every expansion. Transitions are short time-based curves repainted by
     // CalendarTimer only while they run.
@@ -383,7 +465,7 @@ struct IslandWindow::Impl {
     ~Impl() { Stop(); }
 
     float ScaleFactor() const {
-        if(!sampleRendering)return Scale(display.size);
+        if(!sampleRendering)return IslandScale(display);
         // The large, strongest-bounce workspace can exceed the fixed preview
         // viewport mid-flight. Fit that foreground while keeping desktop size.
         return std::min({previewScale.x,936.f/std::max(1.f,width.x),284.f/std::max(1.f,height.x)});
@@ -399,6 +481,14 @@ struct IslandWindow::Impl {
         if(targetMonitor){info.rcMonitor=targetMonitor->bounds;info.rcWork=targetMonitor->work;info.dwFlags=targetMonitor->primary?MONITORINFOF_PRIMARY:0;return true;}
         return GetMonitorInfoW(MonitorFromPoint({0,0},MONITOR_DEFAULTTOPRIMARY),&info)!=FALSE;
     }
+    HMONITOR DisplayHandle() const {
+        return targetMonitor ? MonitorFromRect(&targetMonitor->bounds, MONITOR_DEFAULTTONEAREST)
+                             : MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    }
+    static unsigned DisplayDpi(HMONITOR monitor, unsigned fallback = 96) {
+        UINT x = 0, y = 0;
+        return monitor && SUCCEEDED(GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &x, &y)) && x ? x : fallback;
+    }
     bool Glass() const { return display.material == IslandMaterial::Liquid || display.material == IslandMaterial::Frosted; }
     bool Acrylic() const { return display.material == IslandMaterial::Acrylic; }
     bool AboveApplications() const { return display.topmost || transientLayer; }
@@ -408,61 +498,37 @@ struct IslandWindow::Impl {
         return display.expandedWidgets.size()!=1||display.expandedWidgets.front()!=dynamic_island::ExpandedWidget::Music;
     }
     struct WorkspaceGeometry { float width,height; };
-    // One row: retain each module's proportions, fitting the complete row on
-    // narrow displays rather than wrapping or squeezing individual contents.
-    static constexpr float WorkspacePad=18,WorkspaceTop=30,WorkspaceBottom=14,WorkspaceGap=18,ModuleHeight=144;
+    static constexpr float WorkspacePad=12,WorkspaceTop=13,ModuleHeight=144,CardHeight=156;
+    static constexpr float StackWidth=596,StackLeft=304;
+    static constexpr int StackDotHit=1100;
     static constexpr float TodoRowHeight=24,TodoListTop=28,TodoListBottom=ModuleHeight-20;
     static constexpr int TodoVisibleHitSlots=6;
-    float WidgetWidth(dynamic_island::ExpandedWidget value) const {
-        using W=dynamic_island::ExpandedWidget;
-        switch(value){case W::Music:return 232;case W::CalendarWeather:return display.calendarStyle==IslandCalendarStyle::ChineseAlmanac?IslandAlmanacWidth:300;
-        case W::Focus:return 130;case W::System:return 276;case W::Todos:return 232;case W::Clock:return 200;
-        case W::Countdown:return display.countdownStyle==IslandCountdownStyle::Standard?248.f:320.f;
-        case W::DeviceBattery:return 276;}
-        return 180;
-    }
-    float WidgetHeight(dynamic_island::ExpandedWidget value) const {
-        if(value==dynamic_island::ExpandedWidget::Countdown)
-            return display.countdownStyle==IslandCountdownStyle::Standard?208.f:144.f;
-        if(value==dynamic_island::ExpandedWidget::Focus)return 154.f;
-        return value==dynamic_island::ExpandedWidget::CalendarWeather&&display.calendarStyle==IslandCalendarStyle::ChineseAlmanac
-            ?208.f:ModuleHeight;
-    }
-    float WorkspaceHeight() const {
-        float result=ModuleHeight;
-        for(const auto item:display.expandedWidgets)result=std::max(result,WidgetHeight(item));
-        return result;
-    }
+    int rightStackPage=0, previousStackPage=0, stackDirection=1;
+    double rightStackAnim=0, sheenPhase=0;
+    ULONGLONG lastStackWheel=0;
+    IslandStack stack;
     float WorkspaceNaturalWidth() const {
-        const auto count=display.expandedWidgets.size();
-        if(!count)return 372;
-        float result=WorkspacePad*2+static_cast<float>(count-1)*WorkspaceGap;
-        for(const auto item:display.expandedWidgets)result+=WidgetWidth(item);
-        return result;
+        return display.expandedWidgets.size()>1?StackWidth:ExpandedWidth;
     }
     WorkspaceGeometry WorkspaceSize() const {
-        if(display.expandedWidgets.empty())return {372,WorkspaceTop+WorkspaceHeight()+WorkspaceBottom};
         const float desired=WorkspaceNaturalWidth();
         float available=CanvasWidth;
         MONITORINFO monitor{sizeof(monitor)};
         if(!sampleRendering&&ReadMonitor(monitor))
-            available=std::max(280.f,static_cast<float>(monitor.rcWork.right-monitor.rcWork.left)*96.f/
-                (static_cast<float>(dpi)*Scale(display.size))-24);
-        available=std::min(available,CanvasWidth);
+            available=std::max(1.f,static_cast<float>(monitor.rcWork.right-monitor.rcWork.left)*96.f/
+                static_cast<float>(CanvasDpi())-24);
         const float fit=std::min(1.f,available/desired);
-        return {desired*fit,WorkspaceTop+(WorkspaceHeight()+WorkspaceBottom)*fit};
-    }
-    float HistoryPanelWidth() const {
-        float available=CanvasWidth;
-        MONITORINFO monitor{sizeof(monitor)};
-        if(!sampleRendering&&ReadMonitor(monitor))
-            available=std::max(280.f,static_cast<float>(monitor.rcWork.right-monitor.rcWork.left)*96.f/
-                (static_cast<float>(dpi)*Scale(display.size))-24);
-        return std::min(HistoryWidth,std::min(available,CanvasWidth));
+        return {desired*fit,ExpandedHeight*fit};
     }
 
     void Targets() {
         shape.target=Attached()?1.f:0.f;
+        if (expanded && !notificationDetail) {
+            const auto oldAnchor=stack.anchor;
+            stack=ArrangeIslandStack(display.expandedWidgets,HasMedia());
+            rightStackPage=std::clamp(rightStackPage,0,std::max(0,static_cast<int>(stack.pages.size())-1));
+            if (oldAnchor!=stack.anchor) rightStackAnim=0;
+        }
         if (reminders.empty() && page == IslandPage::Reminder) page = IslandPage::Music;
         if (!homeSelectedExplicitly&&!Workspace() && !HasMedia() && page == IslandPage::Music && !reminders.empty()) page = IslandPage::Reminder;
         if (notificationDetail && notice) { width.target = PageWidth; height.target = PageHeight; }
@@ -474,11 +540,10 @@ struct IslandWindow::Impl {
             height.target = activeHud->kind == IslandHudKind::Volume ? 46.f : 36.f;
         }
         else if (expanded && page == IslandPage::Reminder) { width.target = PageWidth; height.target = ReminderHeight; }
-        else if (expanded && page == IslandPage::History) { width.target = HistoryPanelWidth(); height.target = HistoryHeight; }
         else if (expanded) {
             const auto size=WorkspaceSize();
-            width.target=Workspace()?size.width:ExpandedWidth;
-            height.target=Workspace()?size.height:ExpandedHeight;
+            width.target=size.width;
+            height.target=size.height;
         }
         else if (HasMedia()) {
             width.target = CompactWidth + (hovered ? HoverGrowWidth : 0);
@@ -495,16 +560,15 @@ struct IslandWindow::Impl {
         }
         presence.target = Wanted() ? 1.f : 0.f;
         const bool idle = display.autoHide && GetTickCount64() >= std::max(activeUntil, automaticActiveUntil);
-        tuck.target = idle && !hovered && !expanded && !notice && !activeHud ? 1.f : 0.f;
+        tuck.target = (idle || edgeRetreat) && !edgeSummoned && !hovered && !expanded && !notice && !activeHud ? 1.f : 0.f;
     }
     island_motion::Key ContentKey() const {
         using B = island_motion::Body;
         if (notice && (!expanded || notificationDetail))
             return {notificationDetail ? B::Detail : B::Notice, notice->id, notice->time};
         if (expanded) {
-            if (page == IslandPage::History) return {B::History, {}, {}, historyDetail};
             if (page == IslandPage::Reminder) return {B::Reminders};
-            if (Workspace()) return {B::Widgets};
+            if (Workspace()) return {B::Widgets,{}, {},stack.anchor?1+static_cast<std::uint64_t>(*stack.anchor):0};
             return {B::Music, view.media.id, view.media.title};
         }
         if (activeHud) return {activeHud->kind == IslandHudKind::Volume ? B::Volume :
@@ -517,7 +581,14 @@ struct IslandWindow::Impl {
         return activeHud && activeHud->kind == IslandHudKind::Volume && !activeHud->active &&
             std::isfinite(activeHud->value) ? std::clamp(activeHud->value, 0.f, 1.f) : 0.f;
     }
+    void InvalidateContent() { ++contentRevision; }
+    void DropMotionContent() {
+        motionBitmap.reset();
+        motionCanvas.reset();
+        motionPage.reset();
+    }
     void ResetContent() {
+        DropMotionContent();
         departing.reset();
         pageKey.reset();
         reveal = {};
@@ -525,6 +596,20 @@ struct IslandWindow::Impl {
         pageDirection = 0;
         squeeze.Snap(1.f);
         volume.Set(VolumeLevel());
+    }
+    // Both the preview and the live DIB can be larger than the displayed
+    // island. Never crossfade or export the unpainted padding.
+    WidgetBitmap DisplayedFrame() const {
+        const auto* src = sampleRendering ? bitmap.pixels.data() : static_cast<const std::uint32_t*>(surface.Pixels());
+        if (!src) return {};
+        const auto stride = sampleRendering ? bitmap.width : surface.Width();
+        WidgetBitmap frame;
+        frame.width = sampleRendering ? std::min(bitmap.width, static_cast<unsigned>(Px(drawnWidth))) : surfaceLiveW;
+        frame.height = sampleRendering ? std::min(bitmap.height, static_cast<unsigned>(Px(drawnHeight))) : surfaceLiveH;
+        frame.pixels.resize(static_cast<std::size_t>(frame.width) * frame.height);
+        for (std::size_t row = 0; row < frame.height; ++row)
+            std::copy_n(src + row * stride, frame.width, frame.pixels.data() + row * frame.width);
+        return frame;
     }
     void ChangeContent() {
         auto next = ContentKey();
@@ -536,15 +621,7 @@ struct IslandWindow::Impl {
         // interruption takes the composite, never an expired notice's
         // callbacks or a list of old renderers. Same-key updates stay live.
         if (pageKey && (surface.Pixels() || (sampleRendering && !bitmap.pixels.empty()))) {
-            auto previous = std::make_shared<WidgetBitmap>();
-            const auto* src = sampleRendering ? bitmap.pixels.data() : static_cast<const std::uint32_t*>(surface.Pixels());
-            const auto stride = sampleRendering ? bitmap.width : surface.Width();
-            previous->width = sampleRendering ? std::min(bitmap.width, static_cast<unsigned>(Px(drawnWidth))) : surface.Width();
-            previous->height = sampleRendering ? std::min(bitmap.height, static_cast<unsigned>(Px(drawnHeight))) : surface.Height();
-            previous->pixels.resize(static_cast<std::size_t>(previous->width) * previous->height);
-            for (std::size_t row = 0; row < previous->height; ++row)
-                std::copy_n(src + row * stride, previous->width, previous->pixels.data() + row * previous->width);
-            departing = std::move(previous);
+            departing = std::make_shared<WidgetBitmap>(DisplayedFrame());
             changedAt = frameSeconds;
             // Do not rescale a row of independent widgets during overshoot.
             pageZoom = next.body != island_motion::Body::Widgets && pageDirection == 0;
@@ -602,13 +679,18 @@ struct IslandWindow::Impl {
         return animate != FALSE;
     }
     bool SubFrameActive() const {
-        return animating || calendarAnimActive || clockFlipAnimActive ||
-            (BarsShown() && (Rolling() || (notice && notice->voiceCaption)));
+        return animating || rightStackAnim>0 || calendarAnimActive || clockFlipAnimActive ||
+            ((auroraWave < 1 || cardFadeAt > 0) && SheenVisible()) ||
+            (BarsShown() && FastPlaybackFrames());
     }
     void SyncFrameClock() {
         if (!hwnd) return;
+        // Resume from the captured colours, excluding time spent in a spring or stack slide.
+        if (animating || motionBitmap || rightStackAnim) auroraLastFrame = 0;
         if (SubFrameActive()) {
-            clock.Start(hwnd, FrameMessage);
+            // Start resets the pending latch. Do not restart a running clock
+            // during a calendar, playback or flip repaint inside OnFrame.
+            if (!clock.Running()) clock.Start(hwnd, FrameMessage);
         } else {
             clock.Pause();
         }
@@ -616,13 +698,16 @@ struct IslandWindow::Impl {
     // Starts or continues the spring animation toward the current targets.
     void Animate() {
         if (!hwnd) return;
+        // Page, display, HUD, notice and expansion changes enter here.
+        // VBlank samples call Frame() directly and reuse the same content.
+        InvalidateContent();
         Targets();
         if (presence.target > 0 && (!visible || !IsWindowVisible(hwnd))) {
             ResetContent();
-            // Appear as a small droplet that springs open, like the iOS island.
-            width.Snap(width.target * .5f);
-            height.Snap(height.target * .72f);
-            presence.Snap(0);
+            // An edge summon already has an entrance along the tuck axis.
+            width.Snap(width.target * (edgeSummoned ? 1.f : .5f));
+            height.Snap(height.target * (edgeSummoned ? 1.f : .72f));
+            presence.Snap(edgeSummoned ? 1.f : 0.f);
             Targets();  // Snap() also moved the targets.
             Show(true);
         }
@@ -632,8 +717,12 @@ struct IslandWindow::Impl {
         if (!animating) { animating = true; SyncFrameClock(); }
         Frame(true);
     }
+    bool EdgeRetreatComplete() const {
+        return edgeRetreat && tuck.x >= .985f && !expanded && !notice && !activeHud;
+    }
     void Settle() {
         if (!hwnd) return;
+        rightStackAnim=0;
         Targets();
         width.Snap(width.target);
         height.Snap(height.target);
@@ -643,11 +732,22 @@ struct IslandWindow::Impl {
         if (!suppressed) pageKey = ContentKey();
         shape.Snap(shape.target);
         StopClock();
+        if (EdgeRetreatComplete()) {
+            // ConfigureIsland can synchronously suppress the window. Restore
+            // the resident position only after relinquishing the overlay.
+            edgeRetreat = false;
+            SyncNoticeLayer();
+            if (!display.autoHide) tuck.Snap(0.f);
+            CheckForeground();
+            if (suppressed) return;
+            Pulse();
+        }
         if (presence.x <= 0) { Show(false); return; }
         if (!visible || !IsWindowVisible(hwnd)) Show(true);
         Place();
     }
     void StopClock() {
+        DropMotionContent();
         animating = false;
         SyncFrameClock();
         trajectory.clear();
@@ -662,7 +762,7 @@ struct IslandWindow::Impl {
     static constexpr float TrajectoryStepMs = 2;
     struct Motion { float x[6], v[6]; };
     std::vector<Motion> trajectory;
-    LONGLONG trajectoryStart = 0;
+    LONGLONG trajectoryStart = 0, glassTimelineStart = 0;
     float trajectoryTargets[6]{};
     IslandAnimationSpeed trajectorySpeed=IslandAnimationSpeed::Normal;
     IslandBounce trajectoryBounce=IslandBounce::Normal;
@@ -678,9 +778,19 @@ struct IslandWindow::Impl {
     // display, as the glass counts it. (DWM's timing info follows the fastest
     // monitor, 180 Hz next to a 100 Hz island, and was off by up to 8 ms.)
     void InvalidateDisplayTiming() {
+        clock.InvalidateDisplay();
+        keyframes.clear();  // Reproject the trajectory at the new monitor origin and DPI.
         refreshMonitor = nullptr;
         refreshPeriod = 0;
         refreshRetryAt = 0;
+    }
+    void ResetDisplay(unsigned nextDpi) {
+        dpi = nextDpi;
+        InvalidateDisplayTiming();
+        ResetContent();
+        shapeMask.Reset();
+        DetachGlass();
+        if (Acrylic()) ForgetAcrylicWindow(hwnd);
     }
     LONGLONG NextDisplayQpc() {
         LARGE_INTEGER now{};
@@ -720,6 +830,7 @@ struct IslandWindow::Impl {
         const smooth::Spring curves[]{
             SizeCurve(width, display), SizeCurve(height, display),
             MotionCurve(smooth::Feedback, display),
+            // Sink (omega 24, zeta 1) stays critical at every bounce setting.
             MotionCurve(tuck.target > 0 ? smooth::Sink : smooth::Panel, display),
             MotionCurve(squeeze.target < 1.f ? smooth::Feedback : smooth::Bounce, display),
             MotionCurve(smooth::Follow, display)};
@@ -733,6 +844,7 @@ struct IslandWindow::Impl {
         }
         const int steps = static_cast<int>(std::ceil(end * 1000.f / TrajectoryStepMs));
         trajectory.reserve(static_cast<std::size_t>(steps) + 1);
+        float maxWidth = width.target, maxHeight = height.target, maxSqueeze = 1.f;
         for (int n = 0; n <= steps; ++n) {
             const float dt = static_cast<float>(n) * TrajectoryStepMs / 1000.f;
             Motion m{};
@@ -743,8 +855,15 @@ struct IslandWindow::Impl {
                 m.x[i] = point.value;
                 m.v[i] = point.velocity;
             }
+            maxWidth = std::max(maxWidth, m.x[0]);
+            maxHeight = std::max(maxHeight, m.x[1]);
+            maxSqueeze = std::max(maxSqueeze, m.x[4]);
             trajectory.push_back(m);
         }
+        // Reserve the bounce envelope once, including independently interpolated
+        // squeeze. A notice can overshoot its target just like a full workspace.
+        canvasWidth = std::max(canvasWidth, std::min(CanvasWidth, std::ceil(maxWidth * maxSqueeze + 4.f)));
+        canvasHeight = std::max(canvasHeight, std::min(CanvasHeight, std::ceil(maxHeight * maxSqueeze + 4.f)));
         sampled = trajectory.front();
     }
     double TrajectoryIndex(LONGLONG at) const {
@@ -775,6 +894,12 @@ struct IslandWindow::Impl {
         bool retarget = !untouched || trajectorySpeed!=display.animationSpeed || trajectoryBounce!=display.bounce;
         for (int i = 0; i < 6; ++i) retarget |= s[i]->target != trajectoryTargets[i];
         if (retarget) BuildTrajectory(shownAt);
+        if (EdgeRetreatComplete()) {
+            // The rest of the size/content trajectory is now off screen.
+            // Settle also handles reduced motion and explicit verification.
+            Settle();
+            return;
+        }
         const bool done = TrajectoryIndex(shownAt) >= static_cast<double>(trajectory.size() - 1);
         if (done && !contentMoving) {
             StopClock();
@@ -798,10 +923,33 @@ struct IslandWindow::Impl {
                (!expanded ? !HasCompactWidgets() :
                 page == IslandPage::Music && (!Workspace()||dynamic_island::HasExpandedWidget(display.expandedWidgets,dynamic_island::ExpandedWidget::Music)));
     }
+    bool FastPlaybackFrames() const {
+        return spinVinyl || Rolling() || (notice && notice->voiceCaption);
+    }
+    bool SheenVisible() const {
+        return display.glowStyle != IslandGlowStyle::None &&
+               visible && expanded && !suppressed && !verification && !sampleRendering && !notificationDetail &&
+               !notice && page==IslandPage::Music && !display.expandedWidgets.empty();
+    }
     void Pulse() {
         if (!hwnd) return;
+        // Repeated media updates must not postpone the next highlight tick.
+        const bool sheen = SheenVisible() && Animations();
+        if (!sheen || display.glowStyle != IslandGlowStyle::Aurora) {
+            auroraWave = 1;
+            cardFadeAt = 0;
+        }
+        if (sheen) {
+            if (!sheenRunning) sheenRunning=SetTimer(hwnd,SheenTimer,40,nullptr)!=0;
+        } else {
+            if (sheenRunning) KillTimer(hwnd,SheenTimer);
+            sheenRunning=false;
+        }
+        spinVinyl = expanded && !notificationDetail && HasMedia() && display.musicStyle == IslandMusicStyle::Vinyl &&
+            BarsShown() && Animations();
+        if (!spinVinyl) vinylFrameAt = 0;
         if (BarsShown()) {
-            if (Rolling() || (notice && notice->voiceCaption)) {
+            if (FastPlaybackFrames()) {
                 KillTimer(hwnd, BarsTimer);
             } else {
                 SetTimer(hwnd, BarsTimer, 80, nullptr);
@@ -870,8 +1018,8 @@ struct IslandWindow::Impl {
         Place();
         EnsureLayerOrder(true, true);
     }
-    bool Place() {
-        if (!hwnd || !canvas || !visible) return false;
+    bool Place(bool primeEdge = false) {
+        if (!hwnd || !canvas || (!visible && !primeEdge)) return false;
         MONITORINFO info{sizeof(info)};
         if (!ReadMonitor(info)) return false;
         // Centre on the composed bitmap so every animation frame stays symmetric.
@@ -886,7 +1034,7 @@ struct IslandWindow::Impl {
         const float tucked = static_cast<float>(info.rcMonitor.top + Px(TuckedSliver) - liveHeight);
         POINT at{center - liveWidth / 2,
                  static_cast<LONG>(std::lround(shown + (tucked - shown) * std::clamp(tuck.x, 0.f, 1.2f)))};
-        if (!Draw(&at, true, liveWidth, liveHeight)) return false;
+        if (!Draw(&at, &info, liveWidth, liveHeight)) return false;
         const auto opacity = static_cast<BYTE>(std::lround(std::clamp(presence.x, 0.f, 1.f) * 255));
         const RECT dirtyRect{0, 0, liveWidth, liveHeight};
         if (!surface.Compose(hwnd, at, {liveWidth, liveHeight}, {}, opacity, animating ? nullptr : &dirtyRect)) return false;
@@ -931,6 +1079,10 @@ struct IslandWindow::Impl {
             keyframes.push_back(k);
             shapeFrames.push_back(mix);
         }
+        // The material engine copies samples only when start or count changes.
+        // Two retargets in one VBlank may reuse both vectors and the same QPC.
+        glassTimelineStart = trajectoryStart;
+        if (glassTimelineStart == lastGlass.timelineStart) ++glassTimelineStart;
         return true;
     }
     // Glass follows the capsule's live size, radius and fade.
@@ -949,18 +1101,15 @@ struct IslandWindow::Impl {
         p.cornerRadius = Radius() * scale;
         p.opacityEnabled = 1;
         p.opacity = std::clamp(presence.x, 0.f, 1.f);
-        // Frosted glass disables interaction input in the material worker. Keep
-        // a stable sentinel so pointer motion over the island cannot turn into
-        // a stream of identical visual material updates while it is expanding.
-        if (p.frosted) { p.contactX = -.62f; p.contactY = -.85f; }
-        else MaterialContact(hwnd, LiveWidth() * scale, LiveHeight() * scale, dpi, p.contactX, p.contactY);
         const bool timeline = animating && trajectory.size() > 1 && p.reducedMotion == 0 &&
             (!keyframes.empty() || BuildKeyframes());
+        // The glass worker owns the trajectory. Resume liquid pointer tracking
+        // on the first settled frame rather than waking it for each UI sample.
+        if (p.frosted || timeline) {
+            p.contactX = lastGlass.size ? lastGlass.contactX : -.62f;
+            p.contactY = lastGlass.size ? lastGlass.contactY : -.85f;
+        } else MaterialContact(hwnd, LiveWidth() * scale, LiveHeight() * scale, dpi, p.contactX, p.contactY);
         if (timeline) {
-            // Radius, opacity and shape are sampled from the immutable timeline
-            // by the glass worker. Keep the scalar sentinel stable so frosted
-            // glass does not wake that worker once per UI frame for values it
-            // deliberately ignores.
             p.islandShape = 0;
             // Repeated unchanged while the motion runs; the glass plays it.
             const auto& k = keyframes.front();
@@ -971,10 +1120,10 @@ struct IslandWindow::Impl {
             p.timeline = keyframes.data();
             p.timelineCount = static_cast<std::uint32_t>(keyframes.size());
             p.timelineStepMs = TrajectoryStepMs;
-            p.timelineStart = trajectoryStart;
+            p.timelineStart = glassTimelineStart;
             p.islandShapeTimeline=shapeFrames.data();
         }
-        if (timeline && p.frosted && lastGlass.owner == p.owner &&
+        if (timeline && lastGlass.frosted == p.frosted && lastGlass.owner == p.owner &&
             lastGlass.timeline == p.timeline && lastGlass.timelineCount == p.timelineCount &&
             lastGlass.timelineStepMs == p.timelineStepMs && lastGlass.timelineStart == p.timelineStart &&
             lastGlass.islandShapeTimeline == p.islandShapeTimeline) {
@@ -991,8 +1140,8 @@ struct IslandWindow::Impl {
 
     float Expansion() const {
         const float full=notificationDetail?PageHeight:
-            page==IslandPage::History?HistoryHeight:page==IslandPage::Reminder?ReminderHeight:
-            Workspace()&&page==IslandPage::Music?WorkspaceSize().height:ExpandedHeight;
+            page==IslandPage::Reminder?ReminderHeight:
+            WorkspaceSize().height;
         return std::clamp((height.x - CompactHeight) / (full - CompactHeight), 0.f, 1.f);
     }
     void FadeImage(const std::shared_ptr<const WidgetBitmap>& image, WidgetRect r, float radius, float alpha) {
@@ -1212,66 +1361,167 @@ struct IslandWindow::Impl {
         Triangle(*canvas, cx - (left ? 6.f : -6.f), cy, 10, 15, left, alpha);
         Triangle(*canvas, cx + (left ? 6.f : -6.f), cy, 10, 15, left, alpha);
     }
-    void Expanded(float w, float alpha) {
+    static WidgetRect MusicContent(WidgetRect card) {
+        return {card.x, card.y + 6.f, card.width, ModuleHeight};
+    }
+    static WidgetRect MusicArtwork(WidgetRect card, bool solo) {
+        const float size = solo ? 62.f : 58.f;
+        return {card.x + 12.f, card.y + 11.f, size, size};
+    }
+    void DrawMusicCard(WidgetRect card, float alpha, bool solo, std::uint32_t tint, std::vector<WorkspaceHit>& hits) {
         if (alpha <= .01f) return;
+        auto& c = *canvas;
+        const float cx = card.x + card.width / 2.f;
         if (!HasMedia()) {
-            canvas->Text(view.english ? L"Nothing playing" : L"暂无播放内容", {18, 54, w - 36, 24}, 16,
-                         0xffffff, .88f * alpha, WidgetTextWeight::Semibold, WidgetTextAlign::Center);
-            canvas->Text(view.english ? L"Play music to see controls and lyrics" : L"播放音乐后显示控制与歌词", {18, 84, w - 36, 20}, 12,
-                         0xa1a1a6, alpha, WidgetTextWeight::Normal, WidgetTextAlign::Center);
+            const float ny = card.y + (solo ? 48.f : 46.f);
+            c.AnnularSector(cx, ny, 0, 22, 0, 360, 0xffffff, .07f * alpha);
+            c.AnnularSector(cx, ny, 21, 22, 0, 360, 0xffffff, .12f * alpha);
+            c.Line(cx + 3.5f, ny - 12, cx + 3.5f, ny + 7, 0xffffff, .78f * alpha, 1.8f);
+            c.Line(cx + 3.5f, ny - 12, cx + 11.f, ny - 8.5f, 0xffffff, .78f * alpha, 1.8f);
+            c.AnnularSector(cx - 1.f, ny + 8, 0, 4.5f, 0, 360, 0xffffff, .78f * alpha);
+            c.Text(view.english ? L"Nothing playing" : L"\u6682\u65e0\u64ad\u653e\u5185\u5bb9",
+                   {card.x + 12, card.y + 82, card.width - 24, 22}, 13.5f,
+                   0xffffff, .90f * alpha, WidgetTextWeight::Semibold, WidgetTextAlign::Center);
+            c.Text(view.english ? L"Play music to see controls and lyrics" : L"\u64ad\u653e\u97f3\u4e50\u540e\u663e\u793a\u63a7\u5236\u4e0e\u6b4c\u8bcd",
+                   {card.x + 12, card.y + 106, card.width - 24, 18}, 11.f,
+                   0xffffff, .65f * alpha, WidgetTextWeight::Normal, WidgetTextAlign::Center);
             return;
         }
         const auto& media = view.media;
-        FadeImage(cover, {18, 18, 58, 58}, 12, alpha);
-        const float textWidth = w - 88 - 52;
-        canvas->Text(FitWeightedText(*canvas, media.title, textWidth, 15, WidgetTextWeight::Semibold), {88, 22, textWidth, 22}, 15,
-                     0xffffff, alpha, WidgetTextWeight::Semibold);
-        const WidgetRect below{88, 66, textWidth, 18};
-        if (ShowLyric()) Lyric({88, 46, textWidth, 20}, 12.5f, 0xe5e5ea, alpha, &below);
-        else canvas->Text(FitWeightedText(*canvas, media.artist, textWidth, 12.5f, WidgetTextWeight::Normal), {88, 46, textWidth, 20}, 12.5f,
-                     0xa1a1a6, alpha);
-        Bars(w - 18 - 5 * 3 - 4 * 2.5f, 58, 26, 5, 3, 2.5f, alpha);
-        const auto elapsed = Duration(static_cast<unsigned>(std::max(0.0, media.position)));
-        const auto remaining = L"-" + Duration(static_cast<unsigned>(std::max(0.0, media.duration - media.position)));
-        canvas->Text(elapsed, {18, 89, 42, 16}, 11, 0xffffff, .6f * alpha);
-        canvas->Text(remaining, {w - 60, 89, 42, 16}, 11, 0xffffff, .6f * alpha, WidgetTextWeight::Normal,
-                     WidgetTextAlign::Right);
-        const float barLeft = 64, barWidth = w - 128;
-        canvas->Rounded({barLeft, 95, barWidth, 4}, 2, 0xffffff, .12f * alpha);
-        const float fraction = media.duration > 0 ? static_cast<float>(std::clamp(media.position / media.duration, 0.0, 1.0)) : 0;
-        if (fraction > 0) canvas->Rounded({barLeft, 95, std::max(4.f, barWidth * fraction), 4}, 2, accent, alpha);
-        const float cx = w / 2;
-        Control(1, cx - 72, 128, alpha);
-        Control(2, cx, 128, alpha);
-        Control(3, cx + 72, 128, alpha);
-    }
-    void Navigation(float w,float alpha) {
-        if(alpha<=.01f)return;
-        auto& c=*canvas;
-        (void)w;
-        c.ImageResource(IslandMarkResource,{18,6,16,16});
-        float next=46,active=26;
-        if (history) {
-            const float cx = next + 8;
-            const float opacity = (page == IslandPage::History || hoverHit == HistoryTabHit ? 1.f : .48f) * alpha;
-            c.AnnularSector(cx, 14, 6, 7.5f, 0, 360, 0xffffff, opacity);
-            c.Line(cx, 10, cx, 14.5f, 0xffffff, opacity, 1.35f);
-            c.Line(cx, 14.5f, cx + 3.3f, 16.6f, 0xffffff, opacity, 1.35f);
-            if (page == IslandPage::History) active = cx;
+        const float pad = 12.f;
+        const float innerX = card.x + pad;
+        const float innerW = card.width - pad * 2.f;
+        const WidgetRect artRect = MusicArtwork(card, solo);
+        const float artSize = artRect.width;
+        hits.push_back({artRect, MusicArtHit, {}});
+        if (cover && display.glowStyle == IslandGlowStyle::Aurora)
+            c.RadialGlow(artRect.x + artSize * .5f, artRect.y + artSize * .5f,
+                         artSize * 1.18f, artSize * .88f, tint, .03f * alpha);
+        if (display.musicStyle == IslandMusicStyle::Vinyl) {
+            const float vx = artRect.x + artSize * .5f;
+            const float vy = artRect.y + artSize * .5f;
+            const float vr = artSize * .5f;
+            c.AnnularSector(vx, vy, 0, vr, 0, 360, 0x111216, .95f * alpha);
+            c.AnnularSector(vx, vy, vr * .86f, vr * .89f, 0, 360, 0xffffff, .08f * alpha);
+            c.AnnularSector(vx, vy, vr * .70f, vr * .73f, 0, 360, 0xffffff, .06f * alpha);
+            c.AnnularSector(vx, vy, vr * .55f, vr * .57f, 0, 360, 0xffffff, .07f * alpha);
+            if (spinVinyl) {
+                const double now = Seconds();
+                if (vinylFrameAt > 0)
+                    vinylAngleDeg = static_cast<float>(std::fmod(vinylAngleDeg + std::min(.1, now - vinylFrameAt) * 36., 360.));
+                vinylFrameAt = now;
+            }
+            const float angleDeg = vinylAngleDeg;
+            c.AnnularSector(vx, vy, vr * .60f, vr * .85f, angleDeg, 38.f, 0xffffff, .14f * alpha);
+            c.AnnularSector(vx, vy, vr * .60f, vr * .85f, angleDeg + 180.f, 28.f, 0xffffff, .10f * alpha);
+            const float centerSize = artSize * .54f;
+            FadeImage(cover, {vx - centerSize * .5f, vy - centerSize * .5f, centerSize, centerSize}, centerSize * .5f, alpha);
+            c.AnnularSector(vx, vy, 0, 2.2f, 0, 360, 0x14151a, .9f * alpha);
+            const float px = vx + vr * .86f, py = vy - vr * .84f;
+            const float tipX = media.playing ? vx + vr * .46f : vx + vr * .78f;
+            const float tipY = media.playing ? vy + vr * .18f : vy - vr * .10f;
+            c.Line(px, py, tipX, tipY, 0xd8dbe2, .85f * alpha, 1.4f);
+            c.AnnularSector(px, py, 0, 2.8f, 0, 360, 0xffffff, .75f * alpha);
+            if (hoverHit == MusicArtHit) {
+                c.AnnularSector(vx, vy, vr - 1.2f, vr, 0, 360, 0xffffff, .35f * alpha);
+            }
+        } else {
+            FadeImage(cover, artRect, 12.f, alpha);
+            const bool artHot = hoverHit == MusicArtHit;
+            c.StrokeRounded(artRect, 12.f, 0xffffff, (artHot ? .38f : .14f) * alpha, artHot ? 1.5f : 1.f);
         }
-        c.Rounded({active-3,26,6,1},.5f,0xffffff,.65f*alpha);
-    }
-    void DrawHistoryDelete(WidgetRect r,int hit,float alpha) {
-        auto& c=*canvas;const bool hot=hoverHit==hit;
-        if(hot)c.Rounded(r,5,0xffffff,.085f*alpha);
-        const float cx=r.x+r.width/2,cy=r.y+r.height/2,ink=(hot?.92f:.38f)*alpha;
-        c.Line(cx-5,cy-3,cx+5,cy-3,0xffffff,ink,1.1f);
-        c.Line(cx-2,cy-5,cx+2,cy-5,0xffffff,ink,1.1f);
-        c.Line(cx-4,cy-1,cx-3.2f,cy+5,0xffffff,ink,1.1f);
-        c.Line(cx+4,cy-1,cx+3.2f,cy+5,0xffffff,ink,1.1f);
-        c.Line(cx-3.2f,cy+5,cx+3.2f,cy+5,0xffffff,ink,1.1f);
-        c.Line(cx-1.3f,cy-1,cx-1.3f,cy+3,0xffffff,ink,.8f);
-        c.Line(cx+1.3f,cy-1,cx+1.3f,cy+3,0xffffff,ink,.8f);
+        const bool lyricRow = musicLyricsVisible && media.lyrics && !media.lyrics->empty();
+        const float textTop = card.y + (lyricRow ? 12.f : (solo ? 22.f : 20.f));
+        const float barsW = 5.f * 2.5f + 4.f * 2.f;
+        const float rightEdge = card.x + card.width - pad;
+        float topRightReserved = barsW + 6.f;
+        Bars(rightEdge - barsW, textTop + 16.f, 13.f, 5, 2.5f, 2.f, alpha);
+        if (!media.sourceName.empty() || media.sourceCount > 1) {
+            std::wstring label = media.sourceName.empty() ? (view.english ? L"Media" : L"媒体") : media.sourceName;
+            if (media.sourceCount > 1) {
+                const std::wstring suffix = L" \u21C4";
+                label = FitWeightedText(c, label, 80.f - c.MeasureText(suffix, 9.f, WidgetTextWeight::Medium),
+                                        9.f, WidgetTextWeight::Medium) + suffix;
+            }
+            const float pillTextW = c.MeasureText(label, 9.f, WidgetTextWeight::Medium);
+            const float pillW = std::min(92.f, std::max(34.f, pillTextW + 12.f));
+            const WidgetRect pillRect{rightEdge - barsW - 6.f - pillW, textTop + 1.f, pillW, 17.f};
+            const bool pillHot = hoverHit == MusicSourceHit;
+            c.Rounded(pillRect, 8.5f, 0xffffff, (pillHot ? .18f : .08f) * alpha);
+            c.StrokeRounded(pillRect, 8.5f, 0xffffff, .12f * alpha, .8f);
+            c.Text(FitWeightedText(c, label, pillW - 10.f, 9.f, WidgetTextWeight::Medium),
+                   pillRect, 9.f, 0xffffff, .86f * alpha, WidgetTextWeight::Medium, WidgetTextAlign::Center);
+            hits.push_back({pillRect, MusicSourceHit, {}});
+            topRightReserved += pillW + 6.f;
+        }
+        const float textX = artRect.x + artSize + 11.f;
+        const float fullTextW = rightEdge - textX;
+        const float titleW = fullTextW - topRightReserved;
+        c.Text(FitWeightedText(c, media.title, titleW, solo ? 14.5f : 13.5f, WidgetTextWeight::Semibold),
+               {textX, textTop, titleW, 19.f}, solo ? 14.5f : 13.5f,
+               0xffffff, alpha, WidgetTextWeight::Semibold);
+        c.Text(FitWeightedText(c, media.artist, fullTextW, solo ? 12.f : 11.f, WidgetTextWeight::Normal),
+               {textX, textTop + 21.f, fullTextW, 16.f}, solo ? 12.f : 11.f,
+               0xffffff, .62f * alpha, WidgetTextWeight::Normal);
+        if (lyricRow && ShowLyric()) {
+            Lyric({textX, card.y + 51.f, fullTextW, 16.f}, solo ? 11.f : 10.5f, 0xeef2ff, .86f * alpha);
+        }
+        const double curPos = musicSeekDragging ? musicSeekPreview : Position();
+        const double dur = media.duration;
+        const float fraction = dur > 0 ? static_cast<float>(std::clamp(curPos / dur, 0.0, 1.0)) : 0.f;
+        const float barCy = card.y + 86.f;
+        const float timeWidth = dur >= 6000. ? 48.f : 34.f;
+        const float barX = innerX + timeWidth + 5.f;
+        const float barW = innerW - 2.f * (timeWidth + 5.f);
+        const bool seekHot = (hoverHit == MusicSeekHit || musicSeekDragging) && CanSeek();
+        const float barH = seekHot ? 5.5f : 3.f;
+        const float timeAlpha = (musicSeekDragging ? .85f : .65f) * alpha;
+        c.Text(Duration(static_cast<unsigned>(std::max(0.0, curPos))),
+               {innerX, barCy - 7.f, timeWidth, 14.f}, 9.5f, 0xffffff, timeAlpha);
+        c.Text(dur > 0 ? L"-" + Duration(static_cast<unsigned>(std::max(0.0, dur - curPos))) : L"--:--",
+               {rightEdge - timeWidth, barCy - 7.f, timeWidth, 14.f}, 9.5f, 0xffffff, timeAlpha,
+               WidgetTextWeight::Normal, WidgetTextAlign::Right);
+        c.Rounded({barX, barCy - barH * .5f, barW, barH}, barH * .5f, 0xffffff, (seekHot ? .22f : .14f) * alpha);
+        if (fraction > 0.f) {
+            c.Rounded({barX, barCy - barH * .5f, std::max(barH, barW * fraction), barH}, barH * .5f, accent, alpha);
+        }
+        if (seekHot) {
+            const float knobX = barX + barW * fraction;
+            c.AnnularSector(knobX, barCy, 0, 7.5f, 0, 360, accent, .28f * alpha);
+            c.AnnularSector(knobX, barCy, 0, 5.f, 0, 360, 0xffffff, alpha);
+        }
+        hits.push_back({{barX, barCy - 10.f, barW, 20.f}, CanSeek() ? MusicSeekHit : 299, {}});
+        const float ctrlCy = card.y + 116.f;
+        // Primary Play/Pause circular pill button
+        const WidgetRect playRect{cx - 17.f, ctrlCy - 17.f, 34.f, 34.f};
+        c.Rounded(playRect, 17.f, 0xffffff, (hoverHit == 2 ? .26f : .16f) * alpha);
+        if (media.playing) {
+            c.Rounded({cx - 5.f, ctrlCy - 7.f, 3.6f, 14.f}, 1.5f, 0xffffff, alpha);
+            c.Rounded({cx + 1.4f, ctrlCy - 7.f, 3.6f, 14.f}, 1.5f, 0xffffff, alpha);
+        } else {
+            Triangle(c, cx + 1.2f, ctrlCy, 11.f, 14.f, false, alpha);
+        }
+        hits.push_back({{cx - 18.f, ctrlCy - 18.f, 36.f, 36.f}, 2, {}});
+        // Previous / Next
+        const float spacing = solo ? 72.f : 46.f;
+        const float prevX = cx - spacing, nextX = cx + spacing;
+        if (hoverHit == 1) c.Rounded({prevX - 15.f, ctrlCy - 15.f, 30.f, 30.f}, 15.f, 0xffffff, .14f * alpha);
+        Triangle(c, prevX - 3.5f, ctrlCy, 7.f, 10.5f, true, alpha);
+        Triangle(c, prevX + 3.5f, ctrlCy, 7.f, 10.5f, true, alpha);
+        hits.push_back({{prevX - 16.f, ctrlCy - 16.f, 32.f, 32.f}, 1, {}});
+        if (hoverHit == 3) c.Rounded({nextX - 15.f, ctrlCy - 15.f, 30.f, 30.f}, 15.f, 0xffffff, .14f * alpha);
+        Triangle(c, nextX - 3.5f, ctrlCy, 7.f, 10.5f, false, alpha);
+        Triangle(c, nextX + 3.5f, ctrlCy, 7.f, 10.5f, false, alpha);
+        hits.push_back({{nextX - 16.f, ctrlCy - 16.f, 32.f, 32.f}, 3, {}});
+        // Lyrics toggle pill
+        const float lyrX = std::min(rightEdge - 24.f, nextX + 30.f);
+        const WidgetRect lyrRect{lyrX, ctrlCy - 11.f, 24.f, 22.f};
+        const bool lyrActive = musicLyricsVisible && media.lyrics != nullptr;
+        const bool lyrHot = hoverHit == MusicLyricsHit;
+        c.Rounded(lyrRect, 7.f, lyrActive ? accent : 0xffffff, (lyrActive ? (lyrHot ? .34f : .24f) : (lyrHot ? .14f : .06f)) * alpha);
+        c.Text(view.english ? L"L" : L"\u8bcd", lyrRect, 10.5f, 0xffffff, (lyrActive ? .96f : (musicLyricsVisible ? .62f : .38f)) * alpha,
+               WidgetTextWeight::Medium, WidgetTextAlign::Center);
+        hits.push_back({lyrRect, MusicLyricsHit, {}});
     }
     // --- Calendar module ---------------------------------------------------------
     static constexpr std::uint32_t CalendarRed=0xff453a;
@@ -1337,7 +1587,7 @@ struct IslandWindow::Impl {
         const float tagWidth=labelWidth+suffixWidth+16;
         c.Rounded({x,y,tagWidth,20},10,hot?CalendarRed:0xffffff,(hot?.16f:.08f)*alpha);
         c.Text(label,{x+8,y,labelWidth+2,20},10.5f,hot?0xff6961:0xffffff,alpha,WidgetTextWeight::Medium);
-        if(!suffix.empty())c.Text(suffix,{x+8+labelWidth+5,y,suffixWidth,20},10.5f,0xffffff,.58f*alpha,WidgetTextWeight::Medium);
+        if(!suffix.empty())c.Text(suffix,{x+8+labelWidth+5,y,suffixWidth,20},10.5f,0xffffff,.65f*alpha,WidgetTextWeight::Medium);
         return tagWidth;
     }
     void WeatherGlyph(float x,float y,float alpha) {
@@ -1389,21 +1639,21 @@ struct IslandWindow::Impl {
         const bool isToday=d==today;
         const auto weekday=CalendarWeekday(d);
         c.Text(isToday?(view.english?L"Today · "+weekday:L"今天 · "+weekday):weekday,{x,y,paneWidth,15},11,
-            isToday?CalendarRed:0xffffff,(isToday?1.f:.58f)*alpha,WidgetTextWeight::Semibold);
+            isToday?CalendarRed:0xffffff,(isToday?1.f:.65f)*alpha,WidgetTextWeight::Semibold);
         c.Text(std::to_wstring(d.day),{x-1,y+14,paneWidth,48},40,0xffffff,alpha,WidgetTextWeight::Bold);
         const auto& lunar=CachedCalendarInfo(d);
         const std::wstring week=view.english?L"Week "+std::to_wstring(IsoWeek(d)):L"第"+std::to_wstring(IsoWeek(d))+L"周";
         const std::wstring line=view.english||lunar.lunarDate.empty()?week:lunar.lunarDate+L" · "+week;
-        c.Text(FitWeightedText(c,line,paneWidth,10.5f,WidgetTextWeight::Normal),{x,y+62,paneWidth,15},10.5f,0xffffff,.58f*alpha);
+        c.Text(FitWeightedText(c,line,paneWidth,10.5f,WidgetTextWeight::Normal),{x,y+62,paneWidth,15},10.5f,0xffffff,.65f*alpha);
         if(isToday&&weather.available){
             WeatherGlyph(x,y+86,alpha);
             const auto temperature=std::to_wstring(weather.temperature)+L"°";
             const float tw=c.MeasureText(temperature,15,WidgetTextWeight::Semibold);
             c.Text(temperature,{x+28,y+82,tw+2,22},15,0xffffff,alpha,WidgetTextWeight::Semibold);
             const float rx=x+28+tw+7,rw=std::max(1.f,x+paneWidth-rx);
-            c.Text(FitWeightedText(c,weather.condition,rw,10,WidgetTextWeight::Normal),{rx,weather.hasRange?y+80:y+86,rw,13},10,0xffffff,.58f*alpha);
+            c.Text(FitWeightedText(c,weather.condition,rw,10,WidgetTextWeight::Normal),{rx,weather.hasRange?y+80:y+86,rw,13},10,0xffffff,.65f*alpha);
             if(weather.hasRange)
-                c.Text(std::to_wstring(weather.low)+L"° / "+std::to_wstring(weather.high)+L"°",{rx,y+92,rw,13},10,0xffffff,.58f*alpha);
+                c.Text(std::to_wstring(weather.low)+L"° / "+std::to_wstring(weather.high)+L"°",{rx,y+92,rw,13},10,0xffffff,.65f*alpha);
         }
         const float tagY=y+ModuleHeight-20;
         c.PushClip({x,tagY,paneWidth+14,20});
@@ -1437,7 +1687,7 @@ struct IslandWindow::Impl {
         const std::wstring name=view.english?en[month-1]:zh[month-1];
         const float nameWidth=c.MeasureText(name,13,WidgetTextWeight::Semibold);
         c.Text(name,{x,y,nameWidth+2,20},13,0xffffff,alpha,WidgetTextWeight::Semibold);
-        c.Text(std::to_wstring(year),{x+nameWidth+4,y,44,20},13,0xffffff,.34f*alpha,WidgetTextWeight::Medium);
+        c.Text(std::to_wstring(year),{x+nameWidth+4,y,44,20},13,0xffffff,.64f*alpha,WidgetTextWeight::Medium);
     }
     float CalendarHoverAlpha(int id) const {
         const float t=EaseOut(Progress(calendarHoverAt,HoverSeconds));
@@ -1467,7 +1717,7 @@ struct IslandWindow::Impl {
             }
             const bool weekend=column>=5;
             const bool past=date<today;
-            const float shade=isToday?1.f:past?.34f:weekend?.58f:.96f;
+            const float shade=isToday?1.f:past?.62f:weekend?.72f:.96f;
             c.Text(std::to_wstring(day),{cx-cellWidth/2,cy-8,cellWidth,16},10.5f,0xffffff,shade*alpha,
                 isToday?WidgetTextWeight::Bold:WidgetTextWeight::Medium,WidgetTextAlign::Center);
             if(const auto mark=CalendarMark(date);!mark.first.empty())
@@ -1482,7 +1732,7 @@ struct IslandWindow::Impl {
             if(!almanacReading||almanacReading->date!=calendarSelected)almanacReading=ReadIslandAlmanac(calendarSelected);
             const bool sun=calendarSelected==today&&weather.available&&!weather.failed;
             DrawIslandAlmanacCard(*canvas,card,*almanacReading,sun?weather.sunrise:L"",sun?weather.sunset:L"",view.english,alpha);
-            if(calendarSelected!=today)workspaceHits.push_back({{card.x+51,card.y+54,106,96},CalendarTodayHit,{}});
+            if(calendarSelected!=today)workspaceHits.push_back({{card.x+(card.width-76)/2,card.y+37,76,68},CalendarTodayHit,{}});
             workspaceHits.push_back({card,CalendarAreaHit,{}});
             return;
         }
@@ -1537,7 +1787,7 @@ struct IslandWindow::Impl {
         const float cellWidth=gridWidth/7;
         for(int day=0;day<7;++day)
             c.Text(std::wstring(1,(view.english?enWeek:zhWeek)[day]),{gridX+cellWidth*static_cast<float>(day),card.y+25,cellWidth,13},8.5f,
-                0xffffff,.34f*alpha,WidgetTextWeight::Medium,WidgetTextAlign::Center);
+                0xffffff,.64f*alpha,WidgetTextWeight::Medium,WidgetTextAlign::Center);
         const WidgetRect area{gridX,card.y+40,gridWidth,card.height-40};
         c.PushClip(area);
         if(monthT<1){
@@ -1574,7 +1824,7 @@ struct IslandWindow::Impl {
         const float titleWidth=c.MeasureText(title,13,WidgetTextWeight::Semibold);
         c.Text(title,{x,y,titleWidth+2,20},13,0xffffff,alpha,WidgetTextWeight::Semibold);
         const std::wstring summary=rows.empty()?std::wstring{}:std::to_wstring(rows.size()-done)+(view.english?L" open":L" 项待办");
-        c.Text(summary,{x+titleWidth+8,y+1,100,20},10.5f,0xffffff,.42f*alpha,WidgetTextWeight::Medium);
+        c.Text(summary,{x+titleWidth+8,y+1,100,20},10.5f,0xffffff,.65f*alpha,WidgetTextWeight::Medium);
         // Completion ring: grey track, green arc for the completed share.
         const float rx=x+w-9,ry=y+10;
         if(!rows.empty())c.AnnularSector(rx,ry,6.5f,8.5f,0,360,0xffffff,.12f*alpha);
@@ -1597,7 +1847,8 @@ struct IslandWindow::Impl {
             if(top+22<=viewport.y)continue;
             const int toggle=800+slot,edit=810+slot;
             const bool hot=hoverHit==toggle||hoverHit==edit;
-            if(hot)c.Rounded({x-6,top-1,w+12,23},8,0xffffff,.07f*alpha);
+            SubTile({x-6,top,w+12,22},alpha);
+            if(hot)c.Rounded({x-6,top,w+12,22},10,0xffffff,.07f*alpha);
             const std::uint32_t ring=task.color?task.color:0xffffff;
             const float cx=x+7,cy=top+10.5f;
             if(task.completed){
@@ -1611,12 +1862,12 @@ struct IslandWindow::Impl {
             const float timeWidth=task.time.empty()?0:c.MeasureText(task.time,10,WidgetTextWeight::Medium)+8;
             const float textX=x+21,textWidth=std::max(1.f,w-21-timeWidth);
             const auto fitted=FitWeightedText(c,task.title,textWidth,11.5f,WidgetTextWeight::Medium);
-            c.Text(fitted,{textX,top,textWidth,21},11.5f,0xffffff,(task.completed?.36f:.95f)*alpha,WidgetTextWeight::Medium);
+            c.Text(fitted,{textX,top,textWidth,21},11.5f,0xffffff,(task.completed?.62f:.95f)*alpha,WidgetTextWeight::Medium);
             if(task.completed){
                 const float strike=std::min(textWidth,c.MeasureText(fitted,11.5f,WidgetTextWeight::Medium));
                 c.Line(textX,top+11,textX+strike,top+11,0xffffff,.36f*alpha,1);
             }
-            if(timeWidth>0)c.Text(task.time,{x+w-timeWidth,top,timeWidth,21},10,0xffffff,(task.completed?.24f:.42f)*alpha,
+            if(timeWidth>0)c.Text(task.time,{x+w-timeWidth,top,timeWidth,21},10,0xffffff,(task.completed?.62f:.7f)*alpha,
                 WidgetTextWeight::Medium,WidgetTextAlign::Right);
             if(writable&&slot<TodoVisibleHitSlots){
                 const float hitTop=std::max(viewport.y,top-1),hitBottom=std::min(viewport.y+viewport.height,top+22);
@@ -1662,6 +1913,10 @@ struct IslandWindow::Impl {
         DrawIslandClockCard(*canvas,card,compactData.time,view.english,display.clockStyle,alpha,
             flipping?&clockFlip.previous:nullptr,flipping?clockFlip.Progress(now):1.f);
     }
+    static std::uint32_t ReadableTint(std::uint32_t rgb) {
+        const auto channel=[&](unsigned shift){return 210u+((rgb>>shift)&255u)*45u/255u;};
+        return (channel(16)<<16)|(channel(8)<<8)|channel(0);
+    }
     void HorizontalCountdownCard(WidgetRect card,float alpha) {
         auto& c=*canvas;
         const float x=card.x,y=card.y,w=card.width,h=card.height;
@@ -1706,20 +1961,10 @@ struct IslandWindow::Impl {
             }
         }
         const std::wstring title=display.countdownTitle.empty()?(view.english?L"Countdown":L"倒数日"):lume::text::Wide(display.countdownTitle);
-        alpha*=display.countdownSolidAlpha/255.f;
-        const auto tint=[&](unsigned white){
-            const auto channel=[&](unsigned shift){return (((display.countdownSolidColor>>shift)&255)*(100-white)+255*white+50)/100;};
-            return (channel(16)<<16)|(channel(8)<<8)|channel(0);
-        };
-        const auto background=tint(88),divider=tint(72);
-        const auto color=display.countdownSolidColor;
-        const auto brightest=std::max({(color>>16)&255,(color>>8)&255,color&255});
-        const float shade=brightest>190?190.f/brightest:1.f;
-        const auto ink=(static_cast<unsigned>(((color>>16)&255)*shade)<<16)|
-            (static_cast<unsigned>(((color>>8)&255)*shade)<<8)|static_cast<unsigned>((color&255)*shade);
-        c.Rounded(card,std::min(22.f,h*.16f),background,alpha);
+        const auto divider=display.countdownSolidColor;
+        const auto ink=ReadableTint(divider);
         const float dividerX=x+w*.30f;
-        c.Rounded({dividerX,y+h*.2f,1.5f,h*.6f},.75f,divider,alpha);
+        c.Rounded({dividerX,y+h*.2f,1.5f,h*.6f},.75f,divider,alpha*display.countdownSolidAlpha/255.f);
         const float numberWidth=dividerX-x-18.f;
         const float numberSize=std::min(54.f,numberWidth/(std::max<std::size_t>(1,count.size())*.62f));
         c.SerifText(count,{x+9,y+19,numberWidth,h*.52f},numberSize,ink,alpha,WidgetTextWeight::Bold,WidgetTextAlign::Center);
@@ -1739,20 +1984,10 @@ struct IslandWindow::Impl {
         if(display.countdownStyle!=IslandCountdownStyle::Standard){HorizontalCountdownCard(card,alpha);return;}
         auto& c=*canvas;
         const float x=card.x,y=card.y,w=card.width,h=card.height,header=32,footer=30;
-        const float radius=std::clamp(std::max(22.f,std::min(w*.064705882353f,h*.061111111111f)),0.f,std::min(w,h)/2);
-        // Draw each band once so translucent colors retain uniform opacity.
-        if(c.PushClip({x,y,w,header})){
-            c.Rounded(card,radius,display.countdownBackgroundColor,alpha*display.countdownBackgroundAlpha/255.f);c.PopClip();
-        }
-        if(c.PushClip({x,y+header,w,h-header-footer})){
-            c.Rounded(card,radius,0xfafafa,alpha);c.PopClip();
-        }
-        if(c.PushClip({x,y+h-footer,w,footer})){
-            c.Rounded(card,std::min(radius,footer*.5f),0xf4f3f1,alpha);c.PopClip();
-        }
+        c.Rounded({x+6,y+2,w-12,header-4},10,display.countdownBackgroundColor,
+            alpha*.16f*display.countdownBackgroundAlpha/255.f);
         const auto title=display.countdownTitle.empty()?std::wstring(view.english?L"Countdown":L"倒数日"):lume::text::Wide(display.countdownTitle);
-        const auto background=display.countdownBackgroundColor;
-        const auto headerInk=(((background>>16)&255)*299+((background>>8)&255)*587+(background&255)*114)>180000?0x262626u:0xffffffu;
+        const auto headerInk=0xffffffu;
         c.Text(FitWeightedText(c,title,w-16,15,WidgetTextWeight::Semibold),{x+8,y,w-16,header},15,headerInk,alpha,
             WidgetTextWeight::Semibold,WidgetTextAlign::Center);
 
@@ -1776,9 +2011,9 @@ struct IslandWindow::Impl {
         const float numberBase=std::min(94.f,middleHeight*.83f);
         const float numberWidth=c.MeasureText(number,numberBase,WidgetTextWeight::Bold);
         const float numberSize=numberBase*std::min(1.f,(w-24)/std::max(1.f,numberWidth));
-        c.Text(number,{x+12,y+header,w-24,middleHeight},numberSize,display.countdownTextColor,alpha*display.countdownTextAlpha/255.f,
+        c.Text(number,{x+12,y+header,w-24,middleHeight},numberSize,ReadableTint(display.countdownTextColor),alpha*std::max(.72f,display.countdownTextAlpha/255.f),
             WidgetTextWeight::Bold,WidgetTextAlign::Center);
-        c.Text(FitWeightedText(c,dateLabel,w-16,11.5f,WidgetTextWeight::Normal),{x+8,y+h-footer+4,w-16,footer-7},11.5f,0x929292,alpha,
+        c.Text(FitWeightedText(c,dateLabel,w-16,11.5f,WidgetTextWeight::Normal),{x+8,y+h-footer+4,w-16,footer-7},11.5f,0xffffff,.7f*alpha,
             WidgetTextWeight::Normal,WidgetTextAlign::Center);
     }
     static int WorkspaceEditAction(dynamic_island::ExpandedWidget widget) {
@@ -1787,119 +2022,322 @@ struct IslandWindow::Impl {
     static bool Inside(WidgetRect rect,float x,float y){
         return x>=rect.x&&y>=rect.y&&x<rect.x+rect.width&&y<rect.y+rect.height;
     }
-    void WorkspaceView(float w,float,float alpha) {
+    using Widget=dynamic_island::ExpandedWidget;
+    static std::uint32_t BlendRgb(std::uint32_t a,std::uint32_t b,float t) {
+        const auto channel=[&](unsigned shift) {
+            const float from=static_cast<float>((a>>shift)&255),to=static_cast<float>((b>>shift)&255);
+            return static_cast<std::uint32_t>(std::lround(from+(to-from)*t))<<shift;
+        };
+        return channel(16)|channel(8)|channel(0);
+    }
+    std::uint32_t CardHue(Widget kind) const {
+        switch (kind) {
+        case Widget::Clock: return 0x818bb5;
+        case Widget::CalendarWeather:
+            if (!weather.available || weather.failed) return 0x8594a9;
+            if (!weather.isDay) return 0x767ca9;
+            return weather.code >= 0 && weather.code <= 1 ? 0xbda182 : 0x799ab2;
+        case Widget::System:
+            return performanceSample && (performanceSample->cpu >= 85. || performanceSample->memory >= 85.)
+                ? 0xbda182 : 0x799ab2;
+        case Widget::DeviceBattery:
+            if (deviceBatterySnapshot) {
+                for (const auto& device : deviceBatterySnapshot->devices)
+                    if (device.percent >= 0 && device.percent <= 20) return 0xbda182;
+            }
+            return 0x80a49a;
+        case Widget::Focus: return 0xbda182;
+        case Widget::Todos: return 0x789f9d;
+        case Widget::Countdown: return 0x9b8cae;
+        case Widget::Music: return 0x8594a9; // Empty player, no artwork.
+        }
+        return 0x8594a9;
+    }
+    static constexpr double CardFadeSeconds = .400;
+    AuroraPalette CardAurora() const {
+        const auto leftKind = stack.anchor.value_or(Widget::Music);
+        const auto rightKind = stack.pages.empty() ? leftKind : stack.pages[static_cast<std::size_t>(rightStackPage)].first;
+        // Both cards share one tint, with a slight bias toward the nearer card.
+        const auto left = CardHue(leftKind), right = CardHue(rightKind);
+        return {BlendRgb(left, right, .4f), BlendRgb(left, right, .6f), BlendRgb(left, right, .5f)};
+    }
+    AuroraPalette LiveAurora() const {
+        if (!HasMedia()) {
+            const auto target = CardAurora();
+            if (cardFadeAt <= 0) return target;
+            const float t = Progress(cardFadeAt, CardFadeSeconds);
+            const float mix = t*t*(3-2*t);
+            return {BlendRgb(auroraFrom.primary, target.primary, mix),
+                    BlendRgb(auroraFrom.secondary, target.secondary, mix),
+                    BlendRgb(auroraFrom.bridge, target.bridge, mix)};
+        }
+        if (auroraWave >= 1 || !SheenVisible()) return aurora;
+        // Stagger the colour alone. Each layer keeps its opacity throughout.
+        const auto arrival = [this](float delay) {
+            const float t = std::clamp((auroraWave - delay) / .68f, 0.f, 1.f);
+            return t*t*(3-2*t);
+        };
+        return {BlendRgb(auroraFrom.primary, aurora.primary, arrival(0)),
+                BlendRgb(auroraFrom.secondary, aurora.secondary, arrival(.32f)),
+                BlendRgb(auroraFrom.bridge, aurora.bridge, arrival(.16f))};
+    }
+    void SyncCover(bool coverChanged, bool trackChanged) {
+        cardFadeAt = 0;
+        auto next = aurora;
+        if (coverChanged) {
+            cover = HasMedia() && !view.media.artwork.empty() ? DecodeArtwork(view.media.artwork) : nullptr;
+            next = cover ? ExtractAuroraPalette(*cover) : AuroraPalette{};
+            accent = cover ? next.primary : 0x30d158;
+        }
+        if (HasMedia() && !trackChanged && next.primary == aurora.primary && next.secondary == aurora.secondary &&
+            next.bridge == aurora.bridge) return;
+        auroraFrom = LiveAurora(); // Retarget from the currently displayed colours on rapid skips.
+        aurora = next;
+        auroraLastFrame = 0;
+        auroraWave = HasMedia() && display.glowStyle == IslandGlowStyle::Aurora && SheenVisible() && Animations() ? 0.f : 1.f;
+    }
+    struct WorkspaceLight {
+        float pixel;
+        AuroraPalette colors;
+    };
+    void DrawWorkspaceAurora(float w, float h, WidgetRect left, const AuroraPalette& colors, float alpha) {
+        if (display.glowStyle == IslandGlowStyle::None || !stack.anchor) return;
+        const float phase = static_cast<float>(sheenPhase) * .39269908f;
+        const float drift = std::sin(phase);
+        const float lift = std::sin(phase + .6f);
+        const float breath = alpha * (1.f + .035f*drift);
+        if (display.glowStyle == IslandGlowStyle::Subtle) {
+            canvas->RadialGlow(w*(.48f + .18f*drift), .18f*h, .78f*w, 1.28f*h, 0xe5edfa, .06f*breath);
+            return;
+        }
+        // Overlap broad ellipses in shell space so the gap has no local peak.
+        const bool music = HasMedia();
+        const auto art = MusicArtwork(MusicContent(left),stack.pages.empty());
+        const float core = music ? art.x + .7f*art.width : .15f*w;
+        const float y = h*(.32f + .022f*lift);
+        const float light = breath * (music ? 1.f : .7f);
+        canvas->RadialGlow(core + .01f*w*drift, y, .68f*w, 1.4f*h, colors.primary, .17f*light);
+        canvas->RadialGlow(w*(.39f + .01f*drift), y + .06f*h, .75f*w, 1.4f*h, colors.bridge, .087f*light);
+        canvas->RadialGlow(w*(.68f + .01f*drift), y + .12f*h, .68f*w, 1.4f*h, colors.secondary, .056f*light);
+    }
+    void DrawUnifiedCard(WidgetRect r,const WorkspaceLight& light,float alpha,bool mini) {
+        auto& c=*canvas;
+        const float radius=mini?14.f:18.f;
+        c.VerticalGradient(r,radius,0xffffff,.055f*alpha,0xffffff,.035f*alpha);
+        if (display.glowStyle == IslandGlowStyle::Aurora)
+            c.StrokeRounded(r,radius,BlendRgb(light.colors.bridge,0xffffff,.55f),.10f*alpha,light.pixel);
+        else if (display.glowStyle == IslandGlowStyle::Subtle)
+            c.StrokeRounded(r,radius,0xe5edfa,.115f*alpha,light.pixel);
+        else c.StrokeRounded(r,radius,0xffffff,.08f*alpha,light.pixel);
+    }
+    void SubTile(WidgetRect r,float alpha) {
+        canvas->Rounded(r,10,0xffffff,.035f*alpha);
+    }
+    void MiniSystem(WidgetRect card,float alpha) {
+        const std::optional<double> values[]{
+            performanceSample?performanceSample->cpu:std::nullopt,
+            performanceSample?performanceSample->gpu:std::nullopt,
+            performanceSample?performanceSample->memory:std::nullopt};
+        const wchar_t* labels[]{L"CPU",L"GPU",L"MEM"};
+        constexpr std::uint32_t colors[]{0x38bdf8,0xc084fc,0x34d399};
+        const float span=(card.width-16)/3;
+        for (int n=0;n<3;++n) {
+            const float x=card.x+8+span*static_cast<float>(n),cy=card.y+card.height/2;
+            canvas->AnnularSector(x+18,cy,12,16,0,360,0xffffff,.12f*alpha);
+            std::wstring value=L"—";
+            if(values[n] && std::isfinite(*values[n])) {
+                const auto load=static_cast<float>(std::clamp(*values[n],0.,100.));
+                value=std::to_wstring(std::lround(load))+L"%";
+                const auto color=n==2&&load>=85.f?0xfbbf24u:colors[n];
+                if(load>0)canvas->AnnularSector(x+18,cy,12,16,0,load*3.6f,color,alpha);
+            }
+            canvas->Text(labels[n],{x+39,cy-18,span-39,16},10,0xffffff,.72f*alpha);
+            canvas->Text(value,{x+39,cy-2,span-39,20},13,0xffffff,alpha,WidgetTextWeight::Semibold);
+        }
+    }
+    void MiniBattery(WidgetRect card,float alpha) {
+        const auto count=deviceBatterySnapshot?std::min<std::size_t>(3,deviceBatterySnapshot->devices.size()):0;
+        if(!count) {
+            const bool scanned=deviceBatterySnapshot&&deviceBatterySnapshot->initialPollDone;
+            canvas->Text(scanned?(view.english?L"No battery devices":L"暂无电池设备"):
+                (view.english?L"Scanning devices…":L"正在扫描设备…"),card,12,0xffffff,.72f*alpha,
+                WidgetTextWeight::Medium,WidgetTextAlign::Center);
+            return;
+        }
+        const float span=(card.width-12)/static_cast<float>(count);
+        for(std::size_t n=0;n<count;++n) {
+            const auto& device=deviceBatterySnapshot->devices[n];
+            const float x=card.x+9+span*static_cast<float>(n),y=card.y+10,w=span-6;
+            SubTile({x,y,w,card.height-20},alpha);
+            const auto name=FitWeightedText(*canvas,device.displayName,w-8,10,WidgetTextWeight::Medium);
+            canvas->Text(name,{x+4,y+5,w-8,16},10,0xffffff,.76f*alpha,WidgetTextWeight::Medium,WidgetTextAlign::Center);
+            const std::wstring value=!device_battery::ShouldShowBatteryPercent(device)?
+                (view.english?L"⚡":L"充电"):(device.percent>=0&&device.percent<=100?std::to_wstring(device.percent)+L"%":L"—");
+            const float left=x+(w-58)/2;
+            DrawDeviceKindGlyph(*canvas,device.kind,{left,y+26,15,15},BatteryAccentColor(device,deviceBatteryBrandColors),alpha);
+            canvas->Text(value,{left+19,y+23,41,20},13,0xffffff,alpha,WidgetTextWeight::Semibold,WidgetTextAlign::Center);
+        }
+    }
+    void FocusCard(WidgetRect card,float alpha,bool mini) {
+        auto& c=*canvas;
+        const float x=card.x,y=card.y,w=card.width,cx=x+w/2;
+        const unsigned idleDuration=view.focusDuration?view.focusDuration:1500u;
+        const auto timer=Duration(view.focusing?view.remaining:view.finished?0:idleDuration);
+        const auto label=view.focusPaused?(view.english?L"Paused":L"已暂停"):view.focusing?(view.english?L"In focus":L"专注中"):
+            view.finished?(view.english?L"Well done":L"专注完成"):(view.english?L"Focus":L"专注");
+        if(mini) {
+            c.Text(label,{x+14,y+10,80,22},12,0xffd6ad,alpha,WidgetTextWeight::Medium);
+            c.Text(timer,{x+78,y+6,w-174,30},21,0xffffff,alpha,WidgetTextWeight::Bold,WidgetTextAlign::Center);
+        } else {
+            c.Text(timer,{x+12,y+9,w-24,32},26,0xffffff,alpha,WidgetTextWeight::Bold,WidgetTextAlign::Center);
+            c.Text(label,{x+12,y+42,w-24,18},11,0xffd6ad,alpha,WidgetTextWeight::Medium,WidgetTextAlign::Center);
+        }
+        if(!view.focusing) {
+            static constexpr unsigned minutes[]{5,15,25,45};
+            const float span=(w-22)/4;
+            for(int n=0;n<4;++n) {
+                const int hit=FocusPresetHitFirst+n;
+                const bool active=idleDuration==minutes[n]*60u;
+                const WidgetRect r{x+13+static_cast<float>(n)*span,y+(mini?41.f:65.f),span-4,21};
+                c.Rounded(r,10,active?0xfbbf24:0xffffff,(active?.24f:hoverHit==hit?.14f:.06f)*alpha);
+                c.Text(std::to_wstring(minutes[n])+L"m",r,10,active?0xffd6ad:0xffffff,(active?1.f:.72f)*alpha,
+                    WidgetTextWeight::Semibold,WidgetTextAlign::Center);
+                workspaceHits.push_back({r,hit,{}});
+            }
+        }
+        const float progress=view.focusing?std::clamp(static_cast<float>(view.remaining)/idleDuration,0.f,1.f):
+            view.finished?0.f:1.f;
+        if(!mini) {
+            const float arm=92,angle=(-12-16*(1-progress))*3.14159265f/180;
+            const float pivotX=cx-arm/2,pivotY=y+114;
+            c.Line(pivotX,pivotY,pivotX+arm,pivotY+2,0xb57e4d,.5f*alpha,2);
+            c.Line(pivotX,pivotY,pivotX+std::cos(angle)*arm,pivotY+std::sin(angle)*arm,0xe8b885,.85f*alpha,2);
+            c.AnnularSector(pivotX,pivotY,0,4,0,360,0xe2b36f,alpha);
+        } else if(view.focusing) {
+            c.Rounded({x+14,y+47,w-28,4},2,0xffffff,.14f*alpha);
+            c.Rounded({x+14,y+47,(w-28)*progress,4},2,0xfbbf24,alpha);
+        }
+        const bool canPause=view.focusing&&toggleFocusPause;
+        const int action=canPause?FocusPauseHit:view.focusing?701:700;
+        const WidgetRect control=mini?WidgetRect{x+w-60,y+8,46,26}:WidgetRect{cx-39,y+123,78,26};
+        if(canPause) {
+            const WidgetRect cancel=mini?WidgetRect{x+w-94,y+8,28,26}:WidgetRect{cx+45,y+123,28,26};
+            c.Rounded(cancel,13,0xffffff,(hoverHit==701?.16f:.08f)*alpha);
+            c.Rounded({cancel.x+9,cancel.y+8,10,10},2,0xffffff,.9f*alpha);
+            workspaceHits.push_back({cancel,701,{}});
+        }
+        const float bx=control.x+control.width/2,by=control.y+13;
+        c.Rounded(control,13,0xfbbf24,(hoverHit==action?.26f:.16f)*alpha);
+        if(canPause&&!view.focusPaused) {
+            for(float offset:{-5.f,2.f})c.Rounded({bx+offset,by-5,3,11},1,0xffffff,.95f*alpha);
+        } else if(view.focusing&&!canPause)c.Rounded({bx-5,by-5,10,10},2,0xffffff,.9f*alpha);
+        else Triangle(c,bx,by,10,12,false,.95f*alpha);
+        workspaceHits.push_back({control,action,{}});
+    }
+    void MiniCountdown(WidgetRect card,float alpha) {
+        const auto title=display.countdownTitle.empty()?(view.english?L"Countdown":L"倒数日"):lume::text::Wide(display.countdownTitle);
+        const int days=display.countdownDate-calendar::DaysSinceUnixEpoch(today);
+        const auto count=display.countdownDate>0?std::to_wstring(display.countdownCountUp?std::abs(days):std::max(0,days))+
+            (view.english?L" days":L" 天"):L"—";
+        const float w=card.width-138;
+        canvas->Text(FitWeightedText(*canvas,title,w,14,WidgetTextWeight::Semibold),
+            {card.x+14,card.y,w,card.height},14,0xffffff,alpha,WidgetTextWeight::Semibold);
+        canvas->Text(count,{card.x+w+18,card.y,106,card.height},17,0xc5deff,alpha,WidgetTextWeight::Bold,WidgetTextAlign::Right);
+    }
+    void StackCard(Widget kind,WidgetRect card,const WorkspaceLight& light,float alpha,bool mini=false) {
+        if (alpha<=.01f) return;
+        workspaceWidgets.push_back({card,kind});
+        DrawUnifiedCard(card,light,alpha,mini);
+        const WidgetRect inner{card.x+12,card.y+6,card.width-24,ModuleHeight};
+        switch(kind) {
+        case Widget::Music:
+            DrawMusicCard(MusicContent(card),alpha,stack.pages.empty(),light.colors.primary,workspaceHits);
+            break;
+        case Widget::CalendarWeather: CalendarCard(inner,alpha); break;
+        case Widget::Todos: TodoCard(inner,alpha); break;
+        case Widget::Clock: ClockCard(inner,alpha); break;
+        case Widget::Focus: FocusCard(card,alpha,mini); break;
+        case Widget::Countdown:
+            if (mini) MiniCountdown(card,alpha);
+            else CountdownCard(inner,alpha);
+            break;
+        case Widget::System:
+            if (mini) MiniSystem(card,alpha);
+            else DrawIslandPerformanceCard(*canvas,inner,performanceSample,compactData,view.english,alpha);
+            break;
+        case Widget::DeviceBattery:
+            if (mini) MiniBattery(card,alpha);
+            else {
+                static const device_battery::Snapshot empty;
+                DrawIslandDeviceBatteryCard(*canvas,inner,deviceBatterySnapshot?*deviceBatterySnapshot:empty,
+                    deviceBatteryBrandColors,view.english,alpha,static_cast<int>(display.batteryStyle));
+            }
+            break;
+        }
+    }
+    void StackPage(int index,float y,const WorkspaceLight& light,float alpha) {
+        const auto& item=stack.pages[static_cast<std::size_t>(index)];
+        const float w=StackWidth-StackLeft-(stack.pages.size()>1?26.f:WorkspacePad);
+        if(item.second) {
+            constexpr float miniHeight=(CardHeight-8)/2;
+            StackCard(item.first,{StackLeft,y,w,miniHeight},light,alpha,true);
+            StackCard(*item.second,{StackLeft,y+miniHeight+8,w,miniHeight},light,alpha,true);
+        } else StackCard(item.first,{StackLeft,y,w,CardHeight},light,alpha);
+    }
+    void WorkspaceView(float w,float h,float alpha) {
         workspaceHits.clear();
         workspaceWidgets.clear();
         if(alpha<=.01f)return;
-        using W=dynamic_island::ExpandedWidget;
         auto& c=*canvas;
-        const auto text=[&](const std::wstring& value,WidgetRect r,float size=12,std::uint32_t color=0xffffff,float opacity=1.f){
-            c.Text(FitWeightedText(c,value,r.width,size,WidgetTextWeight::Medium),r,size,color,alpha*opacity,WidgetTextWeight::Medium);
-        };
-        if(display.expandedWidgets.empty()){
-            text(view.english?L"No enabled widgets":L"暂无启用的组件",{24,90,w-48,26},16);
-            text(view.english?L"Enable music in island settings":L"可在灵动岛设置中启用音乐",{24,122,w-48,22},12,0xa1a1a6);
-            return;
-        }
+        // The settled width determines one scale for drawing and hit testing.
+        // The outer pin handles spring motion independently.
         const float naturalWidth=WorkspaceNaturalWidth();
-        // Lay out the cards once at their settled fit. Scaling every glyph by
-        // the width spring made icons and text repeatedly shrink/grow during
-        // the shell's bounce, with a fresh raster on every animation frame.
-        const float rowScale=std::max(.01f,std::min(1.f,w/naturalWidth));
+        const float rowScale=w/naturalWidth;
         const float savedSlide=viewSlide;
         viewSlide=savedSlide/rowScale;
-        c.Scale(rowScale*pin.scale);c.Offset(viewSlide,0);
-        float nextX=WorkspacePad;
-        for(std::size_t index=0;index<display.expandedWidgets.size();++index){
-            const auto kind=display.expandedWidgets[index];
-            const float cardWidth=WidgetWidth(kind),cardHeight=WidgetHeight(kind),x=nextX,
-                y=WorkspaceTop/rowScale+(WorkspaceHeight()-cardHeight)/2;
-            nextX+=cardWidth+WorkspaceGap;
-            const WidgetRect card{x,y,cardWidth,cardHeight};
-            workspaceWidgets.push_back({card,kind});
-            if(kind==W::Countdown){CountdownCard(card,alpha);continue;}
-            if(kind==W::CalendarWeather){CalendarCard(card,alpha);continue;}
-            if(kind==W::Clock){ClockCard(card,alpha);continue;}
-            if(kind==W::System){DrawIslandPerformanceCard(c,card,performanceSample,compactData,view.english,alpha);continue;}
-            if(kind==W::DeviceBattery){DrawIslandDeviceBatteryCard(c,card,deviceBatterySnapshot?*deviceBatterySnapshot:device_battery::Snapshot{},deviceBatteryBrandColors,view.english,alpha,static_cast<int>(display.batteryStyle));continue;}
-            c.PushClip(card);
-            const float inner=cardWidth-24,cx=x+cardWidth/2;
-            if(kind==W::Music){
-                if(HasMedia()){
-                    FadeImage(cover,{x,y+4,52,52},11,alpha);
-                    c.Text(FitWeightedText(c,view.media.title,cardWidth-64,13,WidgetTextWeight::Semibold),{x+64,y+11,cardWidth-64,20},13,
-                        0xffffff,alpha,WidgetTextWeight::Semibold);
-                    if(ShowLyric())Lyric({x+64,y+33,cardWidth-64,18},11,0xe5e5ea,alpha);
-                    else text(view.media.artist,{x+64,y+33,cardWidth-64,18},11,0xffffff,.58f);
-                    const float progress=view.media.duration>0?static_cast<float>(std::clamp(Position()/view.media.duration,0.,1.)):0;
-                    const float barX=x+38,barWidth=cardWidth-76;
-                    c.Rounded({barX,y+85,barWidth,3},1.5f,0xffffff,.16f*alpha);
-                    if(progress>0)c.Rounded({barX,y+85,std::max(3.f,barWidth*progress),3},1.5f,accent,alpha);
-                    c.Text(Duration(static_cast<unsigned>(std::max(0.,Position()))),{x,y+79,34,14},9.5f,0xffffff,.34f*alpha);
-                    c.Text(L"-"+Duration(static_cast<unsigned>(std::max(0.,view.media.duration-Position()))),{x+cardWidth-34,y+79,34,14},9.5f,
-                        0xffffff,.34f*alpha,WidgetTextWeight::Normal,WidgetTextAlign::Right);
-                    for(int id=1;id<=3;++id){
-                        const float at=cx+static_cast<float>(id-2)*56;
-                        Control(id,at,y+124,alpha);
-                        workspaceHits.push_back({{at-20,y+106,40,36},id,{}});
-                    }
-                }else{
-                    c.AnnularSector(cx,y+46,0,23,0,360,0xffffff,.07f*alpha);
-                    c.Line(cx+4,y+32,cx+4,y+54,0xffffff,.7f*alpha,2);
-                    c.Line(cx+4,y+32,cx+12,y+36,0xffffff,.7f*alpha,2);
-                    c.AnnularSector(cx,y+55,0,5,0,360,0xffffff,.7f*alpha);
-                    c.Text(view.english?L"Nothing playing":L"暂无播放内容",{x,y+86,cardWidth,20},13,0xffffff,alpha,
-                        WidgetTextWeight::Semibold,WidgetTextAlign::Center);
-                    c.Text(view.english?L"Play a song to begin":L"播放音乐后显示控制",{x,y+109,cardWidth,18},11,0xffffff,.45f*alpha,
-                        WidgetTextWeight::Normal,WidgetTextAlign::Center);
-                }
-            }else if(kind==W::Focus){
-                const unsigned idleDuration=view.focusDuration?view.focusDuration:1500u;
-                c.Text(Duration(view.focusing?view.remaining:view.finished?0:idleDuration),{x+10,y+16,cardWidth-20,30},24,0xffffff,alpha,WidgetTextWeight::Bold,WidgetTextAlign::Center);
-                text(view.focusing?(view.english?L"in focus":L"专注中"):view.finished?(view.english?L"well done":L"专注完成"):(view.english?L"a little focus":L"一段专注"),
-                    {x+13,y+47,inner,16},9,0xe9a16b,.9f);
-                if(!view.focusing){
-                    static constexpr unsigned PresetMins[]{5,15,25,45};
-                    const float pw=(cardWidth-18.f)/4.f;
-                    for(int pi=0;pi<4;++pi){
-                        const unsigned secs=PresetMins[pi]*60u;
-                        const bool active=idleDuration==secs;
-                        const int phit=FocusPresetHitFirst+pi;
-                        const WidgetRect pr{x+6.f+static_cast<float>(pi)*pw,y+67.f,pw-3.f,18.f};
-                        c.Rounded(pr,9,active?0xe9a16b:0xffffff,(active?.28f:hoverHit==phit?.14f:.06f)*alpha);
-                        c.Text(std::to_wstring(PresetMins[pi])+L"m",pr,9.f,active?0xffd6ad:0xffffff,(active?1.f:.65f)*alpha,
-                               WidgetTextWeight::Semibold,WidgetTextAlign::Center);
-                        workspaceHits.push_back({pr,phit,{}});
-                    }
-                }
-                const float total=static_cast<float>(std::max(1u,idleDuration));
-                const float progress=view.focusing?static_cast<float>(view.remaining)/total:view.finished?0.f:1.f;
-                const float arm=cardWidth-36,angle=(-18-24*(1-progress))*3.14159265f/180;
-                const float pivotX=x+17,pivotY=y+112;
-                c.Line(pivotX,pivotY,x+cardWidth-15,pivotY+2,0xb57e4d,.5f*alpha,2);
-                c.Line(pivotX,pivotY,pivotX+std::cos(angle)*arm,pivotY+std::sin(angle)*arm,0xe8b885,.85f*alpha,2);
-                c.AnnularSector(pivotX,pivotY,0,4,0,360,0xe2b36f,alpha);
-                c.AnnularSector(pivotX+std::cos(angle)*arm,pivotY+std::sin(angle)*arm,0,2.5f,0,360,0xffd6ad,alpha);
-                const int action=view.focusing?701:700;
-                const WidgetRect control{x+12,y+128,inner,26};
-                if(hoverHit==action)c.Rounded(control,13,0xffffff,.07f*alpha);
-                if(view.focusing)c.Rounded({cx-5,y+136,10,10},2,0xffffff,.85f*alpha);
-                else Triangle(c,cx,y+141,10,12,false,.9f*alpha);
-                workspaceHits.push_back({control,action,{}});
-                workspaceWidgets.back().rect=card;
-            }else if(kind==W::Todos){c.PopClip();TodoCard(card,alpha);continue;
+        c.Scale(rowScale*pin.scale);
+        c.Offset(viewSlide,0);
+        const float naturalHeight=h/rowScale;
+        const WorkspaceLight light{96.f/(CanvasDpi()*rowScale*pin.scale),
+            display.glowStyle == IslandGlowStyle::Aurora ? LiveAurora() : AuroraPalette{}};
+        const WidgetRect left{WorkspacePad,WorkspaceTop,stack.pages.empty()?naturalWidth-WorkspacePad*2:280.f,CardHeight};
+        DrawWorkspaceAurora(naturalWidth,naturalHeight,left,light.colors,alpha);
+        if(stack.anchor) StackCard(*stack.anchor,left,light,alpha);
+        else {
+            DrawUnifiedCard(left,light,alpha,false);
+            c.Text(view.english?L"No enabled widgets":L"暂无启用的组件",left,16,0xffffff,.85f*alpha,
+                WidgetTextWeight::Semibold,WidgetTextAlign::Center);
+        }
+        if(!stack.pages.empty()) {
+            const float t=rightStackAnim>0?EaseOut(Progress(rightStackAnim,.16)):1.f;
+            const float shift=static_cast<float>(stackDirection)*18;
+            c.PushClip({StackLeft-1,WorkspaceTop-1,StackWidth-StackLeft+1,CardHeight+2});
+            if(t<1 && previousStackPage<static_cast<int>(stack.pages.size())) {
+                const auto hits=workspaceHits.size(),widgets=workspaceWidgets.size();
+                StackPage(previousStackPage,WorkspaceTop-t*shift,light,alpha*(1-t));
+                workspaceHits.resize(hits);
+                workspaceWidgets.resize(widgets);
             }
+            StackPage(rightStackPage,WorkspaceTop+(1-t)*shift,light,alpha*t);
             c.PopClip();
+            const int count=static_cast<int>(stack.pages.size());
+            if(count>1) for(int n=0;n<count;++n) {
+                const float y=ExpandedHeight/2+(static_cast<float>(n)-static_cast<float>(count-1)/2)*20;
+                const bool active=n==rightStackPage;
+                const int hit=StackDotHit+n;
+                const float dotHeight=active?13.f:4.f;
+                c.Rounded({StackWidth-15,y-dotHeight/2,4,dotHeight},2,0xffffff,(active?.95f:hoverHit==hit?.72f:.35f)*alpha);
+                workspaceHits.push_back({{StackWidth-25,y-10,23,20},hit,{}});
+            }
         }
-        for(auto& hit:workspaceHits){
-            hit.rect.x*=rowScale;hit.rect.y*=rowScale;
-            hit.rect.width*=rowScale;hit.rect.height*=rowScale;
-        }
-        for(auto& hit:workspaceWidgets){
-            hit.rect.x*=rowScale;hit.rect.y*=rowScale;
-            hit.rect.width*=rowScale;hit.rect.height*=rowScale;
-        }
-        viewSlide=savedSlide;c.Scale(pin.scale);c.Offset(savedSlide,0);
+        const auto fit=[rowScale](WidgetRect& r) {
+            r.x*=rowScale;r.y*=rowScale;r.width*=rowScale;r.height*=rowScale;
+        };
+        for(auto& hit:workspaceHits)fit(hit.rect);
+        for(auto& hit:workspaceWidgets)fit(hit.rect);
+        viewSlide=savedSlide;
+        c.Scale(pin.scale);
+        c.Offset(savedSlide,0);
     }
     void VoiceBars(float x, float cy, float alpha, bool wide = false) {
         if (!notice || !notice->audioLevel) return;
@@ -1914,17 +2352,76 @@ struct IslandWindow::Impl {
                 1.25f, wide ? colors[bar] : 0x83e6c5, .92f * alpha);
         }
     }
+    void NoticeHeading(const std::wstring& heading, float left, float right, float cy, float alpha) {
+        auto& c = *canvas;
+        if (notice->transient && notice->burstCount > 1) {
+            const float pill = notice->burstCount >= 10 ? 26.f : 19.f;
+            const WidgetRect badge{right - pill, cy - 21, pill, 16};
+            c.Rounded(badge, 8, 0xffffff, .18f * alpha);
+            c.Text(std::to_wstring(notice->burstCount), badge, 11, 0xffffff, alpha,
+                   WidgetTextWeight::Bold, WidgetTextAlign::Center);
+            right -= pill + 6;
+        }
+        const float available = std::max(0.f, right - left);
+        c.Text(FitWeightedText(c, heading, available, 11.5f, WidgetTextWeight::Normal),
+               {left, cy - 21, available, 16}, 11.5f, 0xffffff, .55f * alpha);
+    }
+    static std::shared_ptr<const WidgetBitmap> PrepareNoticeIcon(const std::shared_ptr<const WidgetBitmap>& image, bool square) {
+        if (!image || !image->width || !image->height || image->width > 512 || image->height > 512 ||
+            image->pixels.size() != image->width * image->height) return {};
+        // ImageBitmap accepts up to 256 px. Centre-crop circular avatars and
+        // average large premultiplied images once, outside the animation loop.
+        const unsigned side = std::min(image->width, image->height);
+        const unsigned w = square ? side : image->width, h = square ? side : image->height;
+        const unsigned step = std::max(w, h) > 256 ? 2u : 1u;
+        if (step == 1 && w == image->width && h == image->height) return image;
+        auto result = std::make_shared<WidgetBitmap>();
+        result->width = (w + step - 1) / step;
+        result->height = (h + step - 1) / step;
+        result->pixels.reserve(result->width * result->height);
+        const auto* src = image->pixels.data() + (image->height - h) / 2 * image->width + (image->width - w) / 2;
+        for (unsigned y = 0; y < h; y += step) {
+            const auto* row = src + y * image->width;
+            if (step == 1) {
+                result->pixels.insert(result->pixels.end(), row, row + w);
+                continue;
+            }
+            const auto* below = y + 1 < h ? row + image->width : row;
+            for (unsigned x = 0; x < w; x += step) {
+                const unsigned right = std::min(x + 1, w - 1);
+                std::uint32_t pixel = 0;
+                for (unsigned shift = 0; shift < 32; shift += 8) {
+                    const auto channel = [shift](std::uint32_t p) { return (p >> shift) & 255u; };
+                    pixel |= ((channel(row[x]) + channel(row[right]) + channel(below[x]) + channel(below[right]) + 2) / 4) << shift;
+                }
+                result->pixels.push_back(pixel);
+            }
+        }
+        return result;
+    }
+    static bool DrawNoticeIcon(WidgetCanvas& c, const Notice& n, WidgetRect box, float alpha) {
+        if (n.faceIcon && c.ImageBitmap(n.faceIcon, box, alpha, box.width * (n.faceRound ? .5f : .24f))) {
+            if (n.appIcon) {
+                const float size = box.width * .48f;
+                const WidgetRect badge{box.x + box.width - size + 2, box.y + box.height - size + 2, size, size};
+                c.Rounded({badge.x - 1, badge.y - 1, size + 2, size + 2}, size * .24f + 1, 0x101014, .85f * alpha);
+                c.ImageBitmap(n.appIcon, badge, alpha, size * .24f);
+            }
+            return true;
+        }
+        if (n.appIcon && c.ImageBitmap(n.appIcon, box, alpha, box.width * .24f)) return true;
+        return n.icon && c.ImageBitmap(n.icon, box, alpha);
+    }
     void NoticeView(float w, float h, float alpha) {
         if (!notice || alpha <= .01f) return;
         auto& c = *canvas;
         const float cy = h / 2;
         if (notice->transient && notice->voiceCaption) {
-            if (!notice->icon || !c.ImageBitmap(notice->icon, {18, cy - 22, 44, 44}, alpha))
+            if (!DrawNoticeIcon(c, *notice, {18, cy - 22, 44, 44}, alpha))
                 c.AnnularSector(40, cy, 0, 22, 0, 360, 0x83e6c5, alpha);
             constexpr float left = 76;
             const float textWidth = std::max(0.f, w - left - 74);
-            c.Text(FitWeightedText(c, notice->time, textWidth, 11.5f, WidgetTextWeight::Normal),
-                {left, cy - 21, textWidth, 16}, 11.5f, 0xffffff, .55f * alpha);
+            NoticeHeading(notice->time, left, left + textWidth, cy, alpha);
             const auto caption = notice->voiceCaption();
             const float size = caption.size() == 1 ? 20.f : 15.f;
             c.Text(FitWeightedText(c, caption, textWidth, size, WidgetTextWeight::Normal),
@@ -1940,7 +2437,7 @@ struct IslandWindow::Impl {
             c.Line(w - 19, cy, w - 23, cy + 4, 0xffffff, .75f * alpha, 1.5f);
         // Bundled icons retain their own transparent silhouette. Todo notices
         // and unavailable assets keep the existing bell fallback.
-        } else if (!notice->transient || !notice->icon || !c.ImageBitmap(notice->icon, {17, cy - 17, 34, 34}, alpha)) {
+        } else if (!notice->transient || !DrawNoticeIcon(c, *notice, {17, cy - 17, 34, 34}, alpha)) {
             c.AnnularSector(34, cy, 0, 17, 0, 360, 0xff9f0a, alpha);
             c.AnnularSector(34, cy - 1.5f, 4.2f, 6.2f, -90, 180, 0xffffff, alpha);
             c.Rounded({27.8f, cy - 1.5f, 12.4f, 6}, 1.5f, 0xffffff, alpha);
@@ -1956,8 +2453,7 @@ struct IslandWindow::Impl {
         const float left = voice ? 90.f : 62.f, right = w - (update ? 42.f : 20.f);
         const auto heading = notice->transient ? notice->time :
             (view.english ? L"To-do reminder" : L"待办提醒") + (notice->time.empty() ? std::wstring{} : L" · " + notice->time);
-        c.Text(FitWeightedText(c, heading, right - left, 11.5f, WidgetTextWeight::Normal), {left, cy - 21, right - left, 16}, 11.5f,
-               0xffffff, .55f * alpha);
+        NoticeHeading(heading, left, right, cy, alpha);
         c.Text(FitWeightedText(c, notice->title, right - left, 14.5f, WidgetTextWeight::Semibold), {left, cy - 4, right - left, 22}, 14.5f,
                0xffffff, alpha, WidgetTextWeight::Semibold);
     }
@@ -1967,7 +2463,7 @@ struct IslandWindow::Impl {
     void NotificationDetailView(float w, float h, float alpha) {
         if (!notice || alpha <= .01f) return;
         auto& c = *canvas;
-        if (!notice->icon || !c.ImageBitmap(notice->icon, {20, 18, 28, 28}, alpha))
+        if (!DrawNoticeIcon(c, *notice, {20, 18, 28, 28}, alpha))
             c.AnnularSector(34, 32, 0, 13, 0, 360, 0xff9f0a, alpha);
         const bool voice = static_cast<bool>(notice->audioLevel);
         if (voice) VoiceBars(58, 32, alpha);
@@ -2005,21 +2501,31 @@ struct IslandWindow::Impl {
         notificationDetail = true;
         notificationScroll = notificationContentHeight = 0;
         // Preserve the capsule's existing delivery timer and hover grace period.
-        // Opening the reminder does not create another delivery or history entry.
+        // Opening the reminder does not create another delivery.
         Expand(true);
+    }
+    RECT TargetArea() const {
+        MONITORINFO monitor{sizeof(monitor)};
+        if(ReadMonitor(monitor))return monitor.rcMonitor;
+        RECT area{};
+        if(hwnd)GetWindowRect(hwnd,&area);
+        return area;
     }
     bool ShowNotice(const std::string& id, const std::wstring& title, const std::wstring& time,
                     std::function<void()> shown) {
         // In the desktop layer windows may cover the island, so the reminder
         // would count as delivered unseen; the normal popup takes it instead.
         if (!hwnd || doNotDisturb || suppressed || window_layer::Suppressed(hwnd)) return false;
-        if(window_layer::enabled && window_layer::ReadContext().foreignForeground)return false;
+        const auto state = window_layer::ReadContext();
+        if ((window_layer::enabled && state.foreignForeground) ||
+            window_layer::IsMonitorFullscreenOrBorderless(TargetArea(),state)) return false;
         const bool waiting = notice && (notice->transient || notice->id != id);
         if (waiting && queued.size() >= static_cast<std::size_t>(MaxReminders)) return false;
         homeSelectedExplicitly=false;
         const Notice next{id, title, time, false, {}, 0, {}};
         reminders.erase(std::remove_if(reminders.begin(), reminders.end(), [&](const Notice& n) { return n.id == id; }), reminders.end());
         reminders.insert(reminders.begin(), next);
+        InvalidateContent();
         if (reminders.size() > static_cast<std::size_t>(MaxReminders)) reminders.resize(static_cast<std::size_t>(MaxReminders));
         // Several reminders due together are shown one after another.
         if (waiting) {
@@ -2037,11 +2543,9 @@ struct IslandWindow::Impl {
         if (!hwnd || !prefs.enabled) return "stopped";
         if (doNotDisturb) return "dnd";
         if (suppressed || window_layer::Suppressed(hwnd)) return "suppressed";
-        MONITORINFO monitor{sizeof(monitor)}; RECT area{};
-        if(ReadMonitor(monitor))area=monitor.rcWork;else GetWindowRect(hwnd,&area);
         // Use the target screen, including while the idle capsule is tucked
         // above its edge. Global BUSY can describe a different monitor.
-        const bool protectedOnTarget=window_layer::Protected(area,window_layer::ReadContext(),true);
+        const bool protectedOnTarget=window_layer::IsMonitorFullscreenOrBorderless(TargetArea());
         if(protectedOnTarget)return "fullscreen";
         if(notificationAllowed)return notificationAllowed()?"ready":"unavailable";
         const auto desktop=OpenInputDesktop(0,FALSE,DESKTOP_READOBJECTS);
@@ -2070,12 +2574,16 @@ struct IslandWindow::Impl {
         return notificationDisplayStatus=="ready";
     }
     void SyncNoticeLayer(bool forceRaise = false) {
-        const bool next = expanded || activeHud.has_value() || (notice && notice->transient);
-        const bool changed = transientLayer != next;
+        // A HUD or notice taking over a retreat needs its own fullscreen
+        // policy even when both presentations use the same overlay band.
+        const bool interrupted = edgeRetreat && (notice || activeHud);
+        if (interrupted) edgeRetreat = false;
+        const bool next = edgeSummoned || edgeRetreat || expanded || activeHud.has_value() || (notice && notice->transient);
+        const bool changed = transientLayer != next || interrupted;
         transientLayer = next;
         if (!hwnd) return;
         if (changed) {
-            window_layer::ConfigureIsland(hwnd, AboveApplications(), transientLayer || display.hideFullscreen);
+            window_layer::ConfigureIsland(hwnd, AboveApplications(), !(edgeSummoned || edgeRetreat) && (transientLayer || display.hideFullscreen));
             if (AboveApplications()) {
                 RemovePropW(hwnd, lume::window_ids::DesktopWidgetProp);
                 desktop_level::Forget(hwnd);
@@ -2116,7 +2624,43 @@ struct IslandWindow::Impl {
         Notice next{value.id, value.body.substr(0, 512), value.title.substr(0, 128), true, value.activate,
             GetTickCount64() + 60000, notificationIcons.Load(value.icon),value.coalesceKey,
             std::clamp(value.durationMs, 1000u, 60000u), value.presented, false, value.audioLevel, value.audioPlaying,
-            value.voiceCaption, value.shown, value.dismiss, value.icon == "update"};
+            value.voiceCaption, value.shown, value.dismiss, value.icon == "update",
+            PrepareNoticeIcon(value.appIcon, false), PrepareNoticeIcon(value.faceIcon, value.faceRound), value.faceRound};
+        const auto sameGroup=[&](const Notice& item){return item.transient&&!next.coalesceKey.empty()&&item.coalesceKey==next.coalesceKey;};
+        const bool sameNotice = notice && notice->transient && notice->id == next.id;
+        if (sameNotice) {
+            // Caption updates retain the visible notice's voice lease, even in detail view.
+            next.presented = notice->presented;
+            next.presentationActive = notice->presentationActive;
+            next.audioLevel = notice->audioLevel;
+            next.audioPlaying = notice->audioPlaying;
+            next.voiceCaption = notice->voiceCaption;
+        }
+        if (notice && notice->transient && !notificationDetail) {
+            queued.erase(std::remove_if(queued.begin(), queued.end(), [&](const Notice& item) {
+                return sameGroup(item) || (item.transient && item.id == next.id);
+            }), queued.end());
+            next.burstCount = std::min(99u, notice->burstCount + 1);
+            next.pulseAt = notice->pulseAt;
+            const double now = Seconds();
+            // Bound impulses in a flood and leave the original entrance trajectory intact.
+            if (now - next.pulseAt >= .08 && std::abs(width.v) < 110.f) {
+                width.v = std::min(110.f, width.v + 110.f);
+                next.pulseAt = now;
+            }
+            if (!sameNotice && notice->presented) PresentNotice(false);
+            *notice = std::move(next);
+            // ChangeContent compares ID and heading. Adopt the new key without
+            // taking a departing snapshot or restarting the reveal.
+            pageKey = ContentKey();
+            SetTimer(hwnd, NoticeTimer, notice->durationMs, nullptr);
+            Activity(notice->durationMs, false);
+            auto shown = std::exchange(notice->shown, {});
+            PresentNotice(true);
+            Animate(); // Invalidates the cached content before sampling the spring.
+            if (shown) shown();
+            return true;
+        }
         if (value.immediate && (!notice || notice->id != next.id)) {
             // Timed voice reminders show at their scheduled instant. Preserve
             // ordinary content to resume afterwards, without replaying a voice.
@@ -2133,23 +2677,12 @@ struct IslandWindow::Impl {
             ArmNotice();
             return true;
         }
-        const auto sameGroup=[&](const Notice& item){return item.transient&&!next.coalesceKey.empty()&&item.coalesceKey==next.coalesceKey;};
-        if(notice&&sameGroup(*notice)&&!notificationDetail){
-            queued.erase(std::remove_if(queued.begin(),queued.end(),sameGroup),queued.end());
-            PresentNotice(false);
-            notice=std::move(next);ArmNotice();return true;
-        }
         const auto group=std::find_if(queued.begin(),queued.end(),sameGroup);
         if(group!=queued.end()){*group=std::move(next);return true;}
-        if (notice && notice->transient && notice->id == next.id) {
+        if (sameNotice) {
             next.expiresAt = notice->expiresAt;
-            // Refreshing text for the same visible notice retains its lease.
-            next.presented = notice->presented;
-            next.presentationActive = notice->presentationActive;
-            next.audioLevel = notice->audioLevel;
-            next.audioPlaying = notice->audioPlaying;
-            next.voiceCaption = notice->voiceCaption;
             const bool changed = next.time != notice->time;
+            InvalidateContent();
             notice = std::move(next);
             if (changed) Animate(); else Place();
             return true;
@@ -2195,6 +2728,10 @@ struct IslandWindow::Impl {
         if (all) queued.clear();
         while (!queued.empty() && queued.front().transient &&
                (queued.front().expiresAt <= GetTickCount64() || !NotificationsAllowed())) queued.pop_front();
+        // A queued due-now reminder can reach the front before the next
+        // foreground tick. Recheck its monitor at the point of delivery.
+        if (!queued.empty() && !queued.front().transient &&
+            window_layer::IsMonitorFullscreenOrBorderless(TargetArea())) queued.clear();
         if (!queued.empty() && hwnd && !suppressed) {
             notice = queued.front();
             queued.pop_front();
@@ -2209,7 +2746,6 @@ struct IslandWindow::Impl {
     std::vector<IslandPage> Pages() const {
         std::vector<IslandPage> pages;
         pages.push_back(IslandPage::Music);
-        if (history) pages.push_back(IslandPage::History);
         if (!reminders.empty()) pages.push_back(IslandPage::Reminder);
         return pages;
     }
@@ -2224,164 +2760,6 @@ struct IslandWindow::Impl {
             canvas->Rounded({x, h - 9, dot, 5}, 2.5f, 0xffffff, alpha * (current ? .85f : .3f));
             x += dot + 5;
         }
-    }
-    float HistoryScrollLimit() const {
-        if (!history || history->empty()) return 0;
-        const float contentHeight = static_cast<float>(history->size() - 1) * HistoryRowStep + HistoryRowHeight;
-        return std::max(0.f, contentHeight - (HistoryHeight - HistoryTop - HistoryBottom));
-    }
-    const IslandHistoryEntry* HistoryEntry(std::uint64_t id) const {
-        if (!history || !id) return nullptr;
-        const auto found = std::find_if(history->begin(), history->end(),
-            [id](const auto& row) { return row.id == id; });
-        return found == history->end() ? nullptr : &*found;
-    }
-    void SetHistoryDetail(std::uint64_t id) {
-        historyDetail = id;
-        historyDetailScroll = historyDetailHeight = 0;
-        historyActions.clear();
-        pressed = hoverHit = -1;
-    }
-    float HistoryDetailLimit() const {
-        return std::max(0.f, historyDetailHeight - (HistoryHeight - HistoryTop - HistoryBottom));
-    }
-    void DrawHistoryIcon(const IslandHistoryEntry& entry, float x, float y, float alpha) {
-        auto& c = *canvas;
-        if (const auto iconBitmap = notificationIcons.Load(entry.icon);
-            iconBitmap && c.ImageBitmap(iconBitmap, {x, y, 26, 26}, alpha)) return;
-
-        constexpr std::uint32_t ink = 0xffffff;
-        const auto line = [&](float x1, float y1, float x2, float y2) {
-            c.Line(x + x1, y + y1, x + x2, y + y2, ink, .92f * alpha, 1.4f);
-        };
-        const auto key = std::string_view(entry.icon);
-        const bool update = entry.update || key == "update";
-        const auto background = update ? 0x5472ed : key == "todo" ? 0x2f8c6a :
-            key == "pomodoro" ? 0xc04d53 : key == "countdown" ? 0x8264a5 : 0x6e778d;
-        c.Rounded({x, y, 26, 26}, 7, background, .75f * alpha);
-        if (update) {
-            line(13, 18, 13, 7); line(9, 11, 13, 7); line(13, 7, 17, 11);
-        } else if (key == "todo") {
-            line(7, 13, 11, 17); line(11, 17, 19, 9);
-        } else if (key == "pomodoro") {
-            c.AnnularSector(x + 13, y + 13, 5.5f, 7, 0, 360, ink, .92f * alpha);
-            line(13, 10, 13, 13); line(13, 13, 16, 13);
-        } else if (key == "countdown") {
-            c.Rounded({x + 7, y + 8, 12, 11}, 2, ink, .23f * alpha);
-            line(8, 11, 18, 11); line(10, 7, 10, 10); line(16, 7, 16, 10);
-            line(11, 15, 15, 15);
-        } else {
-            c.Rounded({x + 9, y + 7, 8, 10}, 4, ink, .92f * alpha);
-            line(8, 16, 18, 16); line(12, 19, 14, 19);
-        }
-    }
-    void HistoryDetailView(const IslandHistoryEntry& entry, float w, float h, float alpha) {
-        auto& c = *canvas;
-        const WidgetRect back{16, 34, 24, 24};
-        c.Rounded(back, 6, 0xffffff, (hoverHit == HistoryBackHit ? .16f : .07f) * alpha);
-        c.Line(31, 41, 26, 46, 0xffffff, .86f * alpha, 1.4f);
-        c.Line(26, 46, 31, 51, 0xffffff, .86f * alpha, 1.4f);
-        DrawHistoryIcon(entry, 46, 33, alpha);
-        const float timeWidth = std::min(132.f, w * .38f);
-        const float sourceWidth = std::max(1.f, w - 100 - timeWidth);
-        c.Text(FitWeightedText(c, entry.source, sourceWidth, 14, WidgetTextWeight::Semibold),
-               {78, 34, sourceWidth, 24}, 14, 0xffffff, .94f * alpha, WidgetTextWeight::Semibold);
-        c.Text(FitWeightedText(c, entry.time, timeWidth, 10.5f, WidgetTextWeight::Normal),
-               {w - 20 - timeWidth, 34, timeWidth, 24}, 10.5f, 0xffffff, .55f * alpha,
-               WidgetTextWeight::Normal, WidgetTextAlign::Right);
-        const WidgetRect viewport{20, HistoryTop, w - 40, std::max(0.f, h - HistoryTop - HistoryBottom)};
-        if (!c.PushClip(viewport)) return;
-        const float textWidth = viewport.width - 8;
-        const float titleHeight = c.MeasureWrappedText(entry.title, textWidth, 16, WidgetTextWeight::Semibold);
-        const float bodyHeight = entry.body.empty() ? 0.f : c.MeasureWrappedText(entry.body, textWidth, 13);
-        historyDetailHeight = titleHeight + (bodyHeight ? 8 + bodyHeight : 0.f);
-        const float limit = HistoryDetailLimit();
-        historyDetailScroll = std::clamp(historyDetailScroll, 0.f, limit);
-        const float top = HistoryTop - historyDetailScroll;
-        c.WrappedText(entry.title, {20, top, textWidth, titleHeight}, 16, 0xffffff, alpha,
-                      WidgetTextWeight::Semibold);
-        if (bodyHeight)
-            c.WrappedText(entry.body, {20, top + titleHeight + 8, textWidth, bodyHeight}, 13, 0xffffff, .82f * alpha);
-        c.PopClip();
-        DrawHistoryScroll(viewport, w, limit, historyDetailScroll, alpha);
-    }
-    void DrawHistoryScroll(const WidgetRect& viewport, float w, float limit, float scroll, float alpha) {
-        if (limit <= 0 || viewport.height <= 0) return;
-        const float thumb = std::max(12.f, viewport.height * viewport.height / (limit + viewport.height));
-        const float offset = (viewport.height - thumb) * scroll / limit;
-        canvas->Rounded({w - 16, viewport.y + offset, 2, thumb}, 1, 0xffffff, .3f * alpha);
-    }
-    void HistoryView(float w, float h, float alpha) {
-        historyActions.clear();
-        if (!history || alpha <= .01f || w < 120) return;
-        if (const auto* detail = HistoryEntry(historyDetail)) {
-            HistoryDetailView(*detail, w, h, alpha);
-            return;
-        }
-        auto& c = *canvas;
-        c.Text(view.english ? L"Reminder history" : L"提醒历史", {20, 34, w - 40, 24}, 15, 0xffffff,
-               alpha, WidgetTextWeight::Semibold);
-        if (history->empty()) {
-            c.Text(view.english ? L"No reminders yet" : L"暂无提醒记录", {20, h / 2, w - 40, 22}, 13,
-                   0xffffff, .5f * alpha, WidgetTextWeight::Normal, WidgetTextAlign::Center);
-            return;
-        }
-        const WidgetRect viewport{14, HistoryTop, w - 28, std::max(0.f, h - HistoryTop - HistoryBottom)};
-        if (!c.PushClip(viewport)) return;
-        const float limit = HistoryScrollLimit();
-        historyScroll = std::clamp(historyScroll, 0.f, limit);
-        const auto addAction = [&](WidgetRect bounds, std::uint64_t id, bool remove) {
-            const float bottom = std::min(bounds.y + bounds.height, viewport.y + viewport.height);
-            bounds.y = std::max(bounds.y, viewport.y);
-            if (bottom <= bounds.y) return;
-            bounds.height = bottom - bounds.y;
-            historyActions.push_back({bounds, id, remove});
-        };
-        const auto start = static_cast<std::size_t>(historyScroll / HistoryRowStep);
-        for (std::size_t i = start; i < history->size(); ++i) {
-            const float y = HistoryTop + static_cast<float>(i) * HistoryRowStep - historyScroll;
-            if (y >= viewport.y + viewport.height) break;
-            if (y + HistoryRowHeight <= viewport.y) continue;
-            const auto& entry = (*history)[i];
-            const WidgetRect row{14, y, viewport.width - (limit > 0 ? 8.f : 0.f), HistoryRowHeight};
-            const bool removable = entry.id && deleteHistoryEntry;
-            const float actionWidth = removable ? 34.f : 0.f;
-            const auto hit = HistoryRowHit + static_cast<int>(historyActions.size());
-            if (entry.id) {
-                auto open = row;
-                open.width -= actionWidth;
-                addAction(open, entry.id, false);
-            }
-            const bool hot = entry.id && hoverHit == hit;
-            c.Rounded(row, 9, entry.update ? 0x5472ed : 0xffffff,
-                      (entry.update ? (hot ? .33f : .19f) : (hot ? .14f : .07f)) * alpha);
-            DrawHistoryIcon(entry, row.x + 12, y + 19, alpha);
-            const float right = row.x + row.width - 12 - actionWidth, left = row.x + 46;
-            const float timeWidth = std::min(132.f, std::max(1.f, right - left) * .5f);
-            const float sourceWidth = std::max(1.f, right - left - timeWidth - 6);
-            const float textWidth = std::max(1.f, right - left - (entry.update ? 19.f : 0.f));
-            c.Text(FitWeightedText(c, entry.source, sourceWidth, 10.5f, WidgetTextWeight::Normal),
-                   {left, y + 5, sourceWidth, 14}, 10.5f, 0xffffff, .55f * alpha);
-            c.Text(FitWeightedText(c, entry.time, timeWidth, 10.5f, WidgetTextWeight::Normal),
-                   {right - timeWidth, y + 5, timeWidth, 14}, 10.5f, 0xffffff, .55f * alpha,
-                   WidgetTextWeight::Normal, WidgetTextAlign::Right);
-            c.Text(FitWeightedText(c, entry.title, textWidth, 13, WidgetTextWeight::Semibold),
-                   {left, y + 19, textWidth, 19}, 13, 0xffffff, .96f * alpha, WidgetTextWeight::Semibold);
-            c.Text(FitWeightedText(c, entry.body, textWidth, 11, WidgetTextWeight::Normal),
-                   {left, y + 40, textWidth, 16}, 11, 0xffffff, .62f * alpha);
-            if (entry.update) {
-                c.Line(right - 6, y + 28, right - 2, y + 32, 0xffffff, .75f * alpha, 1.5f);
-                c.Line(right - 2, y + 32, right - 6, y + 36, 0xffffff, .75f * alpha, 1.5f);
-            }
-            if (removable) {
-                const WidgetRect remove{row.x + row.width - 31, y + 19, 28, 26};
-                const auto removeHit = HistoryRowHit + static_cast<int>(historyActions.size());
-                DrawHistoryDelete(remove, removeHit, alpha);
-                addAction(remove, entry.id, true);
-            }
-        }
-        c.PopClip();
-        DrawHistoryScroll(viewport, w, limit, historyScroll, alpha);
     }
     // Reminders shown this session, with their live todo state: complete one
     // with its circle, open it in the calendar by clicking the row.
@@ -2430,6 +2808,7 @@ struct IslandWindow::Impl {
     }
     void SetPage(IslandPage next, int direction = 0) {
         if (next == page) return;
+        CancelSeek();
         homeSelectedExplicitly=next==IslandPage::Music;
         if (!direction) {
             const auto pages = Pages();
@@ -2438,15 +2817,31 @@ struct IslandWindow::Impl {
         }
         pageDirection = direction;
         page = next;
+        rightStackAnim=0;
         hoverHit = -1;
-        SetHistoryDetail(0);
-        if (next == IslandPage::History) historyScroll = 0;
         SyncPerformance();
         compactData.Refresh(ActiveCompactDemand());
         Animate();
     }
-    void Wheel(int delta,bool horizontal=false,LPARAM position=0) {
+    void ChangeStackPage(int next,int direction) {
+        if (next==rightStackPage || musicSeekDragging) return;
+        rightStackAnim=Animations()?Seconds():0;
+        if (!HasMedia() && display.glowStyle == IslandGlowStyle::Aurora && SheenVisible()) {
+            // Capture the interpolated colours before replacing the top card, even on rapid paging.
+            auroraFrom = LiveAurora();
+            cardFadeAt = rightStackAnim;
+        }
+        previousStackPage=rightStackPage;
+        rightStackPage=next;
+        stackDirection=direction;
+        pressed=hoverHit=-1;
+        InvalidateContent();
+        SyncFrameClock();
+        if (!animating) Place();
+    }
+    void Wheel(int delta,bool horizontal=false,LPARAM position=0,bool localScroll=false) {
         if(!delta)return;
+        InvalidateContent();
         if (notificationDetail) {
             const float limit = std::max(0.f, notificationContentHeight - NotificationViewportHeight());
             notificationScroll = std::clamp(notificationScroll - static_cast<float>(delta) * 42.f / WHEEL_DELTA, 0.f, limit);
@@ -2458,16 +2853,20 @@ struct IslandWindow::Impl {
         ScreenToClient(hwnd,&local);
         const float scale=96.f/static_cast<float>(CanvasDpi());
         const float pointerX = pin.X(local.x * scale), pointerY = pin.Y(local.y * scale);
-        if (expanded && page == IslandPage::History && !horizontal && pointerY >= HistoryTop) {
-            auto& scroll = historyDetail ? historyDetailScroll : historyScroll;
-            const float limit = historyDetail ? HistoryDetailLimit() : HistoryScrollLimit();
-            scroll = std::clamp(scroll - static_cast<float>(delta) * 48.f / WHEEL_DELTA, 0.f, limit);
-            hoverHit = -1;
-            pressed = -1;
-            if (!animating) Place();
-            return;
-        }
         if(expanded&&page==IslandPage::Music&&Workspace()&&!horizontal){
+            // Shift-wheel keeps a long task list or the calendar scrollable
+            // even when the default gesture belongs to the right stack.
+            if(!localScroll && stack.pages.size()>1 && pointerX>=StackLeft*width.target/StackWidth && pointerX<width.target &&
+               pointerY>=0 && pointerY<height.target) {
+                const auto now=GetTickCount64();
+                if (!lastStackWheel || now-lastStackWheel>=110) {
+                    const int direction=delta<0?1:-1;
+                    const int count=static_cast<int>(stack.pages.size());
+                    ChangeStackPage((rightStackPage+direction+count)%count,direction);
+                    lastStackWheel=now;
+                }
+                return;
+            }
             using W=dynamic_island::ExpandedWidget;
             const auto todo=std::find_if(workspaceWidgets.begin(),workspaceWidgets.end(),[&](const auto& item){
                 return item.widget==W::Todos&&Inside(item.rect,pointerX,pointerY);
@@ -2524,26 +2923,70 @@ struct IslandWindow::Impl {
         if (activeHud && !expanded) { HudView(w, h, alpha); return; }
         if (!expanded) { Compact(w, h, alpha); return; }
         if (alpha <= .01f) return;
-        canvas->PushClip({0, WorkspaceTop, w, std::max(0.f, h - WorkspaceTop)});
         switch (page) {
         case IslandPage::Music:
-            if (Workspace()) WorkspaceView(w, h, alpha);
-            else {
-                canvas->Offset(viewSlide, WorkspaceTop - 18);
-                Expanded(w, alpha);
-                canvas->Offset(viewSlide, 0);
-            }
+            WorkspaceView(w,h,alpha);
             break;
         case IslandPage::Reminder: ReminderPage(w, h, alpha); break;
-        case IslandPage::History: HistoryView(w, h, alpha); break;
         }
-        canvas->PopClip();
-        Navigation(w, alpha);
+        if(page==IslandPage::Reminder)canvas->ImageResource(IslandMarkResource,{18,10,16,16});
         Dots(w, h, alpha);
     }
-    void PaintContent(float w, float h) {
+    bool UseMotionContentCache(float visiblePart) const {
+        // Keep time-sensitive controls live while their own animations run.
+        if (!animating || rightStackAnim>0 || cardFadeAt>0 || musicSeekDragging || sampleRendering || !pageKey ||
+            reveal.incoming <= .01f || visiblePart <= .01f ||
+            (notice && (notice->voiceCaption || notice->audioLevel)) ||
+            (activeHud && !volume.Settled(frameSeconds)) || CalendarAnimating() ||
+            (clockFlipAnimActive && clockFlip.Active(GetTickCount64()))) return false;
+        return reveal.Moving() || !width.Settled() || !height.Settled() ||
+               !squeeze.Settled() || !shape.Settled();
+    }
+    void PrepareMotionContent(float visiblePart) {
+        if (!UseMotionContentCache(visiblePart)) {
+            if (motionBitmap) DropMotionContent();
+            return;
+        }
+        const unsigned renderDpi = CanvasDpi();
+        if (motionBitmap && motionRevision == contentRevision && motionPage == pageKey &&
+            motionWidth == width.target && motionHeight == height.target && motionDpi == renderDpi) return;
+
+        motionBitmap.reset();
+        if (!motionCanvas) motionCanvas = std::make_unique<WidgetCanvas>();
+        if (!motionCanvas->Begin(width.target, height.target, renderDpi)) return;
+        // Render just the incoming page. The hit maps stay in settled page
+        // coordinates, transformed by the current pin in Hit and PreviewSeek.
+        struct PageScope {
+            Impl& window;
+            island_motion::Pin savedPin;
+            float savedSlide;
+            explicit PageScope(Impl& owner) : window(owner), savedPin(owner.pin), savedSlide(owner.viewSlide) {
+                window.canvas.swap(window.motionCanvas);
+                window.pin = {};
+                window.viewSlide = 0;
+            }
+            ~PageScope() {
+                window.canvas.swap(window.motionCanvas);
+                window.pin = savedPin;
+                window.viewSlide = savedSlide;
+            }
+        };
+        {
+            PageScope scope(*this);
+            PaintPage(width.target, height.target, 1.f);
+        }
+        // ImageFrame caches its upload by shared pointer identity.
+        auto incoming = std::make_shared<WidgetBitmap>();
+        if (!motionCanvas->Finish(*incoming)) return;
+        motionBitmap = std::move(incoming);
+        motionPage = pageKey;
+        motionRevision = contentRevision;
+        motionWidth = width.target;
+        motionHeight = height.target;
+        motionDpi = renderDpi;
+    }
+    void PaintContent(float w, float h, float visiblePart) {
         const float px = static_cast<float>(CanvasDpi()) / 96.f;
-        const float visiblePart = 1.f - std::clamp(tuck.x * 1.4f, 0.f, 1.f);
         canvas->PushClip({0, 0, w, h});
         if (departing && reveal.outgoing > 0.f) {
             const float left = static_cast<float>(Px(w) / 2 - static_cast<int>(departing->width / 2)) / px;
@@ -2553,11 +2996,16 @@ struct IslandWindow::Impl {
         pin = island_motion::TopCentre(Px(w), Px(width.target), px, reveal.zoom * squeeze.x);
         pin.left += (1.f - reveal.incoming) * 32.f * static_cast<float>(pageDirection);
         viewSlide = pin.left / pin.scale;
-        canvas->Scale(pin.scale);
-        canvas->Offset(viewSlide, 0);
-        PaintPage(width.target, height.target, reveal.incoming * visiblePart);
-        canvas->Offset(0, 0);
-        canvas->Scale(1.f);
+        const float alpha = reveal.incoming * visiblePart;
+        if (!motionBitmap || !canvas->ImageFrame(motionBitmap,
+                {pin.left, 0.f, static_cast<float>(motionBitmap->width) / px * pin.scale,
+                 static_cast<float>(motionBitmap->height) / px * pin.scale}, alpha, false)) {
+            canvas->Scale(pin.scale);
+            canvas->Offset(viewSlide, 0);
+            PaintPage(width.target, height.target, alpha);
+            canvas->Offset(0, 0);
+            canvas->Scale(1.f);
+        }
         if (pressedAt >= 0) {
             const float phase = BloomProgress();
             const float reach = pressReach * (.12f + .88f * island_motion::Ease(phase));
@@ -2568,10 +3016,53 @@ struct IslandWindow::Impl {
         canvas->PopClip();
     }
     bool ClipCapsule() const {
-        return shape.x <= 0.f && (reveal.Moving() || pressedAt >= 0 ||
-            width.x < width.target || height.x < height.target);
+        // The workspace glows extend past the corners even after the spring settles.
+        const bool lit=expanded&&!notificationDetail&&page==IslandPage::Music;
+        return shape.x <= 0.f && (lit || reveal.Moving() || pressedAt >= 0 ||
+            (Acrylic() && animating) || width.x < width.target || height.x < height.target);
     }
-    bool Draw(const POINT* screenOrigin=nullptr, bool directToSurface=false, int targetLiveW=0, int targetLiveH=0) {
+    void SolidShell(float w,float h,float paneRadius,float alpha) {
+        auto& c=*canvas;
+        const float open=EaseOut(Expansion());
+        const float tint=std::clamp(alpha,0.f,1.f);
+        c.VerticalGradient({0,0,w,h},paneRadius,BlendRgb(0x000000,BlendRgb(0x06070a,0x0c0f16,open),tint),1,
+                           BlendRgb(0x000000,BlendRgb(0x000000,0x07080d,open),tint),1);
+        const float pixel=96.f/static_cast<float>(CanvasDpi()),half=pixel*.5f;
+        const float rim=.095f*alpha;
+        const float attached=std::clamp(shape.x,0.f,1.f);
+        if(attached<1.f)
+            c.StrokeRounded({half,half,w-pixel,h-pixel},Radius()-half,0xffffff,rim*(1-attached),pixel);
+        if(attached<=0.f)return;
+        // Follow the attached silhouette's concave shoulders and lower corners.
+        const float shoulder=dynamic_island::IslandShoulder(h),lower=dynamic_island::IslandLowerRadius(h);
+        const float opacity=rim*attached;
+        c.Line(0,half,w,half,0xffffff,opacity,pixel);
+        c.AnnularSector(0,shoulder,shoulder,shoulder+pixel,0,90,0xffffff,opacity);
+        c.AnnularSector(w,shoulder,shoulder,shoulder+pixel,270,90,0xffffff,opacity);
+        if(c.PushClip({0,shoulder,w,h-shoulder})) {
+            const float top=shoulder-lower;
+            c.StrokeRounded({shoulder+half,top,w-2*shoulder-pixel,h-top-half},lower-half,0xffffff,opacity,pixel);
+            c.PopClip();
+        }
+    }
+    void PaintMotionAcrylic(POINT at, const MONITORINFO& info, int liveWidth, int liveHeight) {
+        // PaintAcrylic caches one raster per HWND, keyed by the screen rect,
+        // DPI, settings and wallpaper generation. Keep that rect stationary
+        // and slide the live clip over it. The shape mask supplies the corners.
+        const unsigned renderDpi = CanvasDpi();
+        const float dip = 96.f / static_cast<float>(renderDpi);
+        const LONG center = info.rcWork.left + (info.rcWork.right - info.rcWork.left) / 2;
+        const POINT origin{center - Px(canvasWidth) / 2, info.rcMonitor.top};
+        const float extraHeight = static_cast<float>(info.rcWork.top - origin.y) * dip + TopMargin;
+        canvas->PushClip({0, 0, static_cast<float>(liveWidth) * dip, static_cast<float>(liveHeight) * dip});
+        canvas->Offset(static_cast<float>(origin.x - at.x) * dip, static_cast<float>(origin.y - at.y) * dip);
+        PaintAcrylic(*canvas, hwnd, glass_scope::DynamicIsland, {0, 0, canvasWidth, canvasHeight + extraHeight},
+                     0, &origin, 0, renderDpi);
+        canvas->Offset(0, 0);
+        canvas->PopClip();
+    }
+    bool Draw(const POINT* screenOrigin=nullptr, const MONITORINFO* monitor=nullptr,
+              int targetLiveW=0, int targetLiveH=0) {
         const float w = LiveWidth(), h = LiveHeight();
         drawnWidth = w;
         drawnHeight = h;
@@ -2579,10 +3070,9 @@ struct IslandWindow::Impl {
             canvasWidth=280;canvasHeight=72;
         }
         if(expanded&&!notificationDetail){
-            const float contentWidth=page==IslandPage::History?HistoryPanelWidth():
-                page==IslandPage::Reminder?PageWidth:Workspace()?WorkspaceSize().width:ExpandedWidth;
-            const float contentHeight=page==IslandPage::History?HistoryHeight:
-                page==IslandPage::Reminder?ReminderHeight:Workspace()?WorkspaceSize().height:ExpandedHeight;
+            const auto size=WorkspaceSize();
+            const float contentWidth=page==IslandPage::Reminder?PageWidth:size.width;
+            const float contentHeight=page==IslandPage::Reminder?ReminderHeight:size.height;
             canvasWidth=std::max(canvasWidth,std::min(CanvasWidth,std::ceil(contentWidth*1.18f)));
             canvasHeight=std::max(canvasHeight,std::min(CanvasHeight,std::ceil(contentHeight*1.18f)));
         }
@@ -2590,29 +3080,25 @@ struct IslandWindow::Impl {
         const float neededHeight=std::min(CanvasHeight,std::ceil(std::max(h,height.target)+4.f));
         canvasWidth=std::max(canvasWidth,neededWidth);
         canvasHeight=std::max(canvasHeight,neededHeight);
+        const float visiblePart = 1.f - std::clamp(tuck.x * 1.4f, 0.f, 1.f);
+        PrepareMotionContent(visiblePart);
         if (!canvas->Begin(canvasWidth,canvasHeight,CanvasDpi())) return false;
-        if (view.media.artwork != coverKey) {
-            coverKey = view.media.artwork;
-            cover = DecodeArtwork(coverKey);
-            accent = Accent(cover);
-        }
-        const float radius = Radius();
-        const float paneRadius = shape.x > 0 || ClipCapsule() ? 0.f : radius;
+        const float paneRadius = shape.x > 0 || ClipCapsule() ? 0.f : Radius();
         if (Acrylic()) {
             canvas->Rounded({0,0,w,h},paneRadius,0x000000,1.f/255);
-            if(hwnd&&screenOrigin)PaintAcrylic(*canvas,hwnd,glass_scope::DynamicIsland,{0,0,w,h},paneRadius,screenOrigin,0,CanvasDpi());
-        } else if (shape.x>0) {
-            canvas->Rounded({0,0,w,h},0,0x000000,Glass()?1.f/255:1.f);
+            if (hwnd && screenOrigin) {
+                if (animating && monitor) PaintMotionAcrylic(*screenOrigin, *monitor, targetLiveW, targetLiveH);
+                else PaintAcrylic(*canvas, hwnd, glass_scope::DynamicIsland, {0, 0, w, h}, paneRadius, screenOrigin, 0, CanvasDpi());
+            }
         } else if (Glass()) {
             // Same as the calendar widget: the material alone, plus a near-invisible
             // fill that keeps blank glass hit-testable.
             canvas->Rounded({0, 0, w, h}, paneRadius, 0x000000, 1.f / 255);
         } else {
-            canvas->Rounded({0, 0, w, h}, paneRadius, 0x2a2a2e, 1);
-            canvas->Rounded({.75f, .75f, w - 1.5f, h - 1.5f}, radius - .75f, 0x000000, 1);
+            SolidShell(w,h,paneRadius,visiblePart);
         }
-        PaintContent(w, h);
-        return FinishShape(directToSurface, targetLiveW, targetLiveH);
+        PaintContent(w, h, visiblePart);
+        return FinishShape(screenOrigin != nullptr, targetLiveW, targetLiveH);
     }
 
     bool FinishShape(bool directToSurface = false, int targetLiveW = 0, int targetLiveH = 0) {
@@ -2620,16 +3106,20 @@ struct IslandWindow::Impl {
         const float w=drawnWidth*scale,h=drawnHeight*scale;
         const float radius=Radius()*scale,mix=std::clamp(shape.x,0.f,1.f);
         if (directToSurface && targetLiveW > 0 && targetLiveH > 0) {
-            void* target = surface.LockTarget(static_cast<unsigned>(targetLiveW), static_cast<unsigned>(targetLiveH));
-            if (!target) return false;
-            if (!canvas->FinishInto(target, static_cast<unsigned>(targetLiveW) * 4u,
-                                    static_cast<unsigned>(targetLiveW), static_cast<unsigned>(targetLiveH), false)) {
+            const unsigned backingW = canvas->SurfaceWidth(), backingH = canvas->SurfaceHeight();
+            const unsigned liveW = static_cast<unsigned>(targetLiveW), liveH = static_cast<unsigned>(targetLiveH);
+            void* target = liveW <= backingW && liveH <= backingH ? surface.LockTarget(backingW, backingH) : nullptr;
+            // FinishInto always ends the draw, even if DIB allocation failed.
+            // A failed resize must not leave the old larger snapshot dimensions.
+            if (!canvas->FinishInto(target, backingW * 4u, liveW, liveH, false)) {
+                surfaceLiveW = surfaceLiveH = 0;
                 return false;
             }
+            surfaceLiveW = liveW;
+            surfaceLiveH = liveH;
             if (shape.x <= 0 && !ClipCapsule()) return true;
-            return shapeMask.Apply(static_cast<std::uint32_t*>(target),
-                                   static_cast<unsigned>(targetLiveW), static_cast<unsigned>(targetLiveH),
-                                   w, h, radius, mix, scale, ClipCapsule());
+            return shapeMask.ApplyStrided(static_cast<std::uint32_t*>(target), backingW, liveW, liveH,
+                                          w, h, radius, mix, scale, ClipCapsule());
         }
         if(!canvas->Finish(bitmap))return false;
         if(shape.x<=0 && !ClipCapsule())return true;
@@ -2642,16 +3132,17 @@ struct IslandWindow::Impl {
     // window covering this monitor is in front. QUNS_BUSY alone is not used: it
     // also reports fullscreen windows on other monitors.
     bool FullscreenInFront() const {
-        RECT area{}; MONITORINFO monitorInfo{sizeof(monitorInfo)};
-        if(hwnd)GetWindowRect(hwnd,&area);
-        if(IsRectEmpty(&area)&&ReadMonitor(monitorInfo))area=monitorInfo.rcMonitor;
+        const auto area=TargetArea();
         const auto ctx = window_layer::ReadContext();
         return window_layer::balancedIdle ||
                window_layer::Protected(area, ctx, display.hideFullscreen) ||
-               (display.hideFullscreen && window_layer::MaximizedOn(area, ctx)) ||
+               ((edgeSummoned || edgeRetreat) ? window_layer::IsMonitorFullscreenOrBorderless(area,ctx) :
+                    (display.hideFullscreen && window_layer::MaximizedOn(area, ctx))) ||
                window_layer::Suppressed(hwnd);
     }
     void CheckForeground() {
+        if (notice && !notice->transient && window_layer::IsMonitorFullscreenOrBorderless(TargetArea()))
+            DismissNotice(true);
         const bool hasNotifications = (notice && notice->transient) ||
             std::any_of(queued.begin(), queued.end(), [](const Notice& item) { return item.transient; });
         if (hasNotifications && !NotificationsAllowed()) ClearNotifications();
@@ -2662,6 +3153,9 @@ struct IslandWindow::Impl {
         }
         suppressed = next;
         if (suppressed) {
+            ResetEdge();
+            rightStackAnim=0;
+            CancelSeek();
             PresentNotice(false);
             activeHud.reset();
             if (hwnd) KillTimer(hwnd, HudTimer);
@@ -2680,7 +3174,7 @@ struct IslandWindow::Impl {
     }
     static void CALLBACK ForegroundEvent(HWINEVENTHOOK hook, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
         for(const auto current:instances)
-            if(current->foregroundHook==hook&&current->hwnd)PostMessageW(current->hwnd,ForegroundMessage,0,0);
+            if(current->foregroundHook==hook&&current->hwnd)PostMessageW(current->hwnd,EnvironmentMessage,0,0);
     }
 
     // --- Lifecycle -----------------------------------------------------------
@@ -2689,12 +3183,18 @@ struct IslandWindow::Impl {
         prefs = next;
         if (hwnd && display.topmost!=options.topmost) Stop();
         const bool popupChanged = display.autoPopupEnabled != options.autoPopupEnabled;
+        if (display.sizePercent != options.sizePercent || display.size != options.size) keyframes.clear();
+        if (display.expandedWidgets!=options.expandedWidgets) {
+            rightStackAnim=0;
+            cardFadeAt=0;
+            lastStackWheel=0;
+        }
         display = options;
         todoCacheValid = false;
         calendarInfo.clear();
         if (hwnd) {
             if (popupChanged) ReconcileAutoPopup();
-            window_layer::ConfigureIsland(hwnd,AboveApplications(),transientLayer || display.hideFullscreen);
+            window_layer::ConfigureIsland(hwnd,AboveApplications(),!(edgeSummoned || edgeRetreat) && (transientLayer || display.hideFullscreen));
             const auto configured = ConfiguredCompactDemand();
             compactData.Prune(configured);
             if (!configured.power) {
@@ -2722,14 +3222,13 @@ struct IslandWindow::Impl {
         if (!hwnd) return false;
         if(!window_layer::Register(hwnd,window_layer::Kind::Island,nullptr,display.topmost,display.hideFullscreen)){Stop();return false;}
         compactData.Refresh(ActiveCompactDemand());
-        dpi = GetDpiForWindow(hwnd);
-        if (!dpi) dpi = 96;
+        dpi = DisplayDpi(DisplayHandle());
         canvas = std::make_unique<WidgetCanvas>();
         if (!display.topmost) SetPropW(hwnd, lume::window_ids::DesktopWidgetProp, reinterpret_cast<HANDLE>(1));
         if (!SetTimer(hwnd, TickTimer, 1000, nullptr)) { Stop(); return false; }
         SyncPerformance();
         instances.push_back(this);
-        foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, ForegroundEvent, 0, 0,
+        if (!verification) foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, ForegroundEvent, 0, 0,
                                          WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         suppressed = FullscreenInFront();
         Targets();
@@ -2788,14 +3287,16 @@ struct IslandWindow::Impl {
         }
     }
     void Stop() {
+        ResetEdge();
+        CancelSeek();
         activeHud.reset();
         previousForegroundForPaste=nullptr;
         calendarAnimActive = clockFlipAnimActive = false;
+        rightStackAnim=0;
         automaticActiveUntil = 0;
         ClearNotifications();
         notificationDetail = false;
         notificationScroll = notificationContentHeight = 0;
-        SetHistoryDetail(0);
         expanded = false;
         // Join before destroying the HWND; late posted messages are ignored.
         performanceTarget = nullptr;
@@ -2814,6 +3315,7 @@ struct IslandWindow::Impl {
             DestroyWindow(old);
         }
         surface.Release();
+        surfaceLiveW = surfaceLiveH = 0;
         ResetContent();
         shapeMask.Reset();
         canvas.reset();
@@ -2828,13 +3330,79 @@ struct IslandWindow::Impl {
         bitmap = {};
         canvasWidth=280;canvasHeight=72;
         expanded = hoverExpanded = hovered = visible = transientLayer = false;
+        sheenRunning=false;
+        sheenPhase=0;
         pressed = hoverHit = -1;
     }
-    // Off-UI-thread WH_MOUSE_LL outside-click watcher (runs only while expanded).
+    bool SummonFromEdge() {
+        if (!hwnd || !prefs.enabled || expanded || notice || activeHud || menuOpen || window_layer::balancedIdle)
+            return false;
+        MONITORINFO screen{sizeof(screen)};
+        if (!ReadMonitor(screen) || window_layer::IsMonitorFullscreenOrBorderless(screen.rcMonitor)) return false;
+        if (edgeSummoned) return true;
+        // A permanently visible overlay has no lower layer to retreat to.
+        if (display.topmost && !display.autoHide && !edgeRetreat && !suppressed && IsWindowVisible(hwnd)) return true;
+        if (!SetTimer(hwnd, EdgeReleaseTimer, 80, nullptr)) return false;
+        if (!AboveApplications() && !edgeRetreat && tuck.x < .85f && Animations()) {
+            // A layer change may immediately expose the last composed DIB.
+            // Prime it while still behind the covering app, even if hidden.
+            tuck.Snap(1.f);
+            Place(true);
+        }
+        edgeSummoned = true;
+        edgeRetreat = false;
+        edgeLeaveAt = GetTickCount64() + 700;
+        SyncNoticeLayer(true);
+        CheckForeground();
+        if (suppressed) { ResetEdge(); SyncNoticeLayer(); return false; }
+        WatchOutside(true);
+        Animate();
+        return true;
+    }
+    void ResetEdge() {
+        if (hwnd) KillTimer(hwnd, EdgeReleaseTimer);
+        edgeSummoned = edgeRetreat = false;
+    }
+    void BeginEdgeRetreat() {
+        KillTimer(hwnd, EdgeReleaseTimer);
+        edgeSummoned = false;
+        edgeRetreat = true;
+        if (notice || activeHud) return; // SyncNoticeLayer hands off to it.
+        activeUntil = automaticActiveUntil = 0;
+        KillTimer(hwnd, IdleTimer);
+        KillTimer(hwnd, HoverTimer);
+        hovered = false;
+        hoverHit = -1;
+    }
+    void ReleaseEdge() {
+        if (!edgeSummoned) return;
+        if (expanded) { Expand(false); return; }
+        WatchOutside(false);
+        BeginEdgeRetreat();
+        SyncNoticeLayer();
+        Animate();
+    }
+    void TrackEdge() {
+        if (!edgeSummoned || expanded || menuOpen || GetCapture()==hwnd) return;
+        RECT area{};
+        POINT point{};
+        MONITORINFO screen{sizeof(screen)};
+        if (!ReadMonitor(screen) || !GetWindowRect(hwnd,&area) || !GetCursorPos(&point)) { ReleaseEdge(); return; }
+        // The foreground watcher and one-second policy tick handle fullscreen
+        // changes. This timer only follows the pointer toward the island.
+        const auto now=GetTickCount64();
+        if (PtInRect(&screen.rcMonitor,point) &&
+            (point.y<screen.rcMonitor.top+10 ||
+             (point.x>=area.left-12 && point.x<area.right+12 && point.y<=area.bottom+8)))
+            edgeLeaveAt=now+320;
+        else if (now>=edgeLeaveAt) ReleaseEdge();
+    }
+    // Off-UI-thread WH_MOUSE_LL outside-click watcher.
     void WatchOutside(bool watch) {
         if (!hwnd) return;
         // A new hook thread starts on the process desktop. A fixture running
         // on a private desktop must never observe clicks from the input one.
+        if (verification) return;
         if (watch) {
             BOOL input = FALSE;
             DWORD bytes = 0;
@@ -2858,19 +3426,24 @@ struct IslandWindow::Impl {
         if (!next && notificationDetail) { DismissNotice(); return; }
         if (next && notice && notice->transient && !notice->activate && !notificationDetail) { OpenNotificationDetail(); return; }
         if (!hwnd || expanded == next) return;
-        if(!next)SetHistoryDetail(0);
         StopClockFlip();GetLocalTime(&compactData.time);clockFlip.Observe(compactData.time,GetTickCount64(),false);
         if (next && notice && notice->transient && !notificationDetail) ClearNotifications();
         expanded = next;
         if (next) {
+            if (edgeRetreat) { edgeRetreat = false; edgeSummoned = true; }
+            if (edgeSummoned) KillTimer(hwnd,EdgeReleaseTimer);
             ResetCalendar();
             const auto pages = Pages();
             if (pages.empty()) { expanded = false; SyncNoticeLayer(); return; }
             if (std::find(pages.begin(),pages.end(),page)==pages.end()) page=pages.front();
         }
         if(!next){
+            if (edgeSummoned) BeginEdgeRetreat();
+            rightStackAnim=0;
+            sheenPhase=0;
             page = IslandPage::Music;homeSelectedExplicitly=false;
             previousForegroundForPaste=nullptr;
+            CancelSeek();
         }
         if(next)activeHud.reset();
         SyncNoticeLayer(next);
@@ -2880,7 +3453,7 @@ struct IslandWindow::Impl {
             ? CompactDemand{!notificationDetail && page == IslandPage::Music && ExpandedPerformance(), false}
             : ActiveCompactDemand());
         WatchOutside(next);
-        if (!next) Activity(LeaveDelay, false);
+        if (!next && !edgeRetreat) Activity(LeaveDelay, false);
         KillTimer(hwnd, CollapseTimer);
         Animate();
         if (act) act(dynamic_island::Action::ExpansionChanged);
@@ -2888,6 +3461,29 @@ struct IslandWindow::Impl {
 
     // --- Input -----------------------------------------------------------------
 
+    bool CanSeek() const {
+        return expanded && page == IslandPage::Music && !notificationDetail && HasMedia() && seekMedia &&
+            view.media.canSeek && std::isfinite(view.media.duration) && view.media.duration > 0;
+    }
+    // Use the final hit rectangle, already transformed by rowScale and the workspace offset.
+    bool PreviewSeek(LPARAM point) {
+        if (!CanSeek() || GetCapture() != hwnd) return false;
+        const auto& hits = workspaceHits;
+        for (const auto& hit : hits) {
+            if (hit.action != MusicSeekHit || hit.rect.width <= 0) continue;
+            const float x = pin.X(static_cast<float>(GET_X_LPARAM(point)) * 96.f / static_cast<float>(CanvasDpi()));
+            musicSeekPreview = ClampSeekSeconds(static_cast<double>(x - hit.rect.x) / hit.rect.width, view.media.duration);
+            return true;
+        }
+        return false;
+    }
+    void CancelSeek() {
+        if (!musicSeekDragging) return;
+        musicSeekDragging = false;
+        InvalidateContent();
+        pressed = -1;
+        if (hwnd && GetCapture() == hwnd) ReleaseCapture();
+    }
     void Press(LPARAM point) {
         if (!Animations()) return;
         const float dip = 96.f / static_cast<float>(CanvasDpi());
@@ -2925,17 +3521,7 @@ struct IslandWindow::Impl {
         }
         if (!expanded || Expansion() < .9f) return 0;
         if (reveal.incoming <= .01f) return 299;
-        if(y>=2&&y<29){
-            if(x>=12&&x<40)return 150;
-            float next=40;
-            if(history&&x>=next&&x<next+28)return HistoryTabHit;
-        }
-        if (page == IslandPage::History) {
-            if (historyDetail && Inside({16, 34, 24, 24}, x, y)) return HistoryBackHit;
-            for (std::size_t i = 0; i < historyActions.size(); ++i)
-                if (Inside(historyActions[i].bounds, x, y)) return HistoryRowHit + static_cast<int>(i);
-            return 299;
-        }
+        if(page==IslandPage::Reminder&&x>=12&&x<40&&y>=4&&y<32)return 150;
         if (page == IslandPage::Reminder) {
             if (y >= 54 && y < 78 && x >= width.target - 76) return 540;
             for (std::size_t i = 0; i < reminderRows.size(); ++i) {
@@ -2945,70 +3531,34 @@ struct IslandWindow::Impl {
             }
             return 299;
         }
-        if(Workspace()){
-            for(const auto& hit:workspaceHits){const auto& r=hit.rect;
-                if(x>=r.x&&x<r.x+r.width&&y>=r.y&&y<r.y+r.height)return hit.action;
-            }
-            for(const auto& hit:workspaceWidgets){const auto& r=hit.rect;
-                if(editWidget&&hit.widget==dynamic_island::ExpandedWidget::Countdown&&Inside(r,x,y))return WorkspaceEditAction(hit.widget);
-            }
-            return 0;
-        }
-        if (!HasMedia()) return 0;
-        const float localY=y-(WorkspaceTop-18);
-        if (localY >= 110 && localY < 146) {
-            const float cx = width.target / 2;
-            if (std::abs(x - (cx - 72)) < 22) return 1;
-            if (std::abs(x - cx) < 22) return 2;
-            if (std::abs(x - (cx + 72)) < 22) return 3;
-        }
-        return localY < 104 ? 0 : -1;
+        for(const auto& hit:workspaceHits)
+            if(Inside(hit.rect,x,y))return hit.action;
+        for(const auto& hit:workspaceWidgets)
+            if(editWidget&&Inside(hit.rect,x,y)&&hit.widget!=dynamic_island::ExpandedWidget::Music)
+                return WorkspaceEditAction(hit.widget);
+        return 0;
     }
     void Click(int hit) {
         if (hit == 299) return;
+        InvalidateContent();
         if(hit==150){SetPage(IslandPage::Music);return;}
-        if (hit == HistoryTabHit && history) {
-            if (page == IslandPage::History && historyDetail) {
-                SetHistoryDetail(0);
-                Animate();
-            } else SetPage(IslandPage::History);
+        if(hit>=StackDotHit&&hit<StackDotHit+static_cast<int>(stack.pages.size())){
+            ChangeStackPage(hit-StackDotHit,hit-StackDotHit>rightStackPage?1:-1);
             return;
         }
-        if (hit == HistoryBackHit && page == IslandPage::History && historyDetail) {
-            SetHistoryDetail(0);
-            Animate();
-            return;
-        }
-        if (page == IslandPage::History && hit >= HistoryRowHit) {
-            const auto index = static_cast<std::size_t>(hit - HistoryRowHit);
-            if (index >= historyActions.size()) return;
-            const auto action = historyActions[index];
-            if (!HistoryEntry(action.id)) return;
-            if (action.remove) {
-                const auto remove = deleteHistoryEntry;
-                if (remove) remove(action.id);
-            } else {
-                const auto open = openHistoryEntry;
-                const HWND owner = hwnd;
-                const bool navigated = open && open(action.id);
-                if (reinterpret_cast<Impl*>(GetWindowLongPtrW(owner, GWLP_USERDATA)) != this) return;
-                if (navigated) Expand(false);
-                else if (expanded && page == IslandPage::History && HistoryEntry(action.id)) {
-                    SetHistoryDetail(action.id);
-                    Animate();
-                }
-            }
-            return;
-        }
-        if(hit>=WorkspaceEditFirst&&hit<WorkspaceEditFirst+7){
+        if(hit>=WorkspaceEditFirst&&hit<WorkspaceEditFirst+8){
             if(editWidget)editWidget(static_cast<dynamic_island::ExpandedWidget>(hit-WorkspaceEditFirst),hwnd);
             return;
         }
         if(hit>CalendarDayHit&&hit<=CalendarDayHit+31){EnsureCalendar();SelectCalendarDay({calendarYear,calendarMonth,hit-CalendarDayHit});return;}
         if(hit==CalendarPrevHit||hit==CalendarNextHit){ShiftCalendarMonth(hit==CalendarNextHit?1:-1);return;}
         if(hit==CalendarTodayHit){CalendarToday();return;}
-        if(hit==CalendarAreaHit)return;
+        if(hit==CalendarAreaHit){
+            if(editWidget)editWidget(dynamic_island::ExpandedWidget::CalendarWeather,hwnd);
+            return;
+        }
         if(hit==720){if(todos.edit&&(!todos.writable||todos.writable()))todos.edit({},today);return;}
+        if(hit==FocusPauseHit){if(toggleFocusPause)toggleFocusPause();return;}
         if(hit==700||hit==701){if(act)act(hit==700?dynamic_island::Action::Focus:dynamic_island::Action::CancelFocus);return;}
         if(hit>=FocusPresetHitFirst&&hit<FocusPresetHitFirst+4){
             if(act){
@@ -3076,6 +3626,12 @@ struct IslandWindow::Impl {
             }
             return;
         }
+        if (hit == MusicLyricsHit) {
+            musicLyricsVisible = !musicLyricsVisible;
+            if (!animating) Place();
+            return;
+        }
+        if (hit == MusicSeekHit) return;
         if (hit == 0) { Expand(!expanded); return; }
         if (!act) return;
         using dynamic_island::Action;
@@ -3083,6 +3639,8 @@ struct IslandWindow::Impl {
         case 1: act(Action::Previous); break;
         case 2: act(Action::Toggle); break;
         case 3: act(Action::Next); break;
+        case MusicArtHit: act(Action::OpenMediaSource); break;
+        case MusicSourceHit: act(view.media.sourceCount > 1 ? Action::NextMediaSource : Action::OpenMediaSource); break;
         default: break;
         }
     }
@@ -3117,7 +3675,9 @@ struct IslandWindow::Impl {
             SetTimer(hwnd,HoverTimer,SnapIslandHoverDelay(display.hoverDelayMs),nullptr);
     }
     void Hover(bool inside) {
-        if (inside == hovered) return;
+        // Sliding the HWND under a stationary pointer generates mouse moves.
+        // Only a fresh edge request should reverse a retreat.
+        if (edgeRetreat || inside == hovered) return;
         hovered = inside;
         if (inside) {
             KillTimer(hwnd, CollapseTimer);
@@ -3133,11 +3693,31 @@ struct IslandWindow::Impl {
     }
 
     void OnFrame() {
-        clock.Consumed();
+        // Keep this tick pending until presentation finishes: a slow frame
+        // must not queue its successor ahead of waiting pointer input.
+        struct ConsumeGuard {
+            FrameClock& clock;
+            ~ConsumeGuard() { clock.Consumed(); }
+        } consume{clock};
         if (animating) {
             Frame();
         } else {
             bool needRepaint = false;
+            if (cardFadeAt > 0) {
+                if (Progress(cardFadeAt, CardFadeSeconds) >= 1) cardFadeAt = 0;
+                needRepaint = true;
+            }
+            if (auroraWave < 1 && SheenVisible() && !motionBitmap && !rightStackAnim) {
+                const double now = Seconds();
+                if (auroraLastFrame > 0)
+                    auroraWave = std::min(1.f, auroraWave + static_cast<float>((now - auroraLastFrame) / .650));
+                auroraLastFrame = now;
+                needRepaint = true;
+            }
+            if (rightStackAnim>0) {
+                if (Progress(rightStackAnim,.16)>=1) rightStackAnim=0;
+                needRepaint=true;
+            }
             if (calendarAnimActive) {
                 if (!CalendarAnimating()) calendarAnimActive = false;
                 needRepaint = true;
@@ -3146,7 +3726,7 @@ struct IslandWindow::Impl {
                 if (!ClockFlipShown() || !clockFlip.Active(GetTickCount64())) clockFlipAnimActive = false;
                 needRepaint = true;
             }
-            if (BarsShown() && (Rolling() || (notice && notice->voiceCaption))) {
+            if (BarsShown() && FastPlaybackFrames()) {
                 needRepaint = true;
             }
             SyncFrameClock();
@@ -3175,7 +3755,12 @@ struct IslandWindow::Impl {
         }
         switch (message) {
         case WM_CANCELMODE:
+            self->CancelSeek();
             if(window_layer::Suppressed(hwnd)) {
+                self->rightStackAnim=0;
+                self->ResetEdge();
+                KillTimer(hwnd,SheenTimer);
+                self->sheenRunning=false;
                 self->suppressed=true;
                 self->visible=false;
                 self->presence.Snap(0);
@@ -3190,10 +3775,10 @@ struct IslandWindow::Impl {
             } else self->ReleasePress();
             if (GetCapture() == hwnd) ReleaseCapture();
             return 0;
-        case ForegroundMessage: self->CheckForeground(); return 0;
         case PerformanceMessage:
             if (!self->performanceTarget.load()) return 0;  // a late sample after shutdown
             self->performanceSample = self->performance.Latest();
+            self->InvalidateContent();
             // Warming a collapsed expanded-widget is data-only. Compact
             // meters and the visible performance page still repaint normally.
             if (self->visible && !self->animating &&
@@ -3203,10 +3788,15 @@ struct IslandWindow::Impl {
         case FrameMessage:
             self->OnFrame();
             return 0;
-        case WM_MOUSEWHEEL: self->Wheel(GET_WHEEL_DELTA_WPARAM(w),false,l); return 0;
+        case WM_MOUSEWHEEL: self->Wheel(GET_WHEEL_DELTA_WPARAM(w),false,l,(GET_KEYSTATE_WPARAM(w)&MK_SHIFT)!=0); return 0;
         // Tilting the wheel or swiping sideways on a touchpad: right moves to the next page.
         case WM_MOUSEHWHEEL: self->Wheel(-GET_WHEEL_DELTA_WPARAM(w),true,l); return 0;
-        case OutsideMessage: if (!self->menuOpen) self->Expand(false); return 0;
+        case OutsideMessage:
+            if (!self->menuOpen) {
+                if (self->edgeSummoned) self->ReleaseEdge();
+                else self->Expand(false);
+            }
+            return 0;
         case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: {
@@ -3217,6 +3807,14 @@ struct IslandWindow::Impl {
         }
         case WM_TIMER:
             switch (w) {
+            case SheenTimer:
+                if (!self->SheenVisible()) { KillTimer(hwnd,SheenTimer); self->sheenRunning=false; }
+                else if (!self->animating && !self->motionBitmap && !self->rightStackAnim) {
+                    self->sheenPhase=std::fmod(self->sheenPhase+.04,16.);
+                    if (!self->SubFrameActive()) self->Place();
+                }
+                return 0;
+            case EdgeReleaseTimer: self->TrackEdge(); return 0;
             case HudTimer:
                 KillTimer(hwnd, HudTimer);
                 self->activeHud.reset();
@@ -3264,6 +3862,7 @@ struct IslandWindow::Impl {
                     if (demand.disk) self->lastTickDisk = self->compactData.disk;
                 }
                 self->TickClockFlip();
+                self->InvalidateContent();
                 const bool tickVisual = compactChanged ||
                     (self->view.media.available && self->view.media.playing) ||
                     self->view.focusing || self->notice.has_value();
@@ -3312,21 +3911,34 @@ struct IslandWindow::Impl {
             break;
         case WM_LBUTTONDOWN:
             self->pressed = self->Hit(l);
+            if (self->pressed == MusicSeekHit) {
+                self->musicSeekDragging = true;
+                SetCapture(hwnd);
+                if (!self->PreviewSeek(l)) self->CancelSeek();
+                else if (!self->animating) self->Place();
+                return 0;
+            }
             if (self->pressed >= 0) {
                 SetCapture(hwnd);
                 if (GetCapture() == hwnd) self->Press(l);
             }
             return 0;
         case WM_MOUSEMOVE: {
+            if (self->musicSeekDragging) {
+                if (!self->PreviewSeek(l)) self->CancelSeek();
+                else if (!self->animating) self->Place();
+                return 0;
+            }
             self->Hover(true);
             const auto hit = self->Hit(l);
-            SetCursor(LoadCursorW(nullptr,(hit==150||hit==HistoryTabHit||hit==HistoryBackHit||
-                (self->page==IslandPage::History&&hit>=HistoryRowHit&&hit<HistoryRowHit+static_cast<int>(self->historyActions.size()))||
+            SetCursor(LoadCursorW(nullptr,(hit==150||hit>=StackDotHit||
+                hit==MusicArtHit||hit==MusicSourceHit||hit==MusicSeekHit||hit==MusicLyricsHit||
                 (hit==400&&self->notice&&self->notice->update)||
-                (hit>=FocusPresetHitFirst&&hit<FocusPresetHitFirst+4)||
+                (hit>=700&&hit<=FocusPauseHit)||
                 (hit>=WorkspaceEditFirst&&hit<WorkspaceEditFirst+8))?IDC_HAND:IDC_ARROW));
             if (self->hoverHit != hit) {
                 self->hoverHit = hit;
+                self->InvalidateContent();
                 if (!self->animating) self->Place();
             }
             TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, hwnd, 0};
@@ -3335,6 +3947,14 @@ struct IslandWindow::Impl {
         }
         case WM_MOUSELEAVE: self->Hover(false); return 0;
         case WM_LBUTTONUP: {
+            if (self->musicSeekDragging) {
+                const bool commit = self->PreviewSeek(l);
+                const double target = self->musicSeekPreview;
+                self->CancelSeek();
+                if (commit && self->CanSeek()) self->seekMedia(target);
+                if (self->hwnd && !self->animating) self->Place();
+                return 0;
+            }
             const auto hit = self->pressed;
             const bool clicked = GetCapture() == hwnd && hit >= 0 && self->Hit(l) == hit;
             self->ReleasePress();
@@ -3342,30 +3962,52 @@ struct IslandWindow::Impl {
             if (clicked) self->Click(hit);
             return 0;
         }
-        case WM_CAPTURECHANGED:
+        case WM_CAPTURECHANGED: {
+            const bool wasSeeking = self->musicSeekDragging;
+            if (wasSeeking) self->InvalidateContent();
+            self->musicSeekDragging = false;
             self->ReleasePress();
+            if (wasSeeking && self->visible && !self->animating) self->Place();
             return 0;
+        }
         case WM_CONTEXTMENU: return 0;
         case WM_RBUTTONUP: {
             self->hoverHit = self->Hit(l);
+            self->InvalidateContent();
             POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
             ClientToScreen(hwnd, &point);
             self->Menu(point,self->hoverHit==WorkspaceEditAction(dynamic_island::ExpandedWidget::Countdown));
             return 0;
         }
-        case WM_DPICHANGED:
-            self->InvalidateDisplayTiming();
-            self->ResetContent();
-            self->dpi = HIWORD(w);
-            if(self->canvas)self->Animate();
-            return 0;
         case WM_DISPLAYCHANGE:
-            self->InvalidateDisplayTiming();
-            self->Place();
+        case WM_DPICHANGED:
+            // Moving the layered surface can synchronously send WM_DPICHANGED.
+            // Finish that composition before invalidating the canvas and glass.
+            if (self->canvas) PostMessageW(hwnd, EnvironmentMessage, message, message == WM_DPICHANGED ? HIWORD(w) : 0);
             return 0;
+        case EnvironmentMessage: {
+            if (!w) { self->CheckForeground(); return 0; }
+            if (!self->canvas) return 0;
+            const auto monitor = self->DisplayHandle();
+            MONITORINFO info{sizeof(info)};
+            if (w == WM_DISPLAYCHANGE && self->targetMonitor && GetMonitorInfoW(monitor, &info)) {
+                // The session will reconcile display identities on its next inventory scan.
+                self->targetMonitor->bounds = info.rcMonitor;
+                self->targetMonitor->work = info.rcWork;
+            }
+            const auto nextDpi = DisplayDpi(monitor, l ? static_cast<unsigned>(l) : self->dpi);
+            if (w == WM_DPICHANGED && nextDpi == self->dpi) return 0;
+            self->ResetDisplay(nextDpi);
+            self->CheckForeground();
+            self->Animate();
+            return 0;
+        }
         case WM_SETTINGCHANGE:
             self->InvalidateDisplayTiming();
-            if (w == SPI_SETCLIENTAREAANIMATION && !Animations()) self->Settle();
+            if (w == SPI_SETCLIENTAREAANIMATION) {
+                self->Pulse();
+                if (!Animations()) self->Settle();
+            }
             if(w==SPI_SETDESKWALLPAPER && self->Acrylic())InvalidateAcrylicWallpaper();
             break;
         case LumeAcrylicChangedMessage:
@@ -3379,6 +4021,7 @@ struct IslandWindow::Impl {
             break;
         case WM_CLOSE: return 0;
         case WM_NCDESTROY:
+            self->clock.Pause();
             ForgetAcrylicWindow(hwnd);
             if (!self->display.topmost) desktop_level::Forget(hwnd);
             RemovePropW(hwnd, lume::window_ids::DesktopWidgetProp);
@@ -3396,20 +4039,20 @@ IslandWindow::~IslandWindow() = default;
 std::optional<performance::Snapshot> IslandWindow::PerformanceReading() const { return impl_->performanceSample; }
 bool IslandWindow::Start(const widget::Preferences& p, const IslandDisplay& d) { return impl_->Start(p, d); }
 void IslandWindow::SetMonitor(const IslandMonitor& monitor) {
-    if(impl_->targetMonitor&&*impl_->targetMonitor==monitor)return;
+    const auto nextDpi = Impl::DisplayDpi(MonitorFromRect(&monitor.bounds, MONITOR_DEFAULTTONEAREST));
+    if(impl_->targetMonitor&&*impl_->targetMonitor==monitor&&impl_->dpi==nextDpi)return;
     impl_->targetMonitor=monitor;
-    impl_->InvalidateDisplayTiming();
     if(!impl_->hwnd)return;
-    impl_->DetachGlass();
+    impl_->ResetDisplay(nextDpi);
     impl_->StopClock();
     RECT current{};GetWindowRect(impl_->hwnd,&current);
     SetWindowPos(impl_->hwnd,nullptr,monitor.work.left+(monitor.work.right-monitor.work.left-(current.right-current.left))/2,
         monitor.work.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
-    impl_->dpi=GetDpiForWindow(impl_->hwnd);if(!impl_->dpi)impl_->dpi=96;
     impl_->CheckForeground();impl_->Activity();impl_->Place();impl_->Animate();impl_->EnsureLayerOrder(false,true);
 }
 void IslandWindow::Stop() { impl_->Stop(); }
 bool IslandWindow::SetDisplay(const IslandDisplay& d) {
+    impl_->CancelSeek();
     if (!impl_->hwnd) { impl_->display = d; return true; }
     const auto previous = impl_->display;
     if(previous.material==IslandMaterial::Acrylic&&d.material!=IslandMaterial::Acrylic)ForgetAcrylicWindow(impl_->hwnd);
@@ -3422,7 +4065,7 @@ bool IslandWindow::SetDisplay(const IslandDisplay& d) {
         else impl_->display = previous;
         return false;
     }
-    if (startAutoHide || d.shape!=previous.shape || d.size!=previous.size || d.material!=previous.material)
+    if (startAutoHide || d.shape!=previous.shape || d.size!=previous.size || d.sizePercent!=previous.sizePercent || d.material!=previous.material)
         impl_->Activity();  // Show changed appearance briefly before tucking again.
     if(d.hoverExpand!=previous.hoverExpand||d.hoverDelayMs!=previous.hoverDelayMs){
         impl_->SyncHoverExpansion();
@@ -3442,17 +4085,24 @@ void IslandWindow::SetAutoPopupEnabled(bool enabled) {
 void IslandWindow::SetDoNotDisturb(bool enabled) {
     if (impl_->doNotDisturb == enabled) return;
     impl_->doNotDisturb = enabled;
-    if (enabled) impl_->ClearNotifications();
+    if (enabled) impl_->DismissNotice(true);
 }
 bool IslandWindow::DoNotDisturb() const { return impl_->doNotDisturb; }
 void IslandWindow::ShowHud(const IslandHud& hud) { impl_->ShowHud(hud); }
 void IslandWindow::Update(IslandPresentation view) {
     const bool had = impl_->HasMedia();
     const bool newId = impl_->view.media.id != view.media.id;
-    const bool trackChanged = newId || impl_->view.media.title != view.media.title;
+    const bool trackChanged = newId || impl_->view.media.title != view.media.title ||
+        impl_->view.media.artist != view.media.artist || impl_->view.media.session != view.media.session;
+    const bool coverChanged = had != view.media.available || impl_->view.media.artwork != view.media.artwork;
+    if (trackChanged || !view.media.available ||
+        !view.media.canSeek || !(view.media.duration > 0)) impl_->CancelSeek();
     const bool focusChanged = impl_->view.focusing != view.focusing;
     const bool oldPlaying = impl_->view.media.playing;
+    if (!had && view.media.available) impl_->aurora = impl_->LiveAurora();
     impl_->view = std::move(view);
+    if (coverChanged || trackChanged) impl_->SyncCover(coverChanged, trackChanged);
+    impl_->InvalidateContent();
     impl_->mediaAt = GetTickCount64();
     if (!impl_->hwnd) return;
     impl_->Pulse();
@@ -3463,40 +4113,43 @@ void IslandWindow::Update(IslandPresentation view) {
     if (had != impl_->HasMedia() || (singleTrack && (trackChanged || (focusChanged && !had)))) impl_->Animate();
     else if (impl_->visible && !impl_->animating && !IsIconic(impl_->hwnd)) impl_->Place();
 }
+void IslandWindow::SetVerification(bool value) {
+    if(impl_->verification==value)return;
+    if(value)impl_->WatchOutside(false);
+    impl_->verification=value;
+    if(!value&&impl_->expanded)impl_->WatchOutside(true);
+    impl_->Pulse();
+}
+bool IslandWindow::SummonFromEdge() { return impl_->SummonFromEdge(); }
+int IslandWindow::RightStackPage() const { return impl_->rightStackPage; }
 void IslandWindow::Expand(bool expanded) { impl_->Expand(expanded); }
 void IslandWindow::SetTodoSource(IslandTodoSource source) {
     impl_->todos=std::move(source);impl_->todoCacheValid=false;impl_->todoScroll=0;
+    impl_->InvalidateContent();
 }
-void IslandWindow::SetHistorySource(std::shared_ptr<const std::vector<IslandHistoryEntry>> history,
-                                    std::function<bool(std::uint64_t)> openEntry,
-                                    std::function<void(std::uint64_t)> deleteEntry) {
-    const bool similar = impl_->history == history &&
-        static_cast<bool>(impl_->deleteHistoryEntry) == static_cast<bool>(deleteEntry);
-    impl_->openHistoryEntry = std::move(openEntry);
-    impl_->deleteHistoryEntry = std::move(deleteEntry);
-    if (similar) return;
-    impl_->history = std::move(history);
-    if (impl_->page == IslandPage::History) {
-        impl_->historyActions.clear();
-        impl_->pressed = -1;
-        impl_->hoverHit = -1;
-        if (impl_->historyDetail && !impl_->HistoryEntry(impl_->historyDetail)) impl_->SetHistoryDetail(0);
-        if (!impl_->history) { impl_->SetPage(IslandPage::Music); return; }
-    }
-    if (impl_->hwnd && impl_->visible && impl_->expanded && !impl_->animating) impl_->Place();
+void IslandWindow::SetFocusPauseCallback(std::function<void()> callback) {
+    impl_->toggleFocusPause=std::move(callback);
+    impl_->InvalidateContent();
+}
+void IslandWindow::SetSeekCallback(std::function<void(double)> callback) {
+    impl_->seekMedia = std::move(callback);
+    impl_->InvalidateContent();
 }
 void IslandWindow::SetWeather(dynamic_island::Weather value) {
     impl_->weather = std::move(value);
+    impl_->InvalidateContent();
     // A running animation consumes the latest data on its next display frame.
     if (impl_->hwnd && impl_->visible && !impl_->animating) impl_->Place();
 }
 void IslandWindow::SetDeviceBattery(std::shared_ptr<const device_battery::Snapshot> snapshot, bool brandColors) {
     impl_->deviceBatterySnapshot = snapshot ? std::move(snapshot) : std::make_shared<const device_battery::Snapshot>();
     impl_->deviceBatteryBrandColors = brandColors;
+    impl_->InvalidateContent();
     if (impl_->hwnd && impl_->visible && impl_->expanded && !impl_->animating && impl_->Workspace()) impl_->Place();
 }
 void IslandWindow::RefreshTodos() {
     impl_->todoCacheValid = false;
+    impl_->InvalidateContent();
     if (impl_->hwnd && impl_->visible && !impl_->animating && impl_->expanded && (impl_->page == IslandPage::Reminder || impl_->Workspace())) impl_->Place();
 }
 IslandPage IslandWindow::Page() const { return impl_->page; }
@@ -3510,17 +4163,7 @@ void IslandWindow::ClearNotifications() { impl_->ClearNotifications(); }
 HWND IslandWindow::Handle() const { return impl_->hwnd; }
 bool IslandWindow::Expanded() const { return impl_->expanded; }
 bool IslandWindow::Shown() const { return impl_->hwnd && impl_->visible; }
-WidgetBitmap IslandWindow::Frame() const {
-    if (!impl_->bitmap.pixels.empty()) return impl_->bitmap;
-    const unsigned w = impl_->surface.Width(), h = impl_->surface.Height();
-    const auto* src = static_cast<const std::uint32_t*>(impl_->surface.Pixels());
-    if (!w || !h || !src) return {};
-    WidgetBitmap copy;
-    copy.width = w;
-    copy.height = h;
-    copy.pixels.assign(src, src + static_cast<std::size_t>(w) * h);
-    return copy;
-}
+WidgetBitmap IslandWindow::Frame() const { return impl_->DisplayedFrame(); }
 IslandPreviewFrame IslandWindow::Preview(const IslandDisplay& display,bool expanded,float advanceSeconds) {
     if(!impl_->preview) {
         impl_->preview=std::make_unique<Impl>(impl_->instance,Act{});
@@ -3546,6 +4189,7 @@ IslandPreviewFrame IslandWindow::Preview(const IslandDisplay& display,bool expan
                 }
             }
         }
+        impl_->preview->SyncCover(true, false);
     }
     auto& p=*impl_->preview;
     const auto previewDemand=CompactDemandFor(display.leftWidget,display.rightWidget,expanded,
@@ -3556,13 +4200,14 @@ IslandPreviewFrame IslandWindow::Preview(const IslandDisplay& display,bool expan
     p.deviceBatterySnapshot=impl_->deviceBatterySnapshot;p.deviceBatteryBrandColors=impl_->deviceBatteryBrandColors;
     wchar_t time[16]{};swprintf_s(time,L"%02u:%02u",p.compactData.time.wHour,p.compactData.time.wMinute);
     p.view.time=time;p.today=Today();p.todos.forDay=impl_->todos.forDay;
+    p.view.focusPaused=impl_->view.focusPaused;
     p.view.remaining=impl_->view.remaining;p.view.focusing=impl_->view.focusing;p.view.finished=impl_->view.finished;
     if(!p.canvas)p.canvas=std::make_unique<WidgetCanvas>();
     p.display=display;p.dpi=96;p.page=IslandPage::Music;p.mediaAt=GetTickCount64();
     p.expanded=expanded;p.hovered=false;p.suppressed=false;p.tuck.Snap(0);
     const bool first=!p.sampleRendering;
     p.sampleRendering=true;
-    p.Targets();p.previewScale.target=Scale(display.size);
+    p.Targets();p.previewScale.target=IslandScale(display);
     if(first||advanceSeconds<=0||!Impl::Animations()) {
         p.ResetContent();
         p.pageKey = p.ContentKey();
@@ -3589,11 +4234,7 @@ IslandPreviewFrame IslandWindow::Preview(const IslandDisplay& display,bool expan
     result.contentScale=static_cast<float>(p.CanvasDpi())/96.f;
     result.animating=moving;
     if(result.width>p.bitmap.width||result.height>p.bitmap.height)return {};
-    result.pixels.width=result.width;result.pixels.height=result.height;
-    result.pixels.pixels.resize(static_cast<std::size_t>(result.width)*result.height);
-    for(unsigned y=0;y<result.height;++y)
-        std::copy_n(p.bitmap.pixels.data()+static_cast<std::size_t>(y)*p.bitmap.width,result.width,
-                    result.pixels.pixels.data()+static_cast<std::size_t>(y)*result.width);
+    result.pixels = p.DisplayedFrame();
     return result;
 }
 void IslandWindow::ReleasePreview(){impl_->preview.reset();impl_->SyncPerformance();}

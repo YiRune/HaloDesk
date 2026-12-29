@@ -47,14 +47,20 @@ test('weather cascades province, city, and district, then restores saved and leg
     try {
       await page.evaluate(()=>{componentFixture.prepare('weather');componentFixture.navigate('weather');});
       assert.equal(directoryRequests,0);
+      // Let real view-enter, scroll, focus and popover animations settle between choices.
+      await page.clock.resume();
+      await page.evaluate(()=>Promise.all(
+        (document.querySelector('.settings-body')?.getAnimations()||[]).map(animation=>animation.finished)));
       const chooseLocation=async(id,value)=>{
         const trigger=page.locator(`#${id}`).locator('xpath=following-sibling::button[@data-settings-choice-trigger]');
         const popup=page.locator(`#${await trigger.getAttribute('aria-controls')}`);
         await trigger.scrollIntoViewIfNeeded();
-        await page.clock.runFor(50);
+        // Chromium can dispatch the scroll event for scrollIntoViewIfNeeded after click();
+        // flush it first so settings-choice does not immediately dismiss the opened popup.
+        await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>setTimeout(resolve,80)))));
         await trigger.click();
         await popup.waitFor({state:'visible'});
-        await page.clock.runFor(260);
+        await popup.evaluate(element=>Promise.all(element.getAnimations().map(animation=>animation.finished)));
         await popup.locator(`[data-settings-choice-value="${value}"]`).click();
       };
       const applyDistrict=async(province,city,locationId,locationName)=>{

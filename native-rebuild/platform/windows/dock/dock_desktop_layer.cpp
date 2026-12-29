@@ -18,7 +18,8 @@ bool OwnOverlay(HWND window) {
         DWORD pid = 0;
         GetWindowThreadProcessId(window, &pid);
         if (pid != GetCurrentProcessId()) return false;
-        if (desktop_level::IsDesktopWidget(window) || lume::window_ids::IsDockPanel(window)) return true;
+        if (desktop_level::IsDesktopWidget(window) || lume::window_ids::IsDockPanel(window) ||
+            lume::window_ids::IsClass(window, L"HaloDeskSmoothToastWindow")) return true;
         if (const HWND owner = desktop_level::SurfaceOwner(window)) window = owner;
         else window = GetWindow(window, GW_OWNER);
     }
@@ -142,7 +143,8 @@ bool FullscreenProtected(HWND bar, const RECT* restBounds = nullptr) {
     if (ctx.allDisplays || ctx.exclusive) return true;
     return !IsRectEmpty(&area) && ForegroundBorderlessFullscreenOn(area);
 }
-bool WindowOverlapsDock(HWND window, const RECT& dockRect, HMONITOR target) {
+enum class OverlapCheck { None, SmartHide, Notification };
+bool WindowOverlapsDock(HWND window, const RECT& dockRect, HMONITOR target, OverlapCheck check) {
     RECT bounds{};
     if (!WindowBounds(window, bounds)) return false;
     RECT overlap{};
@@ -150,68 +152,46 @@ bool WindowOverlapsDock(HWND window, const RECT& dockRect, HMONITOR target) {
                              (overlap.right - overlap.left) >= 1 &&
                              (overlap.bottom - overlap.top) >= 1;
     return realOverlap ||
-           (IsZoomed(window) && MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) == target);
-}
-bool AnyWindowObscuresDock(HWND bar, HWND host, const RECT* restBounds) {
-    RECT dockRect{};
-    if (!bar || !TargetRect(bar, restBounds, dockRect)) return false;
-    const HMONITOR target = MonitorFromRect(&dockRect, MONITOR_DEFAULTTONEAREST);
-    if (!target) return false;
-    struct Probe {
-        RECT dockRect{};
-        HMONITOR target = nullptr;
-        HWND host = nullptr;
-        DWORD shellPid = 0;
-        bool desktop = false;
-        bool obscured = false;
-    } probe{dockRect, target, host, 0, desktop_level::DesktopForeground(host), false};
-    GetWindowThreadProcessId(GetShellWindow(), &probe.shellPid);
-    EnumWindows([](HWND window, LPARAM data) -> BOOL {
-        auto& p = *reinterpret_cast<Probe*>(data);
-        if (p.desktop && window == p.host) return FALSE;
-        if (!IsWindowVisible(window) || IsIconic(window)) return TRUE;
-        if (OwnOverlay(window) || ShellDesktop(window, p.host, p.shellPid) ||
-            desktop_level::NotificationSink(window) || ShellOrTaskbar(window)) return TRUE;
-        DWORD cloaked = 0;
-        if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return TRUE;
-        const LONG_PTR exStyle = GetWindowLongPtrW(window, GWL_EXSTYLE);
-        if (IgnoredOverlayOrPopup(window, exStyle)) return TRUE;
-        if (WindowOverlapsDock(window, p.dockRect, p.target)) {
-            p.obscured = true;
-            return FALSE;
-        }
-        return TRUE;
-    }, reinterpret_cast<LPARAM>(&probe));
-    return probe.obscured;
+           (check == OverlapCheck::SmartHide && IsZoomed(window) &&
+            MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) == target);
 }
 struct DesktopScan {
     bool overlapped = false;
     HWND ceiling = nullptr;
 };
-DesktopScan ScanDesktop(HWND bar, HWND host, const RECT* restBounds, bool checkOverlap, bool checkCeiling) {
+DesktopScan ScanDesktop(HWND bar, HWND host, const RECT* restBounds, OverlapCheck check, bool checkCeiling) {
     DesktopScan out{};
-    if (!checkOverlap && !checkCeiling) return out;
+    if (check == OverlapCheck::None && !checkCeiling) return out;
     DWORD shellPid = 0;
     GetWindowThreadProcessId(GetShellWindow(), &shellPid);
     RECT dockRect{};
     HMONITOR target = nullptr;
-    if (checkOverlap && bar && TargetRect(bar, restBounds, dockRect)) {
+    if (check != OverlapCheck::None && bar && TargetRect(bar, restBounds, dockRect)) {
         target = MonitorFromRect(&dockRect, MONITOR_DEFAULTTONEAREST);
     }
     struct Search {
         HWND host = nullptr;
         DWORD shellPid = 0;
         bool desktop = false;
-        bool checkOverlap = false;
+        OverlapCheck check = OverlapCheck::None;
         bool checkCeiling = false;
         RECT dockRect{};
         HMONITOR target = nullptr;
+        HWND bar = nullptr;
         bool overlapped = false;
         HWND ceiling = nullptr;
     } search{host, shellPid, desktop_level::DesktopForeground(host),
-             checkOverlap && target != nullptr, checkCeiling, dockRect, target, false, nullptr};
+             check, checkCeiling, dockRect, target, bar};
     EnumWindows([](HWND window, LPARAM data) -> BOOL {
         auto& s = *reinterpret_cast<Search*>(data);
+        // Only real overlap above the resident bar can hide a notification
+        // anchor. Smart hide still anticipates maximized apps and restacking.
+        if (s.check == OverlapCheck::Notification) {
+            if (window == s.bar) return FALSE;
+            DWORD pid = 0;
+            GetWindowThreadProcessId(window, &pid);
+            if (pid == GetCurrentProcessId()) return TRUE;
+        }
         if (s.desktop && window == s.host) return FALSE;
         if (!IsWindowVisible(window) || IsIconic(window)) return TRUE;
         if (OwnOverlay(window) || ShellDesktop(window, s.host, s.shellPid) ||
@@ -219,8 +199,8 @@ DesktopScan ScanDesktop(HWND bar, HWND host, const RECT* restBounds, bool checkO
         DWORD cloaked = 0;
         if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return TRUE;
         const LONG_PTR exStyle = GetWindowLongPtrW(window, GWL_EXSTYLE);
-        if (s.checkOverlap && !ShellOrTaskbar(window) && !IgnoredOverlayOrPopup(window, exStyle)) {
-            if (WindowOverlapsDock(window, s.dockRect, s.target)) {
+        if (s.target && !ShellOrTaskbar(window) && !IgnoredOverlayOrPopup(window, exStyle)) {
+            if (WindowOverlapsDock(window, s.dockRect, s.target, s.check)) {
                 // Any visible normal window overlapping the Dock triggers smart auto-hide
                 // (not only the foreground window), preventing the Dock from ever appearing
                 // half-buried behind a background window after Alt+Tab or launching a small app.
@@ -261,10 +241,12 @@ void Demote(HWND window) {
 }
 }  // namespace
 
-void DockDesktopLayer::Start(HWND icons, HWND bar) {
+void DockDesktopLayer::Start(HWND icons, HWND bar, bool verification) {
     Stop();
     icons_ = icons;
     bar_ = bar;
+    verification_ = verification;
+    if (verification_) return;
     watchers.push_back(this);
     constexpr DWORD ranges[][2]{{EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND},
         {EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND},
@@ -311,13 +293,19 @@ bool DockDesktopLayer::ShouldCover() const {
     if (window_layer::balancedIdle) return true;
     const RECT* rest = hasRestBounds_ ? &restBounds_ : nullptr;
     if (FullscreenProtected(bar_, rest)) return true;
-    return smartHide_ && ScanDesktop(bar_, desktop_level::Host(), rest, true, false).overlapped;
+    return smartHide_ && ScanDesktop(bar_, desktop_level::Host(), rest, OverlapCheck::SmartHide, false).overlapped;
 }
 bool DockDesktopLayer::IsObscured() const {
     if (!bar_) return false;
+    // RestoreDesktopLayer needs to see windows underneath a summoned Dock.
     if (covered_ || ShouldCover()) return true;
+    if (smartHide_) return false; // ShouldCover already scanned for overlap.
     const RECT* rest = hasRestBounds_ ? &restBounds_ : nullptr;
-    return AnyWindowObscuresDock(bar_, desktop_level::Host(), rest);
+    return ScanDesktop(bar_, desktop_level::Host(), rest, OverlapCheck::SmartHide, false).overlapped;
+}
+bool DockDesktopLayer::IsOverlappedByWindow() const {
+    const RECT* rest = hasRestBounds_ ? &restBounds_ : nullptr;
+    return bar_ && !summoned_ && ScanDesktop(bar_, desktop_level::Host(), rest, OverlapCheck::Notification, false).overlapped;
 }
 void DockDesktopLayer::SetSmartHide(bool enabled) {
     if (smartHide_ == enabled) return;
@@ -329,6 +317,7 @@ void DockDesktopLayer::SetSmartHide(bool enabled) {
 // instead of (0, 0): a global location hook receives every OBJID_CURSOR mouse
 // move across the desktop and floods the UI thread queue (stalling WH_MOUSE_LL).
 void DockDesktopLayer::UpdateLocationHook(HWND foreground) {
+    if (verification_) return;
     if (!smartHide_ || summoned_ || !icons_) {
         if (locationHook_) { UnhookWinEvent(locationHook_); locationHook_ = nullptr; }
         locationPid_ = 0;
@@ -509,7 +498,8 @@ void DockDesktopLayer::Place(bool allowHide) {
     const HWND host = desktop_level::Host();
     const RECT* rest = hasRestBounds_ ? &restBounds_ : nullptr;
     const bool fullscreen = window_layer::Suppressed(icons_) || FullscreenProtected(bar_, rest);
-    const DesktopScan scan = fullscreen ? DesktopScan{} : ScanDesktop(bar_, host, rest, smartHide_, true);
+    const auto overlap = smartHide_ ? OverlapCheck::SmartHide : OverlapCheck::None;
+    const DesktopScan scan = fullscreen ? DesktopScan{} : ScanDesktop(bar_, host, rest, overlap, true);
     const bool covered = fullscreen || (allowHide && scan.overlapped);
     if (smartHide_ && !locationHook_) UpdateLocationHook(GetForegroundWindow());
     if (covered != covered_) {

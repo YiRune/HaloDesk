@@ -2,11 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
-const version = '2.4.0';
-const numericVersion = '2,4,0,0';
+const version = '2.5.0';
+const numericVersion = '2,5,0,0';
 const read = relative => fs.readFileSync(new URL(`../../${relative}`, import.meta.url), 'utf8');
 
-test('build and update policy identify the 2.4.0 release', () => {
+test('build and update policy identify the 2.5.0 release', () => {
   assert.equal(read('CMakeLists.txt').match(/project\(halodesk VERSION ([\d.]+)/i)?.[1], version);
   assert.equal(read('core/application_settings/application_settings.h').match(/CurrentVersion\[\] = "([\d.]+)"/)?.[1], version);
 });
@@ -16,7 +16,7 @@ test('Windows numeric and display resource versions match the new release', () =
   assert.equal(resource.match(/FILEVERSION\s+([\d,]+)/)?.[1], numericVersion);
   assert.equal(resource.match(/PRODUCTVERSION\s+([\d,]+)/)?.[1], numericVersion);
   for (const field of ['FileVersion', 'ProductVersion']) {
-    assert.equal(resource.match(new RegExp(`VALUE "${field}", "([\\d.]+)"`))?.[1], version);
+    assert.equal(resource.match(new RegExp(`VALUE "${field}", "([\\d.]+)"`))?.[1], version + '.0');
   }
 });
 

@@ -55,23 +55,23 @@ function renderCases(state = initialState()) {
 
 // 中文渲染基线：对齐当前 HaloDesk 页面结构，移除已下线的壁纸详情与 minimize 页面。
 const chineseBaseline = {
-  "home": "aa2323a0a3e3892f975008a9bfc9178194ad9ea352ffae04447cab51a4397e06",
-  "toolbar": "3ecf44acc09e89a1bc7ed27c83dd94791efe79e0e059a999cbd4b17a07bc9756",
-  "catalog": "6774ed6a58d93f112ba4097c49f2ed65c0cfb96255011c563573d7319c0cea0e",
-  "widgets": "0a74d93ef40ce40b9f3c2fcf7a521ff5e40c2beb589c4b57be0abbb00f542bff",
-  "library": "6774ed6a58d93f112ba4097c49f2ed65c0cfb96255011c563573d7319c0cea0e",
-  "search": "d4bbdabebb9846eef51edbb90092f0bfcdc3817f5537df223d9753b4a37742de",
-  "clock-settings": "7dc98c5b61a4b61ccedf64a1329394538174ef88af9ff722731429591ea9ecad",
+  "home": "cef612d4db9cfa3da6caff8e972d8facf516c30ad87abc1fc1286c3c432754b7",
+  "toolbar": "cd99ea80906858765519853943ba1a02c147af3563ec304ccd9033b1bfd791fc",
+  "catalog": "03640789548d352b5e236e7ed32b9ea6d46e7e02511c23aed17ec20cc2f92f9c",
+  "widgets": "923c948551c5855f7b3dbb330fc68ab14a03ff1f2d063ed3ba2c02c5f7cb7516",
+  "library": "03640789548d352b5e236e7ed32b9ea6d46e7e02511c23aed17ec20cc2f92f9c",
+  "search": "02ab88a19b7db68a954697325df9e8570daca6491a14cd7d4d302b0b9c94e400",
+  "clock-settings": "0d87bad8888613f9bc5c24c6d143fb84692ea966b3bddf493a392ea3ea809abc",
   "clock-details": "12cb9be1a0bff082b888484bbf05f34800c5b45eb7edce9b9f7eeb6377c8b49e",
-  "calendar-settings": "7764f6b8948a87f2c371119f8ff434b3f2fbecaf480fc0366141fd6644d7eb1c",
+  "calendar-settings": "4f7707af672ab706e85ae2b2972b2cd93fb81c8016186a771b359efd527b06fb",
   "calendar-details": "2ca9b6e371f25013ca8e9d76b88a56b1a752aa7d93566d111e313a1409afc786",
-  "performance-settings": "55280d7684902111b0dcc6c38412382ed4e7ab4cd25c4f4446a1b2bdbf65d2b7",
+  "performance-settings": "e2e60c6c9dc8adf2b31f5aba1f7d443b959275fc673580c7ef3b83294c12cd6b",
   "performance-details": "e1ecf0c7949dca7e0ce091a39cd40c1ba1a2a965f8725f4ce2da188d0c1657df",
-  "almanac-settings": "15af6faa6bb89006da15e6586b4640077bd7f3eed032a1748be6e07d99d09d40",
+  "almanac-settings": "ddddccde9563dad09ea54cd90dcd4173dc6da0654a2e5c415ccebcc2467ab52e",
   "almanac-details": "767c0fb67f23e10e501d7c2f3502a8e4af5939cff1cf20ba5972062de2ad5319",
-  "weather-settings": "f8f171138f8f632d84601ecd0156b2949bab924420084e176f023b3620fe9b5e",
+  "weather-settings": "d2ec2288bd32c9648d5b71bf7509894754203c86e25511caa868d090aeac6d6a",
   "weather-details": "b8e74e704eb923004c5ae40f6da8084be1af9547f6df5da242eede3b9f0af53e",
-  "organizer-settings": "b25344e5cefa97b9e5f0f35c3952d305e6c6a9c12f6d27e1c4003ed6bd54d26e",
+  "organizer-settings": "64ce8faffe6447a1bbe3f0813f266c9a679a9848af82066d0da7457afbf5307b",
   "organizer-details": "b96670bc009535f1a44db4a5b165ef9193efd96dab8c1f1f22bd9b91438234ee",
   "icons-settings": "b05778a3073b4783397f9d1052a9d4145d8fed0b4a5f981cb1bdad5f338106eb",
   "icons-details": "54f48e7ad3c5348ab28ca5500c3f0181b38b5fc83dbb34097bdf07954835bd67",
@@ -115,7 +115,7 @@ test("English navigation and search controls keep their original selectors", () 
   const chinese = pages.toolbar("desktopBeauty", "天气");
   setLanguage("en");
   const html = pages.toolbar("desktopBeauty", "天气");
-  for (const label of ["Desktop styles", "Search styles or widgets", "Clear search"]) {
+  for (const label of ["Desktop styles", "Search settings, e.g. Caps Lock", "Clear search"]) {
     assert.ok(html.includes(label), label);
   }
   assert.match(html, /value="天气"/);

@@ -16,12 +16,18 @@ class IslandShapeMask final {
 public:
     bool Apply(std::uint32_t* pixels, unsigned bitmapWidth, unsigned bitmapHeight,
                float width, float height, float radius, float mix, float scale, bool clipCapsule = false) {
-        const std::size_t count = static_cast<std::size_t>(bitmapWidth) * bitmapHeight;
+        return ApplyStrided(pixels, bitmapWidth, bitmapWidth, bitmapHeight,
+                            width, height, radius, mix, scale, clipCapsule);
+    }
+    bool ApplyStrided(std::uint32_t* pixels, unsigned stridePixels, unsigned bitmapWidth, unsigned bitmapHeight,
+                      float width, float height, float radius, float mix, float scale, bool clipCapsule = false) {
+        if (stridePixels < bitmapWidth) return false;
+        const std::size_t count = static_cast<std::size_t>(stridePixels) * bitmapHeight;
         if (!pixels || !bitmapWidth || !bitmapHeight || count > MaxPixels ||
             !std::isfinite(width) || !std::isfinite(height) || !std::isfinite(radius) ||
             !std::isfinite(mix) || !std::isfinite(scale) || width <= 0 || height <= 0 ||
             width > 8192 || height > 8192 || radius < 0 || scale <= 0) return false;
-        const Key next{bitmapWidth, bitmapHeight, width, height, radius, mix, scale, clipCapsule};
+        const Key next{stridePixels, bitmapWidth, bitmapHeight, width, height, radius, mix, scale, clipCapsule};
         if (!valid_ || !(key_ == next)) Build(next);
         for (const auto& entry : entries_) {
             auto& pixel = pixels[entry.index];
@@ -53,11 +59,12 @@ private:
     static constexpr std::size_t MaxPixels = 16777216;
     struct Entry { std::uint32_t index; std::uint8_t coverage; };
     struct Key {
-        unsigned bitmapWidth, bitmapHeight;
+        unsigned stridePixels, bitmapWidth, bitmapHeight;
         float width, height, radius, mix, scale;
         bool clipCapsule;
         bool operator==(const Key& other) const {
-            return bitmapWidth == other.bitmapWidth && bitmapHeight == other.bitmapHeight &&
+            return stridePixels == other.stridePixels &&
+                bitmapWidth == other.bitmapWidth && bitmapHeight == other.bitmapHeight &&
                 width == other.width && height == other.height && radius == other.radius &&
                 mix == other.mix && scale == other.scale && clipCapsule == other.clipCapsule;
         }
@@ -109,7 +116,7 @@ private:
         };
         const auto record = [&](unsigned x, unsigned y, unsigned coverage) {
             if (coverage < 64) entries_.push_back({
-                    static_cast<std::uint32_t>(static_cast<std::size_t>(y) * key.bitmapWidth + x),
+                    static_cast<std::uint32_t>(static_cast<std::size_t>(y) * key.stridePixels + x),
                     static_cast<std::uint8_t>(coverage)});
         };
         // On separate left/right half-planes both source distances decrease

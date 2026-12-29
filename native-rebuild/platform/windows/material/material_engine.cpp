@@ -399,8 +399,7 @@ void RefreshLiveLens(GlassInstance* glass) {
   glass->lensHeight.store((std::max)(1, static_cast<int>(client.bottom - client.top) - inset), std::memory_order_relaxed);
 }
 
-RECT DockFrostedStage(const GlassInstance* glass) {
-  if (!glass->frosted) return {};
+RECT DockStage(const GlassInstance* glass) {
   auto icons = static_cast<HWND>(GetPropW(glass->owner, lume::window_ids::DockVerticalStageProp));
   const bool vertical = icons != nullptr;
   if (!icons) icons = static_cast<HWND>(GetPropW(glass->owner, lume::window_ids::DockHorizontalStageProp));
@@ -844,7 +843,7 @@ bool InitializeAndRun(GlassInstance* glass) {
   const int surfaceHeight = (std::max)(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
   const RECT desktopBounds{surfaceLeft, surfaceTop, surfaceLeft + surfaceWidth, surfaceTop + surfaceHeight};
   RefreshLiveLens(glass);
-  const RECT initialDockStage = DockFrostedStage(glass);
+  const RECT initialDockStage = DockStage(glass);
   const bool initialDockFixed = !IsRectEmpty(&initialDockStage);
   RECT surfaceCanvas = SurfaceCanvasBounds(glass, desktopBounds, initialDockStage);
   lume_glass::WindowEvents windowEvents(glass->wake, glass->owner);
@@ -1156,9 +1155,10 @@ bool InitializeAndRun(GlassInstance* glass) {
         glass->lensX + glass->lensWidth - surfaceLeft + bufferSize.extent, glass->lensY + glass->lensHeight - surfaceTop + bufferSize.extent};
     const bool translated = !IsRectEmpty(&previousScreenRegion) &&
         (currentRegion.left != previousScreenRegion.left || currentRegion.top != previousScreenRegion.top);
-    // The icon HWND spans the magnification range, so the frosted frame can
-    // follow the bar without moving or switching canvases on every hover frame.
-    const RECT dockStage = DockFrostedStage(glass);
+    // The icon HWND spans the magnification range, so both frosted and liquid
+    // glass frames can follow the bar without moving or switching canvases on
+    // every hover frame.
+    const RECT dockStage = DockStage(glass);
     const bool dockFixed = !IsRectEmpty(&dockStage);
     keepMovedLensOrigin = stageWidth == 0 && innerRadius <= 0 && (keepMovedLensOrigin || translated);
     keepCanvasOrigin = dockFixed || keepMovedLensOrigin;
@@ -1329,8 +1329,14 @@ bool InitializeAndRun(GlassInstance* glass) {
     // while the island expanded. Use the fixed timeline envelope instead; the
     // shader still follows the exact per-frame lens keyframe inside it.
     bool anchoredStage = false;
+    if (dockFixed) {
+      RECT stage = dockStage;
+      InflateRect(&stage, captureMargin, captureMargin);
+      UnionRect(&region, &region, &stage);
+      anchoredStage = true;
+    }
     if (std::lock_guard<std::mutex> lock(glass->contentMutex); glass->lensOverride) {
-      if (glass->anchored && !IsRectEmpty(&glass->anchorStage)) {
+      if (!anchoredStage && glass->anchored && !IsRectEmpty(&glass->anchorStage)) {
         RECT stage = glass->anchorStage;
         InflateRect(&stage, captureMargin, captureMargin);
         UnionRect(&region, &region, &stage);

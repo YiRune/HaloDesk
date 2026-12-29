@@ -1,3 +1,4 @@
+import {validGlowStyle} from './island-state.js';
 import {islandStyleWidgets} from './island-styles.js';
 import {isGeoWeatherCity} from './weather-location.js';
 import {validGlassSettingsCommand,validGlassSettingsState} from './glass-settings-protocol.js';
@@ -7,7 +8,7 @@ import {
 } from "./settings-account-protocol.js";
 import {validMusicDesktopCommand,validMusicDesktopMessage} from './music-desktop.js';
 import {validDockBounce,validDockState,validDockSummonMode,validDockSummonShortcut} from './dock.js';
-import {validIslandState} from './dynamic-island.js';
+import {validIslandState,validIslandSizePercent} from './dynamic-island.js';
 import {validIslandNotificationCommand,validIslandNotificationState} from './island-notifications-protocol.js';
 import {validExpandedLayout} from './expanded-widgets.js';
 // "sevenSegment" and "pixel" are retired: the host shows "simple" for them.
@@ -200,7 +201,11 @@ export function validHostMessage(m) {
   if (!m || m.version !== 1) return false;
   if (m.type === "todo-board-state") return validTodoBoardState(m);
   if (m.type === 'dock-state') return validDockState(m);
-  if (m.type === 'dynamicIsland-state') return validIslandState(m);
+  if (m.type === 'dynamicIsland-state') {
+    if(!Object.hasOwn(m,'glowStyle'))return validIslandState(m);
+    const {glowStyle,...snapshot}=m;
+    return validGlowStyle(glowStyle)&&validIslandState(snapshot);
+  }
   if (m.type === "app-settings-state") return validApplicationSettingsState(m);
   if (m.type === "music-desktop-state") return validMusicDesktopMessage(m);
   if (m.type === "resource-snapshot") return validResourceSnapshot(m);
@@ -438,9 +443,12 @@ export function createBridge(webview = globalThis.window?.chrome?.webview) {
         }
       }
       const allowed =
+        (['dynamicIsland','island'].includes(kind) && parts.length===3 && action==='glowStyle' && validGlowStyle(value)) ||
+        (['dynamicIsland','island'].includes(kind) && parts.length===3 &&
+          ((action==='sizePercent' && validIslandSizePercent(value)) ||
+           (action==='size' && ['small','standard','large'].includes(value)))) ||
         (kind === 'dynamicIsland' && ((parts.length===2 && ['reset','resetAppearance','expand','collapse','focus','stopFocus'].includes(action)) ||
-          (parts.length===3 && ((['enabled','locked','hideFullscreen','topmost','hover','autoHide','autoPopupEnabled'].includes(action) && typeof value==='boolean') ||
-            (action==='size' && ['small','standard','large'].includes(value)) ||
+          (parts.length===3 && ((['enabled','locked','hideFullscreen','topmost','hover','autoHide','autoPopupEnabled','capsLockHudEnabled'].includes(action) && typeof value==='boolean') ||
             (action==='shape' && ['standard','capsule'].includes(value)) ||
             (['leftWidget','rightWidget'].includes(action) && Number.isInteger(value) && value>=0 && value<=30 && value!==18) ||
             (action==='screen' && integerIn(value,0,64)) ||
@@ -449,6 +457,7 @@ export function createBridge(webview = globalThis.window?.chrome?.webview) {
             (action==='countdownDate' && integerIn(value,0,2932896)) ||
             (action==='clockStyle' && ['simple','progress','digital','date','flip','pixel'].includes(value)) ||
             (action==='calendarStyle' && ['default','chinese-almanac'].includes(value)) ||
+            (action==='musicStyle' && ['modern','vinyl'].includes(value)) ||
             (action==='countdownStyle' && ['standard','violet'].includes(value)) ||
             (action==='batteryStyle' && ['cards','rings','bars'].includes(value)) ||
             (action==='animationSpeed' && ['slow','normal','fast'].includes(value)) ||
@@ -456,7 +465,7 @@ export function createBridge(webview = globalThis.window?.chrome?.webview) {
             (action==='material' && ['none','liquid-glass','frosted-glass','acrylic'].includes(value)))))) ||
         (kind === "ready" && parts.length === 1) ||
         (kind === 'dock' && ((parts.length===2 && action==='reset') ||
-          (parts.length===3 && ((['enabled','reflection','showRunning','runningPreview','showStartMenu','launchpadEnabled','systemTray','showNotificationArea','nativeSystemPanel','nativeSystemTray','showStatusNetwork','showStatusVolume','showStatusBattery','showImeIndicator','showClock','topmost','summonEnabled','summonCapture'].includes(action) && typeof value==='boolean') ||
+          (parts.length===3 && ((['enabled','reflection','showRunning','runningPreview','showStartMenu','launchpadEnabled','systemTray','showNotificationArea','nativeSystemPanel','nativeSystemTray','embedTrayInControlCenter','showStatusNetwork','showStatusVolume','showStatusBattery','showImeIndicator','showClock','topmost','summonEnabled','summonCapture'].includes(action) && typeof value==='boolean') ||
             (action==='startMenuAction' && ['smooth','launchpad','windows'].includes(value)) ||
             (action==='bounce' && validDockBounce(value)) ||
             (action==='screen' && integerIn(value,0,64)) ||

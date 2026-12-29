@@ -6,6 +6,7 @@ export const defaultIslandNotificationPreferences=()=>({
   messagesQQ:false,messagesWeChat:false,messagePreview:false,messageCooldownSeconds:30,
   updateEnabled:true,
   batteryLowEnabled:true,batteryLowThreshold:20,batteryTieredAlerts:true,batteryFullEnabled:true,batteryConnectEnabled:true,
+  systemTakeoverEnabled:true,notificationBubbleMode:'auto',
 });
 const defaults=defaultIslandNotificationPreferences();
 const ranges={waterIntervalMinutes:[15,240],waterGoal:[1,20],standIntervalMinutes:[15,240],sleepLeadMinutes:[0,120],temperatureDropDegrees:[1,15],messageCooldownSeconds:[1,45],batteryLowThreshold:[5,40]};
@@ -15,6 +16,7 @@ export function validIslandNotificationValue(key,value){
   if(typeof defaults[key]==='boolean')return typeof value==='boolean';
   if(key==='sleepTime'||key==='offWorkTime')return typeof value==='string'&&/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
   if(key==='offWorkStyle')return value==='default'||value==='squidward';
+  if(key==='notificationBubbleMode')return value==='auto'||value==='island'||value==='smooth';
   const range=ranges[key];return !!range&&Number.isInteger(value)&&value>=range[0]&&value<=range[1];
 }
 export function validIslandNotificationCommand(action,fields={}){
@@ -24,7 +26,7 @@ export function validIslandNotificationCommand(action,fields={}){
 export function normalizeIslandNotificationPreferences(value){
   if(!value||typeof value!=='object'||Array.isArray(value))return null;
   const keys=Object.keys(defaults),masters=['careEnabled','weatherEnabled','messagesEnabled'];
-  const optionalKeys=['updateEnabled','messageCooldownSeconds','batteryLowEnabled','batteryLowThreshold','batteryTieredAlerts','batteryFullEnabled','batteryConnectEnabled'];
+  const optionalKeys=['updateEnabled','messageCooldownSeconds','batteryLowEnabled','batteryLowThreshold','batteryTieredAlerts','batteryFullEnabled','batteryConnectEnabled','systemTakeoverEnabled','notificationBubbleMode'];
   const requiredCurrent=keys.filter(key=>!optionalKeys.includes(key));
   const valueKeys=Object.keys(value);
   const current=requiredCurrent.every(key=>Object.hasOwn(value,key))&&valueKeys.every(key=>keys.includes(key));

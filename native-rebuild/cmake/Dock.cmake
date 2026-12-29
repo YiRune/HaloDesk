@@ -9,7 +9,11 @@ target_compile_definitions(lume-dock-runtime PRIVATE UNICODE _UNICODE WIN32_LEAN
 target_link_libraries(lume-dock-runtime PUBLIC lume-core lume-widget-ui lume-widget-material lume-organizer-view
   PRIVATE user32 gdi32 shell32 ole32 oleaut32 uuid dwmapi version comctl32 shcore imm32 advapi32 iphlpapi wlanapi runtimeobject)
 lume_enable_native_warnings(lume-dock-runtime)
-add_library(lume-dock-session STATIC apps/shell/dock_session.cpp)
+add_library(lume-dock-session STATIC
+  apps/shell/dock_session.cpp
+  apps/shell/dock_session_events.cpp
+  apps/shell/dock_session_actions.cpp
+  apps/shell/dock_session_menus.cpp)
 target_include_directories(lume-dock-session PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(lume-dock-session PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 target_link_libraries(lume-dock-session PUBLIC lume-dock-runtime lume-platform-windows PRIVATE gdiplus shell32 ole32 uuid iphlpapi imm32 windowscodecs)
@@ -17,7 +21,13 @@ lume_enable_native_warnings(lume-dock-session)
 
 # Smooth's Rust surface and the Windows services behind the Dock's status island.
 add_library(lume-control-center STATIC
+  platform/windows/notifications/wpn_db_reader.cpp
+  platform/windows/notifications/os_banner_suppressor.cpp
+  platform/windows/notifications/notification_router.cpp
+  platform/windows/notifications/smooth_toast_window.cpp
   platform/windows/control_center/quick_panel.cpp
+  platform/windows/control_center/quick_panel_tray.cpp
+  platform/windows/control_center/quick_panel_actions.cpp
   platform/windows/control_center/quick_panel_view.cpp
   platform/windows/control_center/clock_page.cpp
   platform/windows/control_center/panel_devices.cpp

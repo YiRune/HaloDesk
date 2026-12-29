@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 using namespace lume::platform::windows;
 void Expect(bool value,const char* message){if(!value){std::cerr<<message<<'\n';std::exit(1);}}
@@ -31,6 +32,17 @@ int main(){
         Expect(canvas.Finish(bitmap),"scaled and translated workspace finishes");
         Expect(bitmap.pixels[8*340+15]!=0&&bitmap.pixels[8*340+5]==0&&bitmap.pixels[8*340+30]==0,
                "scale applies equally to content, logical offset and clip geometry");
+        Expect(canvas.Begin(340,216,96),"radial light drawing begins");
+        canvas.Scale(.5f);canvas.Offset(20,10);
+        Expect(canvas.PushClip({20,0,64,60}),"light clip accepted");
+        canvas.RadialGlow(41,31,40,20,0x38bdf8,.8f);
+        canvas.PopClip();
+        canvas.RadialGlow(141,31,20,20,0x38bdf8,.4f);
+        Expect(canvas.Finish(bitmap),"radial lights finish");
+        const auto opacity=[&](unsigned x,unsigned y){return bitmap.pixels[y*bitmap.width+x]>>24;};
+        Expect(opacity(30,20)>190&&opacity(30,20)>opacity(40,20)&&opacity(40,20)>0&&
+               opacity(19,20)==0&&opacity(30,31)==0&&opacity(80,20)>95&&opacity(80,20)<110,
+               "elliptical falloff respects transform, clip and reused brush opacity");
         Expect(canvas.Begin(340,216,96),"ordinary drawing follows a scaled workspace");
         canvas.Rounded({20,10,10,10},0,0xffffff);Expect(canvas.Finish(bitmap),"ordinary drawing finishes");
         Expect(bitmap.pixels[15*340+25]==0xffffffff&&bitmap.pixels[7*340+12]==0&&canvas.SurfaceGeneration()==generation,
@@ -246,6 +258,88 @@ int main(){
             const unsigned tolerance=(dpi+95)/96;
             Expect(lowest-highest<=tolerance&&lastBaseline-firstBaseline<=tolerance,
                    "all ten serif digits share cap height and baseline across widget sizes and DPI");
+        }
+    }
+    {
+        // FinishRectInto: partial copy, sentinel preservation, last-row tight bound,
+        // next-Begin dirty-rect clearing at 96/144 DPI, and empty/OOB clamping.
+        constexpr std::uint32_t sentinel=0xdeadbeefu;
+        for(const unsigned dpi:{96u,144u}){
+            WidgetCanvas canvas;
+            const float dipW=200.f,dipH=120.f;
+            Expect(canvas.Begin(dipW,dipH,dpi),"FinishRectInto frame 1 begins");
+            const unsigned sw=canvas.SurfaceWidth(),sh=canvas.SurfaceHeight();
+            const unsigned stride=sw*4u;
+            const float scale=static_cast<float>(dpi)/96.f;
+            const WidgetRect rect1{40.f,30.f,32.f,24.f};
+            canvas.Rounded(rect1,0.f,0x33aa55);
+            const WidgetPixelRect copy1{
+                static_cast<unsigned>(std::floor(rect1.x*scale)),
+                static_cast<unsigned>(std::floor(rect1.y*scale)),
+                static_cast<unsigned>(std::ceil(rect1.width*scale)),
+                static_cast<unsigned>(std::ceil(rect1.height*scale))
+            };
+            std::vector<std::uint32_t> dst(static_cast<std::size_t>(sw)*sh,sentinel);
+            Expect(canvas.FinishRectInto(dst.data(),stride,copy1,copy1),"FinishRectInto partial copy succeeds");
+            for(unsigned y=0;y<sh;++y)for(unsigned x=0;x<sw;++x){
+                const bool inside=x>=copy1.x&&x<copy1.x+copy1.width&&y>=copy1.y&&y<copy1.y+copy1.height;
+                if(!inside)Expect(dst[static_cast<std::size_t>(y)*sw+x]==sentinel,
+                                  "FinishRectInto does not overwrite sentinel bytes outside copyRect");
+            }
+            const unsigned midX1=copy1.x+copy1.width/2,midY1=copy1.y+copy1.height/2;
+            Expect(dst[static_cast<std::size_t>(midY1)*sw+midX1]==0xff33aa55u,
+                   "FinishRectInto copies exact drawn pixels inside copyRect");
+
+            // Frame 2: draw at a different location and copy the union; old location must clear to 0.
+            Expect(canvas.Begin(dipW,dipH,dpi),"FinishRectInto frame 2 begins");
+            const WidgetRect rect2{120.f,60.f,28.f,20.f};
+            canvas.Rounded(rect2,0.f,0xff8800);
+            const WidgetPixelRect copy2{
+                static_cast<unsigned>(std::floor(rect2.x*scale)),
+                static_cast<unsigned>(std::floor(rect2.y*scale)),
+                static_cast<unsigned>(std::ceil(rect2.width*scale)),
+                static_cast<unsigned>(std::ceil(rect2.height*scale))
+            };
+            const unsigned uL=std::min(copy1.x,copy2.x),uT=std::min(copy1.y,copy2.y);
+            const unsigned uR=std::max(copy1.x+copy1.width,copy2.x+copy2.width);
+            const unsigned uB=std::max(copy1.y+copy1.height,copy2.y+copy2.height);
+            const WidgetPixelRect uni{uL,uT,uR-uL,uB-uT};
+            std::fill(dst.begin(),dst.end(),sentinel);
+            Expect(canvas.FinishRectInto(dst.data(),stride,uni,copy2),"FinishRectInto frame 2 union copy succeeds");
+            Expect(dst[static_cast<std::size_t>(midY1)*sw+midX1]==0u,
+                   "next Begin clears previous nextClearRect with zero ghost pixels");
+            const unsigned midX2=copy2.x+copy2.width/2,midY2=copy2.y+copy2.height/2;
+            Expect(dst[static_cast<std::size_t>(midY2)*sw+midX2]==0xffff8800u,
+                   "new shape pixels are copied cleanly after partial clear");
+
+            // Last-row tight boundary check: buffer ends exactly at (copyH-1)*stride + copyW*4.
+            Expect(canvas.Begin(dipW,dipH,dpi),"FinishRectInto tight last-row frame begins");
+            canvas.Rounded({dipW-16.f,dipH-16.f,16.f,16.f},0.f,0x00ccff);
+            const WidgetPixelRect tail{sw-16u,sh-16u,16u,16u};
+            const std::size_t tailOffset=static_cast<std::size_t>(tail.y)*stride+static_cast<std::size_t>(tail.x)*4u;
+            const std::size_t tailTightBytes=static_cast<std::size_t>(stride)*(tail.height-1u)+static_cast<std::size_t>(tail.width)*4u;
+            std::vector<std::uint8_t> tightBuf(tailOffset+tailTightBytes+4u,0xaa);
+            Expect(canvas.FinishRectInto(tightBuf.data(),stride,tail,tail),"FinishRectInto tight last-row succeeds");
+            std::uint32_t guard=0;
+            std::memcpy(&guard,tightBuf.data()+tailOffset+tailTightBytes,sizeof(guard));
+            Expect(guard==0xaaaaaaaau,"FinishRectInto does not write past exact last-row byte boundary");
+
+            // Empty and out-of-bounds rects clamp safely.
+            Expect(canvas.Begin(dipW,dipH,dpi),"FinishRectInto empty/OOB frame begins");
+            canvas.Rounded({10.f,10.f,10.f,10.f},0.f,0xffffff);
+            std::fill(dst.begin(),dst.end(),sentinel);
+            Expect(canvas.FinishRectInto(dst.data(),stride,{0,0,0,0},{0,0,0,0}),
+                   "FinishRectInto empty copy/clear returns true safely");
+            Expect(dst[0]==sentinel,"FinishRectInto empty copy leaves destination untouched");
+
+            Expect(canvas.Begin(dipW,dipH,dpi),"FinishRectInto OOB frame begins");
+            canvas.Rounded({10.f,10.f,10.f,10.f},0.f,0xffffff);
+            Expect(canvas.FinishRectInto(dst.data(),stride,{sw+50u,sh+50u,40u,40u},{sw-8u,sh-8u,64u,64u}),
+                   "FinishRectInto out-of-bounds copy/clear clamps safely");
+            Expect(dst[0]==sentinel,"FinishRectInto out-of-bounds copy leaves destination untouched");
+            Expect(canvas.Begin(dipW,dipH,dpi),"FinishRectInto null-dst frame begins");
+            Expect(!canvas.FinishRectInto(nullptr,stride,copy1,copy1),
+                   "FinishRectInto rejects null destination");
         }
     }
     CoUninitialize();

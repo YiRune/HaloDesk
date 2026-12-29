@@ -9,6 +9,7 @@
 #include "core/widget/widget_preferences.h"
 #include "apps/shell/island_reminder_scheduler.h"
 #include "platform/windows/dynamic_island/island_window.h"
+#include "platform/windows/dock/dock_notifications.h"
 #include <windows.h>
 #include <functional>
 #include <memory>
@@ -38,6 +39,9 @@ struct DynamicIslandSessionOptions {
     std::function<std::optional<dynamic_island::Media>()> externalMedia;
     std::function<void(dynamic_island::Action)> externalControl;
     std::function<std::optional<dynamic_island::Media>(const dynamic_island::Media&, bool)> externalRequestPlaying;
+    std::function<void(const dynamic_island::Media&, double)> externalSeek;
+    std::function<void()> externalCycleSource;
+    std::function<void(const dynamic_island::Media&)> externalOpenSource;
     // Legacy injection hook retained for isolated callers that do not provide
     // the shared, track-bound request path.
     std::function<void(bool playing)> externalSetPlaying;
@@ -60,6 +64,12 @@ struct DynamicIslandSessionOptions {
     // Optional deterministic context for isolated reminder verification.
     std::function<IslandReminderTick()> notificationContext;
     std::function<bool()> notificationAllowed;
+    // The desktop owns the Dock and its ClockPage history for the entire session.
+    platform::windows::dock_sources::SystemNotificationWatcher* notificationHistory = nullptr;
+    std::function<RECT()> notificationAnchor;
+    std::function<bool()> quickPanelOpen;
+    std::function<void(bool)> setStatusCapsuleSuppressed;
+    std::function<bool()> focusActive;
     std::function<void()> openWeatherSettings;
     std::function<void()> openPerformanceSettings;
     std::function<void()> openDeviceBatterySettings;
@@ -77,6 +87,7 @@ struct DynamicIslandSessionOptions {
     std::function<void(bool)> reminderVoice;
     std::function<float()> reminderVoiceLevel;
     std::function<std::optional<unsigned>()> reminderVoicePosition;
+    bool verification = false;
 };
 
 class DynamicIslandSession final {
@@ -90,6 +101,10 @@ public:
     std::optional<std::wstring> HandleNotifications(std::wstring_view);
     std::wstring NotificationsState() const;
     void PollNotifications();
+    void RecoverNotificationSettings();
+    bool TakeoverActive() const;
+    void DismissSmoothToast();
+    void NotifyTimerElapsed();
     bool OpenNotificationApp(std::string_view source);
     bool UpdateRemindersEnabled() const;
     bool ShowUpdateNotice(const std::string& version);

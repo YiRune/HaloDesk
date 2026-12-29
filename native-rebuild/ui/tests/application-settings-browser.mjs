@@ -379,16 +379,17 @@ try {
     assert.equal(await islandPage.locator('[data-island-clock-style]').count(),6);
     assert.deepEqual(await islandPage.evaluate(()=>harness.commands.filter(command=>typeof command==='string'&&command.startsWith('v1|dynamicIsland|preview|'))),[]);
     await islandPage.screenshot({path:path.join(output,`island-styles-${width}.png`)});
-    await islandPage.locator('[data-tab="settings"]').click();
     const layer=islandPage.locator('#dynamicIsland-layer');
     await layer.click();
     await islandPage.locator('[data-select-owner="dynamicIsland-layer"][data-select-value="above"]').click();
     await islandPage.waitForFunction(()=>document.querySelector('#dynamicIsland-layer')?.textContent.includes('应用上方'));
     assert.equal(await islandPage.locator('[data-action="dynamicIsland-hideFullscreen"]').count(),0);
+    await islandPage.locator('[data-tab="settings"]').click();
     const idle=islandPage.locator('[data-action="dynamicIsland-autoHide"]');
     assert.equal(await idle.getAttribute('aria-label'),'空闲时隐藏');
     await idle.click();await islandPage.waitForFunction(()=>document.querySelector('[data-action="dynamicIsland-autoHide"]').getAttribute('aria-checked')==='false');
     await idle.click();await islandPage.waitForFunction(()=>document.querySelector('[data-action="dynamicIsland-autoHide"]').getAttribute('aria-checked')==='true');
+    await islandPage.locator('[data-tab="home"]').click();
     await islandPage.evaluate(()=>{harness.rejectIslandSave=true;});
     await layer.click();await islandPage.locator('[data-select-owner="dynamicIsland-layer"][data-select-value="desktop"]').click();
     await islandPage.waitForFunction(()=>document.querySelector('[data-settings-scope="dynamicIsland"] .status')?.textContent.includes('失败'));

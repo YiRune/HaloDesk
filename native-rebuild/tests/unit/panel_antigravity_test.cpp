@@ -1,4 +1,5 @@
 #include "platform/windows/control_center/panel_antigravity.h"
+#include "platform/windows/control_center/panel_usage_process.h"
 
 #include <cmath>
 #include <cstdio>
@@ -7,7 +8,9 @@
 
 namespace {
 
+using lume::platform::windows::control_center::MaxUsageBytes;
 using lume::platform::windows::control_center::ParseAntigravityUsage;
+using lume::platform::windows::control_center::ParseOrcaAccountsUsage;
 
 void Check(bool ok, const char* what) {
     if (!ok) throw std::runtime_error(what);
@@ -66,29 +69,41 @@ void TestParsesGroupsAndBuckets() {
     })";
 
     const auto windows = ParseAntigravityUsage(kPayload, kSeen);
-    Check(windows.size() == 4, "expected 4 parsed windows");
+    Check(windows.size() == 8, "expected 4 synthesized summaries + 4 detail windows");
 
-    Check(windows[0].provider == L"Antigravity", "provider mismatch");
-    Check(windows[0].label == L"Gemini Pro - 5-Hour Limit", "group+bucket label mismatch");
-    Check(Near(windows[0].used, 25.0), "used percentage mismatch for 0.75 remaining");
-    Check(windows[0].seconds == 5 * 3600, "5h window duration mismatch");
-    Check(windows[0].seen == kSeen, "seen timestamp mismatch");
-    Check(windows[0].resetsAt == 1798329600, "UTC RFC3339 timestamp mismatch");
+    // Summaries are ordered shortest duration first.
+    Check(!windows[0].isDetail && windows[0].seconds == 90 && Near(windows[0].used, 100.0), "90s summary");
+    Check(!windows[1].isDetail && windows[1].seconds == 1800 && Near(windows[1].used, 0.0), "30m summary");
+    Check(!windows[2].isDetail && windows[2].seconds == 5 * 3600 && Near(windows[2].used, 25.0) &&
+              windows[2].resetsAt == 1798329600,
+          "5h summary");
+    Check(!windows[3].isDetail && windows[3].seconds == 7 * 86400 && Near(windows[3].used, 80.0) &&
+              windows[3].resetsAt == 1798329600,
+          "7d summary");
 
-    Check(windows[1].label == L"Gemini Pro - Weekly Limit", "second bucket label mismatch");
-    Check(Near(windows[1].used, 80.0), "used percentage mismatch for 0.2 remaining");
-    Check(windows[1].seconds == 7 * 86400, "7d window duration mismatch");
-    Check(windows[1].resetsAt == 1798329600, "offset +08:00 RFC3339 mismatch");
+    // Detail buckets follow in original order.
+    Check(windows[4].isDetail && windows[4].provider == L"Antigravity", "provider mismatch");
+    Check(windows[4].label == L"Gemini Pro - 5-Hour Limit", "group+bucket label mismatch");
+    Check(windows[4].group == L"Gemini Pro", "detail group mismatch");
+    Check(Near(windows[4].used, 25.0), "used percentage mismatch for 0.75 remaining");
+    Check(windows[4].seconds == 5 * 3600, "5h window duration mismatch");
+    Check(windows[4].seen == kSeen, "seen timestamp mismatch");
+    Check(windows[4].resetsAt == 1798329600, "UTC RFC3339 timestamp mismatch");
 
-    Check(windows[2].label == L"Flash - quota_id_fallback", "id fallback label mismatch");
-    Check(Near(windows[2].used, 0.0), "remaining > 1 should clamp used to 0");
-    Check(windows[2].seconds == 1800, "30m window duration mismatch");
-    Check(windows[2].resetsAt == 1798329600, "offset -05:00 RFC3339 mismatch");
+    Check(windows[5].isDetail && windows[5].label == L"Gemini Pro - Weekly Limit", "second bucket label mismatch");
+    Check(Near(windows[5].used, 80.0), "used percentage mismatch for 0.2 remaining");
+    Check(windows[5].seconds == 7 * 86400, "7d window duration mismatch");
+    Check(windows[5].resetsAt == 1798329600, "offset +08:00 RFC3339 mismatch");
 
-    Check(windows[3].label == L"Flash - Burst", "fourth bucket label mismatch");
-    Check(Near(windows[3].used, 100.0), "remaining < 0 should clamp used to 100");
-    Check(windows[3].seconds == 90, "90s window duration mismatch");
-    Check(windows[3].resetsAt == 0, "invalid reset_time should produce 0");
+    Check(windows[6].isDetail && windows[6].label == L"Flash - quota_id_fallback", "id fallback label mismatch");
+    Check(Near(windows[6].used, 0.0), "remaining > 1 should clamp used to 0");
+    Check(windows[6].seconds == 1800, "30m window duration mismatch");
+    Check(windows[6].resetsAt == 1798329600, "offset -05:00 RFC3339 mismatch");
+
+    Check(windows[7].isDetail && windows[7].label == L"Flash - Burst", "fourth bucket label mismatch");
+    Check(Near(windows[7].used, 100.0), "remaining < 0 should clamp used to 100");
+    Check(windows[7].seconds == 90, "90s window duration mismatch");
+    Check(windows[7].resetsAt == 0, "invalid reset_time should produce 0");
 }
 
 void TestRejectsMalformedAndMissingFields() {
@@ -115,7 +130,7 @@ void TestRejectsMalformedAndMissingFields() {
     })";
     const auto windows = ParseAntigravityUsage(kPartial, 42);
     Check(windows.size() == 1, "only valid bucket should survive");
-    Check(windows[0].label == L"Group - Valid", "valid label mismatch");
+    Check(windows[0].isDetail && windows[0].label == L"Group - Valid", "valid label mismatch");
     Check(Near(windows[0].used, 100.0), "0.0 remaining should be 100 used");
     Check(windows[0].seconds == 0, "unknown window should produce 0 seconds");
     Check(windows[0].resetsAt == 1798329600, "fractional RFC3339 mismatch");
@@ -129,16 +144,159 @@ void TestCompactCaptions() {
         {"name":"Claude and GPT models","buckets":[{"name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.95}]},
         {"name":"Other Models","buckets":[{"name":"Burst","remaining_fraction":0.7}]}
     ]}}})", 1);
-    Check(rows.size() == 4, "caption fixture");
-    Check(UsageCaption(rows[0]) == L"反重力 · Gemini · 7 天", "weekly label");
-    Check(UsageCaption(rows[1]) == L"反重力 · Gemini · 5 小时", "short label");
-    Check(UsageCaption(rows[2]) == L"反重力 · Claude/GPT · 7 天", "combined group");
-    Check(UsageCaption(rows[3]) == L"反重力 · Other · Burst", "preserve unknown period");
-    Check(rows[0].provider == rows[2].provider && rows[0].seconds == 604800, "ring identity and period");
+    Check(rows.size() == 6, "2 summaries + 4 detail rows");
+    Check(!rows[0].isDetail && rows[0].seconds == 18000 && Near(rows[0].used, 60.0), "5h worst summary");
+    Check(!rows[1].isDetail && rows[1].seconds == 604800 && Near(rows[1].used, 40.0), "7d worst summary");
+    Check(rows[2].isDetail && rows[2].group == L"Gemini" &&
+              UsageCaption(rows[2]) == L"反重力 · Gemini · 7 天",
+          "weekly label");
+    Check(rows[3].isDetail && rows[3].group == L"Gemini" &&
+              UsageCaption(rows[3]) == L"反重力 · Gemini · 5 小时",
+          "short label");
+    Check(rows[4].isDetail && rows[4].group == L"Claude/GPT" &&
+              UsageCaption(rows[4]) == L"反重力 · Claude/GPT · 7 天",
+          "combined group");
+    Check(rows[5].isDetail && rows[5].group == L"Other" &&
+              UsageCaption(rows[5]) == L"反重力 · Other · Burst",
+          "preserve unknown period");
+    Check(rows[2].provider == rows[4].provider && rows[2].seconds == 604800, "ring identity and period");
+}
+
+void TestOrcaAccountsMultiAccount() {
+    constexpr std::int64_t kSeen = 1798300000;
+    constexpr const char* kPayload = R"({
+      "ok": true,
+      "result": {
+        "codex": {
+          "systemDefault": { "email": "dev-codex@example.com" }
+        },
+        "rateLimits": {
+          "antigravityAccounts": [
+            {
+              "email": "backup@example.com",
+              "active": false,
+              "rateLimits": {
+                "status": "ok",
+                "session": { "usedPercent": 90, "resetsAt": 1798200000 },
+                "weekly": { "usedPercent": 45, "windowMinutes": 10080, "resetsAt": "2026-12-28T00:00:00Z" },
+                "buckets": [
+                  { "group": "Claude and GPT models", "name": "Weekly", "usedPercent": 45, "windowMinutes": 10080, "resetsAt": 1798200000000 }
+                ]
+              }
+            },
+            {
+              "email": "primary.user@example.com",
+              "active": true,
+              "rateLimits": {
+                "status": "ok",
+                "session": { "usedPercent": 22.5, "windowMinutes": 300, "resetsAt": 1798310000 },
+                "weekly": { "usedPercent": 15, "resetsAt": 1798900000 },
+                "buckets": [
+                  { "group": "Gemini Models", "name": "5-Hour", "usedPercent": 22.5, "windowMinutes": 300, "resetsAt": 1798310000 },
+                  { "group": "Claude and GPT models", "name": "Weekly", "usedPercent": 15, "windowMinutes": 10080, "resetsAt": 1798900000 }
+                ]
+              }
+            }
+          ],
+          "codex": {
+            "status": "ok",
+            "session": { "usedPercent": 12, "windowMinutes": 300, "resetsAt": 1798305000 },
+            "weekly": { "usedPercent": 33, "windowMinutes": 10080, "resetsAt": 1798800000 }
+          },
+          "claude": {
+            "status": "unavailable"
+          }
+        }
+      }
+    })";
+
+    const auto rows = ParseOrcaAccountsUsage(kPayload, kSeen);
+    // Active AG: 2 summaries + 2 details = 4
+    // Inactive AG: 2 summaries + 1 detail = 3
+    // Codex: 2 summaries = 2
+    // Claude unavailable: skipped
+    Check(rows.size() == 9, "expected 9 rows from multi-account orca payload");
+
+    Check(rows[0].provider == L"Antigravity" && rows[0].account == L"primary.user" &&
+              rows[0].activeAccount && !rows[0].isDetail && Near(rows[0].used, 22.5) &&
+              rows[0].seconds == 18000 && rows[0].resetsAt == 1798310000 && rows[0].seen == kSeen,
+          "active account sorts first with session summary");
+    Check(rows[1].provider == L"Antigravity" && rows[1].account == L"primary.user" &&
+              rows[1].activeAccount && !rows[1].isDetail && Near(rows[1].used, 15.0) &&
+              rows[1].seconds == 604800,
+          "active account weekly summary defaults to 10080m");
+    Check(rows[2].isDetail && rows[2].group == L"Gemini" && rows[2].label == L"5-Hour" &&
+              rows[2].activeAccount,
+          "active Gemini detail bucket normalized");
+    Check(rows[3].isDetail && rows[3].group == L"Claude/GPT" && rows[3].label == L"Weekly" &&
+              rows[3].activeAccount,
+          "active Claude/GPT detail bucket normalized");
+
+    Check(rows[4].provider == L"Antigravity" && rows[4].account == L"backup" &&
+              !rows[4].activeAccount && !rows[4].isDetail && Near(rows[4].used, 90.0) &&
+              rows[4].resetsAt == 1798200000,
+          "inactive account follows active account");
+    Check(rows[6].isDetail && rows[6].group == L"Claude/GPT" && !rows[6].activeAccount &&
+              rows[6].resetsAt == 1798200000,
+          "inactive bucket parses ms timestamp and normalizes group");
+
+    Check(rows[7].provider == L"Codex" && rows[7].account == L"dev-codex" &&
+              rows[7].activeAccount && !rows[7].isDetail && Near(rows[7].used, 12.0),
+          "codex session parsed with systemDefault email");
+    Check(rows[8].provider == L"Codex" && rows[8].account == L"dev-codex" &&
+              rows[8].activeAccount && !rows[8].isDetail && Near(rows[8].used, 33.0),
+          "codex weekly parsed");
+}
+
+void TestOrcaFallbackAndClaudeAndInvalid() {
+    constexpr std::int64_t kSeen = 1798300000;
+    constexpr const char* kFallback = R"({
+      "ok": true,
+      "result": {
+        "rateLimits": {
+          "antigravity": {
+            "status": "ok",
+            "usageMetadata": { "account": { "email": "fallback@example.com" } },
+            "session": { "usedPercent": 40, "resetsAt": null }
+          },
+          "claude": {
+            "status": "ok",
+            "session": { "usedPercent": 55, "windowMinutes": 300, "resetsAt": 1798308000 }
+          },
+          "inactiveCodexAccounts": [
+            {
+              "email": "old.codex@example.com",
+              "rateLimits": {
+                "status": "ok",
+                "session": { "usedPercent": 10, "resetsAt": 1798302000 }
+              }
+            }
+          ]
+        }
+      }
+    })";
+    const auto rows = ParseOrcaAccountsUsage(kFallback, kSeen);
+    Check(rows.size() == 3, "fallback AG + inactive Codex + Claude");
+    Check(rows[0].provider == L"Antigravity" && rows[0].account == L"fallback" &&
+              rows[0].activeAccount && rows[0].resetsAt == 0,
+          "fallback antigravity parses metadata email and null resetsAt");
+    Check(rows[1].provider == L"Codex" && rows[1].account == L"old.codex" && !rows[1].activeAccount,
+          "inactive codex account parsed");
+    Check(rows[2].provider == L"Claude" && rows[2].activeAccount && Near(rows[2].used, 55.0),
+          "claude session parsed");
+
+    Check(ParseOrcaAccountsUsage("", 1).empty(), "empty orca payload rejected");
+    Check(ParseOrcaAccountsUsage("{bad", 1).empty(), "malformed orca json rejected");
+    Check(ParseOrcaAccountsUsage(R"({"ok":false,"result":{"rateLimits":{}}})", 1).empty(),
+          "ok=false rejected");
+    Check(ParseOrcaAccountsUsage(R"({"ok":true,"result":{}})", 1).empty(),
+          "missing rateLimits rejected");
+    std::string huge(MaxUsageBytes + 1u, ' ');
+    Check(ParseOrcaAccountsUsage(huge, 1).empty(), "oversized orca payload rejected");
 }
 
 void TestRejectsOversizedPayload() {
-    std::string huge(260u * 1024u, ' ');
+    std::string huge(MaxUsageBytes + 1u, ' ');
     Check(ParseAntigravityUsage(huge, 1).empty(), "oversized payload must be rejected");
 }
 
@@ -148,6 +306,8 @@ int main() {
     try {
         TestParsesGroupsAndBuckets();
         TestCompactCaptions();
+        TestOrcaAccountsMultiAccount();
+        TestOrcaFallbackAndClaudeAndInvalid();
         TestRejectsMalformedAndMissingFields();
         TestRejectsOversizedPayload();
     } catch (const std::exception& e) {

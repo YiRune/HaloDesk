@@ -83,6 +83,7 @@ export function mountSettingsChoice(root) {
     const width=viewport?.width||view.innerWidth,height=viewport?.height||view.innerHeight,edge=8;
     // getBoundingClientRect includes CSS zoom; fixed style coordinates are in
     // the body's layout units. Native WebView zoom already uses CSS pixels.
+    active.anchor=rect;
     popup.style.width='200px';
     const scale=popup.getBoundingClientRect().width/popup.offsetWidth||1,gap=6*scale;
     popup.style.maxWidth=Math.max(0,width-edge*2)/scale+'px';
@@ -192,7 +193,13 @@ export function mountSettingsChoice(root) {
     }
   }
   const outside=event=>{if(active&&!active.popup.contains(event.target)&&!active.entry.wrapper.contains(event.target))close();};
-  const scrolling=event=>{if(active&&!active.popup.contains(event.target))close();};
+  const scrolling=event=>{
+    if(!active||active.popup.contains(event.target))return;
+    // Scrolling a trigger into view may queue a scroll event that arrives
+    // after the popup is fitted. Only dismiss if the anchor actually moved.
+    const rect=active.entry.trigger.getBoundingClientRect();
+    if(rect.top!==active.anchor.top||rect.left!==active.anchor.left)close();
+  };
   const focus=event=>{const entry=entries.get(event.target);if(entry)entry.trigger.focus({preventScroll:true});};
   const changed=event=>{if(entries.has(event.target))schedule();};
   const resize=()=>close();

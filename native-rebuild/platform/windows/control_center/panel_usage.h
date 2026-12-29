@@ -13,12 +13,16 @@
 namespace lume::platform::windows::control_center {
 
 struct UsageWindow {
-    std::wstring provider;
-    std::wstring label;
+    std::wstring provider;       // e.g. L"Codex", L"Antigravity", L"Claude"
+    std::wstring account;        // Short handle before '@', empty if single/unlabeled
+    std::wstring group;          // Model family group (e.g. L"Gemini", L"Claude/GPT") for detail buckets
+    std::wstring label;          // Raw or metric label
     double used = 0;
     std::int64_t resetsAt = 0;
     std::int64_t seconds = 0;
     std::int64_t seen = 0;
+    bool activeAccount = true;   // True for active/primary account; false for inactive secondary accounts
+    bool isDetail = false;       // True for per-model breakdown rows shown when expanded
 };
 
 // Called on the panel's background MTA worker thread.
@@ -28,6 +32,7 @@ struct UsageWindow {
 // Never reads credentials, session bodies, or network endpoints.
 std::vector<UsageWindow> ReadUsage();
 std::wstring UsageCaption(const UsageWindow& window);
+std::wstring FormatResetCountdown(std::int64_t resetsAt, std::int64_t now, double used = 0.0);
 
 // Pure parsing helpers (no filesystem, credential, or network access).
 // Exposed for deterministic synthetic unit tests and internal reuse.

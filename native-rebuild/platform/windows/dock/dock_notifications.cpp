@@ -1,7 +1,11 @@
 // Smooth 54532c4, crates/platform/src/notify.rs, adapted 2026-12-27. GPL-3.0-only.
 #include "platform/windows/dock/dock_notifications.h"
 #include "platform/windows/dock/dock_sources.h"
+#include "platform/windows/dynamic_island/notification_receiver.h"
 #include "platform/windows/app_window_identity.h"
+#include "platform/windows/notifications/wpn_db_reader.h"
+#include "platform/windows/text_util.h"
+#include <cstring>
 #include <shlobj.h>
 #include <shellapi.h>
 #include <shobjidl.h>
@@ -103,6 +107,26 @@ SystemNote ReadNote(const winrt::Windows::UI::Notifications::UserNotification& i
 }
 }  // namespace
 
+SystemNote SystemNote::FromToast(const notifications::SystemToastEvent& event) {
+    SystemNote note{static_cast<std::uint32_t>(event.id), event.arrivalTime, event.appName,
+                    lume::text::Wide(event.appId), event.title, event.body};
+    // Match control_center's WidgetBitmap layout and share immutable pixels
+    // across history snapshots. Prefer the sender app over the contact face.
+    auto useIcon = [&](const auto& bgra, unsigned width, unsigned height) {
+        if (!width || !height || width > 512 || height > 512 || bgra.size() != width * height * 4) return false;
+        auto image = std::make_shared<WidgetBitmap>();
+        image->width = width;
+        image->height = height;
+        image->pixels.resize(width * height);
+        std::memcpy(image->pixels.data(), bgra.data(), bgra.size());
+        note.icon = std::move(image);
+        return true;
+    };
+    if (!useIcon(event.appIconBgra, event.appIconWidth, event.appIconHeight))
+        useIcon(event.faceBgra, event.faceWidth, event.faceHeight);
+    return note;
+}
+
 const SystemNote* SystemNotes::Find(std::uint32_t id) const {
     for (const auto& item : items) if (item.id == id) return &item;
     return nullptr;
@@ -115,6 +139,27 @@ bool RequestNotificationAccess() {
         return true;
     } catch (...) { return false; }
 }
+
+std::string_view notification_activation::ChatSource(std::wstring_view id) {
+    using app_identity::Same;
+    // Accept only exact aliases and local executable identities. A bare
+    // executable name can identify a running chat but is never a launch path.
+    if (id.find_first_of(L"\\/") == std::wstring_view::npos ||
+        app_identity::Classify(id) == app_identity::Kind::Executable) {
+        if (const auto source = notification_chat::ExecutableSource(id); !source.empty()) return source;
+    }
+    for (const auto* prefix : {L"com.tencent.", L"tencent."}) {
+        const auto length = wcslen(prefix);
+        if (Same(id.substr(0, length), prefix)) {
+            id.remove_prefix(length);
+            break;
+        }
+    }
+    if (Same(id, L"QQ") || Same(id, L"NTQQ")) return "qq";
+    if (Same(id, L"WeChat") || Same(id, L"Weixin")) return "wechat";
+    return {};
+}
+
 namespace {
 using app_identity::Kind;
 using app_identity::Same;
@@ -124,6 +169,7 @@ using Pidl = std::unique_ptr<void, decltype(&CoTaskMemFree)>;
 struct SenderWindows {
     const std::wstring& id;
     Kind kind;
+    std::string_view chat;
     std::unordered_map<DWORD, std::wstring> processes;
     HWND best = nullptr;
     DWORD bestPid = 0;
@@ -134,11 +180,20 @@ struct SenderWindows {
         if (!app_identity::IsApplicationWindow(window)) return TRUE;
         DWORD pid = 0;
         if (!GetWindowThreadProcessId(window, &pid)) return TRUE;
-        const auto explicitId = search.kind == Kind::Aumid ? app_identity::WindowAumid(window) : std::wstring{};
+        const bool byAumid = search.chat.empty() && search.kind == Kind::Aumid;
+        const auto explicitId = byAumid ? app_identity::WindowAumid(window) : std::wstring{};
         auto [it, fresh] = search.processes.try_emplace(pid);
-        if (fresh) it->second = search.kind == Kind::Aumid ?
-            app_identity::ProcessAumid(pid) : ExecutablePathForPid(pid);
+        if (fresh) it->second = byAumid ? app_identity::ProcessAumid(pid) : ExecutablePathForPid(pid);
         int rank = app_identity::Match(search.id, explicitId, it->second);
+        if (!search.chat.empty()) {
+            if (notification_chat::ExecutableSource(it->second) != search.chat ||
+                !notification_chat::MainWindow(window, search.chat)) return TRUE;
+            if (search.kind != Kind::Executable) rank = 2;
+            if (rank && search.best && search.bestPid != pid) {
+                search.best = nullptr; // Leave ambiguous accounts to the verified tray owner.
+                return FALSE;
+            }
+        }
         if (rank && !IsIconic(window)) ++rank;
         if (rank > search.score) {
             search.best = window;
@@ -150,6 +205,12 @@ struct SenderWindows {
     bool Focus() {
         EnumWindows(Visit, reinterpret_cast<LPARAM>(this));
         DWORD pid = 0;
+        if (best && !chat.empty()) {
+            // FocusWindow follows the last active popup, which can be a login dialog.
+            const auto popup = GetLastActivePopup(best);
+            if ((popup && popup != best && IsWindowVisible(popup)) ||
+                !notification_chat::MainWindow(best, chat)) return false;
+        }
         return best && GetWindowThreadProcessId(best, &pid) && pid == bestPid &&
             app_identity::IsApplicationWindow(best) && FocusWindow(reinterpret_cast<std::uint64_t>(best));
     }
@@ -175,7 +236,7 @@ Pidl RegisteredItem(IShellItem2* item, PCIDLIST_ABSOLUTE folder) {
 
 // Only launch a direct, registered AppsFolder child. Never interpret message
 // text, action arguments, or the notification's app ID as an executable.
-bool OpenRegisteredSender(const std::wstring& id, Kind kind) {
+bool OpenRegisteredSender(const std::wstring& id, Kind kind, std::string_view chat) {
     PIDLIST_ABSOLUTE parent = nullptr;
     if (FAILED(SHGetKnownFolderIDList(FOLDERID_AppsFolder, KF_FLAG_DEFAULT, nullptr, &parent)) || !parent)
         return false;
@@ -214,16 +275,35 @@ bool OpenRegisteredSender(const std::wstring& id, Kind kind) {
     request.fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
     request.lpIDList = matched.get();
     request.nShow = SW_SHOWNORMAL;
+    // AppsFolder enumeration can take seconds. Recheck immediately before launch.
+    if (!chat.empty() && notification_chat::MayBeRunning(chat)) return false;
     return ShellExecuteExW(&request) != FALSE;
 }
 }  // namespace
 
+std::optional<bool> notification_activation::TryWakeChat(std::string_view chat, bool mayBeRunning) {
+    if (chat.empty() || !mayBeRunning) return std::nullopt;
+    if (const auto wake = std::atomic_load(&notification_chat::enqueueWake)) return (*wake)(chat);
+    if (chat != "qq") return false;
+    POINT point{};
+    GetCursorPos(&point);
+    return control_center::qq_wake::hosts.Wake(0, point) == control_center::qq_wake::Result::Dispatched;
+}
+
 bool ActivateNotificationApp(const std::wstring& appId) {
+    using namespace notification_activation;
     const auto kind = app_identity::Classify(appId);
-    if (kind == Kind::Invalid) return false;
-    SenderWindows existing{appId, kind, {}};
+    const auto chat = ChatSource(appId);
+    if (kind == Kind::Invalid && chat.empty()) return false;
+    SenderWindows existing{appId, kind, chat, {}};
     if (existing.Focus()) return true;
-    if (kind == Kind::Aumid) {
+    // Even a failed or ambiguous wake must never fall through to a new login.
+    if (!chat.empty()) {
+        const auto wake = TryWakeChat(chat, notification_chat::MayBeRunning(chat));
+        if (wake.has_value()) return *wake;
+    }
+    if (kind == Kind::Invalid) return false;
+    if (chat.empty() && kind == Kind::Aumid) {
         ComPtr<IApplicationActivationManager> manager;
         DWORD pid = 0;
         if (SUCCEEDED(CoCreateInstance(CLSID_ApplicationActivationManager, nullptr,
@@ -236,7 +316,7 @@ bool ActivateNotificationApp(const std::wstring& appId) {
     try {
         std::thread([&] {
             if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) return;
-            try { launched = OpenRegisteredSender(appId, kind); } catch (...) {}
+            try { launched = OpenRegisteredSender(appId, kind, chat); } catch (...) {}
             CoUninitialize();
         }).join();
     } catch (...) {}
@@ -248,7 +328,7 @@ struct SystemNotificationWatcher::Impl {
     struct Signal {
         std::mutex mutex;
         std::condition_variable cv;
-        bool stopped = false;
+        bool stopped = true;
         bool eventDirty = false;
         unsigned eventGen = 0;
     };
@@ -262,8 +342,52 @@ struct SystemNotificationWatcher::Impl {
     bool details = false;
     unsigned generation = 0;
     std::shared_ptr<const SystemNotes> snapshot;
-    using Removal = std::pair<std::uint32_t, std::int64_t>;
-    std::vector<Removal> dismiss;
+    // Protected by signal->mutex. Keep this independent of WinRT enumeration,
+    // detail visibility and the lifetime of the Dock helper HWND.
+    std::shared_ptr<const SystemNotes> external;
+    void NotifyChanged() const {
+        if (target && message) PostMessageW(target, message, 0, 0);
+    }
+    struct LiveNote { std::int64_t created; bool counted; };
+    // Keep just the WinRT identities and badge membership across panel closure.
+    std::unordered_map<std::uint32_t, LiveNote> live;
+    unsigned historyEpoch = 0;
+    std::vector<Identity> dismiss;
+
+    // Caller holds signal->mutex. Publish one immutable snapshot per action.
+    void Remove(const std::vector<Identity>& ids) {
+        if (ids.empty()) return;
+        const auto matches = [&](const SystemNote& note) {
+            return std::any_of(ids.begin(), ids.end(), [&](const Identity& key) {
+                return key.id == note.id && key.created == note.created;
+            });
+        };
+        auto& current = external ? external : snapshot;
+        bool changed = false;
+        if (current && std::any_of(current->items.begin(), current->items.end(), matches)) {
+            auto next = std::make_shared<SystemNotes>(*current);
+            auto& items = next->items;
+            items.erase(std::remove_if(items.begin(), items.end(), matches), items.end());
+            current = std::move(next);
+            changed = true;
+        }
+        if (!external) {
+            for (const auto& key : ids) {
+                const auto it = live.find(key.id);
+                if (it == live.end() || it->second.created != key.created) continue;
+                dismiss.push_back(key);
+                if (it->second.counted && count.load()) --count;
+                live.erase(it);
+                changed = true;
+            }
+            if (changed) {
+                ++generation; // Discard an enumeration started before the click.
+                wakeRequested = true;
+                signal->cv.notify_one();
+            }
+        }
+        if (changed) NotifyChanged();
+    }
 
     void Run() {
         bool apartment = false;
@@ -290,12 +414,14 @@ struct SystemNotificationWatcher::Impl {
             unsigned batch;
             bool wokeBySignal = false;
             bool fromEvent = false;
-            std::vector<Removal> remove;
+            std::vector<Identity> remove;
+            decltype(live) nextLive;
+            bool keepLive = false;
             std::shared_ptr<SystemNotes> notes;
             {
                 std::unique_lock<std::mutex> lock(signal->mutex);
                 if (signal->stopped) break;
-                if (paused) {
+                if (paused || external) {
                     lock.unlock();
                     revoke();
                     listener = nullptr;
@@ -303,8 +429,8 @@ struct SystemNotificationWatcher::Impl {
                     stableScans = 0;
                     lock.lock();
                     if (signal->stopped) break;
-                    if (paused) {
-                        signal->cv.wait(lock, [&] { return signal->stopped || !paused; });
+                    if (paused || external) {
+                        signal->cv.wait(lock, [&] { return signal->stopped || (!paused && !external); });
                         if (signal->stopped) break;
                     }
                 }
@@ -366,7 +492,7 @@ struct SystemNotificationWatcher::Impl {
                         const auto deadline = GetTickCount64() + 4000;
                         while (op.Status() == winrt::Windows::Foundation::AsyncStatus::Started) {
                             std::unique_lock<std::mutex> lock(signal->mutex);
-                            if (signal->stopped || GetTickCount64() >= deadline) {
+                            if (signal->stopped || external || GetTickCount64() >= deadline) {
                                 lock.unlock();
                                 op.Cancel();
                                 break;
@@ -398,6 +524,9 @@ struct SystemNotificationWatcher::Impl {
                                     }
                                 } catch (...) {}
                                 if (!managedChat) ++filtered;
+                                try {
+                                    nextLive.emplace(notif.Id(), LiveNote{notif.CreationTime().time_since_epoch().count(), !managedChat});
+                                } catch (...) {} // A notification may vanish while enumerating.
                             }
                             nextCount = filtered;
                             if (notes) std::stable_sort(notes->items.begin(), notes->items.end(),
@@ -407,6 +536,7 @@ struct SystemNotificationWatcher::Impl {
                             nextWaitMs = NextIdleWaitMs(notes != nullptr, subscribed, stableScans);
                         } else {
                             nextCount = prevCount;
+                            keepLive = true;
                             stableScans = 0;
                             nextWaitMs = kActiveWaitMs;
                         }
@@ -430,31 +560,25 @@ struct SystemNotificationWatcher::Impl {
             } else {
                 nextWaitMs = kDeniedWaitMs;
             }
-            const unsigned prev = count.exchange(nextCount);
-            bool updated = false;
-            if (notes) {
+            {
                 std::lock_guard<std::mutex> lock(signal->mutex);
-                if (details && batch == generation && !paused && !signal->stopped &&
+                if (signal->stopped) break;
+                if (external || paused || batch != generation) continue;
+                if (!keepLive) live = std::move(nextLive);
+                bool updated = count.exchange(nextCount) != nextCount;
+                if (notes && details &&
                     (!snapshot || snapshot->access != notes->access || snapshot->items != notes->items)) {
                     snapshot = std::move(notes);
                     updated = true;
                 }
+                if (updated) NotifyChanged();
             }
             notes.reset();
-            if (updated || prev != nextCount) {
-                HWND notifyTarget = nullptr;
-                UINT notifyMsg = 0;
-                {
-                    std::lock_guard<std::mutex> lock(signal->mutex);
-                    if (!signal->stopped) { notifyTarget = target; notifyMsg = message; }
-                }
-                if (notifyTarget && notifyMsg) PostMessageW(notifyTarget, notifyMsg, 0, 0);
-            }
             std::unique_lock<std::mutex> lock(signal->mutex);
             if (signal->stopped) break;
             if (!signal->eventDirty) {
                 signal->cv.wait_for(lock, std::chrono::milliseconds(nextWaitMs), [&] {
-                    return signal->stopped || wakeRequested || paused || signal->eventDirty;
+                    return signal->stopped || wakeRequested || paused || external || signal->eventDirty;
                 });
             }
             if (signal->stopped) break;
@@ -471,21 +595,23 @@ struct SystemNotificationWatcher::Impl {
     }
 };
 
-SystemNotificationWatcher::SystemNotificationWatcher() = default;
+SystemNotificationWatcher::SystemNotificationWatcher() : impl_(std::make_shared<Impl>()) {}
 SystemNotificationWatcher::~SystemNotificationWatcher() { Stop(); }
 void SystemNotificationWatcher::Start(HWND target, UINT message) {
     Stop();
-    impl_ = std::make_unique<Impl>();
-    impl_->target = target;
-    impl_->message = message;
+    {
+        std::lock_guard<std::mutex> lock(impl_->signal->mutex);
+        impl_->signal->stopped = false;
+        impl_->target = target;
+        impl_->message = message;
+    }
     try {
         impl_->worker = std::thread([impl = impl_.get()] { impl->Run(); });
     } catch (...) {
-        impl_.reset();
+        Stop();
     }
 }
 void SystemNotificationWatcher::Stop() {
-    if (!impl_) return;
     {
         std::lock_guard<std::mutex> lock(impl_->signal->mutex);
         impl_->signal->stopped = true;
@@ -494,10 +620,49 @@ void SystemNotificationWatcher::Stop() {
     }
     impl_->signal->cv.notify_all();
     if (impl_->worker.joinable()) impl_->worker.join();
-    impl_.reset();
+    std::lock_guard<std::mutex> lock(impl_->signal->mutex);
+    impl_->snapshot.reset();
+    impl_->dismiss.clear();
+    impl_->live.clear();
+    if (!impl_->external) ++impl_->historyEpoch;
+    impl_->details = impl_->paused = impl_->wakeRequested = impl_->signal->eventDirty = false;
+    impl_->count = 0;
+}
+void SystemNotificationWatcher::SetExternalTakeover(bool enabled) {
+    {
+        std::lock_guard<std::mutex> lock(impl_->signal->mutex);
+        if (enabled == static_cast<bool>(impl_->external)) return;
+        ++impl_->generation;
+        impl_->snapshot.reset();
+        impl_->dismiss.clear();
+        impl_->live.clear();
+        ++impl_->historyEpoch;
+        impl_->external = enabled ? std::make_shared<SystemNotes>(SystemNotes{Access::Allowed, {}}) : nullptr;
+        impl_->count = 0;
+        impl_->wakeRequested = true;
+        impl_->NotifyChanged();
+    }
+    impl_->signal->cv.notify_all();
+}
+void SystemNotificationWatcher::IngestExternalToast(SystemNote note) {
+    std::lock_guard<std::mutex> lock(impl_->signal->mutex);
+    if (!impl_->external) return;
+    auto next = std::make_shared<SystemNotes>(*impl_->external);
+    auto& items = next->items;
+    const auto old = std::find_if(items.begin(), items.end(), [&](const auto& item) { return item.id == note.id; });
+    if (old != items.end()) {
+        if (old->created > note.created) return;
+        items.erase(old);
+    }
+    note.time = Stamp(note.created);
+    const auto position = std::lower_bound(items.begin(), items.end(), note.created,
+        [](const auto& item, auto created) { return item.created > created; });
+    items.insert(position, std::move(note));
+    if (items.size() > HistoryLimit) items.pop_back();
+    impl_->external = std::move(next);
+    impl_->NotifyChanged();
 }
 void SystemNotificationWatcher::Wake() {
-    if (!impl_) return;
     {
         std::lock_guard<std::mutex> lock(impl_->signal->mutex);
         impl_->wakeRequested = true;
@@ -505,7 +670,6 @@ void SystemNotificationWatcher::Wake() {
     impl_->signal->cv.notify_all();
 }
 void SystemNotificationWatcher::SetPaused(bool paused) {
-    if (!impl_) return;
     {
         std::lock_guard<std::mutex> lock(impl_->signal->mutex);
         if (impl_->paused == paused) return;
@@ -519,10 +683,10 @@ void SystemNotificationWatcher::SetPaused(bool paused) {
     impl_->signal->cv.notify_all();
 }
 unsigned SystemNotificationWatcher::Count() const {
-    return impl_ ? impl_->count.load() : 0u;
+    std::lock_guard<std::mutex> lock(impl_->signal->mutex);
+    return impl_->external ? static_cast<unsigned>(impl_->external->items.size()) : impl_->count.load();
 }
 void SystemNotificationWatcher::ShowDetails(bool enabled) {
-    if (!impl_) return;
     {
         std::lock_guard<std::mutex> lock(impl_->signal->mutex);
         if (impl_->details == enabled) return;
@@ -534,23 +698,36 @@ void SystemNotificationWatcher::ShowDetails(bool enabled) {
     if (enabled) impl_->signal->cv.notify_one();
 }
 std::shared_ptr<const SystemNotes> SystemNotificationWatcher::Details() const {
-    if (!impl_) {
-        static const auto missing = std::make_shared<SystemNotes>(SystemNotes{Access::Unavailable, {}});
-        return missing;
-    }
     std::lock_guard<std::mutex> lock(impl_->signal->mutex);
-    return impl_->snapshot;
+    if (impl_->external) return impl_->external;
+    if (!impl_->signal->stopped) return impl_->snapshot;
+    static const auto missing = std::make_shared<SystemNotes>(SystemNotes{Access::Unavailable, {}});
+    return missing;
 }
 void SystemNotificationWatcher::Dismiss(const SystemNotes& shown, const SystemNote* one) {
-    if (!impl_) return;
-    {
-        std::lock_guard<std::mutex> lock(impl_->signal->mutex);
-        if (!impl_->details || impl_->snapshot.get() != &shown || !impl_->dismiss.empty()) return;
-        for (const auto& item : shown.items) {
-            if (!one || &item == one) impl_->dismiss.emplace_back(item.id, item.created);
-        }
-        impl_->wakeRequested = true;
+    std::lock_guard<std::mutex> lock(impl_->signal->mutex);
+    const auto& current = impl_->external ? impl_->external : impl_->snapshot;
+    if (current.get() != &shown) return;
+    std::vector<Identity> ids;
+    for (const auto& item : shown.items)
+        if (!one || &item == one) ids.push_back({item.id, item.created});
+    impl_->Remove(ids);
+}
+void SystemNotificationWatcher::DismissById(std::uint32_t id) {
+    std::lock_guard<std::mutex> lock(impl_->signal->mutex);
+    if (impl_->external) {
+        if (const auto* note = impl_->external->Find(id)) impl_->Remove({{id, note->created}});
+    } else if (const auto it = impl_->live.find(id); it != impl_->live.end()) {
+        impl_->Remove({{id, it->second.created}});
     }
-    impl_->signal->cv.notify_one();
+}
+std::function<void()> SystemNotificationWatcher::DismissOnOpen(std::vector<Identity> notes) const {
+    std::lock_guard<std::mutex> lock(impl_->signal->mutex);
+    return [weak = std::weak_ptr<Impl>(impl_), epoch = impl_->historyEpoch, ids = std::move(notes)] {
+        if (const auto owner = weak.lock()) {
+            std::lock_guard<std::mutex> guard(owner->signal->mutex);
+            if (epoch == owner->historyEpoch) owner->Remove(ids);
+        }
+    };
 }
 }  // namespace lume::platform::windows::dock_sources

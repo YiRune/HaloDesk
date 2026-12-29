@@ -15,6 +15,7 @@ mod snapshot;
 mod state;
 mod surface;
 mod tip;
+mod toast;
 mod tray;
 mod tray_grid;
 mod tray_host;
@@ -129,18 +130,18 @@ impl Host {
         let backdrop = if live { Backdrop::Live } else { Backdrop::Solid };
         GlassStyle::new(&self.device.gfx, backdrop, scale, shadow_strength(dark))
     }
-    fn present(&mut self, m: &Snapshot, g: &Geometry, closing: bool) -> Result<()> {
-        let st = m.read(self.scene.as_ref().map(|s| &s.state));
-        let live = m.transparent != 0;
+    fn present(&mut self, st: State, live: bool, g: &Geometry, closing: bool) -> Result<()> {
+        let page = st.page;
         let scale = g.scale;
         let motion = Motion::new(g.reduced != 0, g.bounce);
         let overlay = (g.width, g.height);
         let bottom = g.ay != 0.0;
         let capsule: Rect = g.capsule.into();
-        let what = if closing { What::Status } else { What::Quick(m.page()) };
+        let what = if closing { What::Status } else { What::Quick(page) };
         let r = if closing { capsule } else { g.panel.into() };
         let mut repainted = false;
         let fresh = self.scene.is_none();
+        let rescaled = self.scene.as_ref().is_some_and(|s| s.scale != scale);
         if fresh {
             let style = self.style(live, scale, st.pal.dark)?;
             let cx = context(&st, &self.device.gfx, scale, motion);
@@ -153,7 +154,7 @@ impl Host {
                 overlay, bottom, hover: None, pressed: None, focus: None,
             });
         } else {
-            let update = self.scene.as_ref().is_some_and(|s| s.live != live || s.scale != scale ||
+            let update = rescaled || self.scene.as_ref().is_some_and(|s| s.live != live ||
                 s.state.pal.dark != st.pal.dark || s.state.pal.accent != st.pal.accent);
             let style = if update { Some(self.style(live, scale, st.pal.dark)?) } else { None };
             let scene = self.scene.as_mut().unwrap();
@@ -168,6 +169,7 @@ impl Host {
                 let cx = context(&scene.state, &self.device.gfx, scale, motion);
                 if scene.surface.what == what { scene.surface.rect = r; }
                 scene.surface.redo(&cx, &scene.style)?;
+                if rescaled { scene.tip.hide(&self.root, Motion::new(true, g.bounce))?; }
                 scene.tip.redo(&cx, &self.root, &scene.style)?;
                 repainted = true;
             }
@@ -185,7 +187,7 @@ impl Host {
         // Status collapses into a persistent replacement capsule. Start has
         // only an anchor: hand back to the real Dock artwork while shrinking.
         // Animate the complete composition root including the shadow and rim.
-        if m.page() == state::Quick::Start {
+        if page == state::Quick::Start {
             use smooth_compose::glass::fade;
             use std::time::Duration;
             if closing {
@@ -194,7 +196,10 @@ impl Host {
                 fade(&s.glass.root, fresh.then_some(0.), 1., motion.content_out(), Duration::ZERO)?;
             }
         }
-        let spring = if closing { motion.retreat() } else { motion.panel() };
+        // A rescaled page was already repainted in the new pixel space. Never
+        // spring its glass clip or hit test from a different monitor's pixels.
+        let spring = if rescaled && !switched { None }
+            else if closing { motion.retreat() } else { motion.panel() };
         s.update(&cx, &what, r, u32::from(!repainted), spring)?;
         if closing || switched {
             scene.tip.hide(&self.root, motion)?;
@@ -211,6 +216,7 @@ impl Host {
     }
     fn input(&mut self, op: u32, code: u32, x: f32, y: f32) -> Result<()> {
         let s = self.scene.as_mut().ok_or_else(|| Error::from_hresult(E_FAIL))?;
+        if op == 7 { s.state.embed_tray_row = code; }
         let cx = context(&s.state, &self.device.gfx, s.scale, s.motion);
         let (dx, dy) = s.flyouts.offset(&s.surface, s.scale);
         let top = s.flyouts.top_mut(&mut s.surface);
@@ -274,6 +280,12 @@ impl Host {
                     s.hover = None;
                 }
                 page.tray_drag(&cx, at, x, y)?;
+            }
+            7 => {
+                s.tip.hide(&self.root, s.motion)?;
+                if s.focus.take().is_some() { page.focus(&cx, &top.what, None)?; }
+                if s.hover.take().is_some() { page.hover(&cx, None)?; }
+                page.scroll_embedded(&cx)?;
             }
             _ => {}
         }
@@ -340,6 +352,32 @@ fn guard(f: impl FnOnce() -> Result<()>) -> i32 {
 
 // The C++ owner serializes these calls on its STA. All references have call lifetime.
 // Exceptions are translated to HRESULTs; nothing unwinds into the Win32 window proc.
+use toast::{ToastHits, ToastHost, ToastSpec};
+
+#[no_mangle]
+extern "C" fn hd_toast_create(hwnd: isize, out: &mut *mut ToastHost) -> i32 {
+    guard(|| {
+        *out = Box::into_raw(Box::new(ToastHost::new(HWND(hwnd as _))?));
+        Ok(())
+    })
+}
+#[no_mangle]
+extern "C" fn hd_toast_draw(host: &mut ToastHost, spec: &ToastSpec, hits: &mut ToastHits) -> i32 {
+    guard(|| { *hits = host.draw(spec)?; Ok(()) })
+}
+#[no_mangle]
+extern "C" fn hd_toast_tick(host: &mut ToastHost, hover_close: u32, hits: &mut ToastHits) -> i32 {
+    guard(|| { *hits = host.tick(hover_close != 0)?; Ok(()) })
+}
+#[no_mangle]
+extern "C" fn hd_toast_handoff(host: &mut ToastHost) -> i32 {
+    guard(|| host.handoff())
+}
+#[no_mangle]
+unsafe extern "C" fn hd_toast_destroy(ptr: *mut ToastHost) {
+    if !ptr.is_null() { let _ = guard(|| { drop(unsafe { Box::from_raw(ptr) }); Ok(()) }); }
+}
+
 #[no_mangle]
 pub extern "C" fn hd_panel_create(hwnd: isize, out: &mut *mut Host) -> i32 {
     guard(|| {
@@ -405,7 +443,8 @@ pub extern "C" fn hd_status_image(host: &Host, m: &Snapshot, width: u32, height:
 #[no_mangle]
 pub extern "C" fn hd_panel_present(host: &mut Host, m: &Snapshot, g: &Geometry, closing: u32, out: &mut Hits) -> i32 {
     guard(|| {
-        host.present(m, g, closing != 0)?;
+        let state = m.read(host.scene.as_ref().map(|s| &s.state));
+        host.present(state, m.transparent != 0, g, closing != 0)?;
         collect(host.scene.as_ref().unwrap(), out);
         Ok(())
     })
@@ -466,6 +505,34 @@ pub extern "C" fn hd_panel_tick(host: &mut Host, bounds: &mut Bounds) -> i32 {
         Ok(())
     });
     if status < 0 { status } else { active as i32 }
+}
+
+#[test]
+fn start_rescales_on_one_hidden_target_without_animating_from_old_pixels() {
+    use windows::{core::w, Win32::UI::WindowsAndMessaging::*};
+    let hwnd = unsafe {
+        CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+            w!("Static"), None, WS_POPUP, 0, 0, 1920, 1200, None, None, None, None).unwrap()
+    };
+    let mut host = Host::new(hwnd).unwrap();
+    for (i, scale) in [1.75, 1., 1.5, 1.].into_iter().enumerate() {
+        let mut st = quick::tests::embedded_state();
+        st.page = state::Quick::Start;
+        let g = Geometry {
+            capsule: Bounds(300., 640., 40., 40.), panel: Bounds(0., 0., 640., 620.),
+            width: 1920., height: 1200., scale, ax: 0.5, ay: 1., reduced: u32::from(i == 0), bounce: 1,
+        };
+        host.present(st, false, &g, false).unwrap();
+        let mut bounds = Bounds::default();
+        assert!(hd_panel_tick(&mut host, &mut bounds) >= 0);
+        assert_eq!((bounds.2, bounds.3), (640. * scale, 620. * scale));
+        let mut hit = state::Command::Empty.at(0);
+        let (mut x, mut y) = (320., 40.);
+        hd_panel_hit(&host, &mut x, &mut y, &mut hit);
+        assert_eq!(hit.command, state::Command::StartSearch);
+    }
+    drop(host);
+    unsafe { DestroyWindow(hwnd).unwrap() };
 }
 
 #[cfg(test)]

@@ -26,7 +26,8 @@ enum class Command {
     CalendarStep = 90, CalendarZoom, CalendarToday, CalendarPick, CalendarExpand, ClockTab,
     TimeSettings, FocusMinutes, NotificationCenter, NotificationAccess, NotificationPrivacy,
     NoteOpen, NoteDismiss, NotesClear, TaskToggle, TaskEdit, TaskAdd,
-    Transport, TimerStart, TimerPause, TimerEnd
+    Transport, TimerStart, TimerPause, TimerEnd, ToggleUsageCard = 111, BackgroundPage = 112,
+    MediaSeek = 113, MediaSource = 114
 };
 enum class Page { Main, Wifi, Bluetooth, Sound, Power, Background, Vpn, Access, Project, Usage, Start, Clock };
 struct Target {
@@ -34,7 +35,7 @@ struct Target {
     std::uint32_t index = 0;
     bool IsSlider() const {
         return command == Command::Volume || command == Command::Brightness ||
-               command == Command::Channel;
+               command == Command::Channel || command == Command::MediaSeek;
     }
     bool operator==(Target b) const { return command == b.command && index == b.index; }
 };
@@ -73,8 +74,32 @@ struct UsageLine {
     std::wstring title, reset;
     int used;
 };
+struct UsageMetric {
+    std::wstring label;    // e.g. L"5小时", L"7天", or detail L"Gemini · 5小时"
+    std::wstring reset;    // Countdown e.g. L"4小时12分后重置", L"已重置", L"未消耗"
+    int used = 0;          // 0..100
+    bool expired = false;
+    bool operator==(const UsageMetric& o) const {
+        return label == o.label && reset == o.reset && used == o.used && expired == o.expired;
+    }
+};
+struct UsageCard {
+    std::wstring id;       // Stable key for expand/collapse persistence
+    std::wstring title;    // e.g. L"反重力 · trullmargeret" or L"Codex"
+    bool activeAccount = true;
+    bool multiAccount = false;
+    int peakUsed = 0;      // Worst used % for card summary color
+    std::vector<UsageMetric> summary; // 1-2 compact summary bars (5h / 7d)
+    std::vector<UsageMetric> details; // Optional expandable per-model breakdown rows
+    bool operator==(const UsageCard& o) const {
+        return id == o.id && title == o.title && activeAccount == o.activeAccount &&
+               multiAccount == o.multiAccount && peakUsed == o.peakUsed &&
+               summary == o.summary && details == o.details;
+    }
+};
 struct UsageSummary {
     std::shared_ptr<const std::vector<UsageLine>> lines;
+    std::shared_ptr<const std::vector<UsageCard>> cards;
     std::array<int, 3> rings{{-1, -1, -1}};
     int used = -1;
     bool refreshing = false, cliUnavailable = false;
@@ -107,6 +132,7 @@ struct PanelMenu {
 struct PanelView {
     ClockPage clock;
     UsageSummary usage;
+    std::vector<std::wstring> expandedUsageCards;
     std::wstring search, category;
     unsigned fileReads = 0;
     // Uncommitted IME input is displayed separately and never sent to the app index.
@@ -123,6 +149,16 @@ struct PanelView {
     DockStatusLayout layout;
     bool quiet = false, focus = false, mixer = false, reading = false;
     bool displays = false;
+    bool embedTray = false;
+    bool backgroundFromMain = false;
+    static constexpr std::size_t EmbedTrayCols = 8;
+    static constexpr unsigned EmbedTrayMaxRows = 2;
+    unsigned embedTrayRow = 0;
+    int embedTrayDrag = -1;
+    unsigned EmbedTrayMaxRow() const;
+    bool ScrollEmbedTray(int wheelDelta);
+    bool InEmbedTray(float x, float y, Target hit = {}) const;
+    bool AllowsTrayHoverPreview() const { return page == Page::Background; }
     bool ShowingTiles() const { return page == Page::Main && !mixer && !displays; }
     std::vector<std::wstring> displayNames;
     unsigned displayIndex = 0;
@@ -176,7 +212,7 @@ struct PanelGeometry {
     std::uint32_t reduced;
     std::uint32_t bounce = 1;
 };
-enum class Feedback : unsigned { Hover, Press, Release, Focus, Scroll, TrayDrag = 5, FocusApp = 6 };
+enum class Feedback : unsigned { Hover, Press, Release, Focus, Scroll, TrayDrag = 5, FocusApp = 6, EmbedScroll = 7 };
 
 // Thread-affine owner of Smooth's compositor target. No Rust type escapes the ABI.
 class SmoothSurface final {
@@ -191,6 +227,7 @@ public:
     void Detach();
     bool Present(PanelView& view, const PanelGeometry& geometry, bool closing = false);
     bool Scroll(PanelView& view, float delta);
+    bool ScrollEmbedded(PanelView& view);
     bool Focus(PanelView& view, Target target);
     void Input(Feedback op, std::uint32_t place = 0, float x = 0, float y = 0);
     bool ShowTip(const PanelView& view, Target target);

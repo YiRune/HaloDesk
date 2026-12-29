@@ -5,7 +5,6 @@
 #include "platform/windows/taskbar/explorer_taskbar.h"
 #include <windows.h>
 #include <appmodel.h>
-#include <tlhelp32.h>
 #include <shldisp.h>
 #include <uiautomation.h>
 #include <wrl/client.h>
@@ -25,6 +24,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -37,8 +37,9 @@ using Access = UserNotificationListenerAccessStatus;
 constexpr std::size_t MaxPending = 16, MaxBaseline = 1024;
 constexpr UINT WakeMessage = WM_APP + 0x361;
 bool Same(const NotificationReceiverOptions& a, const NotificationReceiverOptions& b) {
-    return a.enabled == b.enabled && a.qq == b.qq && a.wechat == b.wechat && a.preview == b.preview &&
-           a.cooldownSeconds == b.cooldownSeconds;
+    // cooldownSeconds remains in the settings protocol. Changing it must
+    // not restart the listener and discard pending notifications.
+    return a.enabled == b.enabled && a.qq == b.qq && a.wechat == b.wechat && a.preview == b.preview;
 }
 bool PackageIdentity() {
     UINT32 length = 0;
@@ -70,27 +71,6 @@ bool ApplicationWindow(HWND window, std::string_view source) {
     const auto path = Executable(window);
     if (source == "wechat") return IsWeChatExecutablePath(path);
     return source == "qq" && IsQQExecutablePath(path);
-}
-bool QQMayBeRunning() {
-    // A background-only instance can have no enumerable top-level HWND.
-    // A failed inventory is not permission to start another login.
-    const auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) return true;
-    PROCESSENTRY32W row{};
-    row.dwSize = sizeof(row);
-    bool running = false;
-    for (BOOL more = Process32FirstW(snapshot, &row); more; more = Process32NextW(snapshot, &row)) {
-        if (!IsQQExecutablePath(row.szExeFile)) continue;
-        DWORD session = 0, self = 0;
-        if (!ProcessIdToSessionId(row.th32ProcessID, &session) ||
-            !ProcessIdToSessionId(GetCurrentProcessId(), &self) || session == self) {
-            running = true;
-            break;
-        }
-    }
-    running = running || GetLastError() != ERROR_NO_MORE_FILES;
-    CloseHandle(snapshot);
-    return running;
 }
 bool IsMessageOrHelperClass(HWND window) {
     wchar_t cls[128]{};
@@ -895,23 +875,18 @@ bool InvokeTrayNotificationIconWithSession(TrayUiaSession& uia, std::string_view
     return false;
 }
 bool ActivateTargetWindow(HWND window, std::string_view source) {
-    if (!IsWindow(window)) return false;
+    if (!IsWindow(window) || !notification_chat::MainWindow(window, source)) return false;
     const bool wasVisible = IsWindowVisible(window) != FALSE;
-    if (source == "qq" && (!wasVisible || qq_wake::IsPreview(window))) return false;
+    if (!wasVisible || IsWindowCloaked(window)) return false;
     const bool wasIconic = IsIconic(window) != FALSE;
     DWORD targetPid = 0;
     const DWORD targetThread = GetWindowThreadProcessId(window, &targetPid);
     if (targetPid) AllowSetForegroundWindow(targetPid);
-    if (!wasVisible) {
-        ShowWindowAsync(window, SW_SHOW);
-        if (IsIconic(window)) ShowWindowAsync(window, SW_RESTORE);
-    } else if (wasIconic) {
+    if (wasIconic) {
         SendMessageTimeoutW(window, WM_SYSCOMMAND, SC_RESTORE, 0, SMTO_ABORTIFHUNG, 250, nullptr);
         if (IsIconic(window)) ShowWindowAsync(window, SW_RESTORE);
     }
-    HWND target = GetLastActivePopup(window);
-    if (!target || !IsWindow(target) || !IsWindowVisible(target) ||
-        (source == "qq" && qq_wake::IsPreview(target))) target = window;
+    const HWND target = window;
     if (SetForegroundWindow(target) == FALSE && GetForegroundWindow() != target) {
         // Dynamic Island is WS_EX_NOACTIVATE; briefly join both the foreground thread
         // and the target window thread so SetForegroundWindow/SetActiveWindow succeed
@@ -988,7 +963,8 @@ bool OpenInstalledApp(std::string_view source) {
         VARIANT defaultVerb{};
         defaultVerb.vt = VT_ERROR;
         defaultVerb.scode = DISP_E_PARAMNOTFOUND;
-        return SUCCEEDED(properties->InvokeVerb(defaultVerb));
+        // AppsFolder enumeration may outlive a concurrent startup.
+        return !notification_chat::MayBeRunning(source) && SUCCEEDED(properties->InvokeVerb(defaultVerb));
     }
     return false;
 }
@@ -1003,18 +979,6 @@ bool IsQQNotificationSource(std::wstring_view identity) {
     // QQ's desktop shortcut registers this exact AppUserModelID. Other QQ
     // products, arbitrary Tencent identities and display names are excluded.
     return identity == L"QQ";
-}
-bool IsQQExecutablePath(std::wstring_view path) {
-    if (path.empty() || path.size() > 32767 || path.find(L'\0') != std::wstring_view::npos) return false;
-    const auto slash = path.find_last_of(L"\\/");
-    const auto name = Lower(path.substr(slash == std::wstring_view::npos ? 0 : slash + 1));
-    return name == L"qq.exe" || name == L"ntqq.exe";
-}
-bool IsWeChatExecutablePath(std::wstring_view path) {
-    if (path.empty() || path.size() > 32767) return false;
-    const auto slash = path.find_last_of(L"\\/");
-    const auto name = Lower(path.substr(slash == std::wstring_view::npos ? 0 : slash + 1));
-    return name == L"wechat.exe" || name == L"weixin.exe";
 }
 bool IsNotificationAppForeground(std::string_view source) {
     if (source != "qq" && source != "wechat") return false;
@@ -1123,7 +1087,7 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
     bool qqAttention = false, qqDenied = false, qqAccessAllowed = false;
     UINT shellMessage = 0;
     UINT taskbarCreatedMessage = 0;
-    ULONGLONG lastWechat = 0, lastQQ = 0;
+    std::unordered_map<DWORD, ULONGLONG> wechatFlashes, qqFlashes;
     HWND lastWechatWindow = nullptr, lastQQWindow = nullptr;
     DWORD lastWechatPid = 0, lastQQPid = 0;
     std::deque<std::string> failures;
@@ -1193,10 +1157,10 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
                 if (!pid) return TRUE;
                 if (!context.firstQQ) context.firstQQ = pid;
                 if (context.firstQQ != pid) context.multipleQQ = true;
-                if ((context.preferredPid && context.preferredPid != pid) ||
-                    qq_wake::IsPreview(window)) return TRUE;
+                if (context.preferredPid && context.preferredPid != pid) return TRUE;
             }
-            if (!IsCandidateMainWindow(window, false)) return TRUE;
+            if (!IsCandidateMainWindow(window, false) || !notification_chat::MainWindow(window, context.source))
+                return TRUE;
             int width = 0, height = 0;
             WindowLogicalSize(window, width, height);
             int score = std::min<int>((width * height) / 1000, 5000);
@@ -1221,15 +1185,12 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
 
         // 1. If a main window is already visible (or minimized to taskbar, NOT hidden in tray),
         //    restore/focus it directly without touching the tray overflow flyout.
-        if (req.source == "qq" && stopped.load()) return;
+        if (stopped.load()) return;
         const HWND visible = search.bestVisibleWindow;
         if (visible && ApplicationWindow(visible, req.source) &&
-            (req.source != "qq" || (IsWindowVisible(visible) && !IsWindowCloaked(visible) &&
-                !qq_wake::IsPreview(visible) && (req.preferredPid
-                    ? tray_chevron::WindowOwnerPid(visible) == req.preferredPid : !search.multipleQQ)))) {
-            ActivateTargetWindow(visible, req.source);
-            return;
-        }
+            (req.source != "qq" || (req.preferredPid
+                ? tray_chevron::WindowOwnerPid(visible) == req.preferredPid : !search.multipleQQ)) &&
+            ActivateTargetWindow(visible, req.source)) return;
 
         if (req.source == "qq") {
             POINT point{};
@@ -1265,7 +1226,7 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
             " running=" + (search.anyProcessRunning ? "1" : "0"));
         if (search.anyProcessRunning) return;
         if (req.origin == NotificationOpenOrigin::History) {
-            if (req.source == "qq" && (stopped.load() || QQMayBeRunning())) return;
+            if (stopped.load() || notification_chat::MayBeRunning(req.source)) return;
             // IShellDispatch requires STA; run on a short joined STA thread so
             // our persistent UIA worker stays MTA without unpumped STA queues.
             try {
@@ -1397,13 +1358,6 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
         const auto source = qq ? "qq" : "wechat";
         DWORD flashPid = 0;
         GetWindowThreadProcessId(window, &flashPid);
-        // Remember which exact process/window triggered the alert so clicking the
-        // Dynamic Island always wakes the right logged-in instance (even with multi-instance Weixin 4.x).
-        {
-            std::lock_guard lock(mutex);
-            if (qq) { lastQQWindow = window; lastQQPid = flashPid; }
-            else { lastWechatWindow = window; lastWechatPid = flashPid; }
-        }
         // Suppress Dynamic Island alerts when the user already has WeChat/QQ open on screen.
         if (IsNotificationAppVisibleOnScreen(source, flashPid)) {
             diag::Log("island-notifications", std::string("suppressed-visible source=") + source + " pid=" + std::to_string(flashPid));
@@ -1415,11 +1369,21 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
         const auto now = GetTickCount64();
         std::lock_guard lock(mutex);
         if (stopped || !options.enabled || (qq ? !options.qq || !qqAttention : !options.wechat)) return;
-        auto& last = qq ? lastQQ : lastWechat;
-        const ULONGLONG cooldownMs = static_cast<ULONGLONG>(std::clamp(options.cooldownSeconds, 1, 45)) * 1000ULL;
-        if (last && now - last < cooldownMs) return;
-        last = now;
-        Queue({source, std::string(source) + ":attention:" + std::to_string(now), {}, {}, flashPid});
+        // FlashWindowEx can blink several HWNDs per process. Each blink
+        // extends its own train, even when two instances flash alternately.
+        constexpr ULONGLONG flashQuietMs = 1500;
+        auto& flashes = qq ? qqFlashes : wechatFlashes;
+        for (auto it = flashes.begin(); it != flashes.end();) {
+            if (now - it->second >= flashQuietMs) it = flashes.erase(it);
+            else ++it;
+        }
+        if (!flashes.insert_or_assign(flashPid, now).second) return;
+        auto& lastWindow = qq ? lastQQWindow : lastWechatWindow;
+        auto& lastPid = qq ? lastQQPid : lastWechatPid;
+        lastWindow = window;
+        lastPid = flashPid;
+        const auto created = winrt::clock::now().time_since_epoch().count();
+        Queue({source, std::string(source) + ":attention:" + std::to_string(created), {}, {}, flashPid});
     }
     static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
         auto* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(window, GWLP_USERDATA));
@@ -1630,7 +1594,8 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
             if (observed != expected) {
                 if (subscribed) { try { listener.NotificationChanged(subscription); } catch (...) {} subscribed = false; }
                 deduplicator.Reset(listenSince);
-                nextRead = 0; nextAttentionAttempt = 0; observed = expected; lastWechat = lastQQ = 0;
+                nextRead = 0; nextAttentionAttempt = 0; observed = expected;
+                wechatFlashes.clear(); qqFlashes.clear();
                 eventsUnavailable = false;
                 failures.clear();
                 ClearIgnoredToasts();
@@ -1794,7 +1759,15 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
     }
 };
 
-IslandNotificationReceiver::IslandNotificationReceiver() : impl_(std::make_shared<Impl>()), worker_([self = impl_] { self->Run(); }) {}
+IslandNotificationReceiver::IslandNotificationReceiver() : impl_(std::make_shared<Impl>()), worker_([self = impl_] { self->Run(); }) {
+    // WPN clicks have no trusted HWND/PID and are independent of the user's
+    // attention-listener settings. Keep Explorer UIA off the toast UI thread.
+    std::atomic_store(&notification_chat::enqueueWake, std::make_shared<const notification_chat::Wake>(
+        [weak = std::weak_ptr<Impl>(impl_)](std::string_view source) {
+            const auto owner = weak.lock();
+            return owner && owner->EnqueueOpenRequest(source, NotificationOpenOrigin::Popup, nullptr, 0);
+        }));
+}
 IslandNotificationReceiver::~IslandNotificationReceiver() { Shutdown(); }
 void IslandNotificationReceiver::Configure(NotificationReceiverOptions next) {
     {
@@ -1852,10 +1825,8 @@ bool IslandNotificationReceiver::OpenApp(std::string_view source, NotificationOp
     if (preferredWindow && IsWindow(preferredWindow) && IsWindowVisible(preferredWindow) &&
         !IsIconic(preferredWindow) && !IsWindowCloaked(preferredWindow) &&
         ApplicationWindow(preferredWindow, source) && IsCandidateMainWindow(preferredWindow, true) &&
-        (source != "qq" || (!qq_wake::IsPreview(preferredWindow) &&
-            tray_chevron::WindowOwnerPid(preferredWindow) == preferredPid))) {
-        return ActivateTargetWindow(preferredWindow, source);
-    }
+        (source != "qq" || tray_chevron::WindowOwnerPid(preferredWindow) == preferredPid) &&
+        ActivateTargetWindow(preferredWindow, source)) return true;
     return impl_->EnqueueOpenRequest(source, origin, preferredWindow, preferredPid);
 }
 void IslandNotificationReceiver::Shutdown() {

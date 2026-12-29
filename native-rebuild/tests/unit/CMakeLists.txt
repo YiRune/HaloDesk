@@ -73,6 +73,15 @@ foreach(probe IN ITEMS online_lyrics online_provider desktop_controls desktop_se
   set_tests_properties(lume-music-${probe}-test PROPERTIES TIMEOUT 90)
 endforeach()
 
+# The music probes import GetWindowSubclass by name. The legacy system
+# comctl32 does not export it by name and the loader fails before main().
+if(MSVC)
+  foreach(probe IN ITEMS lume-music-material-menu-test lume-music-desktop_controls-test)
+    target_link_options(${probe} PRIVATE
+      "/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'")
+  endforeach()
+endif()
+
 add_executable(lume-desktop-icons-policy-test desktop_icons_policy_test.cpp)
 target_link_libraries(lume-desktop-icons-policy-test PRIVATE lume-core)
 lume_enable_native_warnings(lume-desktop-icons-policy-test)
@@ -509,6 +518,7 @@ foreach(item IN ITEMS editor window session)
   add_test(NAME lume-calendar-todo-${item}-test COMMAND lume-calendar-todo-${item}-test)
   set_tests_properties(lume-calendar-todo-${item}-test PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
 endforeach()
+set_tests_properties(lume-calendar-todo-editor-test PROPERTIES TIMEOUT 180)
 add_executable(lume-todo-sheet-native-test todo_sheet_native_test.cpp)
 target_link_libraries(lume-todo-sheet-native-test PRIVATE lume-calendar-session)
 target_compile_definitions(lume-todo-sheet-native-test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)

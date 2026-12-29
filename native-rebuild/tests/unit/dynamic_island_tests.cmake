@@ -1,3 +1,12 @@
+add_executable(lume-wpn-notifications-test wpn_notifications_test.cpp)
+target_compile_definitions(lume-wpn-notifications-test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+target_compile_options(lume-wpn-notifications-test PRIVATE /UNDEBUG)
+target_link_libraries(lume-wpn-notifications-test PRIVATE lume-control-center lume-dock-runtime)
+set_target_properties(lume-wpn-notifications-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+lume_enable_native_warnings(lume-wpn-notifications-test)
+add_test(NAME lume-wpn-notifications-test COMMAND lume-wpn-notifications-test)
+set_tests_properties(lume-wpn-notifications-test PROPERTIES TIMEOUT 20 LABELS "isolated;notifications")
+
 add_executable(lume-external-lyrics-test external_lyrics_test.cpp ../../core/dynamic_island/island_model.cpp)
 target_compile_definitions(lume-external-lyrics-test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(lume-external-lyrics-test PRIVATE lume-core lume-external-lyrics)

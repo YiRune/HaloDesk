@@ -240,6 +240,11 @@ enum class PageCommand {
     DockStartMenuSmooth,
     DockBounceFirst, DockBounceLast = DockBounceFirst + 2,
     DockNativeSystemTrayOn, DockNativeSystemTrayOff,
+    IslandCapsLockHudOn, IslandCapsLockHudOff,
+    IslandMusicModern, IslandMusicVinyl,
+    DockEmbedTrayInControlCenterOn, DockEmbedTrayInControlCenterOff,
+    IslandSizePercentFirst, IslandSizePercentLast = IslandSizePercentFirst + 75,
+    IslandGlowAurora, IslandGlowSubtle, IslandGlowNone,
 };
 
 // Only the exact, versioned page protocol is accepted; no normalization.

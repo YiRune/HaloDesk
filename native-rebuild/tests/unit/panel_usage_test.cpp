@@ -7,6 +7,7 @@
 #include <string>
 
 namespace {
+using lume::platform::windows::control_center::FormatResetCountdown;
 using lume::platform::windows::control_center::ParseClaudeStatusLimits;
 using lume::platform::windows::control_center::ParseCodexRateLimits;
 using lume::platform::windows::control_center::ParseT3UsageLimits;
@@ -107,26 +108,115 @@ void TestClaudeStatusLimits() {
 }
 }  // namespace
 
+void TestFormatResetCountdown() {
+    constexpr std::int64_t kNow = 10000;
+    Expect(FormatResetCountdown(0, kNow, 0.0) == L"未消耗", "resetsAt=0 and used=0 returns 未消耗");
+    Expect(FormatResetCountdown(0, kNow, 0.001) == L"未消耗", "resetsAt=0 and tiny used returns 未消耗");
+    Expect(FormatResetCountdown(0, kNow, 12.5) == L"重置时间未知", "resetsAt=0 and used>0 returns 重置时间未知");
+    Expect(FormatResetCountdown(kNow, kNow, 50.0) == L"已重置", "resetsAt==now returns 已重置");
+    Expect(FormatResetCountdown(kNow - 10, kNow, 50.0) == L"已重置", "resetsAt<now returns 已重置");
+    Expect(FormatResetCountdown(kNow + 59, kNow, 50.0) == L"<1分后重置", "<60s returns <1分后重置");
+    Expect(FormatResetCountdown(kNow + 42 * 60, kNow, 50.0) == L"42分后重置", "42m returns 42分后重置");
+    Expect(FormatResetCountdown(kNow + 3 * 3600, kNow, 50.0) == L"3小时后重置", "3h exact returns 3小时后重置");
+    Expect(FormatResetCountdown(kNow + 4 * 3600 + 12 * 60, kNow, 50.0) == L"4小时12分后重置",
+           "4h12m returns 4小时12分后重置");
+    Expect(FormatResetCountdown(kNow + 2 * kDay, kNow, 50.0) == L"2天后重置", "2d exact returns 2天后重置");
+    Expect(FormatResetCountdown(kNow + 2 * kDay + 15 * 3600, kNow, 50.0) == L"2天15小时后重置",
+           "2d15h returns 2天15小时后重置");
+}
+
 void TestResetReminders() {
     using namespace lume::platform::windows::control_center;
     UsageResets reminders;
-    const UsageWindow codex{L"Codex", {}, 80, 150, 18000};
-    reminders.Observe({codex, codex, {L"Old", {}, 75, 60}, {L"Unused", {}, 0, 150},
-                       {L"Codex", {}, 88, 190, 604800}, {L"Antigravity", L"Group", 10, 150, 18000}}, 100);
+    UsageWindow codex;
+    codex.provider = L"Codex";
+    codex.used = 80;
+    codex.resetsAt = 150;
+    codex.seconds = 18000;
+    UsageWindow oldWin;
+    oldWin.provider = L"Old";
+    oldWin.used = 75;
+    oldWin.resetsAt = 60;
+    UsageWindow unusedWin;
+    unusedWin.provider = L"Unused";
+    unusedWin.used = 0;
+    unusedWin.resetsAt = 150;
+    UsageWindow codexWeekly;
+    codexWeekly.provider = L"Codex";
+    codexWeekly.used = 88;
+    codexWeekly.resetsAt = 190;
+    codexWeekly.seconds = 604800;
+    UsageWindow agGroup;
+    agGroup.provider = L"Antigravity";
+    agGroup.label = L"Group";
+    agGroup.used = 10;
+    agGroup.resetsAt = 150;
+    agGroup.seconds = 18000;
+    reminders.Observe({codex, codex, oldWin, unusedWin, codexWeekly, agGroup}, 100);
     reminders.Observe({}, 125);
     Expect(reminders.TakeDue(149).empty(), "no startup or early reminder");
-    reminders.Observe({{L"Codex", {}, 50, 300, 18000}}, 151);
+    UsageWindow codexRefreshed;
+    codexRefreshed.provider = L"Codex";
+    codexRefreshed.used = 50;
+    codexRefreshed.resetsAt = 300;
+    codexRefreshed.seconds = 18000;
+    reminders.Observe({codexRefreshed}, 151);
     const auto due = reminders.TakeDue(151);
     Expect(due.size() == 2 && due.front().provider == L"Codex" && due.back().provider == L"Antigravity",
            "deduplicate and combine due services even across refresh and provider failure");
-    reminders.Observe({codex, {L"Codex", {}, 88, 215, 604800}}, 152);
+    UsageWindow codexRescheduled;
+    codexRescheduled.provider = L"Codex";
+    codexRescheduled.used = 88;
+    codexRescheduled.resetsAt = 215;
+    codexRescheduled.seconds = 604800;
+    reminders.Observe({codex, codexRescheduled}, 152);
     Expect(reminders.TakeDue(190).empty(), "ignore stale data and follow a rescheduled window");
     Expect(reminders.TakeDue(215).size() == 1 && reminders.TakeDue(215).empty(), "each period fires once");
     Expect(reminders.TakeDue(900).empty(), "no stale reminders on resume");
 }
 
+void TestUsageCaptionAndMultiAccountResets() {
+    using namespace lume::platform::windows::control_center;
+    UsageWindow ag;
+    ag.provider = L"Antigravity";
+    ag.account = L"alice";
+    ag.group = L"Gemini";
+    ag.seconds = 18000;
+    Expect(UsageCaption(ag) == L"反重力 · alice · Gemini · 5 小时",
+           "antigravity caption includes short account, group, and period");
+
+    UsageWindow codex;
+    codex.provider = L"Codex";
+    codex.account = L"work";
+    codex.seconds = 7 * kDay;
+    Expect(UsageCaption(codex) == L"Codex · work · 7 天",
+           "non-antigravity caption includes short account and period");
+
+    UsageResets reminders;
+    UsageWindow a1;
+    a1.provider = L"Antigravity";
+    a1.account = L"alice";
+    a1.group = L"Gemini";
+    a1.used = 60;
+    a1.resetsAt = 150;
+    a1.seconds = 18000;
+    UsageWindow a2 = a1;
+    a2.account = L"bob";
+    a2.used = 80;
+    reminders.Observe({a1, a2}, 100);
+    const auto due = reminders.TakeDue(151);
+    Expect(due.size() == 2 && due[0].account == L"alice" && due[1].account == L"bob",
+           "reset reminders keep distinct accounts for same provider/group/period");
+
+    PanelFeed feed;
+    Expect(feed.RefreshCountdowns(), "initial RefreshCountdowns publishes empty card list");
+    Expect(!feed.RefreshCountdowns(), "repeated RefreshCountdowns without change returns false");
+}
+
 int main() {
+    TestFormatResetCountdown();
     TestResetReminders();
+    TestUsageCaptionAndMultiAccountResets();
     TestCodexRateLimits();
     TestT3UsageLimits();
     TestClaudeStatusLimits();

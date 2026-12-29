@@ -23,6 +23,8 @@ const styles=widget=>widget==='clock'
   ? [['simple',t('简约时间','Simple clock'),'clock-simple'],['progress',t('时间进度','Time progress'),'clock-progress'],
     ['digital',t('数码时钟','Digital clock'),'clock-digital'],['date',t('大字日期','Time and date'),'clock-date'],
     ['flip',t('翻页时钟','Flip clock'),'clock-flip'],['pixel',t('像素时钟','Pixel clock'),'clock-pixel']]
+  : widget==='music'
+    ? [['modern',t('现代质感','Modern'),widget],['vinyl',t('唱片氛围','Vinyl'),widget]]
   : widget==='calendar-weather'
     ? [['default',t('默认样式','Default style'),widget],['chinese-almanac',t('中华万年历','Chinese almanac'),'calendar-chinese-almanac']]
     : widget==='countdown'
@@ -37,6 +39,7 @@ function categoryLabel(key){
 const busy=state=>['loading','saving'].includes(state.dynamicIslandStatus);
 const chosenStyle=(state,widget)=>widget==='clock'?(state.dynamicIsland.clockStyle??'simple'):
   widget==='calendar-weather'?(state.dynamicIsland.calendarStyle??'default'):
+  widget==='music'?(state.dynamicIsland.musicStyle??'modern'):
     widget==='countdown'?(state.dynamicIsland.countdownStyle??'standard'):
       widget==='device-battery'?(state.dynamicIsland.batteryStyle??'cards'):'default';
 
@@ -59,12 +62,15 @@ function styleCards(state,widget) {
     const selected=chosenStyle(state,widget)===id;
     const action=widget==='clock'?`data-island-clock-style="${id}"`:
       widget==='calendar-weather'?`data-island-calendar-style="${id}"`:
+      widget==='music'?`data-island-music-style="${id}"`:
         widget==='countdown'?`data-island-countdown-style="${id}"`:
           widget==='device-battery'?`data-island-battery-style="${id}"`:'';
     const imageClass=widget==='countdown'?'island-style-card__image island-style-card__image--countdown':
       widget==='device-battery'?'island-style-card__image island-style-card__image--battery':'island-style-card__image';
     let image=`<img src="assets/island-styles/${asset}${getLanguage()==='en'?'-en':''}.png" alt="" draggable="false">`;
-    if(widget==='device-battery'){
+    if(widget==='music'){
+      image=`<span class="island-music-preview island-music-preview--${id}" aria-hidden="true">${image}</span>`;
+    } else if(widget==='device-battery'){
       image=batteryPreviewMarkup(id);
     } else if(widget==='countdown'){
       const preview=newYearPreview();

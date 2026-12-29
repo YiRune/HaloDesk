@@ -82,6 +82,7 @@ const text = {
     launchpadHotkey: "启动台快搜",
     hotkeyDisabled: "未设置",
     hotkeyListening: "请按下组合键…",
+    launchpadLink: "启动台与 Dock 唤出",
     hotkeyClear: "清除",
     hotkeyReset: "默认",
     "hotkey-invalid": "快捷键格式无效，请使用修饰键加普通按键（如 Alt+Space）。",
@@ -186,6 +187,7 @@ const text = {
     launchpadHotkey: "Quick Launchpad",
     hotkeyDisabled: "Disabled",
     hotkeyListening: "Press keys…",
+    launchpadLink: "Launchpad and Dock shortcuts",
     hotkeyClear: "Clear",
     hotkeyReset: "Reset",
     "hotkey-invalid": "Invalid shortcut format. Use a modifier plus a key (e.g. Alt+Space).",
@@ -376,6 +378,7 @@ export function mountApplicationSettings(host, { bridge, theme = null, changePag
     <div class="application-settings__field">
     <div class="application-settings__label" data-settings-text="hotkeysHeading"></div>
     <p class="application-settings__description" data-settings-text="hotkeysDescription"></p>
+    <button type="button" class="hd-link-btn" data-setting-link="dock.launchpadEnabled" data-settings-text="launchpadLink"></button>
     <div class="hd-hotkey-list">
     <div class="hd-hotkey-row">
       <span class="hd-hotkey-row__label" data-settings-text="launchpadHotkey"></span>
@@ -409,7 +412,7 @@ export function mountApplicationSettings(host, { bridge, theme = null, changePag
     </div></div></div>
     <div class="application-settings__panel application-settings__about" data-settings-panel="about" hidden>
     <div class="application-settings__brand"><div class="application-settings__logo">${HALODESK_LOGO}</div><div class="application-settings__brand-name">HaloDesk</div>
-    <div class="application-settings__version"><span data-settings-text="version"></span> 2.4.0</div>
+    <div class="application-settings__version"><span data-settings-text="version"></span> 2.5.0</div>
     <p class="application-settings__description" data-settings-text="aboutSubtitle"></p>
     <div class="hd-about-pills"><span>AGPL-3.0</span><span>Local-first</span><span>240Hz Ready</span><button type="button" class="hd-about-whats-new-btn" data-open-whats-new data-settings-text="whatsNewBtn"></button></div></div>
     <div class="application-settings__field hd-update-card" data-update-card>
@@ -597,7 +600,7 @@ export function mountApplicationSettings(host, { bridge, theme = null, changePag
     const updProgress = $("[data-update-progress]");
     const updBar = $("[data-update-progress-bar]");
     if (updStatusEl && updBtn && updProgress && updBar) {
-      const fmt = (tpl) => (tpl || "").replace("{version}", upd.version || "2.4.0").replace("{progress}", String(upd.progress ?? 0));
+      const fmt = (tpl) => (tpl || "").replace("{version}", upd.version || "2.5.0").replace("{progress}", String(upd.progress ?? 0));
       let statusText = t.updateIdle;
       let btnLabel = t.updateCheck;
       let btnAction = "checkUpdate";

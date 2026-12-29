@@ -8,6 +8,7 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <list>
 #include <map>
 #include <tuple>
@@ -49,6 +50,13 @@ struct WidgetCanvas::State {
     Com<ID2D1SolidColorBrush> brush;
     Com<ID2D1LinearGradientBrush> gradient;
     std::tuple<std::uint32_t,float,std::uint32_t,float> gradientStops{};
+    // Reuse the two ambient tints and white highlight as they move and fade.
+    struct Glow {
+        Com<ID2D1RadialGradientBrush> brush;
+        std::uint32_t rgb=0;
+        float center=0,edge=0;
+    } glows[3];
+    unsigned nextGlow=0;
     bool textShadow = true;
     Com<ID2D1StrokeStyle> dashedStroke;
     Com<IDWriteRenderingParams> serifRendering;
@@ -132,7 +140,7 @@ struct WidgetCanvas::State {
     std::unordered_map<const WidgetBitmap*,Image> preparedImages;
     std::vector<Image> frameImages;
     unsigned width=0,height=0,dpi=0;
-    unsigned clearWidth=0,clearHeight=0;
+    unsigned clearX=0,clearY=0,clearWidth=0,clearHeight=0;
     bool drawing=false;
     float scale=1,offsetX=0,offsetY=0;
     unsigned clips=0;
@@ -232,7 +240,7 @@ struct WidgetCanvas::State {
         if(FAILED(target->EndDraw())){
             images.clear();preparedImages.clear();frameImages.clear();
             context.Reset();target.Reset();brush.Reset();
-            clearWidth=width;clearHeight=height;
+            clearX=0;clearY=0;clearWidth=width;clearHeight=height;
             return false;
         }
         for(auto it=preparedImages.begin();it!=preparedImages.end();){
@@ -262,6 +270,7 @@ bool WidgetCanvas::Begin(float width,float height,unsigned dpi){
     const auto w=static_cast<unsigned>(pixelWidth),h=static_cast<unsigned>(pixelHeight);
     if(!s.target.value||s.width!=w||s.height!=h||s.dpi!=dpi){
         s.gradient.Reset();
+        for(auto& glow:s.glows)glow.brush.Reset();
         s.images.clear();s.preparedImages.clear();s.frameImages.clear();s.brush.Reset();s.context.Reset();s.target.Reset();s.bitmap.Reset();
         auto properties=D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED),static_cast<float>(dpi),static_cast<float>(dpi));
@@ -272,20 +281,27 @@ bool WidgetCanvas::Begin(float width,float height,unsigned dpi){
         }
         if(FAILED(s.target->QueryInterface(__uuidof(ID2D1DeviceContext),reinterpret_cast<void**>(s.context.Put()))))
             s.context.Reset();
-        s.width=w;s.height=h;s.dpi=dpi;s.clearWidth=w;s.clearHeight=h;++s.generation;
+        s.width=w;s.height=h;s.dpi=dpi;s.clearX=0;s.clearY=0;s.clearWidth=w;s.clearHeight=h;++s.generation;
     }
     s.scale=1;s.offsetX=s.offsetY=0;
     s.target->BeginDraw();s.target->SetTransform(D2D1::Matrix3x2F::Identity());
-    if(s.clearWidth<s.width||s.clearHeight<s.height){
-        const float dipW=std::ceil(static_cast<float>(s.clearWidth)*96.f/static_cast<float>(s.dpi))+1.f;
-        const float dipH=std::ceil(static_cast<float>(s.clearHeight)*96.f/static_cast<float>(s.dpi))+1.f;
-        s.target->PushAxisAlignedClip(D2D1::RectF(0.f,0.f,dipW,dipH),D2D1_ANTIALIAS_MODE_ALIASED);
-        s.target->Clear(D2D1::ColorF(0,0,0,0));
-        s.target->PopAxisAlignedClip();
+    if(s.clearX>0||s.clearY>0||s.clearWidth<s.width||s.clearHeight<s.height){
+        if(s.clearWidth>0&&s.clearHeight>0){
+            const float invScale=96.f/static_cast<float>(s.dpi);
+            const float maxDipW=std::ceil(static_cast<float>(s.width)*invScale)+1.f;
+            const float maxDipH=std::ceil(static_cast<float>(s.height)*invScale)+1.f;
+            const float dipL=std::clamp(std::floor(static_cast<float>(s.clearX)*invScale),0.f,maxDipW);
+            const float dipT=std::clamp(std::floor(static_cast<float>(s.clearY)*invScale),0.f,maxDipH);
+            const float dipR=std::clamp(std::ceil(static_cast<float>(s.clearX+s.clearWidth)*invScale)+1.f,dipL,maxDipW);
+            const float dipB=std::clamp(std::ceil(static_cast<float>(s.clearY+s.clearHeight)*invScale)+1.f,dipT,maxDipH);
+            s.target->PushAxisAlignedClip(D2D1::RectF(dipL,dipT,dipR,dipB),D2D1_ANTIALIAS_MODE_ALIASED);
+            s.target->Clear(D2D1::ColorF(0,0,0,0));
+            s.target->PopAxisAlignedClip();
+        }
     }else{
         s.target->Clear(D2D1::ColorF(0,0,0,0));
     }
-    s.clearWidth=s.width;s.clearHeight=s.height;
+    s.clearX=0;s.clearY=0;s.clearWidth=s.width;s.clearHeight=s.height;
     for(auto& [ptr,image]:s.preparedImages){(void)ptr;image.used=false;}
     for(auto& image:s.frameImages)image.used=false;
     s.textShadow=true;
@@ -328,6 +344,8 @@ bool WidgetCanvas::FinishInto(void* dstBgra,unsigned dstStrideBytes,unsigned liv
     auto* dst=static_cast<BYTE*>(dstBgra);
     if(SUCCEEDED(s.bitmap->CopyPixels(&region,dstStrideBytes,static_cast<UINT>(totalBytes),dst))){
         // Next Begin() only needs to clear the live rect (+4 px AA/shadow slack).
+        s.clearX=0;
+        s.clearY=0;
         s.clearWidth=(std::min)(s.width,copyW+4u);
         s.clearHeight=(std::min)(s.height,copyH+4u);
         if(clearOutside){
@@ -345,6 +363,50 @@ bool WidgetCanvas::FinishInto(void* dstBgra,unsigned dstStrideBytes,unsigned liv
     for(unsigned row=0;row<clearRows;++row)
         std::memset(dst+static_cast<std::size_t>(row)*dstStrideBytes,0,clearOutside?dstStrideBytes:rowBytes);
     return false;
+}
+bool WidgetCanvas::FinishRectInto(void* dstBgra,unsigned dstStrideBytes,
+                                  WidgetPixelRect copyRect,WidgetPixelRect nextClearRect){
+    auto& s=*state_;
+    if(!s.EndFrame())return false;
+    if(!dstBgra)return false;
+    const auto clampRect=[&](WidgetPixelRect r,unsigned pad){
+        if(r.width==0||r.height==0)return WidgetPixelRect{};
+        const std::uint64_t rx=r.x;
+        const std::uint64_t ry=r.y;
+        const std::uint64_t rRight=rx+r.width;
+        const std::uint64_t rBottom=ry+r.height;
+        const std::uint64_t sw=s.width;
+        const std::uint64_t sh=s.height;
+        const std::uint64_t l=rx>pad?rx-pad:0;
+        const std::uint64_t t=ry>pad?ry-pad:0;
+        const std::uint64_t ri=(std::min)(sw,rRight+pad);
+        const std::uint64_t bo=(std::min)(sh,rBottom+pad);
+        if(l>=ri||t>=bo)return WidgetPixelRect{};
+        return WidgetPixelRect{static_cast<unsigned>(l),static_cast<unsigned>(t),
+                               static_cast<unsigned>(ri-l),static_cast<unsigned>(bo-t)};
+    };
+    const WidgetPixelRect copy=clampRect(copyRect,0u);
+    const WidgetPixelRect nextClear=clampRect(nextClearRect,4u);
+    if(copy.width>0&&copy.height>0){
+        const std::uint64_t minStride=(static_cast<std::uint64_t>(copy.x)+copy.width)*4u;
+        if(dstStrideBytes<minStride)return false;
+        const std::uint64_t cbBufferSize=static_cast<std::uint64_t>(dstStrideBytes)*(copy.height-1u)+
+                                         static_cast<std::uint64_t>(copy.width)*4u;
+        if(cbBufferSize>static_cast<std::uint64_t>(UINT_MAX))return false;
+        const WICRect region{static_cast<INT>(copy.x),static_cast<INT>(copy.y),
+                             static_cast<INT>(copy.width),static_cast<INT>(copy.height)};
+        auto* dst=static_cast<BYTE*>(dstBgra)+static_cast<std::size_t>(copy.y)*dstStrideBytes+
+                  static_cast<std::size_t>(copy.x)*4u;
+        if(FAILED(s.bitmap->CopyPixels(&region,dstStrideBytes,static_cast<UINT>(cbBufferSize),dst))){
+            const std::size_t rowBytes=static_cast<std::size_t>(copy.width)*4u;
+            for(unsigned row=0;row<copy.height;++row)
+                std::memset(dst+static_cast<std::size_t>(row)*dstStrideBytes,0,rowBytes);
+            s.clearX=0;s.clearY=0;s.clearWidth=s.width;s.clearHeight=s.height;
+            return false;
+        }
+    }
+    s.clearX=nextClear.x;s.clearY=nextClear.y;s.clearWidth=nextClear.width;s.clearHeight=nextClear.height;
+    return true;
 }
 unsigned WidgetCanvas::SurfaceWidth() const{return state_->width;}
 unsigned WidgetCanvas::SurfaceHeight() const{return state_->height;}
@@ -502,6 +564,40 @@ void WidgetCanvas::VerticalGradient(WidgetRect r, float radius, std::uint32_t to
         s.gradient->SetEndPoint(end);
     }
     s.target->FillRoundedRectangle(D2D1::RoundedRect(Rect(r),radius,radius),s.gradient.value);
+}
+void WidgetCanvas::RadialGlow(float cx,float cy,float rx,float ry,std::uint32_t rgb,
+                              float centerAlpha,float edgeAlpha){
+    auto& s=*state_;
+    if(!s.drawing||!std::isfinite(cx)||!std::isfinite(cy)||!std::isfinite(rx)||!std::isfinite(ry)||
+       rx<=0||ry<=0||!std::isfinite(centerAlpha)||!std::isfinite(edgeAlpha))return;
+    centerAlpha=std::clamp(centerAlpha,0.f,1.f);
+    edgeAlpha=std::clamp(edgeAlpha,0.f,1.f);
+    const float opacity=std::max(centerAlpha,edgeAlpha);
+    if(opacity==0)return;
+    const float center=centerAlpha/opacity,edge=edgeAlpha/opacity;
+    const auto origin=D2D1::Point2F(cx,cy);
+    auto* glow=std::find_if(std::begin(s.glows),std::end(s.glows),[&](const State::Glow& entry){
+        return entry.brush.value&&entry.rgb==rgb&&entry.center==center&&entry.edge==edge;
+    });
+    if(glow==std::end(s.glows)){
+        glow=&s.glows[s.nextGlow++%std::size(s.glows)];
+        // Sample a Gaussian, tapering to the requested opacity at the edge.
+        const auto color=[&](float weight){return D2D1::ColorF(rgb,edge+(center-edge)*weight);};
+        const D2D1_GRADIENT_STOP colors[]{
+            {0,color(1)},{.125f,color(.94f)},{.25f,color(.78f)},{.375f,color(.57f)},
+            {.5f,color(.37f)},{.625f,color(.21f)},{.75f,color(.105f)},{.875f,color(.045f)},{1,color(0)}};
+        Com<ID2D1GradientStopCollection> stops;
+        if(FAILED(s.target->CreateGradientStopCollection(colors,static_cast<UINT32>(std::size(colors)),stops.Put()))||
+           FAILED(s.target->CreateRadialGradientBrush(D2D1::RadialGradientBrushProperties(
+               origin,D2D1::Point2F(),rx,ry),stops.value,glow->brush.Put())))return;
+        glow->rgb=rgb;glow->center=center;glow->edge=edge;
+    }
+    auto& brush=glow->brush;
+    brush->SetCenter(origin);
+    brush->SetRadiusX(rx);
+    brush->SetRadiusY(ry);
+    brush->SetOpacity(opacity);
+    s.target->FillEllipse(D2D1::Ellipse(origin,rx,ry),brush.value);
 }
 void WidgetCanvas::StrokeRounded(WidgetRect r,float radius,std::uint32_t rgb,float alpha,float thickness){
     auto& s=*state_;if(!s.drawing||r.width<=0||r.height<=0||thickness<=0)return;

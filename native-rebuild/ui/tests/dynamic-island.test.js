@@ -11,6 +11,39 @@ const snapshot=(fields={})=>({version:1,type:'dynamicIsland-state',enabled:false
   expanded:false,focusing:false,finished:false,remaining:0,hideFullscreen:true,topmost:true,hover:false,autoHide:false,size:'standard',material:'none',
   loadStatus:'fresh',error:'',result:'snapshot',saved:false,...fields});
 
+test('card glow validates snapshots and selects Aurora for legacy hosts',()=>{
+  for(const fields of [{},{glowStyle:'aurora'},{glowStyle:'subtle'},{glowStyle:'none'}]){
+    assert.ok(validIslandState(snapshot(fields)));
+    const html=islandPage({...initialState(),dynamicIsland:snapshot(fields)},'home');
+    for(const value of ['aurora','subtle','none']){
+      assert.ok(html.includes(`data-island-preference="glowStyle" data-value="${value}" aria-pressed="${value===(fields.glowStyle||'aurora')}"`));
+    }
+  }
+  for(const glowStyle of [null,'','invalid',1])assert.equal(validIslandState(snapshot({glowStyle})),false);
+});
+
+test('island accepts exact size percentages and retains legacy preset sizes',()=>{
+  const sent=[],bridge=createBridge({postMessage:m=>sent.push(m)});
+  for(const sizePercent of [75,95,100,108,130,150]){
+    assert.ok(validHostMessage(snapshot({sizePercent})));
+    assert.ok(bridge.send('dynamicIsland','sizePercent',sizePercent));
+    assert.equal(sent.at(-1),`v1|dynamicIsland|sizePercent|${sizePercent}`);
+  }
+  for(const sizePercent of [74,151,95.5,'120',null,NaN]){
+    assert.equal(validHostMessage(snapshot({sizePercent})),false);
+    assert.equal(bridge.send('dynamicIsland','sizePercent',sizePercent),false);
+  }
+  const confirmed=fields=>reduce(initialState(),{type:'host',message:snapshot(fields)});
+  for(const [size,pct] of [['small',86],['standard',120],['large',140]])
+    assert.equal(confirmed({size}).dynamicIsland.sizePercent,pct);
+  const custom=confirmed({sizePercent:108});
+  const html=islandPage(custom,'home');
+  assert.match(html,/data-island-size-percent type="range" min="75" max="150" step="1" value="108"/);
+  assert.match(html,/output for="island-size-percent">108%/);
+  assert.doesNotMatch(html,/data-island-preference="size"[^>]+aria-pressed="true"/);
+  assert.notEqual(custom.dynamicIsland.size,'standard','standard preset remains clickable at 108%');
+});
+
 test('island appears immediately after Dock in the styles catalog and search',()=>{
   const state=initialState();const index=modules.findIndex(item=>item.id==='dock');
   assert.equal(modules[index+1].id,'dynamicIsland');
@@ -70,6 +103,29 @@ test('playback popup preference defaults on and requires a boolean native comman
   assert.equal(state.dynamicIsland.autoPopupEnabled,false);
   assert.equal(state.dynamicIslandStatus,'saved');
 });
+test('Caps Lock alert preference defaults on and requires a boolean native command and confirmation',()=>{
+  const sent=[];
+  const bridge=createBridge({postMessage:message=>sent.push(message)});
+  for(const value of [true,false]){
+    assert.ok(bridge.send('dynamicIsland','capsLockHudEnabled',value));
+    assert.ok(validHostMessage(snapshot({capsLockHudEnabled:value})));
+  }
+  for(const value of ['false',0,null]){
+    assert.equal(bridge.send('dynamicIsland','capsLockHudEnabled',value),false);
+    assert.equal(validHostMessage(snapshot({capsLockHudEnabled:value})),false);
+  }
+  assert.deepEqual(sent,['v1|dynamicIsland|capsLockHudEnabled|true','v1|dynamicIsland|capsLockHudEnabled|false']);
+  let state=reduce(initialState(),{type:'host',message:snapshot()});
+  assert.equal(state.dynamicIsland.capsLockHudEnabled,true);
+  state=reduce(state,{type:'request',scope:'dynamicIsland',key:'capsLockHudEnabled',value:false});
+  assert.equal(state.dynamicIsland.capsLockHudEnabled,true);
+  state=reduce(state,{type:'host',message:snapshot({capsLockHudEnabled:true,result:'applied',error:'save'})});
+  assert.equal(state.dynamicIslandStatus,'error');
+  assert.equal(state.dynamicIsland.capsLockHudEnabled,true);
+  state=reduce(state,{type:'host',message:snapshot({capsLockHudEnabled:false,result:'applied',saved:true,loadStatus:'loaded'})});
+  assert.equal(state.dynamicIsland.capsLockHudEnabled,false);
+  assert.equal(state.dynamicIslandStatus,'saved');
+});
 test('island shows expanded widgets and style choices without a live or compact preview',()=>{
   const state={...initialState(),dynamicIslandStatus:'idle'};
   for(const language of ['zh-CN','en']){
@@ -102,12 +158,12 @@ test('island shows expanded widgets and style choices without a live or compact 
   assert.doesNotMatch(islandPage(active),/dynamicIsland-hideIdle/);
   assert.match(islandPage(active),/data-action="dynamicIsland-autoHide"/);
   assert.doesNotMatch(islandPage(active),/data-action="dynamicIsland-hideFullscreen"/);
-  assert.match(islandPage(active),/id="dynamicIsland-layer"/);
-  assert.match(islandPage(active),/data-select-value="above"/);
+  assert.match(islandPage(active,'home'),/id="dynamicIsland-layer"/);
+  assert.match(islandPage(active,'home'),/data-select-value="above"/);
   assert.doesNotMatch(islandPage(active),/全屏时隐藏/);
   assert.match(islandPage(active),/空闲时隐藏/);
   assert.doesNotMatch(islandPage(active),/无活动时自动隐藏/);
-  assert.doesNotMatch(islandPage(active),/id="dynamicIsland-(?:size|material)"|data-island-preference/);
+  assert.doesNotMatch(islandPage(active),/id="dynamicIsland-(?:size|material)"|data-island-preference="(?:material|glowStyle|size)"/);
   const home=islandPage(active,'home');
   assert.equal(compactWidgets.length,31);
   assert.equal(compactWidgets[18],null,'retired wire ID stays reserved');
@@ -239,7 +295,7 @@ test('clock styles validate, wait for native acknowledgement and preserve confir
     for(const style of ['digital','date','flip','pixel'])assert.ok(home.includes(`assets/island-styles/clock-${style}${language==='en'?'-en':''}.png`));
     const music=islandPage({...state,islandStyleWidget:'music'},'home');
     assert.doesNotMatch(music,/data-island-clock-style=/);
-    assert.equal((music.match(/data-island-style-card=/g)||[]).length,1);
+    assert.equal((music.match(/data-island-style-card=/g)||[]).length,2);
   }
   setLanguage('zh-CN');
 });
@@ -249,8 +305,8 @@ test('expansion mode defaults to click and follows confirmed hover preferences i
     setLanguage(language);
     for(const hover of [false,true]){
       const state=reduce(initialState(),{type:'host',message:snapshot({hover})});
-      const html=islandPage(state,'home');
-      assert.ok(html.indexOf('class="island-expansion"')>html.indexOf('class="island-display"'));
+      const html=islandPage(state,'settings');
+      assert.ok(html.indexOf('class="island-expansion"')>html.indexOf('data-island-settings'));
       assert.match(html,new RegExp(`data-island-expansion="${hover?'hover':'click'}" aria-pressed="true"`));
       assert.match(html,new RegExp(`data-island-expansion="${hover?'click':'hover'}" aria-pressed="false"`));
       for(const label of language==='en'?['Expansion mode','Click to expand','Hover to expand']:['展开模式','点击展开','悬停展开'])assert.ok(html.includes(label));
@@ -260,12 +316,12 @@ test('expansion mode defaults to click and follows confirmed hover preferences i
   let state=reduce(initialState(),{type:'host',message:snapshot()});
   state=reduce(state,{type:'request',scope:'dynamicIsland',key:'hover',value:true});
   assert.equal(state.dynamicIsland.hover,false,'pending mode waits for native confirmation');
-  assert.match(islandPage(state,'home'),/data-island-expansion="hover" aria-pressed="false" disabled/);
+  assert.match(islandPage(state,'settings'),/data-island-expansion="hover" aria-pressed="false" disabled/);
   state=reduce(state,{type:'host',message:snapshot({error:'save',result:'applied'})});
   assert.equal(state.dynamicIsland.hover,false,'failed saves retain click mode');
   state=reduce(state,{type:'host',message:snapshot({hover:true,result:'applied',saved:true,loadStatus:'loaded'})});
   assert.equal(state.dynamicIsland.hover,true);
-  assert.match(islandPage(state,'home'),/data-island-expansion="hover" aria-pressed="true"/);
+  assert.match(islandPage(state,'settings'),/data-island-expansion="hover" aria-pressed="true"/);
 });
 
 test('display policy lists connected screens and preserves confirmed selection across save failures',()=>{
@@ -352,7 +408,7 @@ test('animation settings follow confirmed saves, retain preferences on failure a
   state=reduce(state,{type:'host',message:snapshot({...animation,result:'applied',saved:true,loadStatus:'loaded'})});
   for(const [key,value] of Object.entries(animation))assert.equal(state.dynamicIsland[key],value);
   for(const language of ['zh-CN','en']){
-    setLanguage(language);const html=islandPage(state,'home');
+    setLanguage(language);const html=islandPage(state,'settings');
     assert.ok(html.indexOf('class="island-animation"')>html.indexOf('class="island-expansion"'));
     assert.match(html,/data-island-hover-delay type="range" min="100" max="1000" step="50" value="1000"/);
     assert.match(html,/output for="island-hover-delay">1s/);
@@ -383,4 +439,33 @@ test('device battery island styles validate, render all three previews, and wait
   assert.match(html,/data-island-battery-style="rings" aria-pressed="true"/);
   assert.match(html,/data-island-battery-style="bars" aria-pressed="false"/);
   assert.equal((html.match(/island-battery-preview/g)||[]).length>=3,true);
+});
+
+test('music style uses canonical values and follows only confirmed changes',()=>{
+  const sent=[],bridge=createBridge({postMessage:value=>sent.push(value)});
+  let state=reduce(initialState(),{type:'host',message:snapshot()});
+  assert.equal(state.dynamicIsland.musicStyle,'modern');
+  for(const musicStyle of ['vinyl','modern']){
+    assert.ok(bridge.send('dynamicIsland','musicStyle',musicStyle));
+    const previous=state.dynamicIsland.musicStyle;
+    state=reduce(state,{type:'request',scope:'dynamicIsland',key:'musicStyle',value:musicStyle});
+    assert.equal(state.dynamicIsland.musicStyle,previous);
+    const message=snapshot({musicStyle,result:'applied',saved:true,loadStatus:'loaded'});
+    assert.ok(validHostMessage(message));
+    state=reduce(state,{type:'host',message});
+    assert.equal(state.dynamicIsland.musicStyle,musicStyle);
+    try {
+      for(const language of ['zh-CN','en']){
+        setLanguage(language);
+        const home=islandPage({...state,islandStyleWidget:'music'},'home');
+        assert.ok(home.includes(`data-island-music-style="${musicStyle}" aria-pressed="true"`));
+        assert.match(home,language==='en'?/Modern[\s\S]*Vinyl/:/现代质感[\s\S]*唱片氛围/);
+      }
+    } finally {setLanguage('zh-CN');}
+  }
+  for(const musicStyle of ['Vinyl','',true,1,null]){
+    assert.equal(validHostMessage(snapshot({musicStyle})),false);
+    assert.equal(bridge.send('dynamicIsland','musicStyle',musicStyle),false);
+  }
+  assert.deepEqual(sent,['v1|dynamicIsland|musicStyle|vinyl','v1|dynamicIsland|musicStyle|modern']);
 });

@@ -18,6 +18,24 @@ void Expect(bool value, const char* message) {
 }
 
 void TestExactVersionedCommands() {
+    Expect(lume::ui::ParsePageJson(L"\"v1|island|glowStyle|aurora\"") == PageCommand::IslandGlowAurora &&
+           ParsePageCommand(L"v1|island|glowStyle|subtle") == PageCommand::IslandGlowSubtle &&
+           ParsePageCommand(L"v1|island|glowStyle|none") == PageCommand::IslandGlowNone &&
+           ParsePageCommand(L"v1|dynamicIsland|glowStyle|subtle") == PageCommand::IslandGlowSubtle &&
+           ParsePageCommand(L"v1|island|glowStyle|Subtle") == PageCommand::Invalid &&
+           ParsePageCommand(L"v1|island|glowStyle|bright") == PageCommand::Invalid &&
+           ParsePageCommand(L"v1|island|glowStyle|none|extra") == PageCommand::Invalid,
+           "card glow accepts only the three canonical styles");
+    Expect(lume::ui::ParsePageJson(L"\"v1|dynamicIsland|musicStyle|modern\"") == PageCommand::IslandMusicModern &&
+           ParsePageCommand(L"v1|dynamicIsland|musicStyle|vinyl") == PageCommand::IslandMusicVinyl &&
+           ParsePageCommand(L"v1|dynamicIsland|musicStyle|Vinyl") == PageCommand::Invalid &&
+           ParsePageCommand(L"v1|dynamicIsland|musicStyle|modern|extra") == PageCommand::Invalid,
+           "music style commands require a canonical style");
+    Expect(lume::ui::ParsePageJson(L"\"v1|dock|embedTrayInControlCenter|false\"") == PageCommand::DockEmbedTrayInControlCenterOff &&
+           ParsePageCommand(L"v1|dock|embedTrayInControlCenter|true") == PageCommand::DockEmbedTrayInControlCenterOn &&
+           ParsePageCommand(L"v1|dock|embedTrayInControlCenter|True") == PageCommand::Invalid &&
+           ParsePageCommand(L"v1|dock|embedTrayInControlCenter|1") == PageCommand::Invalid,
+           "embedded tray commands require canonical booleans");
     Expect(ParsePageCommand(L"v1|organizer|instance|1") == PageCommand::OrganizerInstanceFirst &&
            lume::ui::ParsePageJson(L"\"v1|organizer|instance|64\"") == PageCommand::OrganizerInstanceLast,
            "organizer instance commands reach every collection the model can store");
@@ -186,6 +204,11 @@ void TestExactVersionedCommands() {
         {L"v1|dynamicIsland|screen|0", PageCommand::IslandScreenFirst},
         {L"v1|dynamicIsland|screen|1", static_cast<PageCommand>(static_cast<int>(PageCommand::IslandScreenFirst)+1)},
         {L"v1|dynamicIsland|screen|64", PageCommand::IslandScreenLast},
+        {L"v1|island|sizePercent|75", PageCommand::IslandSizePercentFirst},
+        {L"v1|island|sizePercent|100", static_cast<PageCommand>(static_cast<int>(PageCommand::IslandSizePercentFirst)+25)},
+        {L"v1|island|sizePercent|150", PageCommand::IslandSizePercentLast},
+        {L"v1|dynamicIsland|sizePercent|150", PageCommand::IslandSizePercentLast},
+        {L"v1|island|size|small", PageCommand::IslandSizeSmall},
         {L"v1|dynamicIsland|hoverDelayMs|100", PageCommand::IslandHoverDelayFirst},
         {L"v1|dynamicIsland|hoverDelayMs|320", static_cast<PageCommand>(static_cast<int>(PageCommand::IslandHoverDelayFirst)+220)},
         {L"v1|dynamicIsland|hoverDelayMs|1000", PageCommand::IslandHoverDelayLast},
@@ -203,6 +226,9 @@ void TestExactVersionedCommands() {
         Expect(ParsePageCommand(std::wstring(item.first) + L"|extra") == PageCommand::Invalid,
                "dynamic island material command still rejects trailing fields");
     }
+    for(const auto* message:{L"v1|island|sizePercent|74",L"v1|island|sizePercent|151",L"v1|dynamicIsland|sizePercent|075",
+        L"v1|dynamicIsland|sizePercent|100.5",L"v1|dynamicIsland|sizePercent|151"})
+        Expect(ParsePageCommand(message)==PageCommand::Invalid,"invalid island size percentages rejected");
     for(const auto* message:{L"v1|dynamicIsland|hoverDelayMs|99",L"v1|dynamicIsland|hoverDelayMs|1001",
         L"v1|dynamicIsland|hoverDelayMs|0100",L"v1|dynamicIsland|hoverDelayMs|100.0",L"v1|dynamicIsland|hoverDelayMs|+100",
         L"v1|dynamicIsland|hoverDelayMs|-100",L"v1|dynamicIsland|animationSpeed|Slow",L"v1|dynamicIsland|bounce|large"})
@@ -213,6 +239,12 @@ void TestExactVersionedCommands() {
     for(const auto* message:{L"v1|dynamicIsland|autoPopupEnabled",L"v1|dynamicIsland|autoPopupEnabled|0",
         L"v1|dynamicIsland|autoPopupEnabled|False",L"v1|dynamicIsland|autoPopupEnabled|true|extra"})
         Expect(ParsePageCommand(message)==PageCommand::Invalid,"automatic popup rejects noncanonical commands");
+    Expect(lume::ui::ParsePageJson(L"\"v1|dynamicIsland|capsLockHudEnabled|true\"")==PageCommand::IslandCapsLockHudOn &&
+           lume::ui::ParsePageJson(L"\"v1|dynamicIsland|capsLockHudEnabled|false\"")==PageCommand::IslandCapsLockHudOff,
+           "Caps Lock alert accepts both exact boolean commands from WebView JSON");
+    for(const auto* message:{L"v1|dynamicIsland|capsLockHudEnabled",L"v1|dynamicIsland|capsLockHudEnabled|0",
+        L"v1|dynamicIsland|capsLockHudEnabled|False",L"v1|dynamicIsland|capsLockHudEnabled|true|extra"})
+        Expect(ParsePageCommand(message)==PageCommand::Invalid,"Caps Lock alert rejects noncanonical commands");
     Expect(ParsePageCommand(L"v1|organizer|iconSpacing|0")==PageCommand::OrganizerIconSpacingFirst&&
            ParsePageCommand(L"v1|organizer|iconSpacing|24")==PageCommand::OrganizerIconSpacingLast&&
            ParsePageCommand(L"v1|organizer|showNames|true")==PageCommand::OrganizerShowNamesOn&&

@@ -145,7 +145,7 @@ export async function dismissReleaseGuide(page,{optional=false}={}) {
   return true;
 }
 
-export async function createBrowserHarness(outputDirectory,uiDirectory=process.env.LUME_UI_PAYLOAD_ROOT||ui) {
+export async function createBrowserHarness(outputDirectory,uiDirectory=process.env.LUME_UI_PAYLOAD_ROOT||ui,{showScrollbars=false}={}) {
   const output=outputDirectory||path.resolve(ui,'../../build-artifacts/native-rebuild/component-settings-20260930/browser');
   await mkdir(output,{recursive:true});
   const server=createServer(async(request,response)=>{
@@ -171,6 +171,7 @@ export async function createBrowserHarness(outputDirectory,uiDirectory=process.e
       path.join(homedir(),'.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');
     const {chromium}=createRequire(import.meta.url)(dependency);
     browser=await chromium.launch({
+      ignoreDefaultArgs:showScrollbars?['--hide-scrollbars']:[],
       headless:true,...(process.env.LUME_BROWSER_EXECUTABLE?
         {executablePath:process.env.LUME_BROWSER_EXECUTABLE}:{channel:'msedge'}),
       args:['--disable-background-networking','--disable-component-update','--no-first-run',
@@ -289,6 +290,8 @@ async function openCatalog(fixture,scope) {
     componentFixture.navigate(scope);
   },scope);
   await fixture.page.locator('[data-action="back"]').click();
+  // View Transition applies navigation asynchronously after the click.
+  await fixture.page.locator(".hd-changing-page").waitFor({state:"detached"});
   const toggle=fixture.page.locator(`.hd-card [data-action="${action(scope)}"]`);
   assert.equal(await toggle.count(),1,'外部卡片保留唯一的主开关');
   assert.equal(await toggle.getAttribute('aria-checked'),'false');
@@ -304,6 +307,7 @@ export async function checkSettingsPages(fixture,{scope,controls}) {
   for(const enabled of [false,true]) {
     if(enabled)await page.evaluate(scope=>componentFixture.prepare(scope,true),scope);
     const panel=page.locator(`[data-settings-scope="${scope}"]`);
+    await panel.waitFor({state:"visible"});
     assert.equal(await panel.count(),1,'真实页面必须显示目标组件');
     assert.equal(await panel.locator(masterSelectors).count(),0,'内页不能保留任何组件主开关');
     assert.equal(await panel.getByRole('switch',{name:/^(启用组件|启用功能|Enable widget|Enable feature)$/}).count(),0);
@@ -472,18 +476,36 @@ export async function checkCardNotices(fixture,{scope}) {
 }
 
 export async function checkBrowserEnvironment({page,report}) {
-  const entry=await page.evaluate(()=>({
-    module:[...document.querySelectorAll('script[type="module"]')].map(script=>script.getAttribute('src')),
-    css:[...document.querySelectorAll('link[rel="stylesheet"]')].map(link=>link.getAttribute('href')),
-    ruleCounts:[...document.styleSheets].map(sheet=>sheet.cssRules.length),
-    injectedStyles:document.querySelectorAll('style').length,
-    unexpected:componentFixture.unexpected,
-    messages:componentFixture.received,
-  }));
+  const entry=await page.evaluate(()=>{
+    const halodeskSheet=[...document.styleSheets].find(sheet=>sheet.href&&new URL(sheet.href).pathname==='/halodesk-ui.css');
+    const halodeskImports=halodeskSheet
+      ?[...halodeskSheet.cssRules]
+        .filter(rule=>rule instanceof CSSImportRule)
+        .map(rule=>({href:rule.href,ruleCount:rule.styleSheet?.cssRules?.length??0}))
+      :[];
+    return {
+      module:[...document.querySelectorAll('script[type="module"]')].map(script=>script.getAttribute('src')),
+      css:[...document.querySelectorAll('link[rel="stylesheet"]')].map(link=>link.getAttribute('href')),
+      ruleCounts:[...document.styleSheets].map(sheet=>sheet.cssRules.length),
+      halodeskImports,
+      injectedStyles:document.querySelectorAll('style').length,
+      unexpected:componentFixture.unexpected,
+      messages:componentFixture.received,
+    };
+  });
   assert.deepEqual(entry.module,['app.js']);
   assert.deepEqual(entry.css,stylesheets);
   assert.equal(entry.ruleCounts.length,stylesheets.length);
   assert.ok(entry.ruleCounts.every(count=>count>0),'入口声明的真实 CSS 均成功加载');
+  if(entry.halodeskImports.length>0) {
+    assert.deepEqual(entry.halodeskImports.map(item=>item.href),[
+      './halodesk-ui-shell.css',
+      './halodesk-ui-settings.css',
+      './halodesk-ui-components.css',
+      './halodesk-ui-updates.css',
+    ],'halodesk-ui.css 拆分后的 4 个 @import 必须按精确顺序加载');
+    assert.ok(entry.halodeskImports.every(item=>item.ruleCount>0),'每个拆分后的 CSS @import 必须包含非空规则');
+  }
   assert.equal(entry.injectedStyles,0,'测试不能注入替代 CSS');
   for(const asset of ['/','/app.js',...stylesheets.map(name=>'/'+name)])
     assert.ok(report.localRequests.includes(asset),`真实页面加载 ${asset}`);

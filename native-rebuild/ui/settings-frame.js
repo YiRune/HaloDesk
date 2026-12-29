@@ -9,7 +9,7 @@ export function settingsFrame({title,description,tab,body,status='',error=false,
   // Music, quick launch and clock are hidden for now;
   // their routes still render a placeholder if reached directly.
   const pages=navigationPages??(island?[
-    ['home',t('首页','Home')],['todo',t('待办','To-do')],['notifications',t('通知','Notifications')],['settings',t('设置','Settings')],['details',t('详情','Details')]
+    ['home',t('首页','Home')],['todo',t('待办','To-do')],['notifications',t('通知','Notifications')],['settings',t('展开与行为','Behavior')],['details',t('详情','Details')]
   ]:[...extraPages,['settings',t('设置','Settings')],['details',t('详情','Details')]]);
   // Hide standalone "Details" tab in the visible bar — expose description inline via the Info toggle instead.
   const visiblePages=pages.filter(([key])=>key!=='details');
@@ -185,6 +185,8 @@ export function syncSettingsSelect(root,id,value,options,disabled,preserveFocus=
 }
 
 export function mountSettingsSelect(root,onChange) {
+  // A focused option can fit while the rest of the list is clipped by a scroll pane.
+  const reveal=list=>list.scrollIntoView?.({block:'nearest',inline:'nearest',behavior:'instant'});
   const close=()=>root.querySelectorAll('.setting-select').forEach(select=>{
     select.querySelector('[role="listbox"]').hidden=true;
     select.querySelector('[role="combobox"]').setAttribute('aria-expanded','false');
@@ -194,7 +196,10 @@ export function mountSettingsSelect(root,onChange) {
     if(trigger && !trigger.disabled && trigger.getAttribute('aria-disabled')!=='true') {
       const list=trigger.nextElementSibling,opening=list.hidden;
       close(); list.hidden=!opening; trigger.setAttribute('aria-expanded',String(opening));
-      if(opening) (list.querySelector('[aria-selected="true"]')||list.querySelector('button'))?.focus();
+      if(opening) {
+        reveal(list);
+        (list.querySelector('[aria-selected="true"]')||list.querySelector('button'))?.focus();
+      }
     }
     const option=event.target.closest('[data-select-value]');
     if(option) {
@@ -213,7 +218,8 @@ export function mountSettingsSelect(root,onChange) {
     }
     if(event.key==='Escape') {close();select.querySelector('[role="combobox"]').focus();event.preventDefault();}
     if(['ArrowDown','ArrowUp','Home','End'].includes(event.key)) {
-      event.preventDefault(); const list=select.querySelector('[role="listbox"]'); list.hidden=false;
+      event.preventDefault(); const list=select.querySelector('[role="listbox"]');
+      if(list.hidden) {list.hidden=false;reveal(list);}
       select.querySelector('[role="combobox"]').setAttribute('aria-expanded','true');
       const options=[...list.querySelectorAll('button')]; const current=options.indexOf(document.activeElement);
       const index=event.key==='Home'?0:event.key==='End'?options.length-1:(current+(event.key==='ArrowDown'?1:-1)+options.length)%options.length;

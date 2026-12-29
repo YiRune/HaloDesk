@@ -6,6 +6,7 @@
 
 namespace lume::platform::windows {
 struct WidgetRect { float x=0,y=0,width=0,height=0; };
+struct WidgetPixelRect { unsigned x=0,y=0,width=0,height=0; };
 struct WidgetBitmap { unsigned width=0,height=0;std::vector<std::uint32_t> pixels; };
 enum class WidgetTextAlign { Left,Center,Right };
 enum class WidgetTextWeight { Light=300,Normal=400,Medium=500,Semibold=600,Bold=700 };
@@ -22,6 +23,8 @@ public:
     bool Finish(WidgetBitmap&);
     bool FinishTo(void* pixels,unsigned width,unsigned height);
     bool FinishInto(void* dstBgra,unsigned dstStrideBytes,unsigned liveWidth,unsigned liveHeight,bool clearOutside=false);
+    bool FinishRectInto(void* dstBgra,unsigned dstStrideBytes,
+                        WidgetPixelRect copyRect,WidgetPixelRect nextClearRect);
     unsigned SurfaceWidth()const;
     unsigned SurfaceHeight()const;
     void Text(const std::wstring&,WidgetRect,float size,std::uint32_t rgb=0xffffff,
@@ -60,6 +63,8 @@ public:
     void Rounded(WidgetRect,float radius,std::uint32_t rgb,float alpha=1);
     void VerticalGradient(WidgetRect,float radius,std::uint32_t top,float topAlpha,
                           std::uint32_t bottom,float bottomAlpha);
+    void RadialGlow(float cx,float cy,float rx,float ry,std::uint32_t rgb,
+                    float centerAlpha,float edgeAlpha=0.f);
     void StrokeRounded(WidgetRect,float radius,std::uint32_t rgb,float alpha=1,float thickness=1);
     void DashedRounded(WidgetRect,float radius,std::uint32_t rgb,float alpha=1,float thickness=1);
     // The ellipse inscribed in the rect.

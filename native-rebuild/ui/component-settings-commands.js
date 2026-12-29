@@ -1,3 +1,5 @@
+import {validGlowStyle} from './island-state.js';
+import {previewIslandSizePercent,validIslandSizePercent} from './dynamic-island.js';
 import {t} from './localization.js';
 import {searchWeatherCities,selectWeatherLocation} from './weather.js';
 import {isGeoWeatherCity} from './weather-location.js';
@@ -43,6 +45,7 @@ const toggles={
   'dock-system-tray':['dock','systemTray','systemTray'],
   'dock-show-notification-area':['dock','showNotificationArea','showNotificationArea'],
   nativeSystemPanel:['dock','nativeSystemPanel','nativeSystemPanel'],
+  embedTrayInControlCenter:['dock','embedTrayInControlCenter','embedTrayInControlCenter'],
   nativeSystemTray:['dock','nativeSystemTray','nativeSystemTray'],
   'dock-show-status-network':['dock','showStatusNetwork','showStatusNetwork'],
   'dock-show-status-volume':['dock','showStatusVolume','showStatusVolume'],
@@ -62,6 +65,13 @@ const resets=new Map(['calendar','performance','deviceBattery','spectrum','today
 // liquid glass settings, which are kept apart from its other preferences.
 export function createComponentSettingsCommands({getState,request,send,showNotice,resetGlass,onTaskbarHidingBlocked}) {
   return {
+    islandPreference({islandPreference,value}) {
+      if(islandPreference!=='glowStyle')return false;
+      const {dynamicIsland,dynamicIslandStatus}=getState();
+      if(validGlowStyle(value)&&value!==dynamicIsland.glowStyle&&!['loading','saving'].includes(dynamicIslandStatus))
+        request('island','glowStyle',value);
+      return true;
+    },
     select(id,value) {
       if(id==='taskbar-hide-behavior'&&taskbarHidingBlockedByTransparency(getState())){
         onTaskbarHidingBlocked?.();return true;
@@ -122,7 +132,7 @@ export function createComponentSettingsCommands({getState,request,send,showNotic
         const key=action.slice('dynamicIsland-'.length);
         if(key==='toggle')request('dynamicIsland','enabled',!state.dynamicIsland.enabled);
         else if(key==='lock')request('dynamicIsland','locked',!state.dynamicIsland.locked);
-        else if(['hideFullscreen','topmost','hover','autoHide','autoPopupEnabled'].includes(key))request('dynamicIsland',key,!state.dynamicIsland[key]);
+        else if(['hideFullscreen','topmost','hover','autoHide','autoPopupEnabled','capsLockHudEnabled'].includes(key))request('dynamicIsland',key,!state.dynamicIsland[key]);
         else if(['reset','resetAppearance','expand','collapse','focus','stopFocus'].includes(key)){
           request('dynamicIsland',key);
           if(key==='reset')resetGlass?.('dynamicIsland');
@@ -132,6 +142,10 @@ export function createComponentSettingsCommands({getState,request,send,showNotic
       return false;
     },
     input(target) {
+      if(target.matches('[data-island-size-percent]')){
+        if(!target.disabled&&target.getAttribute('aria-disabled')!=='true')previewIslandSizePercent(target,target.valueAsNumber);
+        return true;
+      }
       if (target.matches('[data-weather-city-search]')) {
         searchWeatherCities(target);
         return true;
@@ -151,6 +165,16 @@ export function createComponentSettingsCommands({getState,request,send,showNotic
       return true;
     },
     change(target) {
+      if(target.matches('[data-island-size-percent]')){
+        const pct=target.valueAsNumber,current=getState().dynamicIsland.sizePercent;
+        if(target.disabled||target.getAttribute('aria-disabled')==='true'||!validIslandSizePercent(pct)){
+          previewIslandSizePercent(target,current);
+        }else if(pct!==current){
+          target.dataset.submitted=String(pct);
+          request('dynamicIsland','sizePercent',pct);
+        }
+        return true;
+      }
       if(target.matches('[data-weather-location]')) {
         selectWeatherLocation(target,getState(),request);
         return true;

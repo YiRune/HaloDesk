@@ -72,6 +72,7 @@ struct Preferences {
     bool controlCenter = true; // Lume control center at the right edge
     bool showNotificationArea = true;
     bool nativeSystemPanel = false;
+    bool embedTrayInControlCenter = true;
     bool showStatusNetwork = true;
     bool showStatusVolume = true;
     bool showStatusBattery = true;

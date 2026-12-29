@@ -16,15 +16,16 @@ public:
 class PanelFeed {
     std::shared_ptr<Backend> backend_;
     ULONGLONG accentDue_ = 0, localDue_ = 0, cliDue_ = 0, refreshDue_ = 0;
-    std::vector<UsageWindow> local_, cli_;
+    std::vector<UsageWindow> local_, cli_, orca_;
     UsageResets resets_;
     UsageSummary summary_;
     unsigned accent_ = 0x7aa2f7;
     ULONGLONG updateDue_ = 0;
     bool updatePending_ = false, checkingUpdates_ = false;
-    void Publish();
+    bool Publish();
 public:
     std::vector<std::wstring> TakeResetCaptions();
+    bool RefreshCountdowns();
     void Poll(HWND owner, UINT message, bool refresh = false);
     void Dispatch(UINT_PTR generation);
     void Stop();

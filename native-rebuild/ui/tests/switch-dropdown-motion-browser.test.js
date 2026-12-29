@@ -145,6 +145,7 @@ test('actual management pages animate every switch family and both dropdown impl
         await page.locator('[data-tab="settings"]').click();
         record.island=await sampleSwitch(page,'[data-action="dynamicIsland-autoHide"]',theme+'-island',output);
         record.islandOff=await sampleSwitch(page,'[data-action="dynamicIsland-autoHide"]',theme+'-island-off',output);
+        await page.locator('[data-tab="home"]').click();
         record.settingSelect=await sampleMenu(page,'#dynamicIsland-layer','#dynamicIsland-layer-options',theme+'-setting-select',output);
         await page.locator('[data-tab="notifications"]').click();
         record.notification=await sampleSwitch(page,'[data-island-notification-key="waterEnabled"]',theme+'-notification',output);

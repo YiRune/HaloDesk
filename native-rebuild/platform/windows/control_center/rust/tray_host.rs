@@ -742,7 +742,7 @@ pub extern "C" fn hd_tray_invoke(host: &Host, token: u64, action: u32, x: i32, y
     let Some(icon) = item.filter(|i| i.live()) else { return false };
     let click = match action {
         0 => tray::Click::Left, 1 => tray::Click::Right, 2 => tray::Click::Double,
-        3 => tray::Click::Middle, _ => return false,
+        3 => tray::Click::Middle, 4 => tray::Click::Open, _ => return false,
     };
     // SendNotifyMessage can dispatch synchronously to our own icon. Establish
     // the handoff before allowing its callback to open a menu.
@@ -868,7 +868,7 @@ mod placement_tests {
 }
 
 #[no_mangle]
-pub extern "C" fn hd_tray_menu_step(input: isize, settled: bool) -> u32 {
+pub extern "C" fn hd_tray_menu_step(input: isize, settled: bool, icon_gone: bool) -> u32 {
     use Action::*;
     let Some(mut menu) = MENU.get() else { return 3 };
     let mut pid = 0;
@@ -880,7 +880,7 @@ pub extern "C" fn hd_tray_menu_step(input: isize, settled: bool) -> u32 {
     }
     let foreground = if front == hwnd(input) { Foreground::Panel }
         else if pid == menu.pid { Foreground::Owner } else { Foreground::Elsewhere };
-    match menu.focus.change(foreground, settled, owner == menu.pid) {
+    match menu.focus.change(foreground, settled, owner == menu.pid, icon_gone) {
         KeepWaiting => 0,
         TrackOwner => { menu.focus = MenuFocus::App; MENU.set(Some(menu)); 1 }
         WaitForExit => 2,

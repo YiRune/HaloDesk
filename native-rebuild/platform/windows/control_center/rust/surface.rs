@@ -3,7 +3,8 @@
 //! A piece of glass together with what is in it. Painting happens only here; everything that
 //! moves is handed to the compositor.
 use crate::state::{Command, Quick, State, What};
-use crate::tray_grid::TrayGrid;
+use crate::quick::{embedded, tray_spot, EmbeddedLayout};
+use crate::tray_grid::{TrayGrid, TrayLayout};
 use crate::ui::{Ctx, Out, Spot, Ui};
 use crate::views;
 use smooth_compose::glass::{fade, go, zoom};
@@ -17,6 +18,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::core::*;
+use windows::Win32::Foundation::E_FAIL;
 use windows::UI::Composition::*;
 use windows_numerics::{Vector2, Vector3};
 
@@ -33,6 +35,9 @@ pub struct Cx<'a> {
 }
 
 const TILE: f32 = 480.0;
+fn scroll_spring(motion: Motion) -> Option<Spring> {
+    motion.follow().map(|s| Spring::new(s.omega, 1.0))
+}
 pub fn px(r: Rect, k: f32) -> Rect {
     let (x, y) = ((r.x * k).round(), (r.y * k).round());
     rect(x, y, (r.right() * k).round() - x, (r.bottom() * k).round() - y)
@@ -147,7 +152,7 @@ impl Body {
     }
     /// Scroll no further than it takes to see all of `r`.
     fn show(&mut self, cx: &Cx, w: &What, r: Rect) -> Result<()> {
-        let spring = cx.motion.follow().map(|s| Spring::new(s.omega, 1.0));
+        let spring = scroll_spring(cx.motion);
         // Clear of the edges, where everything fades. At the top the heading above it comes along.
         const EDGE: f32 = 24.0;
         if r.y < 60.0 {
@@ -177,9 +182,14 @@ impl Body {
         }
         self.scroll = to;
         self.paint(cx, w, false)?;
-        glide(&self.scroller, 0.0, -(to * cx.scale).round(), spring)?;
+        // Leave Offset.X alone when revealing a task during a tab turn.
+        go(&self.scroller, h!("Offset.Y"), None, -(to * cx.scale).round(), spring, Duration::ZERO)?;
         // Show for a moment where we are.
         self.mark(cx.scale, spring)?;
+        if cx.motion.reduced {
+            self.thumb.StopAnimation(h!("Opacity"))?;
+            return self.thumb.SetOpacity(if self.limit() > 0. { 1. } else { 0. });
+        }
         let a = cx.gfx.compositor.CreateScalarKeyFrameAnimation()?;
         for (t, v) in [(0.1, 1.0), (0.6, 1.0), (1.0, 0.0)] {
             a.InsertKeyFrame(t, v)?;
@@ -213,6 +223,52 @@ struct CalendarGrid {
     page: i32,
 }
 
+/// Independent of the tile body's scroll and page turns. No second set of
+/// bitmap layers: the page's single TrayGrid attaches to this scroller.
+struct EmbeddedTray {
+    clip: ContainerVisual,
+    scroller: ContainerVisual,
+    thumb: SpriteVisual,
+    layout: Option<EmbeddedLayout>,
+}
+
+impl EmbeddedTray {
+    fn new(cx: &Cx, root: &ContainerVisual) -> Result<Self> {
+        let c = &cx.gfx.compositor;
+        let clip = c.CreateContainerVisual()?;
+        clip.SetClip(&c.CreateInsetClip()?)?;
+        let scroller = c.CreateContainerVisual()?;
+        let thumb = c.CreateSpriteVisual()?;
+        let color = smooth_compose::glass::ui_color(cx.st.pal.dim.alpha(0.75));
+        thumb.SetBrush(&c.CreateColorBrushWithColor(color)?)?;
+        clip.Children()?.InsertAtTop(&scroller)?;
+        clip.Children()?.InsertAtTop(&thumb)?;
+        root.Children()?.InsertAtTop(&clip)?;
+        Ok(Self { clip, scroller, thumb, layout: None })
+    }
+
+    fn position(&mut self, cx: &Cx, next: EmbeddedLayout) -> Result<()> {
+        if self.layout == Some(next) { return Ok(()); }
+        let k = cx.scale;
+        let spring = self.layout.and(scroll_spring(cx.motion));
+        if self.layout.is_none_or(|old| old.viewport != next.viewport) {
+            let a = px(next.viewport, k);
+            self.clip.SetOffset(Vector3 { X: a.x, Y: a.y, Z: 0. })?;
+            self.clip.SetSize(Vector2 { X: a.w, Y: a.h })?;
+        }
+        glide(&self.scroller, 0., -(next.grid.scroll * k).round(), spring)?;
+        if let Some(r) = next.thumb() {
+            self.thumb.SetSize(Vector2 { X: (r.w * k).round(), Y: (r.h * k).round() })?;
+            glide(&self.thumb, (r.x * k).round(), (r.y * k).round(), spring)?;
+            self.thumb.SetOpacity(1.)?;
+        } else {
+            self.thumb.SetOpacity(0.)?;
+        }
+        self.layout = Some(next);
+        Ok(())
+    }
+}
+
 fn calendar_index(level: i32, month: i32) -> i32 {
     match level { 0 => month, 1 => month / 12, _ => month / 120 }
 }
@@ -235,6 +291,8 @@ pub struct Page {
     body: Option<Body>,
     calendar: Option<CalendarGrid>,
     tile_page: Option<u32>,
+    tile_dot: Option<Frame>,
+    embed_tray: Option<EmbeddedTray>,
     tray: Option<TrayGrid>,
     hover: Option<Frame>,
     ring: Option<Frame>,
@@ -261,6 +319,8 @@ impl Page {
             body: None,
             calendar: None,
             tile_page: None,
+            tile_dot: None,
+            embed_tray: None,
             tray: None,
             hover: None,
             ring: None,
@@ -334,7 +394,7 @@ impl Page {
 
     /// `at`: the glass' target in units of the interface. `swap`: another list under the same
     /// chrome, so the list cross-fades and starts at its top, however alike the two lists are.
-    fn paint(&mut self, cx: &Cx, glass: &Glass, w: &What, at: Rect, swap: bool) -> Result<()> {
+    fn paint(&mut self, cx: &Cx, glass: &Glass, w: &What, at: Rect, swap: Option<i32>) -> Result<()> {
         let k = cx.scale;
         let p = px(at, k);
         if (p.w, p.h) != (self.size.w, self.size.h) {
@@ -369,18 +429,20 @@ impl Page {
         self.parts(cx)?;
         match self.out.body {
             Some((area, total)) => {
-                if swap || self.body.as_ref().is_none_or(|b| b.area != area || b.total != total) {
-                    if let Some(g) = &mut self.tray { g.detach_container(); }
+                if swap.is_some() || self.body.as_ref().is_none_or(|b| b.area != area || b.total != total) {
+                    if self.embed_tray.is_none() {
+                        if let Some(g) = &mut self.tray { g.detach_container(); }
+                    }
                     let was = self.body.take();
                     let mut b = Body::new(cx, &self.root, area, total, self.pal)?;
-                    if swap {
+                    if let Some(direction) = swap {
                         b.scroll = 0.0;
                         fade(&b.clip, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
                         if let Some(mut old) = was {
-                            if let (Some(prev), Some(next)) = (last_tile, self.tile_page) {
+                            if last_tile.is_some() && self.tile_page.is_some() {
                                 b.shortcuts.carry(cx, &mut old.shortcuts, &old.scroller)?;
-                                turn(cx, h!("Offset.X"), next as i32 - prev as i32, &b.scroller, &old.scroller)?;
                             }
+                            turn(cx, h!("Offset.X"), direction, &b.scroller, &old.scroller)?;
                             self.retire(cx, old)?;
                         }
                     } else if let Some(old) = was {
@@ -396,7 +458,7 @@ impl Page {
             }
             None => {
                 if let Some(b) = self.body.take() {
-                    if swap {
+                    if swap.is_some() {
                         self.retire(cx, b)?;
                     } else {
                         self.drop_part(&b.clip);
@@ -404,25 +466,81 @@ impl Page {
                 }
             }
         }
-        if *w == What::Quick(Quick::Background) && cx.st.tray.iter().any(|t| t.id != 0) {
-            if let Some(b) = &self.body {
-                if self.tray.is_none() {
-                    self.tray = Some(TrayGrid::new(cx)?);
-                }
-                if let Some(g) = &mut self.tray {
-                    g.sync(cx, &b.scroller, &b.hover.visual.cast()?, &self.above, b.area, b.scroll, &cx.st.tray)?;
-                }
-            } else if let Some(mut g) = self.tray.take() {
-                g.destroy(&self.above);
-            }
-        } else if let Some(mut g) = self.tray.take() {
-            g.destroy(&self.above);
-        }
-        if swap {
+        self.sync_tray(cx, w)?;
+        self.sync_tile_dot(cx)?;
+        if swap.is_some() {
             // Places have new numbers: no frame may stay on the place it had.
             self.hover(cx, None)?;
             self.focus(cx, w, None)?;
         }
+        Ok(())
+    }
+
+    fn sync_tile_dot(&mut self, cx: &Cx) -> Result<()> {
+        let active = self.tile_page.and_then(|index| {
+            let b = self.body.as_ref()?;
+            let dot = b.out.spots.iter().find(|s| s.act == Command::TilePage.at(index as usize))?;
+            Some(dot.r.center(14., 5.).offset(b.area.x, b.area.y))
+        });
+        let Some(r) = active else {
+            if let Some(dot) = self.tile_dot.take() { self.drop_part(&dot.visual); }
+            return Ok(());
+        };
+        if self.tile_dot.is_none() {
+            let dot = Frame::new(cx.gfx, (self.size.w, self.size.h), 0., self.pal.accent)?;
+            self.root.Children()?.InsertAtTop(&dot.visual)?;
+            self.tile_dot = Some(dot);
+        }
+        self.tile_dot.as_ref().unwrap().go(px(r, cx.scale), 2.5 * cx.scale, cx.motion.follow(), cx.motion.content_in())
+    }
+
+    fn clear_tray(&mut self) {
+        if let Some(mut grid) = self.tray.take() { grid.destroy(&self.above); }
+        if let Some(embed) = self.embed_tray.take() { self.drop_part(&embed.clip); }
+    }
+
+    fn sync_tray(&mut self, cx: &Cx, w: &What) -> Result<()> {
+        let Some(body) = &self.body else { self.clear_tray(); return Ok(()) };
+        let (scroller, hover, layout) = match w {
+            What::Quick(Quick::Background) => {
+                (&body.scroller, Some(body.hover.visual.cast::<Visual>()?), TrayLayout::background(body.area, body.scroll))
+            }
+            What::Quick(Quick::Main) => {
+                let Some(next) = embedded(body.area, cx.st) else { self.clear_tray(); return Ok(()) };
+                if self.embed_tray.is_none() {
+                    self.embed_tray = Some(EmbeddedTray::new(cx, &self.root)?);
+                }
+                let embed = self.embed_tray.as_mut().unwrap();
+                embed.position(cx, next)?;
+                (&embed.scroller, None, next.grid)
+            }
+            _ => { self.clear_tray(); return Ok(()); }
+        };
+        if !cx.st.tray.iter().any(|t| t.id != 0) {
+            if let Some(mut g) = self.tray.take() { g.destroy(&self.above); }
+            return Ok(());
+        }
+        if self.tray.is_none() { self.tray = Some(TrayGrid::new(cx)?); }
+        self.tray.as_mut().unwrap().sync(cx, scroller, hover.as_ref(), &self.above, layout)
+    }
+
+    // Wheel input changes only the two composition offsets and the small
+    // visible hit map. No bitmap capture, chrome paint or grid synchronization.
+    pub fn scroll_embedded(&mut self, cx: &Cx) -> Result<()> {
+        let Some(embed) = self.embed_tray.as_mut() else { return Err(Error::from_hresult(E_FAIL)) };
+        let Some(next) = self.body.as_ref().and_then(|b| embedded(b.area, cx.st)) else {
+            return Err(Error::from_hresult(E_FAIL));
+        };
+        // Unregistered legacy artwork lives on the painted chrome.
+        if cx.st.tray.iter().any(|t| t.id == 0) { return Err(Error::from_hresult(E_FAIL)); }
+        if let Some(g) = &mut self.tray { g.on_scroll(&self.above); }
+        embed.position(cx, next)?;
+        let spots = &mut self.out.spots;
+        let Some(first) = spots.iter().position(|s| s.act.command == Command::Tray) else {
+            return Err(Error::from_hresult(E_FAIL));
+        };
+        let len = spots[first..].iter().take_while(|s| s.act.command == Command::Tray).count();
+        spots.splice(first..first + len, next.visible(cx.st.tray.len()).map(|i| tray_spot(cx.st, i, next.grid.page_slot(i))));
         Ok(())
     }
 
@@ -606,9 +724,6 @@ impl Page {
                 let Some(item) = cx.st.tray.get(index) else { return Ok(()) };
                 if item.id == 0 { return Ok(()); }
                 let Some(slot) = self.place(p) else { return Ok(()) };
-                if self.tray.is_none() {
-                    self.tray = Some(TrayGrid::new(cx)?);
-                }
                 if let Some(g) = &mut self.tray {
                     g.begin_drag(cx, &self.above, item.id, slot, (x, y), item)?;
                 }
@@ -624,7 +739,7 @@ impl Page {
 
     /// Returns whether there was anything to scroll. The pointer may be anywhere on the page.
     pub fn scroll(&mut self, cx: &Cx, w: &What, by: f32) -> Result<bool> {
-        let spring = cx.motion.follow().map(|s| Spring::new(s.omega, 1.0));
+        let spring = scroll_spring(cx.motion);
         match self.body.as_mut().filter(|b| b.limit() > 0.0) {
             Some(b) => {
                 if let Some(g) = &mut self.tray {
@@ -672,6 +787,78 @@ pub struct Surface {
 }
 
 #[test]
+fn clock_empty_tab_turn_retains_calendar_and_resets_list_scroll() -> Result<()> {
+    let _queue = crate::Queue::current()?;
+    let gfx = Gfx::new()?;
+    let mut st = crate::quick::tests::embedded_state();
+    st.page = Quick::Clock;
+    st.clock.expanded = true;
+    st.clock.notes = (0..20).map(|id| crate::home::Note { id, ..Default::default() }).collect();
+    let what = What::Quick(Quick::Clock);
+    let cx = crate::context(&st, &gfx, 1., Motion::default());
+    let style = GlassStyle::new(&gfx, crate::Backdrop::Solid, 1., 0.5)?;
+    let area = rect(0., 0., 456., 692.);
+    let mut s = Surface::new(&cx, &style, (600., 800.), &what, area, (0., 0.))?;
+    let calendar = s.page.calendar.as_ref().unwrap().clip.clone();
+    assert!(s.page.scroll(&cx, &what, 500.)?);
+    assert_eq!(s.page.scroll_info().1, 500.);
+    st.clock.agenda = true;
+    let cx = crate::context(&st, &gfx, 1., Motion::default());
+    s.update(&cx, &what, area, 1, None)?;
+    assert!(s.swapped && s.old.is_empty() && s.page.gone.len() == 1);
+    assert_eq!(s.page.calendar.as_ref().unwrap().clip, calendar);
+    assert_eq!(s.page.scroll_info().1, 0.);
+    assert!(s.page.body.as_ref().unwrap().out.spots.is_empty());
+    assert!(s.tick(Instant::now() + Duration::from_secs(1)).is_none());
+    assert!(s.page.gone.is_empty());
+    Ok(())
+}
+
+#[test]
+fn embedded_grid_tracks_global_hits_drag_and_page_cleanup() {
+    let _queue = crate::Queue::current().unwrap();
+    let gfx = Gfx::new().unwrap();
+    let mut st = crate::quick::tests::embedded_state();
+    let motion = Motion::new(false, 1);
+    let glass = Glass::new(&gfx, (1000., 1200.)).unwrap();
+    let main = What::Quick(Quick::Main);
+    let rect = rect(0., 0., 384., 594.);
+    let cx = crate::context(&st, &gfx, 1.5, motion);
+    let mut page = Page::new(&cx, &glass, st.pal).unwrap();
+    page.paint(&cx, &glass, &main, rect, None).unwrap();
+    let first = page.out.spots.iter().find(|s| s.act == Command::Tray.at(0)).unwrap().r;
+    let place = page.hit(first.cx(), first.cy()).unwrap();
+    let clip = page.embed_tray.as_ref().unwrap().clip.clone();
+    let scroll = page.embed_tray.as_ref().unwrap().scroller.clone();
+    assert_eq!(clip.Parent().unwrap(), page.root);
+    page.tray_drag(&cx, Some(place), first.cx(), first.cy()).unwrap();
+    assert!(page.tray.as_ref().unwrap().dragging());
+    st.embed_tray_row = 1;
+    let cx = crate::context(&st, &gfx, 1.5, motion);
+    page.scroll_embedded(&cx).unwrap();
+    assert_eq!(page.spot(page.hit(first.cx(), first.cy()).unwrap()).unwrap().act, Command::Tray.at(8));
+    assert!(page.hit(first.cx() + 2. * 41., first.cy() + 40.).is_none());
+    assert!(page.tray.as_ref().unwrap().dragging());
+    st.tray.rotate_left(1);
+    let cx = crate::context(&st, &gfx, 1.5, motion);
+    page.paint(&cx, &glass, &main, rect, None).unwrap();
+    assert_eq!(page.embed_tray.as_ref().unwrap().scroller, scroll);
+    assert_eq!(page.spot(page.hit(first.cx() + 41., first.cy() + 40.).unwrap()).unwrap().label, "App 0");
+    page.tray_drag(&cx, None, 0., 0.).unwrap();
+    page.paint(&cx, &glass, &main, rect, None).unwrap();
+    assert!(page.tick(Instant::now()).is_some());
+    assert!(page.tick(Instant::now() + Duration::from_secs(2)).is_none());
+    assert_eq!(page.above.Children().unwrap().Count().unwrap(), 0);
+    st.mixer = true;
+    let cx = crate::context(&st, &gfx, 1.5, Motion::new(true, 1));
+    page.paint(&cx, &glass, &main, rect, Some(1)).unwrap();
+    assert!(page.embed_tray.is_none() && page.tray.is_none() && page.tile_dot.is_none());
+    assert!(clip.Parent().is_err());
+    assert_eq!(scroll.Children().unwrap().Count().unwrap(), 0);
+    assert!(page.tick(Instant::now()).is_none());
+}
+
+#[test]
 fn flyouts_use_light_ink_on_dark_glass_without_restyling_the_parent() {
     use crate::state::Menu;
     for dark in [false, true] {
@@ -705,7 +892,7 @@ impl Surface {
         glass.set_anchor(anchor.0, anchor.1)?;
         let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass, pal)?, glass, old: vec![], rect: r };
         s.glass.move_to(s.shape(cx, r), None)?;
-        s.page.paint(cx, &s.glass, what, r, false)?;
+        s.page.paint(cx, &s.glass, what, r, None)?;
         Ok(s)
     }
     fn shape(&self, cx: &Cx, r: Rect) -> Shape {
@@ -723,10 +910,12 @@ impl Surface {
         let sized = (px(r, cx.scale).w, px(r, cx.scale).h) != (self.page.size.w, self.page.size.h);
         if change == views::Change::Content {
             // The chrome is painted again where it stands; only the list cross-fades.
+            let direction = views::direction(&self.key, &key);
             self.key = key;
             self.swapped = true;
-            self.page.paint(cx, &self.glass, what, r, true)?;
+            self.page.paint(cx, &self.glass, what, r, Some(direction))?;
         } else if change == views::Change::Page {
+            self.page.clear_tray();
             self.key = key;
             let ring = self.page.ring.as_ref().and_then(|f| f.at());
             let mut next = Page::new(cx, &self.glass, self.page.pal)?;
@@ -740,7 +929,7 @@ impl Surface {
                 self.glass.pin(&next.above, next.size.w, next.size.h)?;
                 next.ring = Some(f);
             }
-            next.paint(cx, &self.glass, what, r, false)?;
+            next.paint(cx, &self.glass, what, r, None)?;
             let (out, into) = (cx.motion.content_out(), cx.motion.content_in());
             if !into.is_zero() {
                 let (ax, ay) = self.glass.anchor();
@@ -755,7 +944,7 @@ impl Surface {
             was.leave(out)?;
             self.old.push((was, Instant::now() + out));
         } else if sized || other || dirty & views::topics(what) != 0 {
-            self.page.paint(cx, &self.glass, what, r, false)?;
+            self.page.paint(cx, &self.glass, what, r, None)?;
         }
         self.rect = r;
         self.glass.move_to(self.shape(cx, r), spring)
@@ -768,7 +957,8 @@ impl Surface {
             p.remove(&self.glass);
         }
         let mut next = Page::new(cx, &self.glass, pal)?;
-        next.paint(cx, &self.glass, &self.what, self.rect, false)?;
+        self.page.clear_tray();
+        next.paint(cx, &self.glass, &self.what, self.rect, None)?;
         if let (Some(b), Some(old)) = (&mut next.body, &self.page.body) {
             b.resume(cx, &self.what, old.scroll)?;
         }

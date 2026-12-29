@@ -3,9 +3,12 @@
 #include "vendor/nlohmann/json.hpp"
 #include <windows.h>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <ctime>
+#include <initializer_list>
 #include <limits>
+#include <optional>
 
 namespace lume::platform::windows::control_center {
 namespace {
@@ -146,35 +149,252 @@ std::int64_t ParseWindowDuration(std::string_view text) noexcept {
     return total > 0 ? total : 0;
 }
 
+std::string_view TrimAscii(std::string_view text) noexcept {
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t' ||
+                             text.front() == '\r' || text.front() == '\n')) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t' ||
+                             text.back() == '\r' || text.back() == '\n')) {
+        text.remove_suffix(1);
+    }
+    return text;
+}
+
+std::wstring ShortAccountLabel(std::string_view email) {
+    email = TrimAscii(email);
+    const std::size_t at = email.find('@');
+    if (at != std::string_view::npos) {
+        email = TrimAscii(email.substr(0, at));
+    }
+    if (email.empty()) return {};
+
+    // Cap to 24 UTF-8 code points without splitting multibyte sequences.
+    std::size_t chars = 0;
+    std::size_t byteEnd = 0;
+    while (byteEnd < email.size()) {
+        const unsigned char c = static_cast<unsigned char>(email[byteEnd]);
+        if ((c & 0xC0u) != 0x80u) {
+            if (chars == 24u) break;
+            ++chars;
+        }
+        ++byteEnd;
+    }
+    return Utf8ToWide(email.substr(0, byteEnd));
+}
+
+bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::wstring NormalizeGroupName(std::string_view raw) {
+    raw = TrimAscii(raw);
+    if (raw.empty()) return {};
+    constexpr std::string_view kModelsSuffix = " models";
+    if (raw.size() >= kModelsSuffix.size() &&
+        EqualsIgnoreCaseAscii(raw.substr(raw.size() - kModelsSuffix.size()), kModelsSuffix)) {
+        raw.remove_suffix(kModelsSuffix.size());
+        raw = TrimAscii(raw);
+    }
+    constexpr std::string_view kAndToken = " and ";
+    std::string out;
+    out.reserve(raw.size());
+    std::size_t pos = 0;
+    while (pos < raw.size()) {
+        if (pos + kAndToken.size() <= raw.size() &&
+            EqualsIgnoreCaseAscii(raw.substr(pos, kAndToken.size()), kAndToken)) {
+            out.push_back('/');
+            pos += kAndToken.size();
+        } else {
+            out.push_back(raw[pos]);
+            ++pos;
+        }
+    }
+    return Utf8ToWide(out);
+}
+
+std::int64_t ParseResetSeconds(const Json& val) noexcept {
+    if (val.is_null()) return 0;
+    if (val.is_number()) {
+        const double num = val.get<double>();
+        if (!std::isfinite(num) || num <= 0.0) return 0;
+        const double seconds = num > 1e11 ? num / 1000.0 : num;
+        if (seconds >= 1e11) return static_cast<std::int64_t>(1e11);
+        return static_cast<std::int64_t>(seconds);
+    }
+    if (val.is_string()) {
+        const auto s = val.get<std::string>();
+        return ParseRfc3339(s);
+    }
+    return 0;
+}
+
+std::optional<double> ReadUsedPercent(const Json& obj) noexcept {
+    if (!obj.is_object()) return std::nullopt;
+    const auto it = obj.find("usedPercent");
+    if (it == obj.end() || !it->is_number()) return std::nullopt;
+    const double val = it->get<double>();
+    if (!std::isfinite(val)) return std::nullopt;
+    return std::clamp(val, 0.0, 100.0);
+}
+
+std::int64_t ReadWindowSeconds(const Json& obj, std::int64_t defaultSeconds) noexcept {
+    if (!obj.is_object()) return defaultSeconds;
+    const auto it = obj.find("windowMinutes");
+    if (it == obj.end() || !it->is_number()) return defaultSeconds;
+    const double mins = it->get<double>();
+    if (!std::isfinite(mins) || mins <= 0.0) return defaultSeconds;
+    constexpr double kMaxMinutes = 1e9;
+    const double clamped = std::min(mins, kMaxMinutes);
+    return static_cast<std::int64_t>(clamped * 60.0);
+}
+
+std::int64_t ReadResetField(const Json& obj) noexcept {
+    if (!obj.is_object()) return 0;
+    const auto it = obj.find("resetsAt");
+    if (it == obj.end()) return 0;
+    return ParseResetSeconds(*it);
+}
+
+bool HasOkStatus(const Json& rl) noexcept {
+    if (!rl.is_object()) return false;
+    const auto statusIt = rl.find("status");
+    return statusIt != rl.end() && statusIt->is_string() && statusIt->get<std::string>() == "ok";
+}
+
+bool HasAntigravityData(const Json& rl) noexcept {
+    if (!rl.is_object()) return false;
+    if (HasOkStatus(rl)) return true;
+    const auto sessIt = rl.find("session");
+    if (sessIt != rl.end() && sessIt->is_object()) return true;
+    const auto weekIt = rl.find("weekly");
+    if (weekIt != rl.end() && weekIt->is_object()) return true;
+    const auto buckIt = rl.find("buckets");
+    return buckIt != rl.end() && buckIt->is_array() && !buckIt->empty();
+}
+
+std::wstring ReadNestedEmail(const Json& root, std::initializer_list<const char*> path) {
+    const Json* cur = &root;
+    for (const char* key : path) {
+        if (!cur->is_object()) return {};
+        const auto it = cur->find(key);
+        if (it == cur->end()) return {};
+        cur = &(*it);
+    }
+    if (!cur->is_string()) return {};
+    return ShortAccountLabel(cur->get<std::string>());
+}
+
+void AppendOrcaSummaryWindow(std::vector<UsageWindow>& windows,
+                             const std::wstring& provider,
+                             const std::wstring& account,
+                             bool activeAccount,
+                             std::int64_t seen,
+                             const Json& rl,
+                             const char* key,
+                             std::int64_t defaultSeconds) {
+    if (windows.size() >= kMaxWindows || !rl.is_object()) return;
+    const auto it = rl.find(key);
+    if (it == rl.end() || !it->is_object()) return;
+    const auto used = ReadUsedPercent(*it);
+    if (!used) return;
+
+    UsageWindow entry;
+    entry.provider = provider;
+    entry.account = account;
+    entry.used = *used;
+    entry.resetsAt = ReadResetField(*it);
+    entry.seconds = ReadWindowSeconds(*it, defaultSeconds);
+    entry.seen = seen;
+    entry.activeAccount = activeAccount;
+    entry.isDetail = false;
+    windows.push_back(std::move(entry));
+}
+
+void AppendOrcaAccountRateLimits(std::vector<UsageWindow>& windows,
+                                  const std::wstring& provider,
+                                  const std::wstring& account,
+                                  bool activeAccount,
+                                  std::int64_t seen,
+                                  const Json& rl,
+                                  bool includeBuckets) {
+    constexpr std::int64_t kDefaultSessionSeconds = 300 * 60;
+    constexpr std::int64_t kDefaultWeeklySeconds = 10080 * 60;
+
+    AppendOrcaSummaryWindow(windows, provider, account, activeAccount, seen, rl,
+                            "session", kDefaultSessionSeconds);
+    AppendOrcaSummaryWindow(windows, provider, account, activeAccount, seen, rl,
+                            "weekly", kDefaultWeeklySeconds);
+
+    if (!includeBuckets) return;
+    const auto bucketsIt = rl.find("buckets");
+    if (bucketsIt == rl.end() || !bucketsIt->is_array()) return;
+
+    for (const auto& bucket : *bucketsIt) {
+        if (windows.size() >= kMaxWindows) break;
+        if (!bucket.is_object()) continue;
+        const auto used = ReadUsedPercent(bucket);
+        if (!used) continue;
+
+        std::string rawGroup;
+        ReadStringField(bucket, "group", rawGroup);
+        std::string rawName;
+        ReadStringField(bucket, "name", rawName);
+
+        UsageWindow entry;
+        entry.provider = provider;
+        entry.account = account;
+        entry.group = NormalizeGroupName(rawGroup);
+        if (rawName.size() <= kMaxTextBytes) {
+            entry.label = Utf8ToWide(rawName);
+        }
+        entry.used = *used;
+        entry.resetsAt = ReadResetField(bucket);
+        entry.seconds = ReadWindowSeconds(bucket, 0);
+        entry.seen = seen;
+        entry.activeAccount = activeAccount;
+        entry.isDetail = true;
+        windows.push_back(std::move(entry));
+    }
+}
+
 }  // namespace
 
 std::vector<UsageWindow> ParseAntigravityUsage(std::string_view json, std::int64_t seen) {
-    std::vector<UsageWindow> windows;
-    if (json.empty() || json.size() > MaxUsageBytes) return windows;
+    std::vector<UsageWindow> details;
+    if (json.empty() || json.size() > MaxUsageBytes) return details;
 
     const Json root = Json::parse(json.begin(), json.end(), nullptr, false);
-    if (!root.is_object()) return windows;
+    if (!root.is_object()) return details;
     const auto cmdIt = root.find("command");
-    if (cmdIt == root.end() || !cmdIt->is_object()) return windows;
+    if (cmdIt == root.end() || !cmdIt->is_object()) return details;
     const auto dataIt = cmdIt->find("data");
-    if (dataIt == cmdIt->end() || !dataIt->is_object()) return windows;
+    if (dataIt == cmdIt->end() || !dataIt->is_object()) return details;
     const auto groupsIt = dataIt->find("groups");
-    if (groupsIt == dataIt->end() || !groupsIt->is_array()) return windows;
+    if (groupsIt == dataIt->end() || !groupsIt->is_array()) return details;
 
     std::size_t groupCount = 0;
     for (const auto& group : *groupsIt) {
-        if (++groupCount > kMaxGroups || windows.size() >= kMaxWindows) break;
+        if (++groupCount > kMaxGroups || details.size() >= kMaxWindows) break;
         if (!group.is_object()) continue;
 
         std::string groupName;
         ReadStringField(group, "name", groupName);
         if (groupName.size() > kMaxTextBytes) groupName.clear();
+        const std::wstring normalizedGroup = NormalizeGroupName(groupName);
 
         const auto bucketsIt = group.find("buckets");
         if (bucketsIt == group.end() || !bucketsIt->is_array()) continue;
 
         for (const auto& bucket : *bucketsIt) {
-            if (windows.size() >= kMaxWindows) break;
+            if (details.size() >= kMaxWindows) break;
             if (!bucket.is_object()) continue;
 
             const auto remIt = bucket.find("remaining_fraction");
@@ -207,15 +427,164 @@ std::vector<UsageWindow> ParseAntigravityUsage(std::string_view json, std::int64
 
             UsageWindow entry;
             entry.provider = L"Antigravity";
+            entry.group = normalizedGroup;
             entry.label = Utf8ToWide(labelUtf8);
             if (entry.label.empty()) continue;
             entry.used = std::clamp((1.0 - remaining) * 100.0, 0.0, 100.0);
             entry.resetsAt = ParseRfc3339(resetText);
             entry.seconds = ParseWindowDuration(windowText);
             entry.seen = seen;
-            windows.push_back(std::move(entry));
+            entry.activeAccount = true;
+            entry.isDetail = true;
+            details.push_back(std::move(entry));
         }
     }
+
+    if (details.empty()) return details;
+
+    // Synthesize top-level summary windows per distinct positive duration,
+    // ordered shortest window first, using the worst-used bucket for each duration.
+    std::vector<std::int64_t> durations;
+    for (const auto& d : details) {
+        if (d.seconds <= 0) continue;
+        if (std::find(durations.begin(), durations.end(), d.seconds) == durations.end()) {
+            durations.push_back(d.seconds);
+        }
+    }
+    std::sort(durations.begin(), durations.end());
+
+    std::vector<UsageWindow> result;
+    result.reserve(durations.size() + details.size());
+    for (const std::int64_t duration : durations) {
+        if (result.size() >= kMaxWindows) break;
+        const UsageWindow* worst = nullptr;
+        for (const auto& d : details) {
+            if (d.seconds != duration) continue;
+            if (!worst) {
+                worst = &d;
+                continue;
+            }
+            if (d.used > worst->used + 1e-9) {
+                worst = &d;
+            } else if (std::fabs(d.used - worst->used) <= 1e-9) {
+                if (worst->resetsAt == 0 && d.resetsAt > 0) {
+                    worst = &d;
+                } else if (worst->resetsAt > 0 && d.resetsAt > 0 && d.resetsAt < worst->resetsAt) {
+                    worst = &d;
+                }
+            }
+        }
+        if (worst) {
+            UsageWindow summary;
+            summary.provider = L"Antigravity";
+            summary.used = worst->used;
+            summary.resetsAt = worst->resetsAt;
+            summary.seconds = duration;
+            summary.seen = seen;
+            summary.activeAccount = true;
+            summary.isDetail = false;
+            result.push_back(std::move(summary));
+        }
+    }
+
+    for (auto& d : details) {
+        if (result.size() >= kMaxWindows) break;
+        result.push_back(std::move(d));
+    }
+    return result;
+}
+
+std::vector<UsageWindow> ParseOrcaAccountsUsage(std::string_view json, std::int64_t seen) {
+    std::vector<UsageWindow> windows;
+    if (json.empty() || json.size() > MaxUsageBytes) return windows;
+
+    const Json root = Json::parse(json.begin(), json.end(), nullptr, false);
+    if (!root.is_object()) return windows;
+
+    const auto okIt = root.find("ok");
+    if (okIt == root.end() || !okIt->is_boolean() || !okIt->get<bool>()) return windows;
+
+    const auto resultIt = root.find("result");
+    if (resultIt == root.end() || !resultIt->is_object()) return windows;
+    const Json& result = *resultIt;
+
+    const auto rateLimitsIt = result.find("rateLimits");
+    if (rateLimitsIt == result.end() || !rateLimitsIt->is_object()) return windows;
+    const Json& rateLimits = *rateLimitsIt;
+
+    // 1. Antigravity multi-account (preferred) or single-account fallback.
+    const auto agAccountsIt = rateLimits.find("antigravityAccounts");
+    if (agAccountsIt != rateLimits.end() && agAccountsIt->is_array() && !agAccountsIt->empty()) {
+        struct EntryRef {
+            const Json* entry = nullptr;
+            bool active = false;
+        };
+        std::vector<EntryRef> ordered;
+        ordered.reserve(agAccountsIt->size());
+        for (const auto& item : *agAccountsIt) {
+            if (!item.is_object()) continue;
+            bool active = false;
+            const auto actIt = item.find("active");
+            if (actIt != item.end() && actIt->is_boolean()) active = actIt->get<bool>();
+            ordered.push_back(EntryRef{&item, active});
+        }
+        std::stable_sort(ordered.begin(), ordered.end(), [](const EntryRef& a, const EntryRef& b) {
+            return a.active && !b.active;
+        });
+
+        for (const auto& ref : ordered) {
+            if (windows.size() >= kMaxWindows) break;
+            const auto rlIt = ref.entry->find("rateLimits");
+            if (rlIt == ref.entry->end() || !HasAntigravityData(*rlIt)) continue;
+            std::wstring account = ReadNestedEmail(*ref.entry, {"email"});
+            if (account.empty()) {
+                account = ReadNestedEmail(*rlIt, {"usageMetadata", "account", "email"});
+            }
+            AppendOrcaAccountRateLimits(windows, L"Antigravity", account, ref.active, seen, *rlIt, true);
+        }
+    } else {
+        const auto agIt = rateLimits.find("antigravity");
+        if (agIt != rateLimits.end() && HasOkStatus(*agIt)) {
+            const std::wstring account = ReadNestedEmail(*agIt, {"usageMetadata", "account", "email"});
+            AppendOrcaAccountRateLimits(windows, L"Antigravity", account, true, seen, *agIt, true);
+        }
+    }
+
+    // 2. Codex (primary + inactive accounts).
+    const auto codexIt = rateLimits.find("codex");
+    if (codexIt != rateLimits.end() && HasOkStatus(*codexIt)) {
+        const std::wstring account = ReadNestedEmail(result, {"codex", "systemDefault", "email"});
+        AppendOrcaAccountRateLimits(windows, L"Codex", account, true, seen, *codexIt, false);
+    }
+    const auto inactiveCodexIt = rateLimits.find("inactiveCodexAccounts");
+    if (inactiveCodexIt != rateLimits.end() && inactiveCodexIt->is_array()) {
+        for (const auto& item : *inactiveCodexIt) {
+            if (windows.size() >= kMaxWindows) break;
+            if (!item.is_object()) continue;
+            const auto rlIt = item.find("rateLimits");
+            if (rlIt == item.end() || !HasOkStatus(*rlIt)) continue;
+            const std::wstring account = ReadNestedEmail(item, {"email"});
+            AppendOrcaAccountRateLimits(windows, L"Codex", account, false, seen, *rlIt, false);
+        }
+    }
+
+    // 3. Claude (primary + inactive accounts).
+    const auto claudeIt = rateLimits.find("claude");
+    if (claudeIt != rateLimits.end() && HasOkStatus(*claudeIt)) {
+        AppendOrcaAccountRateLimits(windows, L"Claude", {}, true, seen, *claudeIt, false);
+    }
+    const auto inactiveClaudeIt = rateLimits.find("inactiveClaudeAccounts");
+    if (inactiveClaudeIt != rateLimits.end() && inactiveClaudeIt->is_array()) {
+        for (const auto& item : *inactiveClaudeIt) {
+            if (windows.size() >= kMaxWindows) break;
+            if (!item.is_object()) continue;
+            const auto rlIt = item.find("rateLimits");
+            if (rlIt == item.end() || !HasOkStatus(*rlIt)) continue;
+            const std::wstring account = ReadNestedEmail(item, {"email"});
+            AppendOrcaAccountRateLimits(windows, L"Claude", account, false, seen, *rlIt, false);
+        }
+    }
+
     return windows;
 }
 
@@ -225,6 +594,14 @@ std::vector<UsageWindow> ReadAntigravityUsage() {
     const std::time_t now = std::time(nullptr);
     const std::int64_t seen = now > 0 ? static_cast<std::int64_t>(now) : 0;
     return ParseAntigravityUsage(*output, seen);
+}
+
+std::vector<UsageWindow> ReadOrcaAccountsUsage() {
+    const auto output = QueryOrcaAccountsJson();
+    if (!output) return {};
+    const std::time_t now = std::time(nullptr);
+    const std::int64_t seen = now > 0 ? static_cast<std::int64_t>(now) : 0;
+    return ParseOrcaAccountsUsage(*output, seen);
 }
 
 }  // namespace lume::platform::windows::control_center

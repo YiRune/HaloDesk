@@ -117,6 +117,7 @@ struct DockWindowPorts {
     std::function<std::shared_ptr<const WidgetBitmap>(const DockSystemTrayStatus&, const DockStatusLayout&)> statusImage = {};
     // Optional AI usage ring slot inside the status capsule (leading edge near tray).
     std::function<void()> openUsage = {};
+    bool verification = false;
 };
 // The Dock: a glass bar at desktop level, positioned in the primary work
 // area (bottom-centre by default), with a transparent icon layer above it so icons can magnify past the
@@ -147,6 +148,7 @@ public:
     bool IsTemporarilySummoned() const;
     bool IsAutoHidden() const;
     bool IsObscured() const;
+    bool IsCoveredForNotification() const;
     bool BusyInteracting() const;
     // Keep the current icon magnification locked while a Dock context menu is open.
     void SetContextMenuOpen(bool open);
@@ -159,6 +161,10 @@ public:
     // The expanding panel owns this area until it collapses. Keep the slot
     // and its screen anchor available throughout the handoff.
     void SetStatusExpanded(bool expanded);
+    void SetStatusCapsuleSuppressed(bool suppressed);
+    // Resolve an anchor-only notification to its UI-thread Dock. The returned
+    // callback remains safe if that display is removed during the animation.
+    static std::function<void(bool)> StatusCapsuleHost(const RECT& anchor);
     HWND Handle() const;       // icon layer (input)
     HWND BarHandle() const;    // glass bar
     bool Visible() const;

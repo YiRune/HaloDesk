@@ -2,7 +2,7 @@
 param(
     [string]$BuildDir = '',
     [string]$OutputDir = '',
-    [string]$Version = '2.4.0',
+    [string]$Version = '2.5.0',
     [string]$IsccPath = ''
 )
 
@@ -173,6 +173,7 @@ if (-not (Test-Path $installerExe)) {
 $info = Get-Item -LiteralPath $installerExe
 $sha256 = (Get-FileHash -LiteralPath $installerExe -Algorithm SHA256).Hash
 Write-Host ''
+[IO.File]::WriteAllText("$installerExe.sha256", "$sha256  $($info.Name)`n", [Text.Encoding]::ASCII)
 Write-Host '=== Installer Ready ==='
 Write-Host ("Path:   {0}" -f $info.FullName)
 Write-Host ("Size:   {0:N2} MB ({1:N0} bytes)" -f ($info.Length / 1MB), $info.Length)

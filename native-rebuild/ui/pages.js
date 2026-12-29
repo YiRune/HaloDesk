@@ -1,6 +1,7 @@
 import { escapeHTML as h, back, toggle } from "./dom.js";
 import { modules, widgets, localizedItem } from "./catalog.js";
-import { t } from "./localization.js";
+import { navigationLabels, resultMarkup, searchSettings } from "./settings-index.js";
+import { getLanguage, t } from "./localization.js";
 import { searchCatalog, taskbarDisplayedPreferences, organizerDisplayedEnabled } from "./state.js";
 import { organizerStatus } from "./organizer.js";
 import { HALODESK_LOGO, hdIcon, itemTones } from "./halodesk-icons.js";
@@ -42,8 +43,14 @@ function countEnabled(items, state) {
 }
 
 export function searchBox(query = "") {
-  const label = t("搜索美化模块或桌面组件", "Search styles or widgets");
-  return `<form class="ModuleSearch" role="search"><button type="submit" class="hd-search-submit" aria-label="${t("搜索", "Search")}">${hdIcon("search")}</button><input class="SearchInput" name="q" autocomplete="off" spellcheck="false" placeholder="${label}" aria-label="${label}" value="${h(query)}"><button type="button" class="SearchClear" data-action="clear" aria-label="${t("清除搜索", "Clear search")}" ${query ? "" : "hidden"}>×</button></form>`;
+  const label = t("搜索设置，如托盘、大小写提醒", "Search settings, e.g. Caps Lock");
+  return `<form class="ModuleSearch" role="search">
+    <button type="submit" class="hd-search-submit" aria-label="${t("搜索", "Search")}">${hdIcon("search")}</button>
+    <input class="SearchInput" name="q" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-controls="settings-matches" aria-expanded="false" aria-keyshortcuts="Control+k" placeholder="${label}" aria-label="${label}" value="${h(query)}">
+    <kbd>Ctrl K</kbd><button type="button" class="SearchClear" data-action="clear" aria-label="${t("清除搜索", "Clear search")}" ${query ? "" : "hidden"}>×</button>
+    <div id="settings-matches" role="listbox" aria-label="${t("设置建议", "Settings suggestions")}" hidden></div>
+    <span class="hd-search-status" role="status" aria-live="polite"></span>
+  </form>`;
 }
 
 // Legacy export retained for compatibility with existing callers/tests.
@@ -53,9 +60,7 @@ export function toolbar(active = "desktopBeauty", query = "") {
 }
 
 function sidebar(activeNav, state, options = {}) {
-  const mods = visibleModules();
   const wids = visibleWidgets();
-  const modEnabled = countEnabled(mods, state);
   const widEnabled = countEnabled(wids, state);
   const isDark = options.themeResolved !== "halodesk-light";
   const themeLabel = isDark ? t("切换到浅色", "Switch to light") : t("切换到深色", "Switch to dark");
@@ -75,33 +80,59 @@ function sidebar(activeNav, state, options = {}) {
     </div>
     <div class="hd-nav-section-label">${t("工作区", "Workspace")}</div>
     <nav class="hd-nav" aria-label="${t("主导航", "Main navigation")}">
-      ${navBtn("overview", t("总览", "Overview"), "overview", 'data-workspace="overview"')}
-      ${navBtn("beauty", t("桌面美化", "Desktop styles"), "beauty", 'data-workspace="beauty"', `${modEnabled}/${mods.length}`)}
-      ${navBtn("widgets", t("桌面组件", "Widgets"), "widgets", 'data-view="widgets"', `${widEnabled}/${wids.length}`)}
+      ${navBtn("overview", t(...navigationLabels.overview), "overview", 'data-workspace="overview"')}
+      ${navBtn("dock", t(...navigationLabels.dock), "dock", 'data-view="dock"')}
+      ${navBtn("controlCenter", t(...navigationLabels.controlCenter), "controlCenter", 'data-workspace="controlCenter"')}
+      ${navBtn("dynamicIsland", t(...navigationLabels.dynamicIsland), "dynamicIsland", 'data-view="dynamicIsland"')}
+      ${navBtn("notifications", t(...navigationLabels.notifications), "notifications", 'data-workspace="notifications"')}
+      ${navBtn("beauty", t(...navigationLabels.beauty), "monitor", 'data-workspace="beauty"')}
+      ${navBtn("widgets", t(...navigationLabels.widgets), "widgets", 'data-view="widgets"', `${widEnabled}/${wids.length}`)}
+      ${navBtn("applicationSettings", t(...navigationLabels.applicationSettings), "settings", 'data-action="open-app-settings"')}
     </nav>
     <div class="hd-sidebar__spacer"></div>
     <div class="hd-sidebar__footer">
       <button type="button" class="hd-nav__item" data-action="toggle-theme" aria-label="${h(themeLabel)}" title="${h(themeLabel)}">${hdIcon(isDark ? "sun" : "moon")}<span class="hd-nav__label">${isDark ? t("雾白浅色", "Light mode") : t("曜石深色", "Dark mode")}</span></button>
-      <button type="button" class="hd-nav__item" data-action="open-app-settings" aria-label="${h(t("通用设置", "Settings"))}" title="${h(t("通用设置", "Settings"))}">${hdIcon("settings")}<span class="hd-nav__label">${t("通用设置", "Settings")}</span></button>
     </div>
   </aside>`;
 }
 
-function shell({ activeNav, title, subtitle = "", query = "", showBack = false, state, body, options = {} }) {
-  return `<div class="hd-shell">
-    ${sidebar(activeNav, state, options)}
-    <div class="hd-main">
-      <header class="hd-topbar">
-        <div class="hd-topbar__titles">
-          ${showBack ? `<button type="button" class="hd-back-chip" data-action="back" aria-label="${t("返回", "Back")}" title="${t("返回", "Back")}">${hdIcon("arrowRight", "hd-icon hd-icon--back")}</button>` : ""}
-          <h1 class="hd-topbar__title">${h(title)}</h1>
-          ${subtitle ? `<span class="hd-topbar__subtitle">${h(subtitle)}</span>` : ""}
-        </div>
-        <div class="hd-topbar__actions">${searchBox(query)}</div>
-      </header>
-      <div class="hd-content" role="region" aria-label="${h(title)}">${body}</div>
-    </div>
-  </div>`;
+function titles(title, subtitle, showBack) {
+  return `${showBack ? `<button type="button" class="hd-back-chip" data-action="back" aria-label="${t("返回", "Back")}">${hdIcon("arrowRight", "hd-icon hd-icon--back")}</button>` : ""}
+    <h1 class="hd-topbar__title">${h(title)}</h1>
+    ${subtitle ? `<span class="hd-topbar__subtitle">${h(subtitle)}</span>` : ""}`;
+}
+
+// Keep one mounted search form. Only the page host is owned by the
+// component/application renderers, including applicationSettings.show().
+export function workspaceShell() {
+  return `<div class="hd-shell"><aside class="hd-sidebar"></aside><div class="hd-main">
+    <header class="hd-topbar"><div class="hd-topbar__titles"></div>
+      <div class="hd-topbar__actions">${searchBox()}</div></header>
+    <div class="hd-page"></div></div></div>`;
+}
+
+export function syncWorkspace(root, state, options, activeNav, title = t(...navigationLabels[activeNav]), subtitle, showBack) {
+  const nav = root.querySelector(".hd-sidebar");
+  const scroll = nav.scrollTop;
+  nav.outerHTML = sidebar(activeNav, state, options);
+  root.querySelector(".hd-sidebar").scrollTop = scroll;
+  root.querySelector(".hd-topbar__titles").innerHTML = titles(title, subtitle, showBack);
+  const actions = root.querySelector(".hd-topbar__actions");
+  if (actions.lang !== getLanguage()) {
+    actions.lang = getLanguage();
+    actions.innerHTML = searchBox(actions.querySelector(".SearchInput")?.value);
+  }
+}
+
+function shell({ activeNav, title, subtitle, query, showBack, state, body, options = {} }) {
+  const page = `<div class="hd-content" role="region" aria-label="${h(title)}">${body}</div>`;
+  if (options.root) {
+    syncWorkspace(options.root, state, options, activeNav, title, subtitle, showBack);
+    return page;
+  }
+  return `<div class="hd-shell">${sidebar(activeNav, state, options)}<div class="hd-main">
+    <header class="hd-topbar"><div class="hd-topbar__titles">${titles(title, subtitle, showBack)}</div>
+      <div class="hd-topbar__actions">${searchBox(query)}</div></header>${page}</div></div>`;
 }
 
 export function card(item, state, isWidget = false) {
@@ -234,6 +265,10 @@ export function catalog(state, isWidgets, options = {}) {
       <div class="hd-section__head">
         <h2 class="hd-section__title">${t("快捷入口", "Quick access")}</h2>
       </div>
+      <button type="button" class="hd-banner-link" data-open="organizer" data-tone="sky">
+        <span class="hd-banner-link__main"><span class="hd-card__icon">${hdIcon("organizer")}</span><strong>${t("图标收纳", "Icon organizer")}</strong></span>
+        ${hdIcon("arrowRight")}
+      </button>
       <button type="button" class="hd-banner-link" data-view="widgets" data-tone="emerald">
         <div class="hd-banner-link__main">
           <span class="hd-card__icon">${hdIcon("widgets")}</span>
@@ -247,7 +282,7 @@ export function catalog(state, isWidgets, options = {}) {
     </section>`;
   return shell({
     activeNav: "beauty",
-    title: t("桌面美化", "Desktop styles"),
+    title: t(...navigationLabels.beauty),
     subtitle: t("任务栏、桌面图标、Dock 与灵动岛", "Taskbar, icons, Dock & Dynamic Island"),
     state,
     body,
@@ -272,12 +307,14 @@ export function library(state, options = {}) {
 export function search(state, options = {}) {
   const pool = [...visibleModules(), ...visibleWidgets()];
   const result = searchCatalog(pool, state.query);
+  const matches = searchSettings(state.query, state, {locale: getLanguage()});
   const pageItems = result.slice(0, SEARCH_PAGE_SIZE);
   const body = `
     <div class="hd-filter-bar">
-      <span class="hd-result-meta">${t(`关键词 “${h(state.query)}” · 找到 ${result.length} 项匹配`, `“${h(state.query)}” · ${result.length} matching item(s)`)}</span>
+      <span class="hd-result-meta">${t(`关键词 “${h(state.query)}” · 找到 ${matches.length + result.length} 项匹配`, `“${h(state.query)}” · ${matches.length + result.length} matching item(s)`)}</span>
     </div>
-    <div class="hd-grid">${pageItems.length
+    <div class="hd-search-results">${matches.map(item => `<button type="button" data-setting-link="${h(item.id)}">${resultMarkup(item)}</button>`).join("")}</div>
+    <div class="hd-grid">${pageItems.length || matches.length
       ? pageItems.map((item) => card(item, state, visibleWidgets().some((w) => w.id === item.id))).join("")
       : `<div class="hd-empty">${hdIcon("search")}<strong>${t("没有找到匹配的内容", "No matching content found")}</strong><span>${t("试试搜索「时钟」「Dock」「电量」「天气」或「待办」", "Try searching Clock, Dock, Battery, Weather or Todo")}</span></div>`
     }</div>`;

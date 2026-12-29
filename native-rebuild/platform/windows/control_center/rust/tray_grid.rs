@@ -1,4 +1,4 @@
-//! Smooth per-item composition layers for the Background Apps tray grid.
+//! Shared composition layers for the embedded and Background Apps tray grids.
 //! Stationary icons keep a cached Layer keyed by stable registration ID and
 //! spring smoothly to their new slots on reorder, cancel, or refresh.
 //! The dragged icon floats in `Page::above` with zero per-frame repaints and
@@ -29,11 +29,29 @@ const BG_RADIUS: f32 = 11.0;
 
 /// Slot bounds (38x38 DIPs) inside the tray body area, matching `quick::body`.
 pub fn tray_slot(area_w: f32, index: usize) -> Rect {
-    let row = index / TRAY_COLS;
-    let col = index % TRAY_COLS;
-    let col_w = area_w / TRAY_COLS as f32;
-    let cell = rect(col as f32 * col_w, row as f32 * TRAY_ROW_H, col_w, TRAY_ROW_H);
-    cell.center(TRAY_CELL_SIZE, TRAY_CELL_SIZE)
+    TrayLayout::background(rect(0., 0., area_w, 0.), 0.).slot(index)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrayLayout {
+    pub area: Rect,
+    pub scroll: f32,
+    pub cols: usize,
+    pub row_h: f32,
+}
+
+impl TrayLayout {
+    pub fn background(area: Rect, scroll: f32) -> Self {
+        Self { area, scroll, cols: TRAY_COLS, row_h: TRAY_ROW_H }
+    }
+    pub fn slot(self, index: usize) -> Rect {
+        let w = self.area.w / self.cols as f32;
+        rect((index % self.cols) as f32 * w, (index / self.cols) as f32 * self.row_h, w, self.row_h)
+            .center(TRAY_CELL_SIZE, TRAY_CELL_SIZE)
+    }
+    pub fn page_slot(self, index: usize) -> Rect {
+        self.slot(index).offset(self.area.x, self.area.y - self.scroll)
+    }
 }
 
 pub fn grab_offset(slot_center: (f32, f32), pointer: (f32, f32)) -> (f32, f32) {
@@ -57,10 +75,11 @@ pub fn settle_duration(spring: Option<Spring>) -> Duration {
 }
 
 pub fn slot_pixel_in_page(area: Rect, scroll: f32, slot: Rect, k: f32) -> (f32, f32) {
-    let a = px(area, k);
+    // Round after translation, like the exported hit rectangle. Rounding
+    // each offset separately can shift a row by a pixel at fractional DPI.
     (
-        a.x + (slot.x * k).round(),
-        a.y - (scroll * k).round() + (slot.y * k).round(),
+        ((area.x + slot.x) * k).round(),
+        ((area.y + slot.y) * k).round() - (scroll * k).round(),
     )
 }
 
@@ -226,12 +245,16 @@ impl TrayGrid {
         }
     }
 
-    fn attach(&mut self, scroller: &ContainerVisual, hover: &Visual) -> Result<()> {
+    fn attach(&mut self, scroller: &ContainerVisual, hover: Option<&Visual>) -> Result<()> {
         if self.host_scroller.as_ref().is_some_and(|s| s == scroller) {
             return Ok(());
         }
         self.detach_container();
-        scroller.Children()?.InsertBelow(&self.container, hover)?;
+        if let Some(hover) = hover {
+            scroller.Children()?.InsertBelow(&self.container, hover)?;
+        } else {
+            scroller.Children()?.InsertAtBottom(&self.container)?;
+        }
         self.host_scroller = Some(scroller.clone());
         Ok(())
     }
@@ -345,23 +368,23 @@ impl TrayGrid {
         self.tracker.request_release();
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn sync(
         &mut self,
         cx: &Cx,
         scroller: &ContainerVisual,
-        hover: &Visual,
+        hover: Option<&Visual>,
         above: &ContainerVisual,
-        area: Rect,
-        scroll: f32,
-        tray: &[Tray],
+        layout: TrayLayout,
     ) -> Result<()> {
         self.attach(scroller, hover)?;
+        let tray = &cx.st.tray;
+        let TrayLayout { area, scroll, cols, row_h } = layout;
         let k = cx.scale;
+        let origin = px(area, k);
         let pal = cx.st.pal;
         self.container.SetSize(Vector2 {
             X: (area.w * k).round(),
-            Y: ((tray.len().div_ceil(TRAY_COLS) as f32 * TRAY_ROW_H) * k).round(),
+            Y: (tray.len().div_ceil(cols) as f32 * row_h * k).round(),
         })?;
 
         let hidden_id = self.tracker.hidden_id();
@@ -373,11 +396,12 @@ impl TrayGrid {
                 continue;
             }
             present.insert(item.id);
-            let slot = tray_slot(area.w, index);
+            let slot = layout.slot(index);
             if hidden_id == Some(item.id) {
                 release_slot = Some(slot);
             }
-            let target_px = ((slot.x * k).round(), (slot.y * k).round());
+            let (x, y) = slot_pixel_in_page(area, 0., slot, k);
+            let target_px = (x - origin.x, y - origin.y);
             let tip = crate::quick::tray_label_for(item);
             let should_hide = hidden_id == Some(item.id);
             let cell_px = ((TRAY_CELL_SIZE * k).round(), (TRAY_CELL_SIZE * k).round());
@@ -451,8 +475,16 @@ impl TrayGrid {
         match self.tracker.phase() {
             DragPhase::PendingRelease { id } => {
                 if let (Some(slot), Some((spring, _))) = (release_slot, self.tracker.start_release(id, Instant::now(), cx.motion)) {
-                    let target = slot_pixel_in_page(area, scroll, slot, k);
+                    // Cancel can return an icon to a row outside the viewport.
+                    // Never fly the un-clipped overlay across the rest of the page.
+                    let offscreen = slot.bottom() <= scroll || slot.y >= scroll + area.h;
+                    let mut landing = slot;
+                    if offscreen { landing.y = landing.y.clamp(scroll, scroll + (area.h - slot.h).max(0.)); }
+                    let target = slot_pixel_in_page(area, scroll, landing, k);
                     if let Some(held) = &mut self.held {
+                        if offscreen {
+                            fade(&held.root, None, 0., cx.motion.content_out(), Duration::ZERO)?;
+                        }
                         go(&held.root, h!("Offset.X"), Some(held.at.0), target.0, Some(spring), Duration::ZERO)?;
                         go(&held.root, h!("Offset.Y"), Some(held.at.1), target.1, Some(spring), Duration::ZERO)?;
                         scale(&held.root, None, 1.0, Some(spring), Duration::ZERO)?;
@@ -502,6 +534,36 @@ impl TrayGrid {
 mod tests {
     use super::*;
     use smooth_compose::Bitmap;
+
+    #[test]
+    fn embedded_reorder_reuses_layers_and_cleans_up_held_visuals() -> Result<()> {
+        let _queue = crate::Queue::current()?;
+        let gfx = smooth_compose::Gfx::new()?;
+        let mut st = crate::quick::tests::embedded_state();
+        let layout = crate::quick::embedded(rect(16., 276., 352., 152.), &st).unwrap().grid;
+        let above = gfx.compositor.CreateContainerVisual()?;
+        let scroller = gfx.compositor.CreateContainerVisual()?;
+        let cx = crate::context(&st, &gfx, 1., Motion::default());
+        let mut grid = TrayGrid::new(&cx)?;
+        grid.sync(&cx, &scroller, None, &above, layout)?;
+        assert_eq!(grid.items.len(), 18);
+        let neighbor = grid.items[&2].layer.visual.clone();
+        let slot = layout.page_slot(0);
+        grid.begin_drag(&cx, &above, 1, slot, (slot.cx(), slot.cy()), &st.tray[0])?;
+        st.tray.rotate_left(1);
+        let cx = crate::context(&st, &gfx, 1., Motion::default());
+        grid.sync(&cx, &scroller, None, &above, layout)?;
+        assert_eq!(grid.items[&2].layer.visual, neighbor);
+        assert_eq!(grid.items[&2].at, (2., 1.));
+        assert!(grid.items[&1].hidden);
+        assert_eq!(above.Children()?.Count()?, 1);
+        grid.destroy(&above);
+        assert!(grid.items.is_empty() && grid.held.is_none() && grid.host_scroller.is_none());
+        assert_eq!(above.Children()?.Count()?, 0);
+        assert_eq!(scroller.Children()?.Count()?, 0);
+        assert!(grid.tick(Instant::now(), &above).is_none());
+        Ok(())
+    }
 
     #[test]
     fn compact_grid_preserves_the_hit_area_and_wraps_after_six() {

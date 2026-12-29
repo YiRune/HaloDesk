@@ -3,6 +3,11 @@
 #include <cmath>
 
 namespace lume::platform::windows {
+inline double ClampSeekSeconds(double fraction, double duration) {
+    if (!std::isfinite(fraction) || !std::isfinite(duration) || duration <= 0.0) return 0.0;
+    return std::clamp(fraction, 0.0, 1.0) * duration;
+}
+
 struct MediaTimelineReading {
     double position = 0, duration = 0;
     bool known = false;

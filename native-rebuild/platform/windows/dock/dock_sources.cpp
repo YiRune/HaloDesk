@@ -1035,9 +1035,37 @@ std::vector<dock::ProgramWindow> ProgramWindows() { return ProgramWindowsFor({})
 
 namespace {
 bool BringForward(HWND window);
+// Let the application's own frame procedure resize its client surface and
+// restore its saved placement, including WPF_RESTORETOMAXIMIZED.
+DWORD SendDockSystemCommand(HWND window, WPARAM command) {
+    DWORD_PTR result = 0;
+    SetLastError(ERROR_SUCCESS);
+    if (SendMessageTimeoutW(window, WM_SYSCOMMAND, command, 0,
+                            SMTO_ABORTIFHUNG | SMTO_NORMAL, 250, &result)) return ERROR_SUCCESS;
+    const DWORD error = GetLastError();
+    // A failed send may leave last-error unset. Avoid issuing a second
+    // command while the target may still be processing the first one.
+    return error ? error : ERROR_TIMEOUT;
+}
+
+bool RestoreWindowLikeTaskbar(HWND window) {
+    if (!IsIconic(window)) return IsWindow(window) != FALSE;
+    const DWORD error = SendDockSystemCommand(window, SC_RESTORE);
+    if (!IsWindow(window)) return false;
+    if (!IsIconic(window)) return true;
+    if (error == ERROR_ACCESS_DENIED) {
+        SwitchToThisWindow(window, TRUE);
+        return IsWindow(window) && !IsIconic(window);
+    }
+    if (error == ERROR_TIMEOUT) return true; // Do not launch a duplicate instance.
+    return ShowWindowAsync(window, SW_RESTORE) != FALSE;
+}
+
 bool MinimizeFromDock(HWND window) {
-    ShowWindow(window, SW_MINIMIZE);
-    return true;
+    const DWORD error = SendDockSystemCommand(window, SC_MINIMIZE);
+    // A custom frame can minimize to its tray icon by hiding the window.
+    if (IsIconic(window) || !IsWindowVisible(window) || error == ERROR_TIMEOUT) return true;
+    return ShowWindowAsync(window, SW_MINIMIZE) != FALSE;
 }
 }
 bool FocusWindow(std::uint64_t handle) {
@@ -1054,18 +1082,18 @@ bool ActivateWindow(std::uint64_t handle, HWND foreground) {
 
 namespace {
 // Brings a window forward, preferring the popup the program last used (a
-// launcher's real UI is often an owned window). Returns whether the window
-// is now on screen; false means it could not even be restored (for example
-// an elevated program), so the caller may start the program instead.
+// launcher's real UI is often an owned window). A queued or still-pending
+// restore consumes the click too, since false can start another instance.
 bool BringForward(HWND window) {
     HWND target = GetLastActivePopup(window);
     if (!target || !IsWindowVisible(target) || !IsWindowEnabled(target)) target = window;
-    const auto restore = [](HWND hwnd) {
-        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
-    };
-    restore(window);
-    if (target != window) restore(target);
+    if (!RestoreWindowLikeTaskbar(window)) return false;
+    if (IsIconic(window)) return true;
+    if (target != window && !RestoreWindowLikeTaskbar(target)) return false;
+    if (IsIconic(target)) return true;
     if (SetForegroundWindow(target) || GetForegroundWindow() == target) return true;
+    SwitchToThisWindow(target, TRUE);
+    if (OwnsDockForeground(window, GetForegroundWindow())) return true;
     // The foreground lock can refuse a request that came from the Dock click;
     // join the input queue of the current foreground thread and retry once.
     const DWORD self = GetCurrentThreadId();
@@ -1134,7 +1162,7 @@ bool ActivateProgram(const std::string& executable, HWND foreground, bool launch
         if (OwnsDockForeground(window.handle, foreground)) active = window.handle;
     }
     if (group.empty()) return false;
-    // Decide once, before any ShowWindow call changes the foreground. Work
+    // Decide once, before any system command changes the foreground. Work
     // from back to front, keeping the active window and its modal popup last.
     const HWND lead = active ? active : firstVisible ? firstVisible : group.front();
     const bool minimize = active && !anyMinimized;
@@ -1142,14 +1170,9 @@ bool ActivateProgram(const std::string& executable, HWND foreground, bool launch
         const HWND member = *it;
         if (member == lead || !IsWindowVisible(member)) continue;
         if (minimize) {
-            ShowWindow(member, SW_SHOWMINNOACTIVE);
+            MinimizeFromDock(member);
         } else {
-            if (IsIconic(member)) {
-                WINDOWPLACEMENT placement{sizeof(WINDOWPLACEMENT)};
-                const bool maximized = GetWindowPlacement(member, &placement) &&
-                                       (placement.flags & WPF_RESTORETOMAXIMIZED);
-                ShowWindow(member, maximized ? SW_RESTORE : SW_SHOWNOACTIVATE);
-            }
+            if (!RestoreWindowLikeTaskbar(member) || IsIconic(member)) continue;
             SetWindowPos(member, HWND_TOP, 0, 0, 0, 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         }

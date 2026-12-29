@@ -4,6 +4,7 @@
 #include "platform/windows/organizer/organizer_view.h"
 #include "platform/windows/organizer/organizer_icons.h"
 #include "platform/windows/widget_ui/LumeWidgetMenu.h"
+#include "platform/windows/widget_ui/display_layout_memory.h"
 #include "platform/windows/material/material_api.h"
 #include "composed_corners_test.h"
 #include "unique_test_directory.h"
@@ -1162,7 +1163,7 @@ int main(int argc,char** argv){
     if(argc==2&&std::string(argv[1])=="--grouped-close"){const auto result=GroupedClose();CoUninitialize();return result;}
     if(argc==2&&std::string(argv[1])=="--batch-drop"){const auto result=BatchDrop();CoUninitialize();return result;}
     if(argc==2&&std::string(argv[1])=="--large-collection"){const auto result=LargeCollection();CoUninitialize();return result;}
-    Expect(argc==1,"Usage: lume-organizer-session-test [--cross-organizer-drop|--shell-context-menu|--material-unavailable|--material-feedback|--editor-material|--grouped-close|--batch-drop|--large-collection|--selection-dismiss|--delete-confirmation]");
+    Expect(argc==1,"Usage: lume-organizer-session-test [--display-restore|--cross-organizer-drop|--shell-context-menu|--material-unavailable|--material-feedback|--editor-material|--grouped-close|--batch-drop|--large-collection|--selection-dismiss|--delete-confirmation]");
     Expect(OrganizerPathKey(u8"C:\\ÉCOLE.TXT")==OrganizerPathKey(u8"c:\\école.txt"),"Unicode path identity");
     Expect(OrganizerSearchKey(u8"ＡＢＣ　报告")=="abc "+std::string(u8"报告"),"NFKC search matching");
     {
@@ -1190,6 +1191,23 @@ int main(int argc,char** argv){
     const auto file=directory/L"资料.txt",shortcut=directory/L"链接.lnk";
     std::ofstream(file)<<"keep this file";
     WriteShortcut(shortcut,executable);
+    // First placement scales unplaced defaults to the real monitor. Restore only
+    // a position so the session supplies (and persists) its own unscaled size.
+    const auto layoutRoot=UniqueTestDirectory(directory,"layouts-");
+    struct LayoutCleanup{
+        std::filesystem::path root;
+        ~LayoutCleanup(){
+            lume::platform::windows::SetDisplayLayoutFilePath({});
+            std::error_code error;std::filesystem::remove_all(root,error);
+        }
+    } layoutCleanup{layoutRoot};
+    const auto placeDefault=[&](const char* fileName){
+        SetDisplayLayoutFilePath(layoutRoot/fileName);
+        const auto topology=CurrentDisplayTopologyKey();
+        Expect(!topology.empty(),"display topology available for organizer fixture");
+        SaveDisplayLayout(topology,MakeWidgetLayoutKey("organizer","default"),{64,64,0,0,0});
+    };
+    placeDefault("display-layouts.json");
     Files files;unsigned notifications=0;
     {
         shell::OrganizerSession session(GetModuleHandleW(nullptr),"organizer.json",[&](const auto&,bool){++notifications;},[]{},&files);
@@ -1510,6 +1528,7 @@ int main(int argc,char** argv){
     {
         const auto normalizedName=directory/L"ＡＢＣ　报告.txt";
         std::ofstream(normalizedName)<<"normalization fixture";
+        placeDefault("interactions-layouts.json");
         Files interactions;std::vector<std::wstring> opened;
         shell::OrganizerSession session(GetModuleHandleW(nullptr),"interactions.json",{},[]{},&interactions,
             [&](HWND,const std::wstring& target){opened.push_back(target);return true;});

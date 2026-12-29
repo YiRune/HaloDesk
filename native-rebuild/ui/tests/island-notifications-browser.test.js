@@ -14,7 +14,8 @@ function installNotificationFixture({defaults,language}){
     const projected=structuredClone(preferences),effective=structuredClone(preferences);
     if(legacyPreferences){
       for(const key of ['offWorkStyle','updateEnabled','messageCooldownSeconds','batteryLowEnabled',
-        'batteryLowThreshold','batteryTieredAlerts','batteryFullEnabled','batteryConnectEnabled'])delete projected[key];
+        'batteryLowThreshold','batteryTieredAlerts','batteryFullEnabled','batteryConnectEnabled',
+        'systemTakeoverEnabled','notificationBubbleMode'])delete projected[key];
       Object.assign(projected,{careEnabled:true,weatherEnabled:true,messagesEnabled:true},legacyMasters);
       if(legacyPreferences==='old18'){delete projected.offWorkEnabled;delete projected.offWorkTime;effective.offWorkEnabled=false;}
       if(!projected.careEnabled)for(const key of ['waterEnabled','standEnabled','sleepEnabled','offWorkEnabled'])effective[key]=false;
@@ -81,7 +82,9 @@ test('notification page: direct switches, off-work style acknowledgements, migra
       };
       await root.waitFor();await page.evaluate(()=>document.fonts.ready);
       await root.locator('.in-icon img').evaluateAll(images=>Promise.all(images.map(image=>image.decode())));
-      assert.equal(await root.locator('[data-island-notification-group]').count(),4);
+      assert.equal(await root.locator('[data-island-notification-group]').count(),5);
+      assert.equal(await control('systemTakeoverEnabled').getAttribute('aria-checked'),'true');
+      assert.equal(await control('notificationBubbleMode').inputValue(),'auto');
       assert.equal(await root.locator('.in-module__head [role="switch"]').count(),0,'all title master switches are removed');
       assert.equal(await root.locator('.in-module.is-disabled').count(),0);
       assert.deepEqual(await page.evaluate(()=>notificationFixture.lastSnapshot().preferences),defaultIslandNotificationPreferences());
@@ -101,6 +104,15 @@ test('notification page: direct switches, off-work style acknowledgements, migra
       assert.equal(await root.locator('[data-island-notification-status]').isVisible(),false);
       await page.screenshot({path:path.join(harness.output,width+'-'+language+'-default.png'),fullPage:true});
 
+      await control('systemTakeoverEnabled').click();await page.evaluate(()=>notificationFixture.reply());
+      assert.equal(await control('systemTakeoverEnabled').getAttribute('aria-checked'),'false');
+      await chooseStyleMode('smooth');
+      async function chooseStyleMode(value){
+        const popup=await openChoice('notificationBubbleMode');
+        await popup.locator('[data-settings-choice-value="'+value+'"]').click();
+        await page.evaluate(()=>notificationFixture.reply());
+        assert.equal(await control('notificationBubbleMode').inputValue(),value);
+      }
       await control('messagesQQ').click();assert.equal(await control('messagesQQ').getAttribute('aria-checked'),'false');
       assert.equal(await control('messagesQQ').isDisabled(),true);await page.evaluate(()=>notificationFixture.reply(true));
       assert.equal(await control('messagesQQ').getAttribute('aria-checked'),'false');

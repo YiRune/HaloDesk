@@ -82,6 +82,10 @@ int FixtureMain() {
     const auto window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, type.lpszClassName, L"",
                                        WS_OVERLAPPEDWINDOW, 0, 0, 10, 10, nullptr, nullptr, type.hInstance, nullptr);
     if (!window) return 3;
+    type.lpszClassName = L"LumeNotificationAuxFixture";
+    if (!RegisterClassW(&type) ||
+        !CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, type.lpszClassName, L"",
+                         WS_OVERLAPPEDWINDOW, 0, 0, 10, 10, nullptr, nullptr, type.hInstance, nullptr)) return 4;
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) { TranslateMessage(&message); DispatchMessageW(&message); }
     return 0;
@@ -300,6 +304,7 @@ int main(int argc, char** argv) {
     }
     for (const auto* path : {L"", L"C:\\WeChat.exe\\Other.exe", L"C:\\NotWeChat.exe", L"C:\\WeChat.exe.bak"})
         Check(!IsWeChatExecutablePath(path));
+    Check(!IsWeChatExecutablePath(L"WeChatAppEx.exe"));
     const auto start = std::chrono::steady_clock::now();
     IslandNotificationReceiver receiver;
     const auto state = receiver.Snapshot();
@@ -352,6 +357,9 @@ int main(int argc, char** argv) {
         // The application source is an isolated, hidden test child. No real
         // chat content, Windows permission prompt or user application is used.
         AttentionFixture fixture; fixture.Start(L"WeChat.exe");
+        AttentionFixture second; second.Start(L"Weixin.exe");
+        HWND aux = nullptr;
+        Eventually([&] { aux = FindWindowForProcess(fixture.process.dwProcessId, L"LumeNotificationAuxFixture"); return aux != nullptr; });
         WakeProbe probe;
         receiver.SetWakeTarget(probe.window, ReceiverWakeMessage, 17);
         receiver.Configure({true, false, true, false});
@@ -362,12 +370,27 @@ int main(int argc, char** argv) {
         Eventually([&] { return probe.count == 1; });
         Check(probe.cookie == 17 && probe.valid);
         receiver.SetWakeTarget(probe.window, ReceiverWakeMessage, 17);
-        SendAttention(hook, fixture.window);
+        // Four blinks of one message, alternating main and auxiliary windows.
+        for (HWND blink : {aux, fixture.window, aux}) {
+            Sleep(400);
+            SendAttention(hook, blink);
+        }
         PumpMessages(); Check(probe.count == 1);
         const auto pending = receiver.Drain();
         Check(pending.size() == 1 && pending[0].source == "wechat" && pending[0].title.empty() && pending[0].body.empty());
 
         receiver.SetWakeTarget(nullptr, 0, 0);
+        SendAttention(hook, second.window);
+        const auto other = receiver.Drain();
+        Check(other.size() == 1 && other[0].processId == second.process.dwProcessId);
+        // Past 1500 ms from the first blink, still inside the first PID's train.
+        Sleep(400);
+        SendAttention(hook, fixture.window);
+        Check(receiver.Drain().empty());
+        Sleep(1750);
+        SendAttention(hook, fixture.window);
+        const auto next = receiver.Drain();
+        Check(next.size() == 1 && next[0].processId == fixture.process.dwProcessId);
         receiver.Configure({});
         receiver.Configure({true, false, true, false});
         Eventually([&] { return receiver.Snapshot().wechat == "listening"; });

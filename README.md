@@ -23,7 +23,7 @@
   <img src="https://img.shields.io/badge/C%2B%2B17-Native%20Win32%20%2F%20Direct2D-00599C?style=flat-square&logo=cplusplus&logoColor=white" alt="C++17" />
   <img src="https://img.shields.io/badge/UI-WebView2%20%2F%20Dual%20Theme-0EA5E9?style=flat-square" alt="WebView2" />
   <img src="https://img.shields.io/badge/Drivers-140%2B%20Wireless%20Devices-10B981?style=flat-square" alt="Drivers" />
-  <img src="https://img.shields.io/badge/Refresh-120Hz%20VBlank-8B5CF6?style=flat-square" alt="120Hz" />
+  <img src="https://img.shields.io/badge/Refresh-VBlank%20240Hz-8B5CF6?style=flat-square" alt="240Hz VBlank" />
   <img src="https://img.shields.io/badge/Privacy-Local--First-14B8A6?style=flat-square" alt="Local First" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-2EA043?style=flat-square" alt="License" /></a>
 </p>
@@ -33,7 +33,7 @@
 <p>
   <a href="https://github.com/YiRune/HaloDesk/releases/latest"><b>⬇️ 下载最新正式版</b></a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="RELEASE-NOTES-v2.4.0.md"><b>🚀 发行说明</b></a>
+  <a href="RELEASE-NOTES-v2.5.0.md"><b>🚀 发行说明</b></a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="CHANGELOG.md"><b>📝 更新日志</b></a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
@@ -61,27 +61,28 @@
 
 ---
 
-## ✨ v2.4.0 · 托盘与控制中心独立选择、Dock 整组窗口与任务栏体验升级
+## ✨ v2.5.0 · 灵动岛智能堆叠、通知分流与设置搜索
 
-`v2.4.0` 在 `v2.3.0` 的 Smooth 面板（**Win** 搜索应用、**Win+A** 控制中心、时间日历与后台应用）基础上，新增两项独立切换开关、Dock 多窗口整组收放、图标收纳冷启动补图与启动器应用页预取、任务栏透明冲突提醒与恢复默认保护、实时保存进度，以及更稳妥的托盘预览交接与后台 QQ 唤醒。
+在 `v2.4.0` 的托盘与控制中心独立选择基础上，这一版让你决定通知显示在哪里，也能直接搜索设置项。
 
 | 入口 | 可以试试 |
 | --- | --- |
-| 托盘与控制中心 | 在 Dock 设置中分别开关 Windows 原生系统托盘与原生控制中心，四种组合自由搭配。 |
-| Dock 多窗口 | 点击应用图标整组最小化或还原窗口（保留最大化状态）；悬停预览与缩略图仍按单窗操作。 |
-| 图标收纳 | 共用图标缓存，按窗口登记可见路径并优先加载可见图标，短暂失败会按间隔重试补图。 |
-| 启动器 | 应用页保持桌面与用户添加项范围，按保存顺序预取首页和下一页。 |
-| 任务栏美化 | 透明化开启时切换隐藏方式或触发会改变隐藏的恢复默认会先提醒且不保存；成功发出设置后显示正在执行的操作。 |
-| 开始 / 时间 / 额度环 | 沿用 `v2.3.0` 的智能应用与文件搜索、完整右键菜单、日历待办媒体与 AI 额度环。 |
+| 灵动岛 | 用滚轮翻看双栏卡片，切歌时看极光底色随专辑封面变化。 |
+| 通知 | 本地接管默认开启，可选智能分流（默认）、优先灵动岛或优先 Smooth 气泡。打开通知后，时钟页同步移除对应记录。 |
+| 控制中心 | Smooth 首页默认内嵌两行后台应用，滚动查看或拖动排序。在时钟页拖动播放进度、切换音源。 |
+| 设置 | 按 `Ctrl+K` 搜索简体中文、繁体中文或英文关键词，选择结果直达对应设置。 |
+| 多屏 | 在缩放比例不同的显示器间切换，Dock、灵动岛和启动台会按目标屏幕调整大小。 |
 
-详细说明、12 月 27–28 日按日对照及已知限制见 [RELEASE-NOTES-v2.4.0.md](RELEASE-NOTES-v2.4.0.md)。
+新安装和旧配置缺少对应选项时，两项新功能默认开启。已明确保存的关闭选择会保留。可在「控制中心 → 面板与托盘」关闭内嵌，在「通知与提醒 → 系统通知与展示」关闭接管并恢复原来的系统提示音设置。
+
+查看 [v2.5.0 发行说明与已知限制](RELEASE-NOTES-v2.5.0.md)，或回顾 [v2.4.0](RELEASE-NOTES-v2.4.0.md) 和 [v2.3.0](RELEASE-NOTES-v2.3.0.md)。
 
 <details>
 <summary>预览更新引导界面（图为 v2.3.0 历史截图）</summary>
 
 ![HaloDesk v2.3.0 更新引导界面历史截图](docs/assets/whats-new-2.3.0.png)
 
-更新后首次打开设置会展示 v2.4.0 新功能引导，关闭后可在「设置 → 关于 → 查看更新亮点」里再次打开。
+更新后首次打开设置会展示 v2.5.0 新功能引导，关闭后可在「设置 → 关于 → 查看更新亮点」里再次打开。
 
 </details>
 
@@ -200,7 +201,7 @@
 | <img src="native-rebuild/ui/assets/icons/island-compact/calendar.png" width="22" height="22" alt="" /> | **日历与今日待办** | 月历视图、任务分组、色标筛选、子任务与独立编辑器 |
 | <img src="native-rebuild/ui/assets/icons/island-compact/weather.png" width="22" height="22" alt="" /> | **天气预报** | 本地离线城市库、条件缓存、体感/风速/降水/日出日落 |
 | <img src="native-rebuild/ui/assets/icons/island-compact/battery.png" width="22" height="22" alt="" /> | **无线设备电量** | 列表 / 环形网格 / 紧凑横条 3 种样式，别名、隐藏管理与低电量提醒 |
-| <img src="native-rebuild/ui/assets/icons/island-compact/files.png" width="22" height="22" alt="" /> | **图标收纳** | **120Hz VBlank 临界阻尼平滑滚动**、半透明浮动进度条、**各标签页独立隐藏图标名** |
+| <img src="native-rebuild/ui/assets/icons/island-compact/files.png" width="22" height="22" alt="" /> | **图标收纳** | **按显示器 VBlank 同步（支持 240Hz）临界阻尼平滑滚动**、半透明浮动进度条、**各标签页独立隐藏图标名** |
 | <img src="native-rebuild/ui/assets/icons/island-compact/cpu.png" width="22" height="22" alt="" /> | **性能监控** | 实时 CPU / 内存 / 磁盘 / 网络速率低开销采集 |
 | <img src="native-rebuild/ui/assets/icons/island-compact/dayProgress.png" width="22" height="22" alt="" /> | **倒数日 & 时光** | 重要日程倒计时，日/周/月/季/年进度可视化 |
 | <img src="native-rebuild/ui/assets/icons/island-compact/lunar.png" width="22" height="22" alt="" /> | **黄历** | 农历、节气与每日宜忌，纯本地离线计算 |
@@ -246,14 +247,14 @@
 
 <div align="center">
 
-| 指标 | HaloDesk `v2.4.0` | 说明 |
+| 指标 | HaloDesk `v2.5.0` | 说明 |
 | :--- | :---: | :--- |
-| **主程序体积** | **`11.24 MiB`** | `11,789,824` 字节原生 Release 主程序 |
-| **校验 UI 文件数** | **`266 个`** | SHA-256 逐文件完整性清单校验（含 `ui-recovery` 双备份） |
-| **渲染路径** | **零拷贝 + 120Hz VBlank** | `LockTarget` + `FinishTo` + `PresentLocked`；静止 `HQ-Cubic` 锐利显示 |
+| **主程序体积** | **`11.60 MiB`** | `12,165,120` 字节原生 Release 主程序 |
+| **校验 UI 文件数** | **`268 个`** | SHA-256 逐文件完整性清单校验（含 `ui-recovery` 双备份） |
+| **渲染路径** | **零拷贝 + 按显示器 VBlank 同步（支持 240Hz）** | `LockTarget` + `FinishTo` + `PresentLocked`；静止 `HQ-Cubic` 锐利显示 |
 | **内存管理** | **按需释放** | WebView2 隐藏 60s 自动释放（省 ~220 MB）；Launchpad 隐藏释放缓冲；空闲工作集裁剪 |
 | **线程与稳态** | **零阻塞 · 零空转** | 单 MTA `TelemetryWorker` 收敛遥测/音频（消除 WASAPI 死锁）；红点脉动 2.4s 静置 |
-| **质量门禁** | **13/13 PASS** | MSVC Release `/W4 /WX` 零警告零错误；108 场景无头 WCAG 2.1 AA 对比度清零 |
+| **版本验证** | **4 项 CTest、14 项 Node 测试通过** | 覆盖更新策略、天气请求、UI 完整性、私有消息、设置与诊断 |
 
 </div>
 
@@ -277,12 +278,12 @@
 | :--- | :--- |
 | **操作系统** | Windows 10 / 11 x64 |
 | **依赖运行时** | Microsoft Edge WebView2 Runtime（Windows 11 默认内置） |
-| **最新安装包** | [HaloDesk-Setup-2.4.0.exe](https://github.com/YiRune/HaloDesk/releases/download/v2.4.0/HaloDesk-Setup-2.4.0.exe)（`30273324` 字节，`28.87 MiB`，未数字签名） |
+| **最新安装包** | [HaloDesk-Setup-2.5.0.exe](https://github.com/YiRune/HaloDesk/releases/download/v2.5.0/HaloDesk-Setup-2.5.0.exe)，30417984 字节（29.01 MiB），未数字签名 |
 
-SHA-256 4EEABCB9ED4E427395A18E0DD8975DC0238D6CA39EBD9FA8F11C7EF32860BEAD
+SHA-256 F972ED0C760D27FA3B1683E369BD868D65FA7E359CBEBB5553F90C36CB2C5264
 
 1. 已安装 HaloDesk 的用户可通过「设置 → 关于 → 检查更新」在线升级。
-2. 手动安装可从 [Releases](https://github.com/YiRune/HaloDesk/releases) 或上方链接下载 `HaloDesk-Setup-2.4.0.exe`，运行 `Get-FileHash .\HaloDesk-Setup-2.4.0.exe -Algorithm SHA256` 核对上方校验值后再运行。
+2. 手动安装可从 [Releases](https://github.com/YiRune/HaloDesk/releases) 或上方链接下载 `HaloDesk-Setup-2.5.0.exe`，运行 `Get-FileHash .\HaloDesk-Setup-2.5.0.exe -Algorithm SHA256` 核对上方校验值后再运行。
 3. 本版安装包未数字签名，Windows SmartScreen 提示时请确认下载来源为官方 GitHub Releases 页面。覆盖升级保留现有偏好和待办数据，首次从 Lume SE 或 Lume 迁移时会复制旧配置，原目录不动。
 
 ---
@@ -297,8 +298,8 @@ chcp 65001
 cmake -S native-rebuild -B build-artifacts/native-rebuild/release --preset windows-release
 cmake --build build-artifacts/native-rebuild/release --target LumeShell LumeIconHost LumeSetupShutdown lume-material-dll
 
-# 2. 打包生成安装程序（输出至 release\HaloDesk-Setup-2.4.0.exe）
-pwsh -NoProfile -ExecutionPolicy Bypass -File native-rebuild/tools/build-installer.ps1 -Version 2.4.0
+# 2. 打包生成安装程序（输出至 release\HaloDesk-Setup-2.5.0.exe）
+pwsh -NoProfile -ExecutionPolicy Bypass -File native-rebuild/tools/build-installer.ps1 -Version 2.5.0
 ```
 
 详细依赖与测试命令见 [**BUILDING.md**](BUILDING.md)。
@@ -364,7 +365,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File native-rebuild/tools/build-install
 | 维度 | HaloDesk `v2.0.0` | 上游 Lumedesktop `v1.1.7` |
 | :--- | :--- | :--- |
 | 定位与隐私 | 100% 本地优先，零账号 / 零云同步 / 零遥测 | 含壁纸库、账号登录、VIP、后台公告 |
-| 精简与体积 | 主程序 **9.50 MB** · UI **270 个**校验文件 · 精简 **4,462 个**冗余文件 | 主程序 11.73 MB · UI 720 个文件 |
+| 精简与体积 | 主程序 **9.50 MB** · UI **266 个**校验文件 · 精简 **4,462 个**冗余文件 | 主程序 11.73 MB · UI 720 个文件 |
 | 独有核心能力 | 双主题工作台、悬浮状态胶囊、原生控制中心对接、静默托盘唤醒、智能自动隐藏、`ExitGuard` 守护恢复、140+ 无线外设电量、多屏拓扑记忆、SHA-256 在线更新 | 基础 Dock、灵动岛与桌面组件 |
 
 </details>

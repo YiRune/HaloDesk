@@ -22,6 +22,7 @@ test('real app routes registered component pages, native feedback and repeated D
           if(scope==='dynamicIsland') {
             for(const tab of ['home','notifications','settings','home']) {
               await panel.locator(`[data-tab="${tab}"]`).click();
+              await panel.locator(`[data-tab="${tab}"][aria-selected="true"]`).waitFor({state:'visible'});
               assert.equal(await panel.count(),1,`${scope}: only its registered page is mounted`);
               assert.equal(await panel.locator(`[data-tab="${tab}"]`).getAttribute('aria-selected'),'true');
               assert.ok((await panel.locator('.settings-body').textContent()).trim(),`${scope}: ${tab} content remains`);
@@ -50,6 +51,7 @@ test('real app routes registered component pages, native feedback and repeated D
         assert.equal(await page.locator('#notice').evaluate(element=>element.hidden),true,
           'an inline taskbar error does not also show a global notice');
         await page.locator('[data-settings-scope="taskbar"] [data-action="back"]').click();
+        await inline.waitFor({state:'detached'});
         await page.evaluate(()=>componentFixture.error('taskbar'));
         assert.equal(await page.locator('#notice').evaluate(element=>element.hidden),false,
           'the same host error reaches the global surface after leaving settings');

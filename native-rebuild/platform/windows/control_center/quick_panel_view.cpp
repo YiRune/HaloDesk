@@ -13,9 +13,9 @@ struct Text {
 };
 enum class RowKind : unsigned {
     Tray, Network, Paired, Output, Session, Plan, Option, Toggle, Usage, Limit, Reset, Search, Group, App,
-    Preedit, Display, PowerMenu = 20, AppMenu, PendingUpdate, TraySummary,
+    Preedit, Display, UsageCard = 16, MainTrayEmbed = 17, PowerMenu = 20, AppMenu, PendingUpdate, TraySummary,
     Calendar = 40, Greeting, LongDate, Summary, Cell, Task, TaskTime, Notes, Sender, Subject, Body, Timestamp,
-    Track, Artist, Timer, Upcoming, QuickTile = 70
+    Track, Artist, Timer, Upcoming, TrackSource, QuickTile = 70
 };
 struct Row {
     Text name;
@@ -39,7 +39,7 @@ struct Snapshot {
     unsigned displays, adjusting;
 };
 struct Counts {
-    unsigned page, tray, outputs, sessions, plans, brightness, battery, mode;
+    unsigned page, tray, outputs, sessions, plans, brightness, battery, mode, embedTray;
 };
 struct Hits {
     Spot* data;
@@ -49,7 +49,8 @@ struct Hits {
     explicit Hits(PanelView& v) {
         // Only visible controls are exported, including at most 1 target per tray item.
         v.spots.resize(96 + 2 * v.start.size() + v.devices.tray.size() + v.devices.power.plans.size() +
-                       v.devices.outputs.size() + 2 * v.devices.mixer.size() + v.options.size() + v.displayNames.size());
+                       v.devices.outputs.size() + 2 * v.devices.mixer.size() + v.options.size() + v.displayNames.size() +
+                       (v.usage.cards ? v.usage.cards->size() : 0));
         data = v.spots.data();
         capacity = v.spots.size();
     }
@@ -60,7 +61,7 @@ struct Hits {
         v.scrollLimit = limit;
     }
 };
-static_assert(sizeof(Row) == 48 && sizeof(Snapshot) == 240 && sizeof(Counts) == 32);
+static_assert(sizeof(Row) == 48 && sizeof(Snapshot) == 240 && sizeof(Counts) == 36);
 static_assert(sizeof(DockStatusLayout) == 144 && sizeof(PanelGeometry) == 60);
 static_assert(std::is_trivially_copyable_v<Spot> && sizeof(Spot) == 32 && sizeof(Hits) == 48);
 
@@ -89,9 +90,21 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
     rows.reserve(d.tray.size() + d.wireless.networks.size() + d.paired.size() +
                  d.outputs.size() + d.mixer.size() + d.power.plans.size() + v.options.size() + v.toggles.size() +
                  PanelView::TilesPerPage + v.usage.rings.size());
-    if (v.page == Page::Background && !v.traySummary.empty())
+    static const std::wstring empty;
+    if (v.embedTray || v.backgroundFromMain) {
+        const bool dragging = v.embedTrayDrag >= 0 &&
+                              static_cast<std::size_t>(v.embedTrayDrag) < v.devices.tray.size();
+        const unsigned active = (v.embedTray ? 1u : 0u) | (dragging ? 2u : 0u);
+        const unsigned secondary = (v.backgroundFromMain ? 1u : 0u) |
+                                   (dragging ? (static_cast<unsigned>(v.embedTrayDrag) << 1) : 0u);
+        rows.push_back({empty, nullptr, 0, 0, RowKind::MainTrayEmbed,
+                        static_cast<int>(std::min(v.embedTrayRow, v.EmbedTrayMaxRow())),
+                        active, secondary});
+    }
+    const bool includeTray = v.page == Page::Background || (v.page == Page::Main && v.embedTray);
+    if (includeTray && !v.traySummary.empty())
         rows.push_back({v.traySummary, nullptr, 0, 0, RowKind::TraySummary, 0, 0, 0});
-    if (v.page == Page::Background) for (const auto& item : d.tray) {
+    if (includeTray) for (const auto& item : d.tray) {
         const auto reg = item.registration;
         Row r{item.hoverText.empty() ? item.label : item.hoverText, nullptr, 0, 0, RowKind::Tray, item.alert ? 1 : 0,
               static_cast<unsigned>(reg & 0xffffffffu), static_cast<unsigned>(reg >> 32)};
@@ -118,7 +131,6 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
     auto radio = [](std::optional<bool> state) { return state ? static_cast<int>(*state) : -1; };
     for (const auto& option : v.options)
         rows.push_back({option.label, nullptr, 0, 0, RowKind::Option, radio(option.enabled), 0, 0});
-    static const std::wstring empty;
     const auto visibleTiles = v.CurrentTiles();
     if (v.ShowingTiles()) {
         for (unsigned i = 0; i < visibleTiles.size(); ++i) {
@@ -140,7 +152,29 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
     static const std::wstring caps = L"A", english = L"EN", emptyName;
     for (unsigned i = 0; i < v.usage.rings.size(); ++i)
         rows.push_back({emptyName, nullptr, 0, 0, RowKind::Usage, v.usage.rings[i], (v.usage.refreshing ? 1u : 0u) | (v.usage.cliUnavailable ? 2u : 0u), i});
-    if (v.page == Page::Usage && v.usage.lines) {
+    if (v.page == Page::Usage && v.usage.cards && !v.usage.cards->empty()) {
+        for (std::size_t idx = 0; idx < v.usage.cards->size(); ++idx) {
+            const auto& card = (*v.usage.cards)[idx];
+            const bool isExpanded = std::find(v.expandedUsageCards.begin(), v.expandedUsageCards.end(), card.id) !=
+                                    v.expandedUsageCards.end();
+            const bool hasDetails = !card.details.empty();
+            const unsigned flags = (card.activeAccount ? 1u : 0u) | (isExpanded ? 2u : 0u) |
+                                   (hasDetails ? 4u : 0u) | (card.multiAccount ? 8u : 0u);
+            rows.push_back({card.title, nullptr, 0, 0, RowKind::UsageCard, card.peakUsed, flags,
+                            static_cast<unsigned>(idx)});
+            for (const auto& m : card.summary) {
+                rows.push_back({m.label, nullptr, 0, 0, RowKind::Limit, m.used, m.expired ? 2u : 0u, 0});
+                rows.push_back({m.reset, nullptr, 0, 0, RowKind::Reset, 0, 0, 0});
+            }
+            if (isExpanded) {
+                for (const auto& m : card.details) {
+                    rows.push_back({m.label, nullptr, 0, 0, RowKind::Limit, m.used,
+                                    1u | (m.expired ? 2u : 0u), 0});
+                    rows.push_back({m.reset, nullptr, 0, 0, RowKind::Reset, 0, 0, 0});
+                }
+            }
+        }
+    } else if (v.page == Page::Usage && v.usage.lines) {
         for (const auto& line : *v.usage.lines) {
             rows.push_back({line.title, nullptr, 0, 0, RowKind::Limit, line.used, 0, 0});
             rows.push_back({line.reset, nullptr, 0, 0, RowKind::Reset, 0, 0, 0});
@@ -163,7 +197,8 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
         if (!track.id.empty()) {
             const auto& c = track.controls;
             const auto flags = (track.playing ? 1u : 0u) | (c.previous ? 2u : 0u) |
-                               (c.next ? 4u : 0u) | (track.canOpen ? 8u : 0u);
+                               (c.next ? 4u : 0u) | (track.canOpen ? 8u : 0u) |
+                               (track.canSeek ? 16u : 0u);
             Row row{track.title, nullptr, 0, 0, RowKind::Track, track.position, flags, static_cast<unsigned>(track.duration)};
             if (HasPixels(track.cover)) {
                 row.pixels = track.cover->pixels.data();
@@ -172,6 +207,8 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
             }
             rows.push_back(row);
             add(RowKind::Artist, track.artist);
+            if (!track.sourceName.empty() || track.sourceCount > 1)
+                add(RowKind::TrackSource, track.sourceName, static_cast<int>(track.sourceCount));
         }
         if (clock.expanded) for (const auto& cell : clock.cells) {
             add(RowKind::Cell, cell.label, calendar::IsValidDate(cell.date) ? cell.date.day : 0,
@@ -185,7 +222,13 @@ Snapshot Capture(const PanelView& v, std::vector<Row>& rows) {
             static const std::wstring unavailable = L"暂时无法打开此应用，点击重试";
             add(RowKind::Notes, emptyName, static_cast<int>(clock.notes->access));
             for (const auto& item : clock.notes->items) {
-                add(RowKind::Sender, item.app, 0, 0, item.id);
+                Row sender{item.app, nullptr, 0, 0, RowKind::Sender, 0, 0, item.id};
+                if (HasPixels(item.icon)) {
+                    sender.pixels = item.icon->pixels.data();
+                    sender.width = item.icon->width;
+                    sender.height = item.icon->height;
+                }
+                rows.push_back(sender);
                 add(RowKind::Subject, item.title);
                 add(RowKind::Body, clock.failedNote == item.id ? unavailable : item.body);
                 add(RowKind::Timestamp, item.time);
@@ -299,6 +342,14 @@ bool SmoothSurface::Scroll(PanelView& v, float delta) {
     return true;
 }
 
+bool SmoothSurface::ScrollEmbedded(PanelView& v) {
+    if (!host_ || !v.ShowingTiles() || !v.embedTray) return false;
+    Hits hits(v);
+    const auto result = hd_panel_input(host_, Feedback::EmbedScroll, v.embedTrayRow, 0, 0, &hits);
+    hits.Apply(v);
+    return SUCCEEDED(result);
+}
+
 RECT Spot::ScreenRect(const RECT& panel, unsigned dpi) const {
     const auto px = [dpi](float dip) { return std::lround(dip * dpi / 96.f); };
     return {panel.left + px(bounds.x), panel.top + px(bounds.y),
@@ -352,6 +403,41 @@ bool PanelView::InTiles(float x, float y) const {
     if (!ShowingTiles() || menu.Open()) return false;
     return x >= body.x && x < body.x + body.width && y >= body.y && y < body.y + body.height;
 }
+unsigned PanelView::EmbedTrayMaxRow() const {
+    if (!embedTray || devices.tray.empty()) return 0;
+    const auto totalRows = static_cast<unsigned>((devices.tray.size() + EmbedTrayCols - 1) / EmbedTrayCols);
+    return totalRows > EmbedTrayMaxRows ? totalRows - EmbedTrayMaxRows : 0;
+}
+bool PanelView::ScrollEmbedTray(int wheelDelta) {
+    if (!ShowingTiles() || !embedTray || !wheelDelta) return false;
+    const unsigned maxRow = EmbedTrayMaxRow();
+    const unsigned clamped = std::min(embedTrayRow, maxRow);
+    if (!maxRow) {
+        const bool changed = embedTrayRow != 0;
+        embedTrayRow = 0;
+        return changed;
+    }
+    int notches = wheelDelta / WHEEL_DELTA;
+    if (notches == 0) notches = wheelDelta > 0 ? 1 : -1;
+    const int next = std::clamp(static_cast<int>(clamped) - notches, 0, static_cast<int>(maxRow));
+    if (static_cast<unsigned>(next) == embedTrayRow) return false;
+    embedTrayRow = static_cast<unsigned>(next);
+    return true;
+}
+bool PanelView::InEmbedTray(float x, float y, Target hit) const {
+    if (!ShowingTiles() || !embedTray || menu.Open()) return false;
+    if (hit.command == Command::Tray) return true;
+    const float contentH = devices.tray.empty()
+                               ? 28.f
+                               : static_cast<float>(std::min<std::size_t>(
+                                     (devices.tray.size() + EmbedTrayCols - 1) / EmbedTrayCols, EmbedTrayMaxRows)) *
+                                     40.f;
+    const float cardH = 8.f + 24.f + contentH + 8.f;
+    const float tilesBottom = body.y + body.height;
+    const float cardTop = tilesBottom + 10.f;
+    const float cardBottom = cardTop + cardH;
+    return x >= 16.f && x < Width - 16.f && y >= cardTop && y < cardBottom;
+}
 bool PanelView::ChangeTiles(int direction) {
     if (!ShowingTiles() || menu.Open() || !direction) return false;
     const auto next = static_cast<unsigned>(std::clamp(static_cast<int>(tilePage) + direction, 0, 1));
@@ -365,7 +451,8 @@ float PanelView::Height() const {
     const Counts n{static_cast<unsigned>(page),
                    static_cast<unsigned>(d.tray.size()), static_cast<unsigned>(d.outputs.size()),
                    static_cast<unsigned>(d.mixer.size()), static_cast<unsigned>(d.power.plans.size()),
-                   d.brightness.has_value(), status.batteryAvailable, d.power.mode.has_value()};
+                   d.brightness.has_value(), status.batteryAvailable, d.power.mode.has_value(),
+                   embedTray ? 1u : 0u};
     return hd_panel_height(&n) + (page == Page::Clock && !clock.track.id.empty() ? 126.f : 0.f);
 }
 std::uint32_t PanelView::Place(Target t) const {

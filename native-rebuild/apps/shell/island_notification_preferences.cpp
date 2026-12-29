@@ -21,7 +21,8 @@ constexpr std::array Flags{
     Flag{"batteryLowEnabled", &Preferences::batteryLowEnabled},
     Flag{"batteryTieredAlerts", &Preferences::batteryTieredAlerts},
     Flag{"batteryFullEnabled", &Preferences::batteryFullEnabled},
-    Flag{"batteryConnectEnabled", &Preferences::batteryConnectEnabled}};
+    Flag{"batteryConnectEnabled", &Preferences::batteryConnectEnabled},
+    Flag{"systemTakeoverEnabled", &Preferences::systemTakeoverEnabled}};
 struct Number { const char* key; int Preferences::* member; int minimum, maximum; };
 constexpr std::array Numbers{
     Number{"waterIntervalMinutes", &Preferences::waterIntervalMinutes, 15, 240},
@@ -44,6 +45,7 @@ Json Encode(const Preferences& value) {
     result["sleepTime"] = value.sleepTime;
     result["offWorkTime"] = value.offWorkTime;
     result["offWorkStyle"] = value.offWorkStyle;
+    result["notificationBubbleMode"] = value.notificationBubbleMode;
     return result;
 }
 bool Set(Preferences& next, const std::string& key, const Json& value) {
@@ -59,6 +61,10 @@ bool Set(Preferences& next, const std::string& key, const Json& value) {
         if (!value.is_string() || (value != "default" && value != "squidward")) return false;
         next.offWorkStyle = value.get<std::string>(); return true;
     }
+    if (key == "notificationBubbleMode") {
+        if (!value.is_string() || (value != "auto" && value != "island" && value != "smooth")) return false;
+        next.notificationBubbleMode = value.get<std::string>(); return true;
+    }
     if ((key != "sleepTime" && key != "offWorkTime") || !value.is_string() || !Time(value.get<std::string>())) return false;
     if (key == "sleepTime") next.sleepTime = value.get<std::string>();
     else next.offWorkTime = value.get<std::string>();
@@ -70,7 +76,8 @@ bool DecodeCurrent(const Json& json, Preferences& result) {
         return key == "updateEnabled" || key == "messageCooldownSeconds" ||
                key == "batteryLowEnabled" || key == "batteryLowThreshold" ||
                key == "batteryTieredAlerts" || key == "batteryFullEnabled" ||
-               key == "batteryConnectEnabled";
+               key == "batteryConnectEnabled" || key == "systemTakeoverEnabled" ||
+               key == "notificationBubbleMode";
     };
     for (const auto& field : Flags)
         if (!json.contains(field.key) && !isOptionalField(field.key)) return false;

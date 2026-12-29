@@ -1,9 +1,48 @@
+import {reduceIslandState} from '../island-state.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createComponentSettingsCommands} from '../component-settings-commands.js';
 import {initialState} from '../state.js';
 import {createBridge} from '../bridge.js';
 import {setLanguage} from '../localization.js';
+
+test('island size slider previews input locally and commits only changed valid percentages',()=>{
+  const {controller,commands}=fixture();
+  const output={},attributes={},style={};
+  const slider={...target('island-size-percent',105,'island-size-percent'),
+    setAttribute:(key,value)=>{attributes[key]=value;},getAttribute:key=>attributes[key],
+    closest:()=>({querySelector:()=>output}),style:{setProperty:(key,value)=>{style[key]=value;}}};
+  assert.ok(controller.input(slider));
+  assert.equal(output.textContent,'105%');
+  assert.equal(attributes['aria-valuetext'],'105%');
+  assert.equal(style['--range-progress'],'40%');
+  assert.deepEqual(commands,[]);
+  assert.ok(controller.change(slider));
+  assert.equal(slider.dataset.submitted,'105');
+  for(const value of [120,74,151,99.5,NaN]){
+    slider.valueAsNumber=value;
+    controller.change(slider);
+  }
+  slider.valueAsNumber=110;slider.disabled=true;controller.change(slider);
+  assert.deepEqual(commands,[['dynamicIsland','sizePercent',105]]);
+  assert.equal(output.textContent,'120%');
+});
+
+test('glow preferences dispatch only changed valid styles and support legacy snapshots',()=>{
+  const {state,controller,commands}=fixture();
+  assert.equal(state.dynamicIsland.glowStyle,'aurora');
+  const snapshot=glow=>reduceIslandState(state,{type:'host',message:{type:'dynamicIsland-state',...glow}}).dynamicIsland.glowStyle;
+  assert.equal(snapshot({}),'aurora');
+  assert.equal(snapshot({glowStyle:'unknown'}),'aurora');
+  state.dynamicIslandStatus='idle';
+  for(const value of ['subtle','none','aurora']){
+    assert.equal(snapshot({glowStyle:value}),value);
+    controller.islandPreference({islandPreference:'glowStyle',value});
+    state.dynamicIsland.glowStyle=value;
+  }
+  for(const value of ['aurora','unknown','',null])controller.islandPreference({islandPreference:'glowStyle',value});
+  assert.deepEqual(commands,['subtle','none','aurora'].map(value=>['island','glowStyle',value]));
+});
 
 function fixture() {
   const state=initialState(),commands=[],direct=[],notices=[];
@@ -91,6 +130,9 @@ test('component buttons toggle the current confirmed property and preserve speci
     f.state.dock.nativeSystemPanel=value;
     assert.equal(f.controller.action('nativeSystemPanel'),true);
     assert.deepEqual(f.commands.at(-1),['dock','nativeSystemPanel',!value]);
+    f.state.dock.embedTrayInControlCenter=value;
+    assert.equal(f.controller.action('embedTrayInControlCenter'),true);
+    assert.deepEqual(f.commands.at(-1),['dock','embedTrayInControlCenter',!value]);
     f.state.dock.nativeSystemTray=!value;
     assert.equal(f.controller.action('nativeSystemTray'),true);
     assert.deepEqual(f.commands.at(-1),['dock','nativeSystemTray',value]);
@@ -107,7 +149,7 @@ test('component buttons toggle the current confirmed property and preserve speci
   assert.deepEqual(f.direct.at(-1),['weather','location-settings']);
   assert.equal(f.controller.action('weather-location-retry'),true);
   assert.deepEqual(f.direct.at(-1),['weather','refresh']);
-  for(const key of ['toggle','lock','hideFullscreen','topmost','hover','autoHide','autoPopupEnabled']) {
+  for(const key of ['toggle','lock','hideFullscreen','topmost','hover','autoHide','autoPopupEnabled','capsLockHudEnabled']) {
     const property=key==='toggle'?'enabled':key==='lock'?'locked':key;
     f.controller.action(`dynamicIsland-${key}`);assert.deepEqual(f.commands.at(-1),['dynamicIsland',property,!f.state.dynamicIsland[property]]);
   }

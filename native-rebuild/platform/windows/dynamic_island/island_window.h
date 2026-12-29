@@ -23,6 +23,7 @@ struct IslandPresentation {
     unsigned remaining = 0;
     bool focusing = false, finished = false, english = false;
     unsigned focusDuration = 1500;
+    bool focusPaused = false;
 };
 enum class IslandHudKind { Volume, CapsLock, NumLock };
 struct IslandHud {
@@ -39,11 +40,10 @@ struct IslandNotification {
     std::function<void()> activate;
     // A fixed bundled asset key, never a notification-supplied path or URL.
     std::string icon{};
-    // New messages from one app refresh its capsule instead of building up
-    // a queue of stale generic alerts. Empty keeps independent notices.
+    // Identifies the current sender for dismissal and queued replacement.
     std::string coalesceKey{};
     // A scheduled voice reminder must start on arrival rather than waiting
-    // behind an unrelated capsule. Ordinary notifications keep FIFO behavior.
+    // behind an unrelated capsule.
     bool immediate = false;
     unsigned durationMs = 10000;
     // UI-thread visibility lease. All-screen mirrors share one voice owner.
@@ -59,21 +59,39 @@ struct IslandNotification {
     std::function<void()> dismiss{};
     // Callers with their own retry policy may decline queueing behind another notice.
     bool requireImmediate = false;
+    // Immutable, premultiplied BGRA from the Windows notification payload.
+    std::shared_ptr<const WidgetBitmap> appIcon{};
+    std::shared_ptr<const WidgetBitmap> faceIcon{};
+    bool faceRound = false;
 };
 enum class IslandSize { Small, Standard, Large };
+inline constexpr unsigned IslandSizePercentMin = 75, IslandSizePercentMax = 150, IslandSizePercentDefault = 120;
+inline unsigned SnapIslandSizePercent(unsigned pct) {
+    return pct < IslandSizePercentMin ? IslandSizePercentMin : pct > IslandSizePercentMax ? IslandSizePercentMax : pct;
+}
+inline unsigned IslandSizeToPercent(IslandSize size) {
+    return size == IslandSize::Small ? 86u : size == IslandSize::Large ? 140u : IslandSizePercentDefault;
+}
+inline IslandSize IslandPercentToSize(unsigned pct) {
+    return pct <= 100 ? IslandSize::Small : pct >= 132 ? IslandSize::Large : IslandSize::Standard;
+}
 enum class IslandShape { Standard, Capsule };
 enum class IslandClockStyle { Simple, Progress, Digital, Date, Flip, Pixel };
 enum class IslandCalendarStyle { Default, ChineseAlmanac };
+enum class IslandMusicStyle { Modern, Vinyl };
+enum class IslandGlowStyle { Aurora, Subtle, None };
 enum class IslandCountdownStyle { Standard, Violet };
 enum class IslandBatteryStyle { Cards, Rings, Bars };
-// Active to-do reminders and the full notification history have separate views.
-enum class IslandPage { Music, Reminder, History };
-struct IslandHistoryEntry {
-    std::wstring source, title, body, time;
-    bool update = false;
-    std::uint64_t id = 0;
-    std::string icon{};
+enum class IslandPage { Music, Reminder };
+struct IslandStackPage {
+    dynamic_island::ExpandedWidget first;
+    std::optional<dynamic_island::ExpandedWidget> second;
 };
+struct IslandStack {
+    std::optional<dynamic_island::ExpandedWidget> anchor;
+    std::vector<IslandStackPage> pages;
+};
+IslandStack ArrangeIslandStack(const std::vector<dynamic_island::ExpandedWidget>& widgets, bool hasMedia);
 // None keeps the classic opaque black capsule.
 enum class IslandMaterial { None, Liquid, Frosted, Acrylic };
 enum class IslandAnimationSpeed { Slow, Normal, Fast };
@@ -92,11 +110,15 @@ struct IslandDisplay {
     IslandBounce bounce = IslandBounce::Normal;
     bool autoHide = true;        // Idle: tuck against the screen top, leaving a sliver to hover.
     bool autoPopupEnabled = true;  // Surface playback changes.
+    bool capsLockHudEnabled = true;  // Surface Caps Lock toggle alerts.
     IslandSize size = IslandSize::Standard;
+    unsigned sizePercent = 0; // Zero follows the legacy preset for enum-only callers.
     IslandMaterial material = IslandMaterial::None;
     IslandShape shape = IslandShape::Capsule;
     IslandClockStyle clockStyle = IslandClockStyle::Simple;
     IslandCalendarStyle calendarStyle = IslandCalendarStyle::Default;
+    IslandMusicStyle musicStyle = IslandMusicStyle::Modern;
+    IslandGlowStyle glowStyle = IslandGlowStyle::Aurora;
     int countdownDate = 0;       // Days since 1970-01-01; zero means unset.
     bool countdownCountUp = false;
     std::string countdownTitle;
@@ -114,13 +136,18 @@ struct IslandDisplay {
     unsigned countdownSolidAlpha = 255;
     std::wstring screenIdentity; // Explicit screen choices survive Windows renumbering.
 };
+inline unsigned EffectiveSizePercent(const IslandDisplay& display) {
+    return display.sizePercent ? SnapIslandSizePercent(display.sizePercent) : IslandSizeToPercent(display.size);
+}
 inline bool operator==(const IslandDisplay& a, const IslandDisplay& b) {
     return a.expandedWidgets==b.expandedWidgets&&a.screen==b.screen&&a.screenIdentity==b.screenIdentity&&
            a.leftWidget==b.leftWidget&&a.rightWidget==b.rightWidget&&a.hideFullscreen == b.hideFullscreen && a.topmost == b.topmost &&
            a.hoverExpand == b.hoverExpand && a.hoverDelayMs == b.hoverDelayMs &&
-           a.animationSpeed == b.animationSpeed && a.bounce == b.bounce && a.size == b.size && a.material == b.material &&
+           a.animationSpeed == b.animationSpeed && a.bounce == b.bounce && a.size == b.size && a.sizePercent == b.sizePercent && a.material == b.material &&
            a.autoHide == b.autoHide && a.autoPopupEnabled == b.autoPopupEnabled &&
+           a.capsLockHudEnabled == b.capsLockHudEnabled &&
            a.shape == b.shape && a.clockStyle == b.clockStyle && a.calendarStyle == b.calendarStyle &&
+           a.musicStyle == b.musicStyle && a.glowStyle == b.glowStyle &&
            a.countdownDate == b.countdownDate && a.countdownTitle == b.countdownTitle &&
            a.countdownCountUp == b.countdownCountUp &&
            a.countdownReminder == b.countdownReminder && a.countdownStyle == b.countdownStyle &&
@@ -141,9 +168,8 @@ struct IslandPreviewFrame {
 };
 
 // UI-thread window. Owns only drawing, input and short-lived animation timers.
-// It never activates, hooks the mouse only while expanded (to collapse on an
-// outside click), hides at once when a fullscreen application or game is in
-// front on its monitor, and tucks against the screen top over maximized windows.
+// It never activates. An off-thread watcher dismisses expanded and edge-
+// summoned islands on outside clicks. Verification leaves global input alone.
 // Square cover from a Media::artwork data URL, as the island draws it.
 std::shared_ptr<const WidgetBitmap> DecodeMediaArtwork(const std::string&);
 class IslandWindow final {
@@ -152,10 +178,11 @@ public:
     using EditWidget = std::function<void(dynamic_island::ExpandedWidget,HWND)>;
     IslandWindow(HINSTANCE, Act, std::function<bool()> notificationAllowed = {}, EditWidget = {});
     ~IslandWindow();
-    // The session shares a single newest-first snapshot with all displays.
-    void SetHistorySource(std::shared_ptr<const std::vector<IslandHistoryEntry>>,
-                          std::function<bool(std::uint64_t)> openEntry = {},
-                          std::function<void(std::uint64_t)> deleteEntry = {});
+    void SetVerification(bool);
+    bool SummonFromEdge();
+    int RightStackPage() const;
+    void SetFocusPauseCallback(std::function<void()>);
+    void SetSeekCallback(std::function<void(double)>);
     bool Start(const widget::Preferences&, const IslandDisplay& = {});
     // Bind this window to one screen; the session owns the all-screen group.
     void SetMonitor(const IslandMonitor&);

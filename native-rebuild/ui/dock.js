@@ -81,7 +81,7 @@ export function validDockState(message) {
   const keys=['version','type','enabled','running','material','reflection','systemTray',
     'iconScale','position','bottomOffset','iconSpacing','pinned','added',
     'materialStatus','loadStatus','error','result','saved'];
-  const optional=['screen','screenCount','screenNames','reflectionRatio','reflectionTransparency','showRunning','runningPreview','showStartMenu','startMenuAction','bounce','launchpadEnabled','edge','showNotificationArea','nativeSystemPanel','nativeSystemTray','showStatusNetwork','showStatusVolume','showStatusBattery','showImeIndicator','showClock','topmost','summonEnabled','summonMode','summonShortcutCode','summonHotkeyRegistered','visibleItems','layersVisible','missingIcons','iconCachePaths','launchpadScale','launchpadIconScale','launchpadMaximized','launchpadTheme','launchpadRemoved','positionMode','positionOffset'];
+  const optional=['screen','screenCount','screenNames','reflectionRatio','reflectionTransparency','showRunning','runningPreview','showStartMenu','startMenuAction','bounce','launchpadEnabled','edge','showNotificationArea','nativeSystemPanel','nativeSystemTray','embedTrayInControlCenter','showStatusNetwork','showStatusVolume','showStatusBattery','showImeIndicator','showClock','topmost','summonEnabled','summonMode','summonShortcutCode','summonHotkeyRegistered','visibleItems','layersVisible','missingIcons','iconCachePaths','launchpadScale','launchpadIconScale','launchpadMaximized','launchpadTheme','launchpadRemoved','positionMode','positionOffset'];
   return !!message&&typeof message==='object'&&!Array.isArray(message)&&
     keys.every(key=>Object.hasOwn(message,key))&&Object.keys(message).every(key=>keys.includes(key)||optional.includes(key))&&
     message.version===1&&message.type==='dock-state'&&
@@ -89,6 +89,7 @@ export function validDockState(message) {
     (!Object.hasOwn(message,'showNotificationArea')||typeof message.showNotificationArea==='boolean')&&
     (!Object.hasOwn(message,'nativeSystemPanel')||typeof message.nativeSystemPanel==='boolean')&&
     (!Object.hasOwn(message,'nativeSystemTray')||typeof message.nativeSystemTray==='boolean')&&
+    (!Object.hasOwn(message,'embedTrayInControlCenter')||typeof message.embedTrayInControlCenter==='boolean')&&
     (!Object.hasOwn(message,'showStatusNetwork')||typeof message.showStatusNetwork==='boolean')&&
     (!Object.hasOwn(message,'showStatusVolume')||typeof message.showStatusVolume==='boolean')&&
     (!Object.hasOwn(message,'showStatusBattery')||typeof message.showStatusBattery==='boolean')&&
@@ -258,6 +259,27 @@ const positionLabels=edge=>verticalDock(edge)?[t('垂直位置','Vertical positi
   [t('水平位置','Horizontal position'),t('左偏移','Left offset'),t('右偏移','Right offset')];
 const edgeOffsetLabel=edge=>edge==='bottom'?t('距底部上移','Raise from bottom'):t('距屏幕边缘','Distance from edge');
 
+function trayState(dock) {
+  const native = dock.nativeSystemPanel || dock.nativeSystemTray;
+  const active = (dock.embedTrayInControlCenter ?? true) && !native;
+  const arrow = dock.showNotificationArea !== false;
+  const providers = [
+    dock.nativeSystemPanel && t('Windows 快速设置','Windows Quick Settings'),
+    dock.nativeSystemTray && t('Windows 托盘','Windows tray'),
+  ].filter(Boolean).join(t('和',' and '));
+  const preference = arrow ? t('显示 ^','show ^') : t('隐藏 ^','hide ^');
+  const saved = (dock.embedTrayInControlCenter ?? true) ? t('开启','on') : t('关闭','off');
+  const reason = native
+    ? t(`已选择${providers}，暂不能内嵌。内嵌偏好保留为「${saved}」，面板和托盘都使用 Smooth 时生效。`,
+        `${providers} selected. Embedding is unavailable until both use Smooth. Saved preference: ${saved}.`)
+    : active
+      ? t('后台应用已内嵌到 Smooth 控制中心，Dock 暂时隐藏 ^。关闭内嵌后恢复原选择。',
+          'Background apps are embedded in Smooth Control Center. Dock hides ^ until embedding is off.')
+      : t('内嵌已关闭。开启后，后台应用移到 Smooth 控制中心，Dock 暂时隐藏 ^。',
+          'Embedding is off. Enabling it moves background apps into Smooth Control Center and hides ^.');
+  return {active, blocked: !!native, text: reason + t(` 后台应用偏好为「${preference}」。`,` Background apps preference: ${preference}.`)};
+}
+
 export function dockPage(state,tab='dock') {
   if(tab==='launchpad')tab='settings';
   if(!['dock','settings','details'].includes(tab))tab='dock';
@@ -269,12 +291,13 @@ export function dockPage(state,tab='dock') {
   const launchpadLabel=t('启用应用','Enable Apps');
   const launchpadEnabled=state.dock.launchpadEnabled??true;
   const launchpadDisabled=disabled||!launchpadEnabled;
+  const tray=trayState(state.dock);
   const appearance=rows=>settingsGroup(rows,t('尺寸','Size'));
   const positionMode=state.dock.positionMode??'center';
   const edge=state.dock.edge??'bottom';
   const [positionLabel,firstOffset,lastOffset]=positionLabels(edge);
   const positionOptions=[['center',t('居中','Center')],['left',firstOffset],['right',lastOffset]];
-  const mainBody=
+  const layout=
     appearance(`<div class="setting-row">${rangeControl('dock-icon-scale',t('图标大小','Icon size'),state.dock.iconScale,50,120,'%',disabled)}</div>`+
     `<div class="setting-row">${rangeControl('dock-icon-spacing',t('图标间距','Icon spacing'),state.dock.iconSpacing??10,4,24,' px',disabled)}</div>`)+
     settingsGroup(`<div class="setting-row"><label for="dock-edge">${t('Dock栏位置','Dock position')}</label><select id="dock-edge" aria-label="${t('Dock栏位置','Dock position')}" ${disabled?'disabled':''}>${dockEdges().map(([value,label])=>`<option value="${value}" ${edge===value?'selected':''}>${label}</option>`).join('')}</select></div>`+
@@ -287,37 +310,65 @@ export function dockPage(state,tab='dock') {
     `<p data-dock-screen-unavailable ${disconnected(state.dock)?'':'hidden'}>${t('所选屏幕未连接，暂在主屏显示','The selected screen is disconnected. Showing on the primary screen for now.')}</p>`+
     `<div class="setting-row dock-display-row"><span id="dock-layer-label">${t('显示层级','Display layer')}</span><div class="island-appearance__segments" role="group" aria-labelledby="dock-layer-label">${[['desktop',t('桌面层','Desktop layer')],['above',t('智能隐藏','Auto-hide')]].map(([value,label])=>
       `<button type="button" data-dock-layer="${value}" aria-pressed="${(state.dock.topmost?'above':'desktop')===value}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div></div>`+
+    `<div class="setting-row"><label>${t('运行区','Running apps')}</label>${toggle(state.dock.showRunning??true,t('运行区','Running apps'),'dock-show-running',disabled)}</div>`+
+    `<div class="setting-row dock-display-row" data-dock-running-style${state.dock.showRunning===false?' hidden':''}><span id="dock-running-style-label">${t('显示方式','Display style')}</span><div class="island-appearance__segments" role="group" aria-labelledby="dock-running-style-label">${[[false,t('图标','Icon')],[true,t('预览','Preview')]].map(([preview,label])=>
+      `<button type="button" data-dock-running-preview="${preview}" aria-pressed="${preview===(state.dock.runningPreview??false)}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div></div>`,t('显示','Display'));
+  const start=settingsGroup(
     `<div class="setting-row"><label>${t('开始菜单','Start menu')}</label>${toggle(state.dock.showStartMenu??true,t('开始菜单','Start menu'),'dock-show-start-menu',disabled)}</div>`+
     `<div class="setting-row dock-display-row" data-dock-start-action-row><span class="setting-row__label"><span id="dock-start-action-label">${t('开始按钮行为','Start button action')}</span><small>${t('选择 Smooth 后，单按 Win 也打开新版开始菜单。其他选项保留系统 Win 键行为。组合键不变。','Smooth also opens when you press Win alone. Other options keep Windows Start on Win. Shortcuts stay the same.')}</small></span><div class="island-appearance__segments" role="group" aria-labelledby="dock-start-action-label">${[['smooth',t('Smooth 开始','Smooth Start')],['windows',t('系统开始','Windows Start')],['launchpad',t('应用启动台','Apps')]].map(([value,label])=>
       `<button type="button" data-dock-start-action="${value}" aria-pressed="${(state.dock.startMenuAction??'smooth')===value}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div></div>`+
+    `<div class="hd-related"><strong>${t('启动台','Launchpad')}</strong>
+      <p>${t('显示桌面图标，以及你在启动台手动添加的文件和文件夹。','Includes desktop icons and files and folders added manually in Launchpad.')}</p>
+      <button type="button" data-setting-link="applicationSettings.launchpadHotkey">${t('启动台热键','Launchpad hotkey')} →</button></div>
+    <div class="setting-row"><label>${launchpadLabel}</label>${toggle(launchpadEnabled,launchpadLabel,'dock-launchpad-enabled',disabled)}</div>`+
+    `<div class="setting-row dock-display-row"><span id="dock-launchpad-theme-label">${t('应用主题','Apps theme')}</span><div class="island-appearance__segments" id="dock-launchpad-theme" role="group" aria-labelledby="dock-launchpad-theme-label">${[['dark',t('深色','Dark')],['transparent',t('透明','Transparent')]].map(([value,label])=>
+      `<button type="button" data-dock-launchpad-theme="${value}" aria-pressed="${(state.dock.launchpadTheme??'dark')===value}" ${launchpadDisabled?'disabled':''}>${label}</button>`).join('')}</div></div>`+
+    `<div class="setting-row">${rangeControl('dock-launchpad-scale',t('应用面板大小','Apps size'),state.dock.launchpadScale??100,60,140,'%',launchpadDisabled)}</div>`+
+    `<div class="setting-row">${rangeControl('dock-launchpad-icon-scale',t('应用图标大小','Apps icon size'),state.dock.launchpadIconScale??100,50,120,'%',launchpadDisabled)}</div>`,t('开始与启动台','Start and Launchpad'));
+  const motion=
+    settingsGroup(`<div class="setting-row"><label>${t('启用唤出','Enable summon')}</label>${toggle(state.dock.summonEnabled,t('Dock 栏唤出','Summon Dock'),'dock-summon-enabled',disabled)}</div>`+
+    summonShortcutRow(state)+
     `<div class="setting-row dock-display-row" data-dock-bounce-row><span class="setting-row__label"><span id="dock-bounce-label">${t('动画弹性','Animation bounce')}</span><small>${t('作用于开始、启动台、收纳、控制中心等 Smooth 弹窗。','Applies to Start, Launchpad, groups, Control Center and other Smooth popups.')}</small></span><div class="island-appearance__segments" id="dock-bounce" role="group" aria-labelledby="dock-bounce-label">${bounceOptions().map(([value,label])=>
-      `<button type="button" data-dock-bounce="${value}" aria-pressed="${(state.dock.bounce??dockBounceDefault)===value}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div></div>`+
-    `<div class="setting-row"><label>${t('运行区','Running apps')}</label>${toggle(state.dock.showRunning??true,t('运行区','Running apps'),'dock-show-running',disabled)}</div>`+
-    `<div class="setting-row dock-display-row" data-dock-running-style${state.dock.showRunning===false?' hidden':''}><span id="dock-running-style-label">${t('显示方式','Display style')}</span><div class="island-appearance__segments" role="group" aria-labelledby="dock-running-style-label">${[[false,t('图标','Icon')],[true,t('预览','Preview')]].map(([preview,label])=>
-      `<button type="button" data-dock-running-preview="${preview}" aria-pressed="${preview===(state.dock.runningPreview??false)}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div></div>`+
-    (systemTrayAvailable?`<div class="setting-row"><label>${t('控制中心入口','Control Center')}</label>${toggle(state.dock.systemTray,t('控制中心入口','Control Center'),'dock-system-tray',disabled)}</div>`:'')+
-    `<div class="setting-row"><label>${t('后台应用','Background apps')}</label>${toggle(state.dock.showNotificationArea??true,t('后台应用','Background apps'),'dock-show-notification-area',disabled)}</div>`+
-    `<div class="setting-row"><label>${t('使用 Windows 原生系统托盘','Use Windows system tray')}<br><small>${t('点击 Dock 上的箭头，用 Windows 查看后台应用图标','Open background app icons in Windows from the Dock arrow')}</small></label>${toggle(state.dock.nativeSystemTray??false,t('使用 Windows 原生系统托盘','Use Windows system tray'),'nativeSystemTray',disabled)}</div>`+
-    `<div class="setting-row"><label>${t('使用 Windows 原生控制中心','Use Windows Quick Settings')}<br><small>${t('按 Win+A 或点击网络、音量和电池图标，打开 Windows 快速设置','Press Win+A or select network, volume or battery to open Windows Quick Settings')}</small></label>${toggle(state.dock.nativeSystemPanel??false,t('使用 Windows 原生控制中心','Use Windows Quick Settings'),'nativeSystemPanel',disabled)}</div>`+
-    `<div class="setting-row"><label>${t('状态栏网络（Wi-Fi/以太网）','Status network (Wi-Fi/Ethernet)')}</label>${toggle(state.dock.showStatusNetwork??true,t('状态栏网络','Status network'),'dock-show-status-network',disabled)}</div>`+
-    `<div class="setting-row"><label>${t('状态栏音量（滚轮调节）','Status volume (scroll wheel)')}</label>${toggle(state.dock.showStatusVolume??true,t('状态栏音量','Status volume'),'dock-show-status-volume',disabled)}</div>`+
-    `<div class="setting-row"><label>${t('状态栏电池百分比','Status battery')}</label>${toggle(state.dock.showStatusBattery??true,t('状态栏电池百分比','Status battery'),'dock-show-status-battery',disabled)}</div>`+
-    `<div class="setting-row"><label>${t('输入法指示','IME indicator')}</label>${toggle(state.dock.showImeIndicator??true,t('输入法指示','IME indicator'),'dock-show-ime-indicator',disabled)}</div>`+
-    `<div class="setting-row"><label>${t('时间与通知中心','Clock & notifications')}</label>${toggle(state.dock.showClock??true,t('时间与通知中心','Clock & notifications'),'dock-show-clock',disabled)}</div>`,t('显示','Display'))+
+      `<button type="button" data-dock-bounce="${value}" aria-pressed="${(state.dock.bounce??dockBounceDefault)===value}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div></div>`,t('唤出与动效','Summon and motion'));
+  const look=
     settingsGroup(`<div class="setting-row dock-material-row"><span class="setting-row__label" id="dock-material-label">${materialLabel}</span><div class="island-appearance__segments" id="dock-material" role="group" aria-labelledby="dock-material-label">${materials().map(([value,label])=>
-      `<button type="button" data-dock-material="${value}" aria-pressed="${state.dock.material===value}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div></div>`,t('材质','Material'))+
+      `<button type="button" data-dock-material="${value}" aria-pressed="${state.dock.material===value}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div></div>`,t('外观','Appearance'))+
     glassSettingsSection('dock')+
     settingsGroup(`<div class="setting-row"><label>${reflectionLabel}</label>${toggle(state.dock.reflection,reflectionLabel,'dock-reflection',disabled)}</div>`+
     `<div class="setting-row">${rangeControl('dock-reflection-ratio',t('倒影比例','Reflection ratio'),state.dock.reflectionRatio??dockReflectionDefaults.reflectionRatio,0,100,'%',reflectionDisabled)}</div>`+
     `<div class="setting-row">${rangeControl('dock-reflection-transparency',t('透明度比例','Transparency'),state.dock.reflectionTransparency??dockReflectionDefaults.reflectionTransparency,0,100,'%',reflectionDisabled)}</div>`,reflectionLabel)+
-    settingsGroup(`<div class="setting-row"><label>${launchpadLabel}</label>${toggle(launchpadEnabled,launchpadLabel,'dock-launchpad-enabled',disabled)}</div>`+
-    `<div class="setting-row dock-display-row"><span id="dock-launchpad-theme-label">${t('应用主题','Apps theme')}</span><div class="island-appearance__segments" id="dock-launchpad-theme" role="group" aria-labelledby="dock-launchpad-theme-label">${[['dark',t('深色','Dark')],['transparent',t('透明','Transparent')]].map(([value,label])=>
-      `<button type="button" data-dock-launchpad-theme="${value}" aria-pressed="${(state.dock.launchpadTheme??'dark')===value}" ${launchpadDisabled?'disabled':''}>${label}</button>`).join('')}</div></div>`+
-    `<div class="setting-row">${rangeControl('dock-launchpad-scale',t('应用面板大小','Apps size'),state.dock.launchpadScale??100,60,140,'%',launchpadDisabled)}</div>`+
-    `<div class="setting-row">${rangeControl('dock-launchpad-icon-scale',t('应用图标大小','Apps icon size'),state.dock.launchpadIconScale??100,50,120,'%',launchpadDisabled)}</div>`,t('应用','Apps'))+
-    settingsGroup(`<div class="setting-row"><label>${t('启用唤出','Enable summon')}</label>${toggle(state.dock.summonEnabled,t('Dock 栏唤出','Summon Dock'),'dock-summon-enabled',disabled)}</div>`+
-    summonShortcutRow(state),t('Dock 栏唤出','Summon Dock'))+
+    `<p class="hd-reset-note">${t('恢复 Dock 布局、材质、倒影、开始与启动台、弹性和部分控制中心设置。保留固定项目和唤出快捷键。','Restore Dock layout, material, reflection, Start, Launchpad, bounce and some Control Center settings. Pins and the summon shortcut are kept.')}</p>`+
     settingsReset('dock-reset',disabled,{currentStyle:true});
+  const panel=settingsGroup(
+    (systemTrayAvailable?`<div class="setting-row"><label>${t('控制中心入口','Control Center')}</label>${toggle(state.dock.systemTray,t('控制中心入口','Control Center'),'dock-system-tray',disabled)}</div>`:'')+
+    `<div class="hd-related" data-control-center><strong>${t('控制中心与状态胶囊','Control Center and status capsule')}</strong>
+      <p data-tray-explanation id="tray-explanation" role="status">${tray.text}</p>
+      <button type="button" data-setting-link="dock.nativeSystemPanel">${t('面板','Panel')} →</button>
+      <button type="button" data-setting-link="dock.nativeSystemTray">${t('托盘','Tray')} →</button>
+      <button type="button" data-setting-link="dock.embedTrayInControlCenter">${t('内嵌','Embedding')} →</button>
+      <button type="button" data-setting-link="dock.showNotificationArea">${t('后台应用','Background apps')} →</button></div>`+
+    `<div class="setting-row"><label>${t('后台应用','Background apps')}<br><small data-dock-notification-area-hint${tray.active?'':' hidden'}>${t('系统托盘内嵌于控制中心期间自动隐藏“^”箭头，关闭后恢复原选择','The ^ chevron is automatically hidden while System Tray is embedded in Control Center, and follows your preference when embedding is off')}</small></label>${toggle(state.dock.showNotificationArea??true,t('后台应用','Background apps'),'dock-show-notification-area',disabled||tray.active)}</div>`+
+    `<div class="setting-row"><label>${t('使用 Windows 原生系统托盘','Use Windows system tray')}<br><small>${t('点击 Dock 上的箭头，用 Windows 查看后台应用图标','Open background app icons in Windows from the Dock arrow')}</small></label>${toggle(state.dock.nativeSystemTray??false,t('使用 Windows 原生系统托盘','Use Windows system tray'),'nativeSystemTray',disabled)}</div>`+
+    `<div class="setting-row"><label>${t('使用 Windows 原生控制中心','Use Windows Quick Settings')}<br><small>${t('按 Win+A 或点击网络、音量和电池图标，打开 Windows 快速设置','Press Win+A or select network, volume or battery to open Windows Quick Settings')}</small></label>${toggle(state.dock.nativeSystemPanel??false,t('使用 Windows 原生控制中心','Use Windows Quick Settings'),'nativeSystemPanel',disabled)}</div>`+
+    `<div class="setting-row"><label>${t('控制中心内嵌系统托盘','Embed System Tray in Control Center')}<br><small>${t('在 Smooth 控制中心底部直接显示后台应用图标（仅使用 Smooth 控制中心与托盘时生效）','Show background app icons inside the Smooth Control Center (requires Smooth Control Center and Tray)')}</small></label>${toggle(state.dock.embedTrayInControlCenter??true,t('控制中心内嵌系统托盘','Embed System Tray in Control Center'),'embedTrayInControlCenter',disabled||tray.blocked)}</div>`,t('面板与托盘','Panel and tray'));
+  const capsule=settingsGroup(
+    `<div class="setting-row"><label>${t('状态栏网络（Wi-Fi/以太网）','Status network (Wi-Fi/Ethernet)')}</label>${toggle(state.dock.showStatusNetwork??true,t('状态栏网络','Status network'),'dock-show-status-network',disabled)}</div>`+
+    `<div class="setting-row"><label>${t('状态栏音量（滚轮调节）','Status volume (scroll wheel)')}</label>${toggle(state.dock.showStatusVolume??true,t('状态栏音量','Status volume'),'dock-show-status-volume',disabled)}</div>`+
+    `<div class="setting-row"><label>${t('状态栏电池百分比','Status battery')}</label>${toggle(state.dock.showStatusBattery??true,t('状态栏电池百分比','Status battery'),'dock-show-status-battery',disabled)}</div>`+
+    `<div class="setting-row"><label>${t('输入法指示','IME indicator')}</label>${toggle(state.dock.showImeIndicator??true,t('输入法指示','IME indicator'),'dock-show-ime-indicator',disabled)}</div>`+
+    `<div class="setting-row"><label>${t('时间与通知中心','Clock & notifications')}</label>${toggle(state.dock.showClock??true,t('时间与通知中心','Clock & notifications'),'dock-show-clock',disabled)}</div>`+
+    `<div class="hd-related"><p>${t('在 Smooth 面板内排列托盘图标、管理设备或开启勿扰与专注。点击时间查看通知历史。','Reorder tray icons, manage devices or enable Focus and Do Not Disturb in Smooth. Select the clock for notification history.')}</p>
+      <button type="button" data-view="notifications">${t('通知与提醒','Notifications & alerts')} →</button></div>`,t('状态胶囊','Status capsule'));
+  const mainBody=
+    `<nav class="hd-section-links" aria-label="${title}">
+      <button type="button" data-setting-link="dock.iconScale">${t('布局与显示','Layout and display')}</button>
+      <button type="button" data-setting-link="dock.showStartMenu">${t('开始与启动台','Start and Launchpad')}</button>
+      <button type="button" data-setting-link="dock.summonEnabled">${t('唤出与动效','Summon and motion')}</button>
+      <button type="button" data-setting-link="dock.material">${t('外观','Appearance')}</button>
+      <button type="button" data-setting-link="dock.systemTray">${t('控制中心','Control Center')} →</button>
+    </nav><h2 class="hd-section-title">${t('布局与显示','Layout and display')}</h2>`+
+    layout+start+motion+look+
+    `<h2 class="hd-section-title">${t('控制中心','Control Center')}</h2>`+panel+capsule;
   const body=tab==='details'?
     `<div class="settings-details"><h3>${t('功能说明','About the Dock')}</h3>`+
     `<p>${t('应用显示桌面上的图标（桌面本身不变），可以搜索，也可以用“添加”加入文件和文件夹。将运行区图标拖过分隔线，松开即可固定到应用区的对应位置。也可以右键固定或移除图标。','Apps shows your desktop icons (the desktop itself is unchanged); search them or use Add for files and folders. Drag a running app across the divider and drop it where you want to pin it. You can also right-click to pin or unpin.')}</p></div>`:
@@ -427,15 +478,22 @@ export function syncDockControls(root,state) {
     button.classList.toggle('checked',state.dock.systemTray);
     button.setAttribute('aria-checked',String(state.dock.systemTray));syncSettingsControlBusy(button,disabled);
   });
+  const tray=trayState(state.dock);
+  const explanation=root.querySelector('[data-tray-explanation]');
+  if(explanation && explanation.textContent!==tray.text)explanation.textContent=tray.text;
+  root.querySelectorAll('[data-action="dock-show-notification-area"],[data-action="embedTrayInControlCenter"]')
+    .forEach(button=>button.setAttribute('aria-describedby','tray-explanation'));
+  root.querySelectorAll('[data-dock-notification-area-hint]').forEach(hint=>{hint.hidden=!tray.active;});
   root.querySelectorAll('[data-action="dock-show-notification-area"]').forEach(button=>{
     const shown=state.dock.showNotificationArea??true;
     button.classList.toggle('checked',shown);
-    button.setAttribute('aria-checked',String(shown));syncSettingsControlBusy(button,disabled);
+    button.setAttribute('aria-checked',String(shown));syncSettingsControlBusy(button,disabled||tray.active);
   });
-  root.querySelectorAll('[data-action="nativeSystemPanel"],[data-action="nativeSystemTray"]').forEach(button=>{
-    const enabled=state.dock[button.dataset.action]??false;
+  root.querySelectorAll('[data-action="nativeSystemPanel"],[data-action="nativeSystemTray"],[data-action="embedTrayInControlCenter"]').forEach(button=>{
+    const enabled=state.dock[button.dataset.action]??(button.dataset.action==='embedTrayInControlCenter');
+    const unavailable=button.dataset.action==='embedTrayInControlCenter' && tray.blocked;
     button.classList.toggle('checked',enabled);
-    button.setAttribute('aria-checked',String(enabled));syncSettingsControlBusy(button,disabled);
+    button.setAttribute('aria-checked',String(enabled));syncSettingsControlBusy(button,disabled||unavailable);
   });
   for(const [action,key] of [['dock-show-status-network','showStatusNetwork'],['dock-show-status-volume','showStatusVolume'],['dock-show-status-battery','showStatusBattery']]) {
     root.querySelectorAll(`[data-action="${action}"]`).forEach(button=>{

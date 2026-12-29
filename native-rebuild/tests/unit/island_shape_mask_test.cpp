@@ -9,6 +9,7 @@
 #include <iterator>
 #include <limits>
 #include <string>
+#include <vector>
 
 using lume::platform::windows::IslandShapeMask;
 using lume::platform::windows::WidgetBitmap;
@@ -197,6 +198,35 @@ void SeparatedEdgeBoundaries() {
         }
     std::cout << "Separated-edge guard equality: " << cases << " geometries\n";
 }
+void StridedBacking() {
+    IslandShapeMask mask;
+    const auto source = Content(197.375f, 42.75f, 0, 0);
+    const unsigned w = source.width, h = source.height;
+    constexpr std::uint32_t sentinel = 0xabcdef12u;
+    const auto untouched = [sentinel](std::uint32_t pixel) { return pixel == sentinel; };
+    for (const float mix : {0.f, .45f, 1.f}) {
+        auto expected = source;
+        Check(mask.Apply(expected, 197.375f, 42.75f, 21.f, mix, 1.25f, true), "packed reference mask");
+        for (const auto stride : {w + 71, w + 3, w + 3}) {
+            std::vector<std::uint32_t> pixels(stride * (h + 1), sentinel);
+            for (unsigned y = 0; y < h; ++y)
+                std::copy_n(source.pixels.data() + y * w, w, pixels.data() + y * stride);
+            Check(mask.ApplyStrided(pixels.data(), stride, w, h, 197.375f, 42.75f, 21.f, mix, 1.25f, true),
+                  "mask accepts larger backing stride");
+            for (unsigned y = 0; y < h; ++y) {
+                const auto* row = pixels.data() + y * stride;
+                Check(std::equal(row, row + w, expected.pixels.data() + y * w), "strided live pixels match packed");
+                Check(std::all_of(row + w, row + stride, untouched), "padding intact");
+            }
+            Check(std::all_of(pixels.begin() + stride * h, pixels.end(), untouched),
+                  "row below live area intact");
+        }
+    }
+    auto invalid = source;
+    for (const auto stride : {w - 1, 16777216u})
+        Check(!mask.ApplyStrided(invalid.pixels.data(), stride, w, h, 197.f, 42.f, 21.f, 1.f, 1.f) &&
+              invalid.pixels == source.pixels, "reject short or oversized stride before writing");
+}
 void OverlappingCornerFallback() {
     IslandShapeMask mask;
     auto actual = Content(20, 40, 2, 2);
@@ -275,7 +305,7 @@ void Benchmark() {
 }
 int main() {
     Equivalence(); FractionalEdges(); SmallFractionalEdges(); SeparatedEdgeBoundaries();
-    OverlappingCornerFallback(); RandomGeometryEquivalence(); CacheLifecycle(); Benchmark();
+    StridedBacking(); OverlappingCornerFallback(); RandomGeometryEquivalence(); CacheLifecycle(); Benchmark();
     std::cout << "island shape mask failures=" << failures << '\n';
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

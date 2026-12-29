@@ -6,6 +6,7 @@
 #include "platform/windows/material/acrylic_background.h"
 #include "platform/windows/dock/launchpad_background.h"
 #include "platform/windows/widget_ui/windows_theme.h"
+#include "platform/windows/widget_ui/display_layout_memory.h"
 #include "platform/windows/dock/launchpad_window.h"
 #include "platform/windows/dock/dock_popup_bounds.h"
 #include "platform/windows/widget_ui/window_layer_policy.h"
@@ -40,6 +41,7 @@ constexpr const wchar_t* DragGhostClass = L"LumeLaunchpadDragIcon";
 constexpr UINT DesktopChanged = WM_APP + 0x7a1, PresentSearchMessage = WM_APP + 0x7a2, FrameMessage = WM_APP + 0x7a5,
               RewarmMessage = WM_APP + 0x7a6;
 constexpr UINT_PTR CaretTimer = 0x7a3, RefreshTimer = 0x7a4, SearchTimer = 0x7a7;
+constexpr UINT_PTR DisplayTimer = 0x7a8;
 // The live search field, whose first paint costs about a frame, takes over
 // only once the opened panel has been still for a moment.
 constexpr double SearchSettleSeconds = .12;
@@ -514,7 +516,7 @@ struct LaunchpadWindow::Impl {
     // icons fade in before the glass. After each close the glass is released
     // and prepared again on the hidden window, as before the first open.
     bool rewarm = false;
-    RECT lastDock{};
+    RECT dockWork{}, suggestedDisplayBounds{};
     // Dragging (indices into `shown`).
     int pressed = -1, dragged = -1, drop = -1;
     bool outside = false;  // the dragged item is over the Dock
@@ -1156,14 +1158,42 @@ struct LaunchpadWindow::Impl {
         return ports.dropPaths ? ports.dropPaths(paths) : false;
     }
     dock::Edge dockEdge = dock::Edge::Bottom;
-    bool Geometry(RECT dockBounds){
+    bool Geometry(RECT dockBounds, HMONITOR targetMonitor = nullptr){
         MONITORINFO info{};
         info.cbSize = sizeof(info);
-        if (!GetMonitorInfoW(MonitorFromRect(&dockBounds, MONITOR_DEFAULTTOPRIMARY), &info)) return false;
-        if (!visible&&!closing) SetWindowPos(window, nullptr, info.rcWork.left, info.rcWork.top, 1, 1, SWP_NOACTIVATE | SWP_NOZORDER);
-        dpi = GetDpiForWindow(window);
-        if (!dpi) dpi = 96;
-        const auto px = [&](float dip) { return static_cast<int>(std::lround(dip * static_cast<float>(dpi) / 96)); };
+        const bool refit = targetMonitor != nullptr;
+        if (!targetMonitor) targetMonitor = MonitorFromRect(&dockBounds, MONITOR_DEFAULTTOPRIMARY);
+        if (!GetMonitorInfoW(targetMonitor, &info)) return false;
+        const unsigned nextDpi = EffectiveDpiForMonitor(targetMonitor);
+        if (refit && !IsRectEmpty(&dockWork) && !IsRectEmpty(&dockBounds)) {
+            // Keep the launch icon's DIP offset from the centre of its Dock edge.
+            const auto origin = [this](RECT work) -> POINT {
+                return {dockEdge == dock::Edge::Left ? work.left : dockEdge == dock::Edge::Right ? work.right : (work.left + work.right) / 2,
+                        dockEdge == dock::Edge::Top ? work.top : dockEdge == dock::Edge::Bottom ? work.bottom : (work.top + work.bottom) / 2};
+            };
+            const auto from = origin(dockWork), to = origin(info.rcWork);
+            const auto scale = [&](LONG offset) { return MulDiv(offset, static_cast<int>(nextDpi), static_cast<int>(dpi)); };
+            dockBounds = {to.x + scale(dockBounds.left - from.x), to.y + scale(dockBounds.top - from.y),
+                          to.x + scale(dockBounds.right - from.x), to.y + scale(dockBounds.bottom - from.y)};
+        }
+        const auto applyGeometry = [&](RECT bounds) {
+            final = bounds;
+            width = static_cast<float>(bounds.right - bounds.left) * 96 / nextDpi;
+            height = static_cast<float>(bounds.bottom - bounds.top) * 96 / nextDpi;
+            dockWork = info.rcWork;
+            dockAnchor = dockBounds;
+            if (dpi == nextDpi) return;
+            dpi = nextDpi;
+            searchDpi = 0;
+            searchFrame.reset();
+            lastPresentedKey.clear();
+            canvas.reset();
+            animationCanvas.reset();
+            collectionSharp.reset();
+            collectionBackground.reset();
+            motion.clear();
+        };
+        const auto px = [&](float dip) { return static_cast<int>(std::lround(dip * static_cast<float>(nextDpi) / 96)); };
         const int workWidth = info.rcWork.right - info.rcWork.left;
         const int gap = px(16);
         if (dockEdge != dock::Edge::Bottom) {
@@ -1173,10 +1203,7 @@ struct LaunchpadWindow::Impl {
             const LONG h = Full() ? maxHeight : std::min<LONG>(maxHeight - px(16), px(compact ? 400.f : PreferredHeight * panelScale / 100.f));
             if (w < px(compact ? 280.f : 480.f) || h < px(compact ? 280.f : 320.f)) return false;
             const POINT origin = DockPopupOrigin(inside, dockBounds, dockEdge, w, h);
-            final = {origin.x, origin.y, origin.x + w, origin.y + h};
-            width = static_cast<float>(w) * 96 / dpi;
-            height = static_cast<float>(h) * 96 / dpi;
-            dockAnchor = dockBounds;
+            applyGeometry({origin.x, origin.y, origin.x + w, origin.y + h});
             return true;
         }
         const int below = dockBounds.bottom > dockBounds.top ? dockBounds.top - gap : info.rcWork.bottom - gap;
@@ -1185,10 +1212,8 @@ struct LaunchpadWindow::Impl {
             // the Dock still hands it over.
             const int bottom = std::min(static_cast<int>(info.rcWork.bottom), below + gap / 2);
             if (bottom - info.rcWork.top < px(320.f) || workWidth < px(480.f)) return false;
-            final = {info.rcWork.left, info.rcWork.top, info.rcWork.right, bottom};
-            width = static_cast<float>(workWidth) * 96 / dpi;
-            height = static_cast<float>(bottom - info.rcWork.top) * 96 / dpi;
-            dockAnchor=dockBounds;return true;
+            applyGeometry({info.rcWork.left, info.rcWork.top, info.rcWork.right, bottom});
+            return true;
         }
         const int w = std::min(px(compact ? 390.f : PreferredWidth*static_cast<float>(panelScale)/100), workWidth - px(40));
         const int h = std::min(px(compact ? 400.f : PreferredHeight*static_cast<float>(panelScale)/100), static_cast<int>(below - info.rcWork.top - gap));
@@ -1200,10 +1225,36 @@ struct LaunchpadWindow::Impl {
                          static_cast<int>(info.rcWork.right) - w - px(12))
             : info.rcWork.left + (workWidth - w) / 2;
         const int y = std::max(static_cast<int>(info.rcWork.top) + gap, below - h);
-        final = {x, y, x + w, y + h};
-        width = static_cast<float>(w) * 96 / dpi;
-        height = static_cast<float>(h) * 96 / dpi;
-        dockAnchor=dockBounds;return true;
+        applyGeometry({x, y, x + w, y + h});
+        return true;
+    }
+    void RefitDisplay() {
+        if (!visible || closing) return;
+        const auto monitor = IsRectEmpty(&suggestedDisplayBounds)
+            ? MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST)
+            : MonitorFromRect(&suggestedDisplayBounds, MONITOR_DEFAULTTONEAREST);
+        suggestedDisplayBounds = {};
+        const auto oldDpi = dpi;
+        const RECT previous = final;
+        if (!Geometry(dockAnchor, monitor)) {
+            Hide();
+            Finish();
+            return;
+        }
+        if (oldDpi == dpi && EqualRect(&previous, &final)) return;
+        page = std::clamp(page, 0, Pages() - 1);
+        if (GetCapture() == window) ReleaseCapture();
+        collectionSharp.reset();
+        collectionBackground.reset();
+        timeline.clear();
+        timelineSprings.clear();
+        motion.clear();
+        hoverKind = HitKind::None;
+        hover = pressed = -1;
+        if (renameTile) PositionRename();
+        else PositionSearch();
+        Settle();
+        if (ports.pageChanged) ports.pageChanged();
     }
     bool SetAppearance(int nextPanel,int nextIcon){
         if(nextPanel<dock::MinLaunchpadScale||nextPanel>dock::MaxLaunchpadScale||
@@ -1246,7 +1297,6 @@ struct LaunchpadWindow::Impl {
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
         reducedMotion = !animate;
         if(!Geometry(dockBounds))return false;
-        lastDock = dockBounds;
         if (!prepareOnly && !transparent && !acrylic) rewarm = false;
         // Never keep software RGBA buffers warm while hidden; only detach/free cleanly on hide.
         rewarm = false;
@@ -1371,6 +1421,7 @@ struct LaunchpadWindow::Impl {
         dock_sources::StopWatching(watch);
         watch = 0;
         if (window) KillTimer(window, RefreshTimer);
+        if (window) KillTimer(window, DisplayTimer);
         if (reducedMotion || !window) Finish();
         else Animate();
         if (ports.visibility) ports.visibility();
@@ -2758,6 +2809,11 @@ struct LaunchpadWindow::Impl {
             if (!w && self->visible && !self->modal) self->Hide();
             return 0;
         case WM_TIMER:
+            if (w == DisplayTimer) {
+                KillTimer(hwnd, DisplayTimer);
+                self->RefitDisplay();
+                return 0;
+            }
             if (w == SearchTimer) {
                 KillTimer(hwnd, SearchTimer);
                 self->searchTimerPending = false;
@@ -3073,7 +3129,12 @@ struct LaunchpadWindow::Impl {
             return 0;
         case WM_DISPLAYCHANGE:
         case WM_DPICHANGED:
-            if (self->visible) { self->Hide(); self->Finish(); }
+            // A layered-window upload can synchronously trigger WM_DPICHANGED.
+            // Wait for the move to finish before querying its destination and repainting.
+            if (self->visible && !self->closing) {
+                self->suggestedDisplayBounds = message == WM_DPICHANGED && l ? *reinterpret_cast<const RECT*>(l) : RECT{};
+                SetTimer(hwnd, DisplayTimer, 100, nullptr);
+            }
             return 0;
         case WM_CLOSE: self->Hide(); return 0;
         case WM_DWMCOLORIZATIONCOLORCHANGED:

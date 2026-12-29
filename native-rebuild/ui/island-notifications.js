@@ -34,6 +34,17 @@ function offWorkStyleField(p){
   return '<label class="in-field"><span>'+label+'</span><select class="in-time" data-island-notification-key="offWorkStyle" aria-label="'+label+'">'+
     [['default',t('默认样式','Default style')],['squidward',t('章鱼哥','Squidward')]].map(([value,name])=>'<option value="'+value+'"'+(p.offWorkStyle===value?' selected':'')+'>'+name+'</option>').join('')+'</select></label>';
 }
+function bubbleModeField(p,disabled){
+  const label=t('通知展示方式','Notification presentation');
+  const options=[
+    ['auto',t('智能分流（推荐）','Smart split (Recommended)')],
+    ['island',t('优先灵动岛','Prefer Dynamic Island')],
+    ['smooth',t('优先 Smooth 气泡','Prefer Smooth bubbles')],
+  ];
+  const hint=t('智能分流优先在 Dock 状态胶囊显示系统通知和消息，关怀、天气、电量、计时和用量优先使用灵动岛。','Smart split prefers the Dock capsule for system alerts and messages, and the island for care, weather, battery, timers and usage.');
+  return '<div class="in-row-shell" data-island-notification-row="notificationBubbleMode"><div class="in-row"><span class="in-icon in-icon--update" aria-hidden="true">'+icons.bell+'</span><div class="in-row__text"><span class="in-row__label">'+label+'</span><small>'+hint+'</small></div><div class="in-row__controls"><select class="in-time" data-island-notification-key="notificationBubbleMode" aria-label="'+h(label)+'"'+disabledAttr(disabled)+'>'+
+    options.map(([value,name])=>'<option value="'+value+'"'+(p.notificationBubbleMode===value?' selected':'')+'>'+name+'</option>').join('')+'</select></div></div></div>';
+}
 const editPanel=(id,body)=>'<div class="in-editor" id="island-notification-editor-'+id+'" data-island-notification-panel="'+id+'" hidden>'+body+'</div>';
 function summary(p,id){
   if(id==='water')return p.waterIntervalMinutes+' '+t('分钟','min')+' · '+p.waterGoal+' '+t('杯 / 天','cups / day');
@@ -94,7 +105,7 @@ function syncConnection(page,state){
     subtitles[1].textContent=weatherEnabled(p)?(r.weather==='island-off'?t('开启灵动岛后开始提醒','Turn on the island to start reminders'):r.weather==='waiting'?t('等待所选城市的最新天气','Waiting for fresh weather for your selected city'):t('根据所选城市的天气变化提醒','Alerts for weather changes in your selected city')):t('天气有变化，出门更从容','Stay a step ahead of changing weather');
   }
 }
-export function islandNotificationsPage(state){
+export function islandNotificationsPage(state,reminderRows){
   const p=preferenceOf(state),disabled=busy(state);
   const waterEditor=editPanel('water',numberField('waterIntervalMinutes',t('提醒间隔','Reminder interval'),t('分钟','min'),p)+numberField('waterGoal',t('每日目标','Daily goal'),t('杯','cups'),p));
   const standEditor=editPanel('stand',numberField('standIntervalMinutes',t('提醒间隔','Reminder interval'),t('分钟','min'),p));
@@ -108,6 +119,23 @@ export function islandNotificationsPage(state){
   return [
     '<div class="island-notifications" data-island-notifications>',
     '<header class="in-page-head"><div><h1 class="settings-component-title">'+t('实时通知','Notifications')+'</h1></div></header>',
+    '<section class="in-module hd-routing">',
+    moduleHead(t('系统通知与展示','System notifications and presentation'),''),
+    '<div class="in-card" data-island-notification-group="takeover">',
+    '<div class="in-row-shell" data-island-notification-row="systemTakeoverEnabled"><div class="in-row"><span class="in-icon in-icon--update" aria-hidden="true">'+icons.bell+'</span><div class="in-row__text"><span class="in-row__label">'+t('接管全部 Windows 系统通知','Take over all Windows notifications')+'</span><small>'+t('默认由 HaloDesk 在本机展示系统通知，关闭接管或退出后恢复系统设置。需要交互按钮的通知可能保留 Windows 横幅。','By default, HaloDesk displays system alerts locally and restores Windows settings on disable or exit. Alerts with required actions may keep their Windows banners.')+'</small></div><div class="in-row__controls">'+switchControl('systemTakeoverEnabled',t('接管全部 Windows 系统通知','Take over all Windows notifications'),p,disabled,true)+'</div></div></div>',
+    bubbleModeField(p,disabled),
+    '</div>',
+    `<div class="hd-related">
+      <p>${t('Dock 隐藏或被遮挡时，智能分流会优先使用可用的灵动岛。选择“优先 Smooth 气泡”时，气泡仍会显示在屏幕工作区内。选择“优先灵动岛”时，灵动岛不可用可改用 Smooth 气泡。',
+        'When the Dock is hidden or covered, Smart split uses Dynamic Island if available. With “Prefer Smooth bubbles”, bubbles still appear in the screen work area. “Prefer Dynamic Island” can fall back to Smooth bubbles.')}</p>
+      <p>${t('Smooth 控制中心打开时优先使用灵动岛，岛不可用时静默。目标屏全屏或无边框全屏、专注、勿扰期间不弹窗。接管的系统通知仍可在时钟页（ClockPage）查看历史。',
+        'While Smooth Control Center is open, alerts use the island or stay silent if unavailable. Fullscreen or borderless fullscreen on the target screen, Focus and Do Not Disturb silence alerts. Captured system alerts can still appear in clock history (ClockPage).')}</p>
+      <button type="button" data-setting-link="dock.showClock">${t('时间与通知中心','Clock & notifications')} →</button>
+    </div></section>
+    <section class="in-module hd-reminders">
+      ${moduleHead(t('键盘与播放','Keyboard and playback'),t('以下两项由灵动岛独立保存，开启灵动岛后显示提醒。','Saved separately by Dynamic Island. Enable the island to see these alerts.'))}
+      ${reminderRows}
+    </section>`,
     '<div class="in-layout"><div class="in-column">',
     '<section class="in-module" data-island-notification-group="care" aria-label="'+t('日常关怀','Daily care')+'">',
     moduleHead(t('日常关怀','Daily care'),''),
@@ -139,14 +167,15 @@ export function islandNotificationsPage(state){
     row({id:'preview',key:'messagePreview',label:t('显示消息摘要','Show message preview'),hint:t('仅对支持内容预览的通知生效，默认关闭','For notifications that support previews; off by default'),group:'messages',p,disabled}),
     '<div class="in-row-shell" data-island-notification-row="messageCooldownSeconds"><div class="in-row"><span class="in-icon in-icon--update" aria-hidden="true">'+icons.bell+'</span><div class="in-row__text"><span class="in-row__label">'+t('提醒冷却','Alert cooldown')+'</span><small>'+t('连续消息防刷屏间隔（1–45 秒）','Gap between repeated alerts (1–45 s)')+'</small></div><div class="in-row__controls"><span class="in-field__input in-row__number"><input type="number" min="1" max="45" step="1" value="'+h(p.messageCooldownSeconds)+'" inputmode="numeric" data-island-notification-key="messageCooldownSeconds" aria-label="'+h(t('提醒冷却','Alert cooldown'))+'"'+disabledAttr(disabled||inactiveKey('messageCooldownSeconds',p))+'><span>'+t('秒','s')+'</span></span></div></div></div>',
     '<div class="in-connection"><span class="in-connection__symbol">'+icons.bell+'</span><div><div class="in-connection__heading"><span>'+t('消息状态','Message status')+'</span><span class="in-state-tag" data-island-notification-connection-tag>'+h(connection(state).tag)+'</span></div><p data-island-notification-connection-text>'+h(connection(state).text)+'</p></div></div></div>',
-    '<div class="in-preview" aria-label="'+t('通知样式示例','Notification appearance example')+'"><div class="in-preview__label"><span>'+t('在灵动岛上','On your island')+'</span><span>'+t('样式预览','Appearance preview')+'</span></div><div class="in-preview__stage"><div class="in-preview__pill"><span class="in-preview__app">'+icons.bell+'</span><div><strong>'+t('有一条新消息','You have a new message')+'</strong><span>'+t('轻点打开对应应用','Open the app with a click')+'</span></div><span class="in-preview__dot"></span></div></div></div></section>',
+    '<div class="in-preview" aria-label="'+t('通知样式示例','Notification appearance example')+'"><div class="in-preview__label"><span>'+t('在灵动岛上','On your island')+'</span><span>'+t('样式示例','Appearance example')+'</span></div><div class="in-preview__stage"><div class="in-preview__pill"><span class="in-preview__app">'+icons.bell+'</span><div><strong>'+t('有一条新消息','You have a new message')+'</strong><span>'+t('轻点打开对应应用','Open the app with a click')+'</span></div><span class="in-preview__dot"></span></div></div></div></section>',
     '</div>',
     '<p class="in-status'+(state.islandNotificationsStatus==='error'?' is-error':'')+'" data-island-notification-status role="status" aria-live="polite"'+(status?'':' hidden')+'>'+h(status)+'</p></div>',
   ].join('');
 }
 export function syncIslandNotifications(root,state){
   const page=root.querySelector('[data-island-notifications]');if(!page)return;
-  syncSettingsPending(page,state.islandNotificationsStatus==='saving');
+  for(const region of page.querySelectorAll('.hd-routing,.in-layout'))
+    syncSettingsPending(region,state.islandNotificationsStatus==='saving');
   const p=preferenceOf(state),saving=busy(state);
   page.querySelectorAll('[data-island-notification-key]').forEach(control=>{
     const key=control.dataset.islandNotificationKey,inactive=saving||inactiveKey(key,p);

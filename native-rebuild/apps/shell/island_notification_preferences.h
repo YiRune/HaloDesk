@@ -32,6 +32,8 @@ struct IslandNotificationSettings {
     bool batteryTieredAlerts = true;
     bool batteryFullEnabled = true;
     bool batteryConnectEnabled = true;
+    bool systemTakeoverEnabled = true;
+    std::string notificationBubbleMode = "auto";
 };
 
 // Page preferences only. Reading or saving these settings never grants access,

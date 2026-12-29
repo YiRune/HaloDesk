@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include <atomic>
 #include <cstdint>
 
 namespace lume::platform::windows::control_center {
@@ -82,6 +83,34 @@ struct NativeFlyoutTransition {
         return unexpectedOverflow || unexpectedQuickSettings;
     }
 };
+
+// Atomically cancels an anchor guard slot only if its target HWND and
+// generation both match, clearing the target via CAS so a concurrently started
+// guard's HWND is never clobbered.
+inline bool CancelAnchorGuardSlot(std::atomic<HWND>& targetSlot,
+                                  std::atomic<std::uint64_t>& generationSlot,
+                                  HWND expectedTarget,
+                                  std::uint64_t& stateGeneration) noexcept {
+    if (!expectedTarget) return false;
+    std::uint64_t expectedGeneration = stateGeneration;
+    if (targetSlot.load(std::memory_order_acquire) != expectedTarget ||
+        !generationSlot.compare_exchange_strong(
+            expectedGeneration, expectedGeneration + 1, std::memory_order_acq_rel)) {
+        return false;
+    }
+    stateGeneration = expectedGeneration + 1;
+    HWND targetToClear = expectedTarget;
+    targetSlot.compare_exchange_strong(
+        targetToClear, nullptr, std::memory_order_acq_rel, std::memory_order_acquire);
+    return true;
+}
+
+inline void ClearAnchorGuardTarget(std::atomic<HWND>& targetSlot, HWND expectedTarget) noexcept {
+    if (!expectedTarget) return;
+    HWND targetToClear = expectedTarget;
+    targetSlot.compare_exchange_strong(
+        targetToClear, nullptr, std::memory_order_acq_rel, std::memory_order_acquire);
+}
 
 // Returns the currently visible native flyouts and their guard generations.
 NativeFlyoutState QueryNativeFlyoutState();

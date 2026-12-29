@@ -273,6 +273,51 @@ void ShellTransitionScenario(){
           "unlocated exclusive game still protects all displays");
     Stop();contextReader={};DestroyWindow(primary);DestroyWindow(secondary);
 }
+void NotificationGateScenario(){
+    using namespace window_layer;
+    const RECT monitor{0,0,1920,1080},other{1920,0,3840,1080};
+    Context state;
+    ApplyForegroundProtection(state,false,QUNS_RUNNING_D3D_FULL_SCREEN);
+    Check(IsMonitorFullscreenOrBorderless(monitor,state)&&IsMonitorFullscreenOrBorderless(other,state),
+          "unlocated exclusive fullscreen protects every monitor");
+    state.fullscreen={monitor};
+    ApplyForegroundProtection(state,false,QUNS_RUNNING_D3D_FULL_SCREEN);
+    Check(IsMonitorFullscreenOrBorderless(monitor,state)&&!IsMonitorFullscreenOrBorderless(other,state),
+          "located exclusive fullscreen is monitor local");
+    for(const DWORD style:{DWORD{0},static_cast<DWORD>(WS_POPUP),static_cast<DWORD>(WS_POPUP|WS_THICKFRAME)}){
+        for(const bool zoomed:{false,true}){
+            Check(ForegroundCoversMonitor({2,2,1918,1078},monitor,zoomed,style,QUNS_BUSY)&&
+                  ForegroundCoversMonitor({-2,-2,1922,1082},monitor,zoomed,style,QUNS_BUSY)&&
+                  !ForegroundCoversMonitor({3,2,1918,1078},monitor,zoomed,style,QUNS_BUSY),
+                  "captionless fullscreen allows at most two pixels of inset");
+        }
+    }
+    state={};
+    state.maximized={monitor};
+    contextReader=[&]{return state;};
+    Check(!IsMonitorFullscreenOrBorderless(monitor),"ordinary maximize alone permits notifications");
+    state.fullscreen={monitor};
+    fullscreenProtection=false;
+    Check(IsMonitorFullscreenOrBorderless(monitor)&&!IsMonitorFullscreenOrBorderless(other),
+          "notifications stay protected even when resident fullscreen hiding is disabled");
+    fullscreenProtection=true;
+    contextReader={};
+
+    MONITORINFO info{sizeof(info)};
+    Check(GetMonitorInfoW(MonitorFromPoint({0,0},MONITOR_DEFAULTTOPRIMARY),&info)!=FALSE,"read private display");
+    const auto game=Make(L"LumeBorderlessOwner",info.rcMonitor,0);
+    const auto popup=Make(L"LumeGameTool",{50,50,240,120},WS_EX_TOOLWINDOW,game);
+    Context owned;
+    CollectBorderlessOwner(owned,popup);
+    Check(game&&popup&&IsMonitorFullscreenOrBorderless(info.rcMonitor,owned),
+          "a small owned tool keeps its borderless game protected");
+    ShowWindow(game,SW_HIDE);
+    owned={};
+    CollectBorderlessOwner(owned,popup);
+    Check(owned.fullscreen.empty(),"hidden owners do not protect unrelated content");
+    DestroyWindow(popup);
+    DestroyWindow(game);
+}
 void MaximizedWorkAreaTransitionScenario(){
     using namespace window_layer;
     // Observed Chromium custom frame: maximized, THICKFRAME, no CAPTION/POPUP.
@@ -295,7 +340,7 @@ void MaximizedWorkAreaTransitionScenario(){
     for(const auto notification:{QUNS_BUSY,QUNS_ACCEPTS_NOTIFICATIONS}){
         for(const auto& bounds:{monitor,workArea,monitor,workArea}){
             apply(bounds,true,observedStyle,notification);
-            Check(next.fullscreen.empty()&&!next.exclusive&&!next.allDisplays,
+            Check(next.fullscreen.empty()&&!next.exclusive&&!next.allDisplays&&!IsMonitorFullscreenOrBorderless(monitor,next),
                   "ordinary maximized full-monitor and work-area frames never create fullscreen protection");
             Check(IsWindowVisible(primary)&&IsWindowVisible(bar)&&IsWindowVisible(secondary)&&IsWindowVisible(island)&&
                   !Suppressed(primary)&&!Suppressed(bar)&&!Suppressed(island),
@@ -692,7 +737,7 @@ int main(){
     wchar_t name[80]{};swprintf_s(name,L"LumeLayerPolicy-%lu",GetCurrentProcessId());
     HDESK desktop=CreateDesktopW(name,nullptr,nullptr,0,GENERIC_ALL,nullptr);
     if(!desktop)return 2;
-    std::thread test([&]{if(!SetThreadDesktop(desktop)){++failures;return;}BalancedGames();FullscreenProtectionDisabled();PopupContentOcclusion();DesktopPeekScenario();BlockedMaterialRestackScenario();ShellTransitionScenario();MaximizedWorkAreaTransitionScenario();FullscreenInputReleaseScenario();Scenario();DesktopRestoreScenario();DesktopMenuScenario();ImmediateRestackScenario();NestedMenuOwnerScenario();MaximizedRefreshNoOpScenario();});test.join();CloseDesktop(desktop);
+    std::thread test([&]{if(!SetThreadDesktop(desktop)){++failures;return;}BalancedGames();FullscreenProtectionDisabled();PopupContentOcclusion();DesktopPeekScenario();BlockedMaterialRestackScenario();ShellTransitionScenario();NotificationGateScenario();MaximizedWorkAreaTransitionScenario();FullscreenInputReleaseScenario();Scenario();DesktopRestoreScenario();DesktopMenuScenario();ImmediateRestackScenario();NestedMenuOwnerScenario();MaximizedRefreshNoOpScenario();});test.join();CloseDesktop(desktop);
     if(!failures)std::puts("PASS isolated display policy: fullscreen, multimonitor, families, late callbacks and application ceilings");
     return failures?1:0;
 }

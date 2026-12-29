@@ -5,10 +5,32 @@ use smooth_shapes::{rect, Rect};
 use super::bar::{battery_glyph, net_glyph, percent, volume_glyph};
 use crate::state::*;
 use crate::ui::*;
-use crate::tray_grid::{tray_slot, TRAY_COLS, TRAY_CONTENT_W, TRAY_ICON_SIZE, TRAY_ROW_H};
+use crate::tray_grid::{tray_slot, TrayLayout, TRAY_COLS, TRAY_CONTENT_W, TRAY_ICON_SIZE, TRAY_ROW_H};
 const W: f32 = 384.0;
 pub(super) const BACKGROUND_W: f32 = PAD * 2.0 + TRAY_CONTENT_W;
 const PAD: f32 = 16.0;
+const MAIN_TRAY_COLS: usize = 8;
+const MAIN_TRAY_MAX_ROWS: usize = 2;
+const MAIN_TRAY_GAP: f32 = 10.0;
+const MAIN_TRAY_HEADER_H: f32 = 24.0;
+const MAIN_TRAY_EMPTY_H: f32 = 28.0;
+const MAIN_TRAY_ROW_H: f32 = 40.0;
+const MAIN_TRAY_CARD_PAD: f32 = 8.0;
+const MAIN_TRAY_FOOTER_GAP: f32 = 8.0;
+const MAIN_TRAY_SCROLLBAR_W: f32 = 3.0;
+const MAIN_TRAY_SCROLLBAR_GAP: f32 = 8.0;
+
+fn main_tray_height(embed: bool, tray_count: usize) -> f32 {
+    if !embed {
+        return 0.0;
+    }
+    let content_h = if tray_count == 0 {
+        MAIN_TRAY_EMPTY_H
+    } else {
+        tray_count.div_ceil(MAIN_TRAY_COLS).min(MAIN_TRAY_MAX_ROWS) as f32 * MAIN_TRAY_ROW_H
+    };
+    MAIN_TRAY_GAP + MAIN_TRAY_CARD_PAD + MAIN_TRAY_HEADER_H + content_h + MAIN_TRAY_CARD_PAD
+}
 
 pub(super) fn tray_label_for(item: &Tray) -> String {
     if item.tip.is_empty() {
@@ -22,11 +44,14 @@ fn tray_label(st: &State, i: usize) -> String {
     tray_label_for(&st.tray[i])
 }
 
+pub(super) fn tray_spot(st: &State, i: usize, r: Rect) -> Spot {
+    let label = tray_label(st, i);
+    Spot { r, act: Command::Tray.at(i), alt: Command::Tray.at(i), tip: Some(label.clone()),
+        label, role: Role::Button, glow: Some(11.), value: 0. }
+}
+
 pub(super) fn tray_icon(ui: &mut Ui, i: usize, q: Rect) {
-    let tip = tray_label(ui.st, i);
-    let s = ui.spot(q, &tip, 11.0, Command::Tray.at(i));
-    s.alt = Command::Tray.at(i);
-    s.tip = Some(s.label.clone());
+    ui.out.spots.push(tray_spot(ui.st, i, q));
     if ui.st.tray[i].id == 0 {
         let icon = q.center(TRAY_ICON_SIZE, TRAY_ICON_SIZE);
         ui.picture(&IconRef::Tray(i), icon);
@@ -43,6 +68,7 @@ fn brightness(st: &State, ctx: Ctx) -> Option<&Screen> {
 pub struct Counts {
     pub page: u32, pub tray: u32, pub outputs: u32, pub sessions: u32,
     pub plans: u32, pub brightness: u32, pub battery: u32, pub mode: u32,
+    pub embed_tray: u32,
 }
 pub fn size(n: &Counts, ctx: Ctx, q: Quick) -> (f32, f32) {
     let h = match q {
@@ -51,7 +77,12 @@ pub fn size(n: &Counts, ctx: Ctx, q: Quick) -> (f32, f32) {
         Quick::Usage => 396.,
         Quick::Main => {
             let sliders = 2.0; // Reserve the display row before the worker reports brightness.
-            PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + 152.0 + 36.0
+            let extra = if n.embed_tray != 0 {
+                main_tray_height(true, n.tray as usize) + MAIN_TRAY_FOOTER_GAP
+            } else {
+                0.0
+            };
+            PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + 152.0 + extra + 36.0
         }
         Quick::Background => return (BACKGROUND_W, (PAD * 2.0 + 36.0 + (n.tray as usize).max(1).div_ceil(TRAY_COLS) as f32 * TRAY_ROW_H).min(ctx.h - 24.0)),
         Quick::Wifi | Quick::Bluetooth | Quick::Access | Quick::Project | Quick::Vpn => 440.0,
@@ -70,8 +101,12 @@ pub fn draw(ui: &mut Ui, q: Quick) {
         Quick::Main => main(ui, a),
         Quick::Background => {
             let mut a = a;
+            let mut header = a.cut_top(28.0);
+            if ui.st.background_from_main {
+                ui.icon_button(header.cut_left(30.0).center(28.0, 28.0), g::BACK, "返回", Command::Back.at(0));
+            }
             let title = if ui.st.tray_summary.is_empty() { "后台应用" } else { &ui.st.tray_summary };
-            ui.text(title, a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, ui.c.dim);
+            ui.text(title, header.inset(4.0, 0.0), 12.5, 600, ui.c.dim);
             a.cut_bottom(8.0);
             if ui.st.tray.is_empty() {
                 ui.center("暂无后台应用", a, 13.0, 400, ui.c.dim);
@@ -240,7 +275,12 @@ fn main(ui: &mut Ui, mut a: Rect) {
     toggle.tip = Some(label.into());
 
     // Use the tile area so the volume control stays under the pointer.
-    let mut tiles = a.cut_top(152.0);
+    // Inline lists use the tray's space without moving the sliders or footer.
+    let expanded = st.mixer || st.displays;
+    let extra = if expanded && st.embed_tray {
+        main_tray_height(true, st.tray.len()) + MAIN_TRAY_FOOTER_GAP
+    } else { 0. };
+    let mut tiles = a.cut_top(152.0 + extra);
     if st.displays {
         ui.text("选择要调节亮度的显示器", tiles.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
         tiles.cut_bottom(12.0);
@@ -254,7 +294,81 @@ fn main(ui: &mut Ui, mut a: Rect) {
         // footer in the stationary chrome on either page.
         ui.out.body = Some((tiles, tiles.h));
     }
+    if st.embed_tray && !expanded {
+        main_tray(ui, &mut a, tiles);
+        a.cut_top(MAIN_TRAY_FOOTER_GAP);
+    }
     footer(ui, a);
+}
+
+fn main_tray(ui: &mut Ui, a: &mut Rect, tiles: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let count = st.tray.len();
+    let mut section = a.cut_top(main_tray_height(true, count));
+    section.cut_top(MAIN_TRAY_GAP);
+    ui.p.fill(section, 15.0, c.card);
+    let mut inner = section.inset(MAIN_TRAY_CARD_PAD, MAIN_TRAY_CARD_PAD);
+    let header = inner.cut_top(MAIN_TRAY_HEADER_H);
+    let title = if count > 0 {
+        format!("后台应用 · {count}")
+    } else {
+        "后台应用".to_string()
+    };
+    ui.text(&title, header.inset(4.0, 0.0), 12.0, 600, c.dim);
+    if count == 0 {
+        ui.center("暂无后台应用", inner.cut_top(MAIN_TRAY_EMPTY_H), 12.0, 400, c.dim);
+        return;
+    }
+    let Some(layout) = embedded(tiles, st) else { return };
+    for i in layout.visible(count) {
+        tray_icon(ui, i, layout.grid.page_slot(i));
+    }
+    if let Some(track) = layout.track() {
+        ui.p.fill(track.offset(inner.x, inner.y), MAIN_TRAY_SCROLLBAR_W * 0.5, c.faint.alpha(0.35));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct EmbeddedLayout {
+    pub grid: TrayLayout,
+    pub viewport: Rect,
+    rows: usize,
+    first: usize,
+}
+
+impl EmbeddedLayout {
+    pub fn visible(self, count: usize) -> std::ops::Range<usize> {
+        self.first * MAIN_TRAY_COLS..count.min((self.first + MAIN_TRAY_MAX_ROWS) * MAIN_TRAY_COLS)
+    }
+    fn track(self) -> Option<Rect> {
+        (self.rows > MAIN_TRAY_MAX_ROWS).then(|| rect(
+            self.viewport.w - MAIN_TRAY_SCROLLBAR_W - 1., 4., MAIN_TRAY_SCROLLBAR_W, self.viewport.h - 8.))
+    }
+    pub fn thumb(self) -> Option<Rect> {
+        let track = self.track()?;
+        let h = (track.h * MAIN_TRAY_MAX_ROWS as f32 / self.rows as f32).max(16.);
+        let y = (track.h - h) * self.first as f32 / (self.rows - MAIN_TRAY_MAX_ROWS) as f32;
+        Some(rect(track.x, track.y + y, track.w, h))
+    }
+}
+
+fn embedded_layout(viewport: Rect, count: usize, row: u32) -> EmbeddedLayout {
+    let rows = count.div_ceil(MAIN_TRAY_COLS);
+    let first = (row as usize).min(rows.saturating_sub(MAIN_TRAY_MAX_ROWS));
+    let mut area = viewport;
+    if rows > MAIN_TRAY_MAX_ROWS { area.w -= MAIN_TRAY_SCROLLBAR_GAP; }
+    let grid = TrayLayout { area, scroll: first as f32 * MAIN_TRAY_ROW_H,
+        cols: MAIN_TRAY_COLS, row_h: MAIN_TRAY_ROW_H };
+    EmbeddedLayout { grid, viewport, rows, first }
+}
+
+pub(super) fn embedded(tiles: Rect, st: &State) -> Option<EmbeddedLayout> {
+    if !st.embed_tray || st.mixer || st.displays || st.tray.is_empty() { return None; }
+    let mut section = rect(tiles.x, tiles.bottom(), tiles.w, main_tray_height(true, st.tray.len()));
+    section.cut_top(MAIN_TRAY_GAP);
+    let mut inner = section.inset(MAIN_TRAY_CARD_PAD, MAIN_TRAY_CARD_PAD);
+    inner.cut_top(MAIN_TRAY_HEADER_H);
+    Some(embedded_layout(inner, st.tray.len(), st.embed_tray_row))
 }
 
 fn footer(ui: &mut Ui, mut a: Rect) {
@@ -308,7 +422,8 @@ fn shortcuts(ui: &mut Ui, mut a: Rect) {
     let pager = a.cut_bottom(12.0).center(56.0, 12.0);
     for (i, button) in pager.columns(2, 0.0).into_iter().enumerate() {
         let selected = st.tile_page as usize == i;
-        ui.p.fill(button.center(if selected { 14.0 } else { 5.0 }, 5.0), 2.5, if selected { c.accent } else { c.faint });
+        // The active pill stays on the page while the tile body turns.
+        ui.p.fill(button.center(5.0, 5.0), 2.5, c.faint);
         ui.spot(button, if i == 0 { "第一页" } else { "第二页" }, 6.0, Command::TilePage.at(i)).role = Role::Radio(selected);
     }
     let mut it = st.quick_tiles.iter();
@@ -543,5 +658,166 @@ fn sessions(ui: &mut Ui, mut a: Rect) {
         s.role = Role::Slider;
         s.glow = None;
         s.value = v;
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use smooth_shapes::color::Palette;
+
+    #[test]
+    fn main_height_tracks_embedded_tray_rows_and_caps_at_two_rows() {
+        let ctx = Ctx { apps: 0, monitor: 0, w: W, h: 1200.0 };
+        let base = size(&Counts::default(), ctx, Quick::Main).1;
+        let with = |tray: u32| size(&Counts { embed_tray: 1, tray, ..Counts::default() }, ctx, Quick::Main).1;
+        assert_eq!(with(0) - base, 78.0 + MAIN_TRAY_FOOTER_GAP);
+        assert_eq!(with(1) - base, 90.0 + MAIN_TRAY_FOOTER_GAP);
+        assert_eq!(with(8) - base, 90.0 + MAIN_TRAY_FOOTER_GAP);
+        assert_eq!(with(9) - base, 130.0 + MAIN_TRAY_FOOTER_GAP);
+        assert_eq!(with(16) - base, 130.0 + MAIN_TRAY_FOOTER_GAP);
+        assert_eq!(with(25) - base, 130.0 + MAIN_TRAY_FOOTER_GAP);
+    }
+
+    pub(crate) fn embedded_state() -> State {
+        State {
+            clock: crate::home::Clock::default(),
+            quick_tiles: Vec::new(),
+            menu: None,
+            update_pending: false,
+            tray_summary: String::new(),
+            embed_tray: true,
+            embed_tray_row: 0,
+            embed_tray_drag: None,
+            background_from_main: false,
+            usage: Usage::default(),
+            start: Start::default(),
+            page: Quick::Main,
+            tile_page: 0,
+            reading_brightness: false,
+            password_length: None,
+            options: Vec::new(),
+            toggles: Vec::new(),
+            pal: Palette::new(true, smooth_shapes::color::rgb(0x7aa2f7), 0.62),
+            net: Net {
+                name: String::new(), online: false, wireless: false, bars: 0,
+                wifi: None, bluetooth: None, blocked: false,
+                networks: Vec::new(), devices: Vec::new(),
+            },
+            sound: Sound {
+                available: true, volume: 0.5, muted: false, device: 0,
+                devices: Vec::new(), sessions: Vec::new(),
+            },
+            battery: None,
+            screens: Vec::new(),
+            mode: None,
+            plans: Vec::new(),
+            tray: (0..18).map(|i| Tray {
+                id: (i + 1) as u64,
+                tip: format!("App {i}"),
+                image: None,
+                alert: i == 0 || i == 17,
+            }).collect(),
+            quiet: false,
+            focus: false,
+            mixer: false,
+            message: String::new(),
+            displays: false,
+            display_names: Vec::new(),
+            adjusting: 0,
+            date: String::new(),
+            time: String::new(),
+            ime: String::new(),
+            input: String::new(),
+            battery_time: String::new(),
+            layout: crate::snapshot::StatusLayout::default(),
+        }
+    }
+
+    #[test]
+    fn embedded_scroll_hit_slots_and_thumb_share_clamped_rows() {
+        let mut st = embedded_state();
+        let tiles = rect(16., 276., 352., 152.);
+        let top = embedded(tiles, &st).unwrap();
+        assert_eq!(top.visible(18), 0..16);
+        assert_eq!(top.grid.scroll, 0.);
+        assert_eq!(top.grid.page_slot(0), rect(25.5, 471., 38., 38.));
+        assert_eq!(top.thumb().unwrap().y, 4.);
+        st.embed_tray_row = u32::MAX;
+        let last = embedded(tiles, &st).unwrap();
+        assert_eq!(last.visible(18), 8..18);
+        assert_eq!(last.grid.scroll, 40.);
+        assert_eq!(last.grid.page_slot(8), top.grid.page_slot(0));
+        assert_eq!(last.grid.page_slot(17), top.grid.page_slot(9));
+        assert_eq!(last.thumb().unwrap().bottom(), last.viewport.h - 4.);
+        for k in [1., 1.25, 1.5, 1.75, 2.] {
+            let grid = last.grid;
+            let at = crate::tray_grid::slot_pixel_in_page(grid.area, grid.scroll, grid.slot(17), k);
+            let hit = crate::surface::px(grid.page_slot(17), k);
+            assert_eq!(at, (hit.x, hit.y));
+        }
+        st.tray.truncate(8);
+        assert!(embedded(tiles, &st).unwrap().thumb().is_none());
+        st.mixer = true;
+        assert!(embedded(tiles, &st).is_none());
+    }
+
+    #[test]
+    fn embedded_main_tray_scrolls_without_background_header_button() {
+        let mut st = embedded_state();
+        let ctx = Ctx { apps: 0, monitor: 0, w: W, h: 1200.0 };
+        let h = size(&Counts { embed_tray: 1, tray: st.tray.len() as u32, ..Counts::default() }, ctx, Quick::Main).1;
+        let _queue = crate::Queue::current().expect("dispatcher queue");
+        let gfx = smooth_compose::Gfx::new().expect("headless gfx");
+        let mut spots = Vec::new();
+        gfx.offscreen(W as u32, h.ceil() as u32, 1.0, |p| {
+            let mut ui = Ui::new(p, &st, ctx);
+            draw(&mut ui, Quick::Main);
+            spots = ui.out.spots;
+        }).expect("offscreen paint row 0");
+        assert!(spots.iter().all(|s| s.act.command != Command::BackgroundPage));
+        let tray_spots: Vec<_> = spots.iter().filter(|s| s.act.command == Command::Tray).collect();
+        assert_eq!(tray_spots.len(), 16);
+        for (i, spot) in tray_spots.iter().enumerate() {
+            assert_eq!(spot.act, Command::Tray.at(i));
+            assert_eq!(spot.alt, Command::Tray.at(i));
+        }
+
+        st.embed_tray_row = 1;
+        st.embed_tray_drag = Some(10);
+        gfx.offscreen(W as u32, h.ceil() as u32, 1.0, |p| {
+            let mut ui = Ui::new(p, &st, ctx);
+            draw(&mut ui, Quick::Main);
+            spots = ui.out.spots;
+        }).expect("offscreen paint row 1");
+        assert!(spots.iter().all(|s| s.act.command != Command::BackgroundPage));
+        let shifted_spots: Vec<_> = spots.iter().filter(|s| s.act.command == Command::Tray).collect();
+        assert_eq!(shifted_spots.len(), 10);
+        for (k, spot) in shifted_spots.iter().enumerate() {
+            assert_eq!(spot.act, Command::Tray.at(8 + k));
+            assert_eq!(spot.alt, Command::Tray.at(8 + k));
+        }
+        st.embed_tray_drag = None;
+
+        st.embed_tray_row = 99;
+        gfx.offscreen(W as u32, h.ceil() as u32, 1.0, |p| {
+            let mut ui = Ui::new(p, &st, ctx);
+            draw(&mut ui, Quick::Main);
+            spots = ui.out.spots;
+        }).expect("offscreen paint clamped");
+        let clamped_spots: Vec<_> = spots.iter().filter(|s| s.act.command == Command::Tray).collect();
+        assert_eq!(clamped_spots.len(), 10);
+        assert_eq!(clamped_spots[0].act, Command::Tray.at(8));
+        assert_eq!(clamped_spots[9].act, Command::Tray.at(17));
+
+        st.page = Quick::Background;
+        for from_main in [false, true] {
+            st.background_from_main = from_main;
+            gfx.offscreen(BACKGROUND_W as u32, 300, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                draw(&mut ui, Quick::Background);
+                assert_eq!(ui.out.spots.iter().any(|s| s.act == Command::Back.at(0)), from_main);
+            }).expect("background header");
+        }
     }
 }

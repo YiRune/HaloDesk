@@ -180,7 +180,7 @@ test('shared settings choices: real Edge popups, native acknowledgements and key
             const minuteList=popup.locator('[data-settings-choice-column="minute"]'),minuteBox=await minuteList.boundingBox();
             const beforeMinuteScroll=await minuteList.evaluate(node=>node.scrollTop);
             await page.mouse.move(minuteBox.x+minuteBox.width/2,minuteBox.y+minuteBox.height/2);await page.mouse.wheel(0,180);
-            await page.waitForTimeout(100);
+            await page.waitForFunction(before=>document.querySelector('[data-settings-choice-column="minute"]')?.scrollTop!==before,beforeMinuteScroll);
             assert.equal(await popup.isVisible(),true,'scrolling inside the minute list keeps the time dialog open');
             assert.notEqual(await minuteList.evaluate(node=>node.scrollTop),beforeMinuteScroll,'the minute column scrolls independently');
             await popup.locator('[data-settings-choice-hour="19"]').click();
@@ -280,7 +280,7 @@ test('shared settings choices: real Edge popups, native acknowledgements and key
             assert.equal(await languageTrigger.evaluate(node=>node===document.activeElement),true);
             report.cases.push('language visible selection, exact native message, failed rollback, live busy close/reopen, localization');
 
-            await page.evaluate(()=>choiceFixture.navigate('dynamicIsland'));await page.locator('[data-tab="settings"]').click();
+            await page.evaluate(()=>choiceFixture.navigate('dynamicIsland'));await page.locator('[data-tab="home"]').click();
             const legacy=page.locator('#dynamicIsland-layer');await legacy.click();
             const legacyPopup=page.locator('#dynamicIsland-layer-options');await legacyPopup.waitFor({state:'visible'});
             await inspectPopup(page,legacyPopup,report,'existing-select-open');

@@ -46,19 +46,15 @@ using shell_surface::ShellSurface;
 inline bool ExclusiveNotificationState(QUERY_USER_NOTIFICATION_STATE state) {
     return state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE;
 }
+inline bool OrdinaryFrame(DWORD style) {
+    // Keep maximized Chromium, Qt and UWP custom frames out of the game
+    // classification even when hiding the taskbar expands their work area.
+    return (style & WS_CAPTION) == WS_CAPTION ||
+        ((style & WS_THICKFRAME) && (style & WS_MAXIMIZEBOX));
+}
 inline bool ForegroundCoversMonitor(const RECT& bounds, const RECT& monitor, bool maximized, DWORD style,
                                    QUERY_USER_NOTIFICATION_STATE notification) {
-    // Changing taskbar/work-area visibility can give an ordinary maximized
-    // window the full monitor rectangle (or whole display when taskbar is
-    // fully hidden). Chromium custom frames may retain THICKFRAME without
-    // CAPTION; Qt (Weixin 4.x) and UWP (ApplicationFrameWindow) also combine
-    // WS_POPUP with WS_THICKFRAME + WS_MAXIMIZEBOX for normal resizable windows.
-    // A genuine borderless/POPUP fullscreen strips THICKFRAME/MAXIMIZEBOX, and
-    // exclusive/presentation state continues to protect regardless of style.
-    const bool hasWindowFrame = (style & WS_THICKFRAME) != 0 ||
-                                (style & WS_CAPTION) == WS_CAPTION;
-    const bool ordinaryFrame = hasWindowFrame &&
-        (!(style & WS_POPUP) || ((style & WS_THICKFRAME) && (style & WS_MAXIMIZEBOX)));
+    const bool ordinaryFrame = OrdinaryFrame(style);
     // Borderless fullscreen games can report 1-2px inset extended frame bounds
     // while still occupying the entire display.
     const bool covers = ordinaryFrame
@@ -89,6 +85,36 @@ inline void ApplyForegroundProtection(Context& result, bool shellForeground, QUE
         result.allDisplays = result.fullscreen.empty();
     }
 }
+inline void CollectFullscreen(Context& result, RECT bounds, bool maximized, DWORD style,
+                              QUERY_USER_NOTIFICATION_STATE notification) {
+    struct Scan {
+        RECT bounds;
+        bool maximized;
+        DWORD style;
+        QUERY_USER_NOTIFICATION_STATE notification;
+        std::vector<RECT>& displays;
+    } scan{bounds, maximized, style, notification, result.fullscreen};
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL {
+        auto& value = *reinterpret_cast<Scan*>(data);
+        MONITORINFO info{sizeof(info)};
+        if (GetMonitorInfoW(monitor, &info) && ForegroundCoversMonitor(value.bounds, info.rcMonitor,
+                value.maximized, value.style, value.notification))
+            value.displays.push_back(info.rcMonitor);
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&scan));
+}
+inline void CollectBorderlessOwner(Context& result, HWND foreground) {
+    const HWND owner = GetAncestor(foreground, GA_ROOTOWNER);
+    if (!owner || owner == foreground || !IsWindowVisible(owner) || IsIconic(owner)) return;
+    const auto style = static_cast<DWORD>(GetWindowLongPtrW(owner, GWL_STYLE));
+    if (OrdinaryFrame(style) || ShellDesktop(owner)) return;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(owner, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return;
+    RECT bounds{};
+    if (SUCCEEDED(DwmGetWindowAttribute(owner, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof(bounds))) ||
+        GetWindowRect(owner, &bounds))
+        CollectFullscreen(result, bounds, IsZoomed(owner) != FALSE, style, QUNS_ACCEPTS_NOTIFICATIONS);
+}
 inline Context Capture() {
     Context result; result.foreground = GetForegroundWindow();
     const HWND foreground = result.foreground;
@@ -107,28 +133,17 @@ inline Context Capture() {
                         GetWindowRect(foreground, &bounds))) {
             const auto exStyle = GetWindowLongPtrW(foreground, GWL_EXSTYLE);
             if (ForegroundCanOccludeContent(static_cast<DWORD>(exStyle))) result.foregroundBounds = bounds;
-            struct Scan {
-                RECT bounds; bool maximized; DWORD style; QUERY_USER_NOTIFICATION_STATE notification;
-                std::vector<RECT>* displays;
-            } scan{bounds, IsZoomed(foreground) != FALSE,
-                   static_cast<DWORD>(GetWindowLongPtrW(foreground, GWL_STYLE)), state, &result.fullscreen};
-            EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL {
-                auto& value = *reinterpret_cast<Scan*>(data); MONITORINFO info{sizeof(info)};
-                if (GetMonitorInfoW(monitor, &info) && ForegroundCoversMonitor(value.bounds, info.rcMonitor,
-                    value.maximized, value.style, value.notification)) value.displays->push_back(info.rcMonitor);
-                return TRUE;
-            }, reinterpret_cast<LPARAM>(&scan));
-            if (scan.maximized) {
+            const bool maximized = IsZoomed(foreground) != FALSE;
+            const auto style = static_cast<DWORD>(GetWindowLongPtrW(foreground, GWL_STYLE));
+            CollectFullscreen(result, bounds, maximized, style, state);
+            if (result.fullscreen.empty()) CollectBorderlessOwner(result, foreground);
+            if (maximized) {
                 if (const HMONITOR mon = MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST)) {
                     MONITORINFO info{sizeof(info)};
                     if (GetMonitorInfoW(mon, &info)) result.maximized.push_back(info.rcMonitor);
                 }
             }
-            const bool hasWindowFrame = (scan.style & WS_THICKFRAME) != 0 ||
-                                        (scan.style & WS_CAPTION) == WS_CAPTION;
-            const bool ordinaryFrame = hasWindowFrame &&
-                (!(scan.style & WS_POPUP) || ((scan.style & WS_THICKFRAME) && (scan.style & WS_MAXIMIZEBOX)));
-            if (ordinaryFrame && result.fullscreen.empty()) {
+            if (OrdinaryFrame(style) && result.fullscreen.empty()) {
                 if (const HMONITOR mon = MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST)) {
                     MONITORINFO info{sizeof(info)};
                     if (GetMonitorInfoW(mon, &info) && !Covers(bounds, info.rcMonitor))
@@ -175,6 +190,16 @@ inline thread_local std::function<bool()> desktopForeground;
 // Injection seam for isolated tests; production always reads the actual desktop.
 inline thread_local std::function<Context()> contextReader;
 inline Context ReadContext() { return contextReader ? contextReader() : Capture(); }
+// Notifications and deliberate edge summons never inherit a resident
+// widget's opt-out from fullscreen suppression.
+inline bool IsMonitorFullscreenOrBorderless(const RECT& area, const Context& state) {
+    return state.allDisplays || (state.exclusive && state.fullscreen.empty()) ||
+        std::any_of(state.fullscreen.begin(), state.fullscreen.end(),
+            [&](const RECT& monitor) { return Intersects(area, monitor); });
+}
+inline bool IsMonitorFullscreenOrBorderless(const RECT& area) {
+    return IsMonitorFullscreenOrBorderless(area, ReadContext());
+}
 struct Entry {
     Kind kind; HWND owner; bool wanted; bool suppressed; bool pending = false;
     bool aboveApplications = false, hideFullscreen = true;

@@ -215,6 +215,7 @@ test('real settings entry: display, expansion and animation settings follow nati
           assert.equal(await page.locator('[data-island-screen="2"]').getAttribute('aria-pressed'),'true','returning to the page preserves the host selection');
           const commands=await page.evaluate(()=>window.islandScreensFixture.commands.filter(command=>typeof command==='string'&&command.startsWith('v1|dynamicIsland|screen|')));
           assert.ok(commands.includes('v1|dynamicIsland|screen|0')&&commands.includes('v1|dynamicIsland|screen|4'));
+          await page.locator('[data-tab="settings"]').click();
           const modes=page.locator('.island-expansion');
           assert.equal(await modes.locator('h2').textContent(),language==='en'?'Expansion mode':'展开模式');
           assert.deepEqual(await modes.locator('button').allTextContents(),language==='en'?['Click to expand','Hover to expand']:['点击展开','悬停展开']);
@@ -228,16 +229,17 @@ test('real settings entry: display, expansion and animation settings follow nati
           await hover.click();await page.evaluate(()=>window.islandScreensFixture.reply());
           assert.equal(await hover.getAttribute('aria-pressed'),'true');
           await page.evaluate(()=>window.islandScreensFixture.navigate());
+          await page.locator('[data-tab="settings"]').click();
           assert.equal(await hover.getAttribute('aria-pressed'),'true','returning to the page preserves the expansion mode');
           const expansion=await page.evaluate(()=>{
             const card=document.querySelector('.island-expansion').getBoundingClientRect();
-            const display=document.querySelector('.island-display').getBoundingClientRect();
-            const appearance=document.querySelector('.island-appearance').getBoundingClientRect();
-            return {afterDisplay:card.top>=display.bottom,overflow:document.documentElement.scrollWidth>innerWidth,
+            const display=document.querySelector('.settings-component-title').getBoundingClientRect();
+            const appearance=document.querySelector('.island-settings').getBoundingClientRect();
+            return {afterHeading:card.top>=display.bottom,overflow:document.documentElement.scrollWidth>innerWidth,
               labelsFit:[...document.querySelectorAll('[data-island-expansion]')].every(button=>button.scrollWidth<=button.clientWidth+1),
               clip:{x:appearance.left,y:appearance.top,width:appearance.width,height:card.bottom-appearance.top}};
           });
-          assert.ok(expansion.afterDisplay&&expansion.labelsFit&&!expansion.overflow,'expansion mode follows Display and its labels fit at both widths');
+          assert.ok(expansion.afterHeading&&expansion.labelsFit&&!expansion.overflow,'expansion mode follows the behavior heading and its labels fit at both widths');
           await page.screenshot({path:path.join(harness.output,`${width}-${language}-expansion-mode.png`),clip:expansion.clip});
           await click.click();await page.evaluate(()=>window.islandScreensFixture.reply());
           assert.equal(await click.getAttribute('aria-pressed'),'true');
@@ -249,7 +251,7 @@ test('real settings entry: display, expansion and animation settings follow nati
           const slider=animation.locator('[data-island-hover-delay]'),output=animation.locator('output');
           const inputDelay=value=>slider.evaluate((input,value)=>{input.value=String(value);input.dispatchEvent(new Event('input',{bubbles:true}));},value);
           await page.evaluate(()=>{
-            window.islandStableHome=document.querySelector('[data-island-home]');
+            window.islandStableHome=document.querySelector('[data-island-settings]');
             window.islandStableAnimation=document.querySelector('.island-animation');
             window.islandStableBody=document.querySelector('.settings-body');
             window.islandSavingOpacities=()=>[...document.querySelectorAll('.island-appearance__segments button,[data-island-hover-delay]')]
@@ -268,7 +270,7 @@ test('real settings entry: display, expansion and animation settings follow nati
           });
           assert.ok(savingFrames.flat().every(opacity=>opacity===1),'controls retain their brightness across pending display frames');
           assert.equal(await page.locator('[data-island-native-preview]').count(),0,'saving does not recreate the removed preview');
-          assert.ok(await page.evaluate(()=>window.islandStableHome===document.querySelector('[data-island-home]')&&
+          assert.ok(await page.evaluate(()=>window.islandStableHome===document.querySelector('[data-island-settings]')&&
             window.islandStableAnimation===document.querySelector('.island-animation')&&window.islandStableBody===document.querySelector('.settings-body')),
           'saving must preserve the existing page and scroll container');
           assert.equal(await slider.inputValue(),'1000','submitted slider remains stable while awaiting acknowledgement');
@@ -293,6 +295,7 @@ test('real settings entry: display, expansion and animation settings follow nati
             assert.equal(await animation.locator(`[data-island-preference="${key}"][data-value="${values.at(-1)}"]`).getAttribute('aria-pressed'),'true','failed animation button saves preserve the last preference');
           }
           await page.evaluate(()=>window.islandScreensFixture.navigate());
+          await page.locator('[data-tab="settings"]').click();
           assert.equal(await slider.inputValue(),'100','returning to the page restores the confirmed delay');
           assert.equal(await animation.locator('[data-island-preference="animationSpeed"][data-value="fast"]').getAttribute('aria-pressed'),'true');
           assert.equal(await animation.locator('[data-island-preference="bounce"][data-value="bouncy"]').getAttribute('aria-pressed'),'true');
@@ -341,6 +344,7 @@ test('real settings entry: playback popup waits for native confirmation and pres
         await page.goto(harness.origin);await dismissReleaseGuide(page);
         await page.locator('[data-island-screen-options]').waitFor();
         await page.locator('[data-tab="settings"]').click();
+        await page.locator('[data-setting-link="dynamicIsland.autoPopupEnabled"]').click();
         const popup=page.getByRole('switch',{name:language==='zh-CN'?'播放弹出':'Pop up on playback',exact:true});
         const commands=()=>page.evaluate(()=>window.islandScreensFixture.commands.filter(
           command=>typeof command==='string'&&command.startsWith('v1|dynamicIsland|autoPopupEnabled|')));
@@ -358,8 +362,8 @@ test('real settings entry: playback popup waits for native confirmation and pres
         await popup.click();
         await page.evaluate(()=>window.islandScreensFixture.reply());
         assert.equal(await popup.getAttribute('aria-checked'),'false');
-        await page.locator('[data-tab="home"]').click();
         await page.locator('[data-tab="settings"]').click();
+        await page.locator('[data-setting-link="dynamicIsland.autoPopupEnabled"]').click();
         assert.equal(await popup.getAttribute('aria-checked'),'false');
         await popup.click();
         await page.evaluate(()=>window.islandScreensFixture.reply());
@@ -369,7 +373,7 @@ test('real settings entry: playback popup waits for native confirmation and pres
           const card=button.closest('.island-settings__card');
           return card.scrollWidth<=card.clientWidth+1;
         }));
-        await page.locator('.island-settings').screenshot({path:path.join(harness.output,`${width}-${language}-settings.png`)});
+        await page.locator('.hd-reminders').screenshot({path:path.join(harness.output,`${width}-${language}-settings.png`)});
       } finally {await page.close();}
     });
   } finally {await harness.close();}

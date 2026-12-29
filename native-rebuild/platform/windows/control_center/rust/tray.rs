@@ -5,7 +5,7 @@ use crate::tray_image::Pixels;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::core::PWSTR;
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::*;
@@ -28,27 +28,48 @@ pub(super) fn process_path(pid: u32) -> Option<String> {
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+fn is_qq(path: &str) -> bool {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
+    name.eq_ignore_ascii_case("qq.exe") || name.eq_ignore_ascii_case("ntqq.exe")
+}
+
+fn visible_pixels(p: Pixels) -> Option<Arc<Pixels>> {
+    p.bgra.chunks_exact(4).any(|px| px[3] != 0).then(|| Arc::new(p))
+}
+
+// Only use the live process path. Extract once per registration, never from
+// tooltip text, Explorer registry hints or per-frame NIM_MODIFY callbacks.
+fn executable_icon(path: &str) -> Option<Arc<Pixels>> {
+    let wide: Vec<_> = path.encode_utf16().chain([0]).collect();
+    let mut icon = HICON::default();
+    unsafe {
+        ExtractIconExW(PCWSTR(wide.as_ptr()), 0, Some(&mut icon), None, 1);
+        if icon.is_invalid() { return None; }
+        let pixels = crate::tray_image::from_hicon(icon);
+        let _ = DestroyIcon(icon);
+        pixels.and_then(visible_pixels)
+    }
+}
+
 // Some owners request attention by alternating two frames (often an
 // invisible HICON) without flashing a taskbar window. A registration, a
 // tooltip change, or a single icon replacement is not an alert.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Blink {
     previous: Option<Arc<Pixels>>,
-    blank: bool,
+    current: Option<Arc<Pixels>>,
     changed: Option<Instant>,
     steps: u8,
 }
 impl Blink {
-    fn observe(&mut self, displayed: &Option<Arc<Pixels>>, next: &Option<Arc<Pixels>>, now: Instant) -> bool {
-        let current = if self.blank { None } else { displayed.clone() };
-        if *next == current { return false; }
+    fn observe(&mut self, next: &Option<Arc<Pixels>>, now: Instant) -> bool {
+        if *next == self.current { return false; }
         let alternating = self.changed.is_some_and(|last| {
             (Duration::from_millis(120)..=Duration::from_millis(1800)).contains(&now.saturating_duration_since(last))
         }) && self.previous == *next;
         self.steps = if alternating { self.steps.saturating_add(1) } else { 1 };
         self.changed = Some(now);
-        self.previous = current;
-        self.blank = next.is_none();
+        self.previous = std::mem::replace(&mut self.current, next.clone());
         self.steps == 3
     }
 }
@@ -107,6 +128,9 @@ impl Icon {
         self.uid = r.uid;
         self.pid = owner_pid(self);
         self.path = process_path(self.pid).unwrap_or_default();
+        if is_qq(&self.path) {
+            self.image = executable_icon(&self.path);
+        }
         self.order_key = if by_guid {
             format!("guid:{:032x}", r.guid)
         } else if let Some(stem) = std::path::Path::new(&self.path).file_stem() {
@@ -296,6 +320,7 @@ pub(super) fn apply(
             // GUID-only updates intentionally omit the HWND. Never dispatch a stale
             // gesture to a re-registered icon, even if the OS recycled its HWND.
             if r.hwnd != 0 && (r.what == ADD || r.hwnd != o.hwnd || r.uid != o.uid) {
+                if is_qq(&o.path) { o.image = None; }
                 o.bind(r, by_guid);
                 o.blink = Blink::default();
                 if r.what == ADD {
@@ -320,12 +345,16 @@ pub(super) fn apply(
                 let decoded = image(r.hicon);
                 // A failed read of a non-null handle is a recovery case.
                 if decoded.is_some() || r.hicon == 0 {
-                    let next = decoded.filter(|p| p.bgra.chunks_exact(4).any(|px| px[3] != 0)).map(Arc::new);
-                    if r.what == MODIFY && o.available() && before.token == o.token &&
-                        o.blink.observe(&o.image, &next, Instant::now()) {
-                        alert(o);
+                    let next = decoded.and_then(visible_pixels);
+                    // Sample actual frames independently of the pinned artwork.
+                    if r.what == MODIFY && o.available() && before.token == o.token {
+                        if o.blink.observe(&next, Instant::now()) { alert(o); }
+                    } else {
+                        o.blink.current = next.clone();
                     }
-                    if next.is_some() && o.image != next { o.image = next; }
+                    if next.is_some() && (o.image.is_none() || !is_qq(&o.path)) && o.image != next {
+                        o.image = next;
+                    }
                 }
             }
             // Keep the last visible artwork during blank frames. Internal
@@ -342,6 +371,8 @@ pub enum Click {
     Left,
     /// The second click; the first was already sent.
     Double,
+    /// A standalone double click after the panel has closed.
+    Open,
     Right,
     Middle,
 }
@@ -391,8 +422,7 @@ pub(super) fn qq_registration(
     let mut selected = None;
     let mut other = false;
     for icon in icons {
-        let name = icon.path.rsplit(['\\', '/']).next().unwrap_or_default();
-        if !(name.eq_ignore_ascii_case("qq.exe") || name.eq_ignore_ascii_case("ntqq.exe"))
+        if !is_qq(&icon.path)
             || icon.pid == 0 || icon.token == 0 || icon.callback < WM_USER
             || !icon.available() || !verified(icon) {
             continue;
@@ -426,6 +456,15 @@ pub(super) fn qq_click(i: &Icon, x: i32, y: i32) -> bool {
     })
 }
 
+fn open_sequence(i: &Icon, x: i32, y: i32, mut send: impl FnMut(WPARAM, LPARAM) -> bool) -> bool {
+    // NIN_SELECT is a separate activation and may open the unread card.
+    [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP]
+        .into_iter().all(|msg| {
+            let (w, l) = callback_args(i, msg, x, y);
+            send(w, l)
+        })
+}
+
 /// Tell the icon's owner it was clicked at a point on screen.
 pub fn click(i: &Icon, c: Click, x: i32, y: i32) -> bool {
     unsafe {
@@ -437,8 +476,19 @@ pub fn click(i: &Icon, c: Click, x: i32, y: i32) -> bool {
             let (w,l) = callback_args(i, msg, x, y);
             let _ = SendNotifyMessageW(hwnd(i.hwnd), i.callback, w, l);
         };
-        send(WM_MOUSEMOVE);
+        if c != Click::Open { send(WM_MOUSEMOVE); }
         match c {
+            Click::Open => {
+                // SendNotifyMessage would let the panel clear the anchor before a
+                // cross-process callback queries it. The host answers on its own
+                // thread without holding the inventory lock across dispatch.
+                let start = Instant::now();
+                return open_sequence(i, x, y, |w, l| {
+                    let remaining = Duration::from_millis(250).saturating_sub(start.elapsed()).as_millis() as u32;
+                    remaining > 0 && i.live() && SendMessageTimeoutW(hwnd(i.hwnd), i.callback, w, l,
+                        SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT, remaining, None).0 != 0
+                });
+            }
             Click::Left => {
                 send(WM_LBUTTONDOWN);
                 send(WM_LBUTTONUP);
@@ -487,6 +537,23 @@ mod tests {
             b[8 + 24 + i * 2..][..2].copy_from_slice(&u.to_le_bytes());
         }
         b
+    }
+    #[test]
+    fn standalone_open_includes_first_click_and_never_selects_a_preview() {
+        for version in [0, 3, 4] {
+            let icon = Icon { uid: 42, version, ..Default::default() };
+            let expected = [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP]
+                .map(|msg| callback_args(&icon, msg, -25, 70));
+            for fail_at in 0..=expected.len() {
+                let mut sent = Vec::new();
+                let ok = open_sequence(&icon, -25, 70, |w, l| {
+                    sent.push((w, l));
+                    sent.len() <= fail_at
+                });
+                assert_eq!(ok, fail_at == expected.len());
+                assert_eq!(sent, expected[..(fail_at + 1).min(expected.len())]);
+            }
+        }
     }
     #[test]
     fn qq_wake_sends_one_left_click_and_stops_on_any_delivery_error() {
@@ -559,22 +626,57 @@ mod tests {
     #[test]
     fn blink_signals_once_and_rearms_after_a_pause() {
         let frame = |value| Some(Arc::new(Pixels { w: 1, h: 1, bgra: vec![value; 4] }));
-        let mut blink = Blink::default();
         let visible = frame(255);
+        let mut blink = Blink { current: visible.clone(), ..Default::default() };
         let start = Instant::now();
         for i in 0..8 {
             let next = if i % 2 == 0 { &None } else { &visible };
             let now = start + Duration::from_millis(i * 500);
-            assert_eq!(blink.observe(&visible, next, now), i == 2);
-            assert!(!blink.observe(&visible, next, now));
+            assert_eq!(blink.observe(next, now), i == 2);
+            assert!(!blink.observe(next, now));
         }
         let other = frame(128);
-        assert!(!blink.observe(&visible, &other, start + Duration::from_millis(7000)));
-        assert!(!blink.observe(&other, &visible, start + Duration::from_millis(7500)));
-        assert!(blink.observe(&visible, &other, start + Duration::from_millis(8000)));
+        assert!(!blink.observe(&other, start + Duration::from_millis(7000)));
+        assert!(!blink.observe(&visible, start + Duration::from_millis(7500)));
+        assert!(blink.observe(&other, start + Duration::from_millis(8000)));
         // A live meter, not alternating frames.
         for i in 1..10 {
-            assert!(!blink.observe(&frame(i), &frame(i+1), start + Duration::from_millis(8000 + i as u64 * 500)));
+            assert!(!blink.observe(&frame(i+1), start + Duration::from_millis(8000 + i as u64 * 500)));
+        }
+    }
+    #[test]
+    fn qq_keeps_artwork_while_real_frames_alert_and_rearm() {
+        let frame = |value| Pixels { w: 1, h: 1, bgra: vec![value; 4] };
+        let add = parse(&wire(ADD, 7, NIF_ICON.0, "")).unwrap();
+        let change = parse(&wire(MODIFY, 7, NIF_ICON.0, "")).unwrap();
+        for path in [r"C:\Apps\QQ.exe", "C:/Apps/NtQQ.EXE"] {
+            let mut list = vec![];
+            apply(&mut list, &add, |_| Some(frame(255)), |_| panic!(), |_| panic!());
+            // Supply the process identity missing from the fake HWND.
+            list[0].path = path.into();
+            let token = list[0].token;
+            let penguin = list[0].image.clone();
+            let mut alerts = 0;
+            for (index, value) in [90, 0, 90, 0, 90, 0, 255, 72, 0, 72, 0].into_iter().enumerate() {
+                // Simulate regular swaps without timers or a live QQ process.
+                if index != 0 { list[0].blink.changed = Some(Instant::now() - Duration::from_millis(500)); }
+                let changed = apply(&mut list, &change, |_| Some(frame(value)), |icon| {
+                    assert_eq!(icon.token, token);
+                    alerts += 1;
+                }, |_| panic!());
+                assert_eq!(changed, Some(false));
+                assert_eq!(list[0].image, penguin);
+                assert_eq!(alerts, usize::from(index >= 3) + usize::from(index >= 10));
+            }
+        }
+        // Without extracted pixels keep the first nonblank frame; other
+        // applications still display each replacement.
+        for (path, expected) in [("QQ.exe", 255), ("QQMusic.exe", 90), ("Weixin.exe", 90)] {
+            let mut list = vec![Icon { path: path.into(), hwnd: change.hwnd, uid: change.uid, ..Default::default() }];
+            for value in [0, 255, 90] {
+                apply(&mut list, &change, |_| Some(frame(value)), |_| panic!(), |_| {});
+            }
+            assert_eq!(list[0].image, Some(Arc::new(frame(expected))));
         }
     }
     #[test]

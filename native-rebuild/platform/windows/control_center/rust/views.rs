@@ -13,12 +13,40 @@ pub fn key(st: &State, w: &What) -> Key {
     if *w == What::Quick(Quick::Clock) {
         return (w.clone(), st.clock.agenda, st.clock.expanded as u32);
     }
-    (w.clone(), st.mixer, if st.displays { 2 } else { st.tile_page })
+    if *w == What::Quick(Quick::Main) {
+        return (w.clone(), st.mixer, if st.displays { 2 } else { st.tile_page });
+    }
+    (w.clone(), false, 0)
+}
+
+// Tabs and inline selectors move only the replaceable body. Expanding the
+// calendar resizes the list but is not a horizontal tab change.
+pub fn direction(old: &Key, new: &Key) -> i32 {
+    match new.0 {
+        What::Quick(Quick::Clock) => new.1 as i32 - old.1 as i32,
+        What::Quick(Quick::Main) => {
+            let position = |key: &Key| if key.1 { 3 } else { key.2 as i32 };
+            position(new) - position(old)
+        }
+        _ => 0,
+    }
 }
 pub fn change(old: &Key, new: &Key) -> Change {
     if old.0 != new.0 { Change::Page }
     else if old.1 != new.1 || old.2 != new.2 { Change::Content }
     else { Change::InPlace }
+}
+
+#[test]
+fn clock_tabs_turn_only_the_list_in_both_directions() {
+    let notes = (What::Quick(Quick::Clock), false, 1);
+    let agenda = (notes.0.clone(), true, 1);
+    let collapsed = (notes.0.clone(), true, 0);
+    assert!(change(&notes, &agenda) == Change::Content);
+    assert_eq!(direction(&notes, &agenda), 1);
+    assert_eq!(direction(&agenda, &notes), -1);
+    assert_eq!(direction(&agenda, &collapsed), 0);
+    assert!(change(&agenda, &agenda) == Change::InPlace);
 }
 /// Whether one simply takes the place of the other, as colours under a moving pointer do.
 pub fn flows(from: &What, to: &What) -> bool {

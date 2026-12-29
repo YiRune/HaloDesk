@@ -20,7 +20,18 @@ void Check(bool ok, const char* why) {
     if(checkpoint)strncpy_s(checkpoint,512,why,_TRUNCATE);
     if (!ok) { std::fprintf(stderr, "FAIL: %s (Win32=%lu)\n", why, GetLastError()); std::fflush(stderr); std::exit(1); }
 }
+constexpr UINT QueryCommandCount = WM_APP + 2;
+LRESULT CommandCount(HWND window, WPARAM command) {
+    return SendMessageW(window, QueryCommandCount, command, 0);
+}
 LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM w, LPARAM l) {
+    // Each --application child owns a single test window.
+    static LRESULT restores = 0, minimizes = 0;
+    if (message == WM_SYSCOMMAND) {
+        if ((w & 0xfff0) == SC_RESTORE) ++restores;
+        if ((w & 0xfff0) == SC_MINIMIZE) ++minimizes;
+    }
+    if (message == QueryCommandCount) return w == SC_RESTORE ? restores : minimizes;
     if (message == WM_APP + 1 || message == WM_CLOSE) { DestroyWindow(window); PostQuitMessage(0); return 0; }
     return DefWindowProcW(window, message, w, l);
 }
@@ -632,10 +643,17 @@ int Scenario() {
     Check(dock.Show(items, true), "restart reattaches layer watcher");
     dock.Stop();
     ShowWindow(app, SW_MINIMIZE);
+    const auto previewRestores = CommandCount(app, SC_RESTORE);
     Check(dock_sources::FocusWindow(reinterpret_cast<std::uint64_t>(app)) && !IsIconic(app),
           "preview selection restores the selected external window");
+    Check(CommandCount(app, SC_RESTORE) == previewRestores + 1, "preview sends SC_RESTORE");
     Check(dock_sources::FocusWindow(reinterpret_cast<std::uint64_t>(app)) && !IsIconic(app),
           "selecting the same preview again never minimizes it");
+    Check(dock_sources::ActivateWindow(reinterpret_cast<std::uint64_t>(app), app) && IsIconic(app),
+          "direct activation minimizes a foreground window");
+    const auto directRestores = CommandCount(app, SC_RESTORE);
+    Check(dock_sources::ActivateWindow(reinterpret_cast<std::uint64_t>(app), manager) && !IsIconic(app) &&
+          CommandCount(app, SC_RESTORE) == directRestores + 1, "direct activation sends SC_RESTORE");
     std::string executable;
     for (const auto& window : dock_sources::ProgramWindows())
         if (window.handle == reinterpret_cast<std::uint64_t>(app)) executable = window.executable;
@@ -644,10 +662,14 @@ int Scenario() {
     Check(dock_sources::LaunchedForeground(executable, app) == app &&
           !dock_sources::LaunchedForeground(executable, manager),
           "pending launch identifies its external task without the running snapshot");
+    const auto programMinimizes = CommandCount(app, SC_MINIMIZE);
     Check(dock_sources::ActivateProgram(executable, app) && IsIconic(app),
           "a foreground task minimizes on the first application click");
+    Check(CommandCount(app, SC_MINIMIZE) == programMinimizes + 1, "program click sends SC_MINIMIZE");
+    const auto programRestores = CommandCount(app, SC_RESTORE);
     Check(dock_sources::ActivateProgram(executable, manager) && !IsIconic(app),
           "a background task restores on click");
+    Check(CommandCount(app, SC_RESTORE) == programRestores + 1, "program click sends SC_RESTORE");
     const HWND dialog = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"Modal", WS_POPUP | WS_VISIBLE,
         0, 0, 80, 80, app, nullptr, GetModuleHandleW(nullptr), nullptr);
     Check(dialog && GetWindow(dialog, GW_OWNER) == app &&
@@ -667,8 +689,10 @@ int Scenario() {
               "a foreground program click minimizes every task in the group");
         Check(dock_sources::FocusWindow(reinterpret_cast<std::uint64_t>(other)) && IsIconic(app) && !IsIconic(other),
               "a hover preview still restores only its selected window");
+        const auto siblingRestores = CommandCount(app, SC_RESTORE);
         Check(dock_sources::ActivateProgram(executable, other) && !IsIconic(app) && !IsIconic(other),
               "a mixed group is shown together even when one member is foreground");
+        Check(CommandCount(app, SC_RESTORE) == siblingRestores + 1, "normal sibling receives SC_RESTORE");
         Check(dock_sources::ActivateProgram(executable, other) && IsIconic(app) && IsIconic(other),
               "the next click minimizes the entire group from either member");
         Check(dock_sources::ActivateProgram(executable, manager) && !IsIconic(app) && !IsIconic(other) &&
@@ -676,9 +700,11 @@ int Scenario() {
         ShowWindow(other, SW_MAXIMIZE);
         Check(IsZoomed(other) && dock_sources::ActivateProgram(executable, app) && IsIconic(other) && IsIconic(app),
               "a maximized sibling joins group minimize");
+        const auto maximizedRestores = CommandCount(other, SC_RESTORE);
         Check(dock_sources::FocusWindow(reinterpret_cast<std::uint64_t>(app)) &&
               dock_sources::ActivateProgram(executable, app, true) && IsZoomed(other) && !IsIconic(app),
               "a pin restores its maximized sibling without losing the original placement");
+        Check(CommandCount(other, SC_RESTORE) == maximizedRestores + 1, "maximized sibling receives SC_RESTORE");
     }
     ShowWindow(app, SW_RESTORE);
     Check(dock_sources::CloseProgram(executable), "close-window posts WM_CLOSE to the external application");

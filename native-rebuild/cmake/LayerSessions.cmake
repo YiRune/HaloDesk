@@ -53,7 +53,11 @@ lume_enable_native_warnings(lume-countdown-session)
 
 add_library(lume-weather-session STATIC apps/shell/weather_session.cpp platform/windows/weather/weather_tooltip.cpp)
 
-add_library(lume-organizer-session STATIC apps/shell/organizer_session.cpp platform/windows/organizer/desktop_organizer_source.cpp)
+add_library(lume-organizer-session STATIC
+  apps/shell/organizer_session.cpp
+  apps/shell/organizer_session_entry.cpp
+  apps/shell/organizer_session_input.cpp
+  platform/windows/organizer/desktop_organizer_source.cpp)
 target_include_directories(lume-organizer-session PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(lume-organizer-session PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 target_link_libraries(lume-organizer-session PUBLIC lume-organizer-view lume-widget-window lume-platform-windows PRIVATE shell32 ole32 uuid dwmapi)
@@ -110,7 +114,10 @@ target_compile_definitions(lume-today-todo-session PRIVATE UNICODE _UNICODE WIN3
 target_link_libraries(lume-today-todo-session PUBLIC lume-native-calendar lume-widget-window lume-platform-windows)
 lume_enable_native_warnings(lume-today-todo-session)
 
-add_library(lume-desktop-application STATIC apps/shell/desktop_application.cpp apps/shell/glass_settings_session.cpp apps/shell/diagnostic_operations.cpp apps/shell/island_adapter.cpp platform/windows/application_tray.cpp
+add_library(lume-desktop-application STATIC
+  apps/shell/desktop_application.cpp
+  apps/shell/desktop_application_services.cpp
+  apps/shell/glass_settings_session.cpp apps/shell/diagnostic_operations.cpp apps/shell/island_adapter.cpp platform/windows/application_tray.cpp
   platform/windows/shell_activation.cpp)
 
 add_library(lume-desktop-service-lifecycle STATIC apps/shell/desktop_service_lifecycle.cpp)

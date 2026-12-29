@@ -627,6 +627,11 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int) {
         LocalFree(args);
         return result;
     }
+    if(args&&count==4&&wcscmp(args[1],L"--usage-orca")==0) {
+        const int result=lume::platform::windows::control_center::ServeOrcaUsageQuery(args[2],args[3]);
+        LocalFree(args);
+        return result;
+    }
 #endif
     if(args&&count==3&&_wcsicmp(args[1],L"--open")==0) {
         // Hand the foreground right on to whatever the shell starts.

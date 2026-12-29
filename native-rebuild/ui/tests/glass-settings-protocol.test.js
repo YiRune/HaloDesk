@@ -69,6 +69,11 @@ test('real component settings edit and reset the Acrylic controls independently'
         ...componentFixture.weatherState,material:'acrylic',saved:true,result:'applied',
       }));
       assert.equal(await page.locator('[data-glass-title]').textContent(),'亚克力材质');
+      const disclosure=page.locator('.hd-material-details summary');
+      assert.ok(await page.locator('[data-glass-reset]').isVisible());
+      assert.ok(await page.locator('[data-glass-acrylic]').isHidden());
+      await disclosure.focus();
+      await disclosure.press('Enter');
       assert.equal(await page.locator('[data-glass-acrylic]').isVisible(),true);
       assert.equal(await page.locator('[data-glass-groups]').isVisible(),false);
       assert.equal(await page.locator('[data-glass-frost]').isVisible(),false);

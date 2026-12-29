@@ -177,6 +177,19 @@ void StatusIsland() {
         Check(std::any_of(bitmap.pixels.begin(), bitmap.pixels.end(), [](std::uint32_t color) {
             return (color >> 24) > 190 && ((color >> 16) & 255) > 195 && (color & 255) < 110;
         }), "tray attention retains a visible red dot in both themes");
+        const auto center = MAKELPARAM((zone.left + zone.right) / 2, (zone.top + zone.bottom) / 2);
+        const auto transparent = [&] { return SendMessageW(dock.Handle(), WM_NCHITTEST, 0, center) == HTTRANSPARENT; };
+        dock.SetStatusCapsuleSuppressed(true);
+        const RECT heldZone = dock.StatusBounds();
+        Check(transparent() && EqualRect(&zone, &heldZone), "toast keeps its anchor and owns capsule input");
+        dock.SetStatusExpanded(true);
+        dock.SetStatusCapsuleSuppressed(false);
+        Check(transparent(), "toast dismissal cannot release a panel-owned capsule");
+        dock.SetStatusExpanded(false);
+        Check(!transparent(), "last owner restores capsule input");
+        dock.SetStatusCapsuleSuppressed(true);
+        dock.SetStatusCapsuleSuppressed(false);
+        Check(!transparent(), "immediate toast dismissal restores capsule input");
         for (std::size_t i = 2; i < items.size(); ++i) {
             const RECT chunk = dock.IconBounds(i);
             RECT inside{};

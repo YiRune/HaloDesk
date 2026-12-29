@@ -1,5 +1,8 @@
 #pragma once
+#include "platform/windows/control_center/qq_tray_wake.h"
 #include <windows.h>
+#include <tlhelp32.h>
+#include <functional>
 #include <memory>
 #include <cstdint>
 #include <deque>
@@ -31,8 +34,63 @@ struct ReceivedIslandNotification {
 // Exact identities only. Matching a display name, a substring, or a window
 // title could mistake another program for a messaging application.
 bool IsQQNotificationSource(std::wstring_view appUserModelId);
-bool IsQQExecutablePath(std::wstring_view path);
-bool IsWeChatExecutablePath(std::wstring_view path);
+namespace notification_chat {
+// Dock can be linked without the island. Share the guard even in that case,
+// and publish only a wake operation (never a history/launch operation).
+using Wake = std::function<bool(std::string_view)>;
+inline std::shared_ptr<const Wake> enqueueWake;
+
+inline std::string_view ExecutableSource(std::wstring_view path) {
+    if (path.empty() || path.size() > 32767 || path.find(L'\0') != std::wstring_view::npos) return {};
+    const auto slash = path.find_last_of(L"\\/");
+    const auto name = path.substr(slash == std::wstring_view::npos ? 0 : slash + 1);
+    const auto matches = [&](std::wstring_view exe) {
+        return name.size() == exe.size() && !_wcsnicmp(name.data(), exe.data(), name.size());
+    };
+    if (matches(L"QQ.exe") || matches(L"NTQQ.exe")) return "qq";
+    if (matches(L"WeChat.exe") || matches(L"Weixin.exe")) return "wechat";
+    return {};
+}
+
+inline bool MayBeRunning(std::string_view source) {
+    // A tray process may have no HWND. Only a complete inventory can rule it out.
+    const auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return true;
+    PROCESSENTRY32W row{};
+    row.dwSize = sizeof(row);
+    bool running = true;
+    if (Process32FirstW(snapshot, &row)) {
+        while (ExecutableSource(row.szExeFile) != source) {
+            if (Process32NextW(snapshot, &row)) continue;
+            running = GetLastError() != ERROR_NO_MORE_FILES;
+            break;
+        }
+    }
+    CloseHandle(snapshot);
+    return running;
+}
+
+// As in QuickPanel's FocusChatWindow, leave login dialogs, previews and
+// auxiliary windows to the tray owner. The caller verifies process identity.
+inline bool MainWindow(HWND window, std::string_view source) {
+    const auto style = GetWindowLongPtrW(window, GWL_STYLE);
+    const auto ex = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    if (!IsWindowEnabled(window) || GetWindow(window, GW_OWNER) ||
+        !(style & (WS_THICKFRAME | WS_MAXIMIZEBOX)) ||
+        (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) ||
+        control_center::qq_wake::IsPreview(window)) return false;
+    RECT bounds{};
+    if (!IsIconic(window) && (!GetWindowRect(window, &bounds) ||
+        bounds.right - bounds.left < 200 || bounds.bottom - bounds.top < 200)) return false;
+    wchar_t title[32]{};
+    if (!GetWindowTextW(window, title, ARRAYSIZE(title))) return false;
+    if (source == "qq") return !_wcsicmp(title, L"QQ") || !_wcsicmp(title, L"NTQQ");
+    return !wcscmp(title, L"微信") || !_wcsicmp(title, L"WeChat") || !_wcsicmp(title, L"Weixin");
+}
+}  // namespace notification_chat
+
+inline bool IsQQExecutablePath(std::wstring_view path) { return notification_chat::ExecutableSource(path) == "qq"; }
+inline bool IsWeChatExecutablePath(std::wstring_view path) { return notification_chat::ExecutableSource(path) == "wechat"; }
 bool IsNotificationAppForeground(std::string_view source);
 bool IsNotificationAppVisibleOnScreen(std::string_view source, DWORD preferredPid = 0);
 bool MatchesInstalledNotificationApp(std::string_view source, std::wstring_view identity, std::wstring_view target);

@@ -38,6 +38,22 @@ struct ScopedCoTaskMem {
     }
 };
 
+struct ScopedRegKey {
+    HKEY key = nullptr;
+    explicit ScopedRegKey(HKEY value = nullptr) noexcept : key(value) {}
+    ~ScopedRegKey() noexcept {
+        if (key) RegCloseKey(key);
+    }
+    ScopedRegKey(const ScopedRegKey&) = delete;
+    ScopedRegKey& operator=(const ScopedRegKey&) = delete;
+};
+
+struct CliSpec {
+    const wchar_t* helperFlag = nullptr;
+    const wchar_t* args = nullptr;
+    std::optional<std::pair<std::wstring, std::wstring>> (*resolve)() = nullptr;
+};
+
 struct ScopedAttributeList {
     PPROC_THREAD_ATTRIBUTE_LIST list = nullptr;
     bool initialized = false;
@@ -189,6 +205,25 @@ bool AcquireUnelevatedShellPrimaryToken(HANDLE selfToken, ScopedHandle& primaryT
     return true;
 }
 
+std::optional<std::pair<std::wstring, std::wstring>> ValidateRegularExecutable(
+    const std::wstring& path, std::wstring_view expectedFileName) {
+    if (path.size() < 4) return std::nullopt;
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES ||
+        (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+        return std::nullopt;
+    }
+    const std::size_t sep = path.find_last_of(L"\\/");
+    if (sep == std::wstring::npos || sep == 0) return std::nullopt;
+    const std::wstring_view fileName(path.data() + sep + 1, path.size() - sep - 1);
+    if (fileName.size() != expectedFileName.size() ||
+        _wcsnicmp(fileName.data(), expectedFileName.data(), expectedFileName.size()) != 0) {
+        return std::nullopt;
+    }
+    std::wstring dir = path.substr(0, sep);
+    return std::make_pair(path, std::move(dir));
+}
+
 std::optional<std::pair<std::wstring, std::wstring>> ResolveAgyExecutable() {
     ScopedCoTaskMem localAppData;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localAppData.ptr)) ||
@@ -204,12 +239,160 @@ std::optional<std::pair<std::wstring, std::wstring>> ResolveAgyExecutable() {
 
     std::wstring exe = dir;
     exe += L"\\agy.exe";
-    const DWORD attrs = GetFileAttributesW(exe.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    return ValidateRegularExecutable(exe, L"agy.exe");
+}
+
+std::wstring TrimWide(std::wstring_view text) {
+    while (!text.empty() && (text.front() == L' ' || text.front() == L'\t' ||
+                             text.front() == L'\r' || text.front() == L'\n')) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && (text.back() == L' ' || text.back() == L'\t' ||
+                             text.back() == L'\r' || text.back() == L'\n')) {
+        text.remove_suffix(1);
+    }
+    return std::wstring(text);
+}
+
+std::wstring StripQuotesAndIconIndex(std::wstring_view raw) {
+    std::wstring s = TrimWide(raw);
+    if (s.size() >= 2 && s.front() == L'"' && s.back() == L'"') {
+        s = TrimWide(std::wstring_view(s.data() + 1, s.size() - 2));
+    }
+    const std::size_t comma = s.rfind(L',');
+    if (comma != std::wstring::npos && comma + 1 < s.size()) {
+        std::size_t idx = comma + 1;
+        if (s[idx] == L'-' || s[idx] == L'+') ++idx;
+        bool allDigits = idx < s.size();
+        for (; idx < s.size(); ++idx) {
+            if (s[idx] < L'0' || s[idx] > L'9') {
+                allDigits = false;
+                break;
+            }
+        }
+        if (allDigits) s = TrimWide(std::wstring_view(s.data(), comma));
+    }
+    if (s.size() >= 2 && s.front() == L'"' && s.back() == L'"') {
+        s = TrimWide(std::wstring_view(s.data() + 1, s.size() - 2));
+    }
+    return s;
+}
+
+bool ReadRegStringValue(HKEY key, const wchar_t* valueName, std::wstring& out) {
+    out.clear();
+    DWORD type = 0;
+    DWORD bytes = 0;
+    if (RegQueryValueExW(key, valueName, nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS ||
+        (type != REG_SZ && type != REG_EXPAND_SZ) || bytes < sizeof(wchar_t) || bytes > 4096u) {
+        return false;
+    }
+    std::wstring buf(bytes / sizeof(wchar_t), L'\0');
+    if (RegQueryValueExW(key, valueName, nullptr, &type,
+                         reinterpret_cast<BYTE*>(buf.data()), &bytes) != ERROR_SUCCESS) {
+        return false;
+    }
+    while (!buf.empty() && buf.back() == L'\0') buf.pop_back();
+    if (type == REG_EXPAND_SZ) {
+        wchar_t expanded[2048]{};
+        const DWORD len = ExpandEnvironmentStringsW(buf.c_str(), expanded, 2048);
+        if (len == 0 || len >= 2048) return false;
+        out.assign(expanded, len - 1);
+    } else {
+        out = std::move(buf);
+    }
+    return !out.empty();
+}
+
+std::optional<std::pair<std::wstring, std::wstring>> ResolveOrcaFromUninstallHive(HKEY root) {
+    constexpr wchar_t kUninstallPath[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+    HKEY rawUninstall = nullptr;
+    if (RegOpenKeyExW(root, kUninstallPath, 0, KEY_READ, &rawUninstall) != ERROR_SUCCESS) {
         return std::nullopt;
     }
-    return std::make_pair(std::move(exe), std::move(dir));
+    ScopedRegKey uninstallKey(rawUninstall);
+
+    wchar_t subName[256]{};
+    for (DWORD index = 0;; ++index) {
+        DWORD nameLen = 256;
+        const LONG err = RegEnumKeyExW(uninstallKey.key, index, subName, &nameLen,
+                                       nullptr, nullptr, nullptr, nullptr);
+        if (err != ERROR_SUCCESS) break;
+
+        HKEY rawEntry = nullptr;
+        if (RegOpenKeyExW(uninstallKey.key, subName, 0, KEY_READ, &rawEntry) != ERROR_SUCCESS) {
+            continue;
+        }
+        ScopedRegKey entry(rawEntry);
+
+        std::wstring displayName;
+        if (!ReadRegStringValue(entry.key, L"DisplayName", displayName) ||
+            TrimWide(displayName) != L"Orca") {
+            continue;
+        }
+
+        std::wstring installLocation;
+        if (ReadRegStringValue(entry.key, L"InstallLocation", installLocation)) {
+            std::wstring dir = StripQuotesAndIconIndex(installLocation);
+            while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) dir.pop_back();
+            if (!dir.empty()) {
+                if (auto found = ValidateRegularExecutable(dir + L"\\resources\\bin\\orca.exe", L"orca.exe")) {
+                    return found;
+                }
+            }
+        }
+
+        std::wstring displayIcon;
+        if (ReadRegStringValue(entry.key, L"DisplayIcon", displayIcon)) {
+            std::wstring iconPath = StripQuotesAndIconIndex(displayIcon);
+            const std::size_t sep = iconPath.find_last_of(L"\\/");
+            if (sep != std::wstring::npos && sep > 0) {
+                std::wstring dir = iconPath.substr(0, sep);
+                if (auto found = ValidateRegularExecutable(dir + L"\\resources\\bin\\orca.exe", L"orca.exe")) {
+                    return found;
+                }
+            }
+        }
+    }
+    return std::nullopt;
 }
+
+std::optional<std::pair<std::wstring, std::wstring>> ResolveOrcaExecutable() {
+    // 1. PATH lookup
+    wchar_t foundPath[32768]{};
+    const DWORD foundLen = SearchPathW(nullptr, L"orca.exe", nullptr, 32768, foundPath, nullptr);
+    if (foundLen > 0 && foundLen < 32768) {
+        if (auto found = ValidateRegularExecutable(std::wstring(foundPath, foundLen), L"orca.exe")) {
+            return found;
+        }
+    }
+
+    // 2. Standard install paths
+    const KNOWNFOLDERID folders[] = {FOLDERID_LocalAppData, FOLDERID_ProgramFiles};
+    const wchar_t* suffixes[] = {
+        L"Programs\\Orca\\resources\\bin\\orca.exe",
+        L"Orca\\resources\\bin\\orca.exe",
+    };
+    for (std::size_t i = 0; i < 2; ++i) {
+        ScopedCoTaskMem base;
+        if (SUCCEEDED(SHGetKnownFolderPath(folders[i], 0, nullptr, &base.ptr)) &&
+            base.ptr && base.ptr[0]) {
+            std::wstring candidate = base.ptr;
+            if (candidate.back() != L'\\' && candidate.back() != L'/') candidate.push_back(L'\\');
+            candidate += suffixes[i];
+            if (auto found = ValidateRegularExecutable(candidate, L"orca.exe")) {
+                return found;
+            }
+        }
+    }
+
+    // 3. Registry uninstall entries
+    if (auto found = ResolveOrcaFromUninstallHive(HKEY_CURRENT_USER)) return found;
+    if (auto found = ResolveOrcaFromUninstallHive(HKEY_LOCAL_MACHINE)) return found;
+    return std::nullopt;
+}
+
+constexpr CliSpec kAgySpec{L"--usage-antigravity", L"usage --json", &ResolveAgyExecutable};
+constexpr CliSpec kOrcaSpec{L"--usage-orca", L"account list --json", &ResolveOrcaExecutable};
 
 bool WaitOverlapped(HANDLE pipe, OVERLAPPED& ov, DWORD timeoutMs, DWORD* transferred = nullptr) noexcept {
     const DWORD wait = WaitForSingleObject(ov.hEvent, timeoutMs);
@@ -351,8 +534,8 @@ std::optional<std::string> ReadPipeReply(HANDLE child, HANDLE pipe, DWORD timeou
     return std::nullopt;
 }
 
-std::optional<std::string> RunLocalQuery() {
-    const auto paths = ResolveAgyExecutable();
+std::optional<std::string> RunLocalQuery(const CliSpec& spec) {
+    const auto paths = spec.resolve();
     if (!paths) return std::nullopt;
     const auto& [exePath, workDir] = *paths;
     ScopedHandle job;
@@ -382,7 +565,7 @@ std::optional<std::string> RunLocalQuery() {
     startup.hStdInput = nulIn.handle;
     startup.hStdOutput = writePipe.handle;
     startup.hStdError = nulOut.handle;
-    std::wstring command = L"\"" + exePath + L"\" usage --json";
+    std::wstring command = L"\"" + exePath + L"\" " + spec.args;
     PROCESS_INFORMATION pi{};
     HANDLE stdHandles[]{nulIn.handle, writePipe.handle, nulOut.handle};
     ScopedAttributeList attrs;
@@ -419,7 +602,7 @@ bool OrdinaryUser(HANDLE token) {
 // Launch our installed shell helper in the same desktop context as the taskbar
 // core. No inherited handles cross the elevation boundary. Only the helper starts
 // the user-installed executable, with the local anonymous pipe above.
-std::optional<std::string> QueryViaDesktop(HANDLE self) {
+std::optional<std::string> QueryViaDesktop(HANDLE self, const CliSpec& spec) {
     ScopedHandle token;
     if (!AcquireUnelevatedShellPrimaryToken(self, token)) return std::nullopt;
     ScopedHandle job;
@@ -433,7 +616,7 @@ std::optional<std::string> QueryViaDesktop(HANDLE self) {
     if (end == std::wstring_view::npos) return std::nullopt;
     const std::wstring folder(path, end);
     const auto exe = folder + L"\\HaloDeskIconHost.exe";
-    auto cmd = L"\"" + exe + L"\" --usage-antigravity " + id + L" " + std::to_wstring(GetCurrentProcessId());
+    auto cmd = L"\"" + exe + L"\" " + spec.helperFlag + L" " + id + L" " + std::to_wstring(GetCurrentProcessId());
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;
@@ -474,19 +657,18 @@ std::optional<std::string> QueryViaDesktop(HANDLE self) {
     TerminateProcess(process.handle, ERROR_TIMEOUT);
     return std::nullopt;
 }
-} // namespace
 
-std::optional<std::string> QueryUsageJson() {
+std::optional<std::string> QueryForSpec(const CliSpec& spec) {
     ScopedHandle self;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &self.handle)) return std::nullopt;
-    if (OrdinaryUser(self.handle)) return RunLocalQuery();
+    if (OrdinaryUser(self.handle)) return RunLocalQuery(spec);
     // Avoid launching a helper on desktops without the CLI. The ordinary
     // user process resolves the executable independently before running it.
-    if (!ResolveAgyExecutable()) return std::nullopt;
-    return QueryViaDesktop(self.handle);
+    if (!spec.resolve()) return std::nullopt;
+    return QueryViaDesktop(self.handle, spec);
 }
 
-int ServeUsageQuery(const wchar_t* id, const wchar_t* parent) {
+int ServeForSpec(const CliSpec& spec, const wchar_t* id, const wchar_t* parent) {
     ScopedHandle self;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &self.handle) || !OrdinaryUser(self.handle)) return 1;
     GUID guid{};
@@ -522,7 +704,7 @@ int ServeUsageQuery(const wchar_t* id, const wchar_t* parent) {
     }
     ULONG client = 0;
     if (!GetNamedPipeClientProcessId(output.handle, &client) || client != pid) return 5;
-    const auto result = RunLocalQuery();
+    const auto result = RunLocalQuery(spec);
     if (!result || result->empty() || result->size() > MaxUsageBytes) return 6;
 
     const auto length = static_cast<std::uint32_t>(result->size());
@@ -532,5 +714,22 @@ int ServeUsageQuery(const wchar_t* id, const wchar_t* parent) {
         return 7;
     }
     return ReadAckOverlapped(output.handle, ioEvent.handle, ioDeadline) ? 0 : 8;
+}
+} // namespace
+
+std::optional<std::string> QueryUsageJson() {
+    return QueryForSpec(kAgySpec);
+}
+
+std::optional<std::string> QueryOrcaAccountsJson() {
+    return QueryForSpec(kOrcaSpec);
+}
+
+int ServeUsageQuery(const wchar_t* id, const wchar_t* parent) {
+    return ServeForSpec(kAgySpec, id, parent);
+}
+
+int ServeOrcaUsageQuery(const wchar_t* id, const wchar_t* parent) {
+    return ServeForSpec(kOrcaSpec, id, parent);
 }
 } // namespace lume::platform::windows::control_center

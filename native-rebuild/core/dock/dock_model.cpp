@@ -420,6 +420,7 @@ bool Encode(const Preferences& value, std::string& output) {
         if (!value.screenIdentity.empty()) text["screenIdentity"] = value.screenIdentity;
         if (!value.showNotificationArea) text["showNotificationArea"] = false;
         if (value.nativeSystemPanel) text["nativeSystemPanel"] = true;
+        text["embedTrayInControlCenter"] = value.embedTrayInControlCenter;
         if (!value.showStatusNetwork) text["showStatusNetwork"] = false;
         if (!value.showStatusVolume) text["showStatusVolume"] = false;
         if (!value.showStatusBattery) text["showStatusBattery"] = false;
@@ -472,6 +473,7 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
         optional += json.contains("summonMode") ? 1 : 0;
         optional += json.contains("showNotificationArea") ? 1 : 0;
         optional += json.contains("nativeSystemPanel") ? 1 : 0;
+        optional += json.contains("embedTrayInControlCenter") ? 1 : 0;
         optional += json.contains("showStatusNetwork") ? 1 : 0;
         optional += json.contains("showStatusVolume") ? 1 : 0;
         optional += json.contains("showStatusBattery") ? 1 : 0;
@@ -507,6 +509,10 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
         if (json.contains("nativeSystemPanel")) {
             if (!json.at("nativeSystemPanel").is_boolean()) return false;
             value.nativeSystemPanel = json.at("nativeSystemPanel").get<bool>();
+        }
+        if (json.contains("embedTrayInControlCenter")) {
+            if (!json.at("embedTrayInControlCenter").is_boolean()) return false;
+            value.embedTrayInControlCenter = json.at("embedTrayInControlCenter").get<bool>();
         }
         if (json.contains("showStatusNetwork")) {
             if (!json.at("showStatusNetwork").is_boolean()) return false;
@@ -877,7 +883,8 @@ std::vector<Item> DockItemsFor(const Preferences& prefs, const std::vector<std::
     auto afterLaunchpad = prefs.launchpadEnabled ? items.begin() + 1 : items.erase(items.begin());
     if (prefs.showStartMenu) items.insert(afterLaunchpad, {Kind::StartMenu, {}, "开始菜单"});
     const bool hasQuickCluster = prefs.showStatusNetwork || prefs.showStatusVolume || prefs.showStatusBattery;
-    const bool hasRightSystem = prefs.showNotificationArea || hasQuickCluster ||
+    const bool showNotificationArea = prefs.showNotificationArea && !(prefs.embedTrayInControlCenter && !prefs.nativeSystemPanel);
+    const bool hasRightSystem = showNotificationArea || hasQuickCluster ||
                                 prefs.showImeIndicator || prefs.showClock;
     if (hasRightSystem) {
         const auto center = std::find_if(items.begin(), items.end(), [](const Item& item) { return item.kind == Kind::SystemTray; });
@@ -886,7 +893,7 @@ std::vector<Item> DockItemsFor(const Preferences& prefs, const std::vector<std::
             // that unified Quick Settings cluster replaces the standalone Control Center icon.
             // Keep the standalone SystemTray icon only as a fallback when all three are hidden.
             auto insertAt = hasQuickCluster ? items.erase(center) : center;
-            if (prefs.showNotificationArea) insertAt = items.insert(insertAt, {Kind::NotificationArea, {}, "后台应用"}) + 1;
+            if (showNotificationArea) insertAt = items.insert(insertAt, {Kind::NotificationArea, {}, "后台应用"}) + 1;
             if (prefs.showStatusNetwork) insertAt = items.insert(insertAt, {Kind::Network, {}, "网络"}) + 1;
             if (prefs.showStatusVolume) insertAt = items.insert(insertAt, {Kind::Volume, {}, "音量"}) + 1;
             if (prefs.showStatusBattery) insertAt = items.insert(insertAt, {Kind::Battery, {}, "电量"}) + 1;
@@ -894,7 +901,7 @@ std::vector<Item> DockItemsFor(const Preferences& prefs, const std::vector<std::
             if (prefs.showClock) items.push_back({Kind::Clock, {}, "时间"});
         } else {
             if (!items.empty() && items.back().kind != Kind::Separator) items.push_back({Kind::Separator, {}, {}});
-            if (prefs.showNotificationArea) items.push_back({Kind::NotificationArea, {}, "后台应用"});
+            if (showNotificationArea) items.push_back({Kind::NotificationArea, {}, "后台应用"});
             if (prefs.showStatusNetwork) items.push_back({Kind::Network, {}, "网络"});
             if (prefs.showStatusVolume) items.push_back({Kind::Volume, {}, "音量"});
             if (prefs.showStatusBattery) items.push_back({Kind::Battery, {}, "电量"});

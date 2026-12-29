@@ -5,6 +5,7 @@
 #include "core/ui/page_bridge.h"
 #include "platform/windows/widget_ui/widget_canvas.h"
 #include "platform/windows/display_monitors.h"
+#include "platform/windows/dock/dock_notifications.h"
 #include "platform/windows/dynamic_island/island_todo_source.h"
 #include "platform/windows/dynamic_island/media_transport.h"
 #include "platform/windows/organizer/dock_shell_menu.h"
@@ -34,6 +35,8 @@ struct DockSessionOptions {
     std::function<bool()> suppressTaskbarForStartMenu;
     std::function<bool(std::string_view)> openTrayApp;
     std::function<void(const std::vector<std::wstring>&)> onUsageReset;
+    std::function<void()> onTimerElapsed;
+    std::function<void()> onQuickPanelOpening;
     // Optional: toggle Windows system taskbar visibility from the Dock blank-area menu.
     std::function<void()> toggleSystemTaskbar;
     platform::windows::IslandTodoSource todos;
@@ -60,6 +63,11 @@ public:
     void ForgetTrayPreviews();
     void ClearAttentionSource(const std::string& source);
     void OpenUsage();
+    platform::windows::dock_sources::SystemNotificationWatcher& NotificationHistory();
+    RECT NotificationAnchor() const;
+    bool QuickPanelOpen() const;
+    void SetStatusCapsuleSuppressed(bool active);
+    bool FocusActive() const;
     void SetGameIdle(bool idle);
     // Opens or closes the launchpad; false when the Dock is not running.
     bool ToggleLaunchpad();

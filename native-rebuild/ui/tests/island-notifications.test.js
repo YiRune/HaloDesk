@@ -21,6 +21,8 @@ const legacyPreferences=(values={},offWork=true)=>{
   delete p.batteryTieredAlerts;
   delete p.batteryFullEnabled;
   delete p.batteryConnectEnabled;
+  delete p.systemTakeoverEnabled;
+  delete p.notificationBubbleMode;
   if(!offWork){delete p.offWorkEnabled;delete p.offWorkTime;}
   return p;
 };
@@ -28,12 +30,13 @@ const runtime=(values={})=>({islandEnabled:true,care:'off',weather:'off',qq:'dis
 const connected=(preferences={},fields={})=>snapshot({messagesQQ:true,...preferences},
   {runtime:runtime({qq:'connected',qqRealtime:true}),receiving:true,availability:'ready',...fields});
 
-test('update and wireless battery alerts default on while other notifications remain opt-in',()=>{
+test('takeover, update and wireless battery alerts default on while other notifications remain opt-in',()=>{
   const p=initialState().islandNotifications.preferences;
-  const defaultOn=new Set(['updateEnabled','batteryLowEnabled','batteryTieredAlerts','batteryFullEnabled','batteryConnectEnabled']);
+  const defaultOn=new Set(['systemTakeoverEnabled','updateEnabled','batteryLowEnabled','batteryTieredAlerts','batteryFullEnabled','batteryConnectEnabled']);
   for(const [key,value] of Object.entries(p))if(typeof value==='boolean')assert.equal(value,defaultOn.has(key),key);
   assert.equal(p.offWorkTime,'18:00');assert.equal(p.offWorkStyle,'default');assert.equal(p.messageCooldownSeconds,30);assert.equal(p.batteryLowThreshold,20);
-  assert.equal(Object.keys(p).length,25);
+  assert.equal(p.systemTakeoverEnabled,true);assert.equal(p.notificationBubbleMode,'auto');
+  assert.equal(Object.keys(p).length,27);
   for(const key of ['careEnabled','weatherEnabled','messagesEnabled'])assert.equal(Object.hasOwn(p,key),false);
   assert.ok(validHostMessage(snapshot()));
   assert.equal(validIslandNotificationState(snapshot({}, {receiving:true})),false);
@@ -46,8 +49,9 @@ test('legacy eighteen and twenty-field snapshots migrate only effective enabled 
     const source=snapshot({}, {preferences:p});
     assert.equal(Object.keys(p).length,offWork?20:18);assert.ok(validHostMessage(source));
     const state=reduce(initialState(),{type:'host',message:source}),migrated=state.islandNotifications.preferences;
-    assert.equal(state.islandNotificationsStatus,'ready');assert.equal(Object.keys(migrated).length,25);
+    assert.equal(state.islandNotificationsStatus,'ready');assert.equal(Object.keys(migrated).length,27);
     assert.equal(migrated.updateEnabled,true);
+    assert.equal(migrated.systemTakeoverEnabled,true);assert.equal(migrated.notificationBubbleMode,'auto');
     assert.equal(migrated.batteryLowEnabled,true);assert.equal(migrated.batteryLowThreshold,20);
     for(const key of ['waterEnabled','standEnabled','sleepEnabled'])assert.equal(migrated[key],careEnabled,key);
     assert.equal(migrated.offWorkEnabled,offWork&&careEnabled);
@@ -76,6 +80,12 @@ test('partial, hybrid and invalid preference schemas are rejected',()=>{
   for(const offWorkTime of ['24:00','18:60','18:0','8:00','18:00:00',' 18:00',null,1800])
     assert.equal(validHostMessage(snapshot({offWorkTime})),false,String(offWorkTime));
   for(const offWorkStyle of ['other','Squidward',true,null,1])assert.equal(validHostMessage(snapshot({offWorkStyle})),false);
+  for(const notificationBubbleMode of ['other','Auto','bubble',true,null,1])assert.equal(validHostMessage(snapshot({notificationBubbleMode})),false);
+  for(const notificationBubbleMode of ['auto','island','smooth'])assert.ok(validHostMessage(snapshot({notificationBubbleMode})));
+  const withoutTakeover=snapshot();delete withoutTakeover.preferences.systemTakeoverEnabled;delete withoutTakeover.preferences.notificationBubbleMode;
+  assert.ok(validHostMessage(withoutTakeover));
+  const normalizedTakeover=normalizeIslandNotificationPreferences(withoutTakeover.preferences);
+  assert.equal(normalizedTakeover.systemTakeoverEnabled,true);assert.equal(normalizedTakeover.notificationBubbleMode,'auto');
   assert.equal(validHostMessage(snapshot({offWorkEnabled:'false'})),false);assert.equal(validHostMessage(snapshot({unknown:false})),false);
   for(const offWorkTime of ['00:00','18:00','23:59'])assert.ok(validHostMessage(snapshot({offWorkTime})));
   assert.ok(validHostMessage(snapshot({offWorkStyle:'squidward'})));
@@ -84,12 +94,12 @@ test('partial, hybrid and invalid preference schemas are rejected',()=>{
 });
 test('direct child settings and style validate before crossing the bridge; master commands are retired',()=>{
   const sent=[],bridge=createBridge({postMessage:m=>sent.push(m)});assert.ok(bridge.islandNotifications('snapshot'));
-  for(const [key,value] of [['messagesQQ',true],['waterEnabled',true],['sleepTime','23:30'],['offWorkEnabled',true],['offWorkTime','18:45'],['offWorkStyle','squidward'],['updateEnabled',false],['messageCooldownSeconds',1],['messageCooldownSeconds',45],['batteryLowEnabled',false],['batteryLowThreshold',5],['batteryLowThreshold',40],['batteryTieredAlerts',false],['batteryFullEnabled',false],['batteryConnectEnabled',false]])
+  for(const [key,value] of [['messagesQQ',true],['waterEnabled',true],['sleepTime','23:30'],['offWorkEnabled',true],['offWorkTime','18:45'],['offWorkStyle','squidward'],['updateEnabled',false],['messageCooldownSeconds',1],['messageCooldownSeconds',45],['batteryLowEnabled',false],['batteryLowThreshold',5],['batteryLowThreshold',40],['batteryTieredAlerts',false],['batteryFullEnabled',false],['batteryConnectEnabled',false],['systemTakeoverEnabled',false],['systemTakeoverEnabled',true],['notificationBubbleMode','smooth']])
     assert.ok(bridge.islandNotifications('set',{key,value}));
-  for(const [key,value] of [['careEnabled',true],['weatherEnabled',false],['messagesEnabled',true],['messagesQQ','true'],['waterIntervalMinutes',0],['waterGoal',21],['sleepTime','24:00'],['offWorkEnabled',1],['offWorkTime','24:00'],['offWorkStyle','other'],['temperatureDropDegrees',16],['messageCooldownSeconds',0],['messageCooldownSeconds',46],['batteryLowThreshold',4],['batteryLowThreshold',41],['batteryLowEnabled',1],['permission','allowed']])
+  for(const [key,value] of [['careEnabled',true],['weatherEnabled',false],['messagesEnabled',true],['messagesQQ','true'],['waterIntervalMinutes',0],['waterGoal',21],['sleepTime','24:00'],['offWorkEnabled',1],['offWorkTime','24:00'],['offWorkStyle','other'],['temperatureDropDegrees',16],['messageCooldownSeconds',0],['messageCooldownSeconds',46],['batteryLowThreshold',4],['batteryLowThreshold',41],['batteryLowEnabled',1],['systemTakeoverEnabled','true'],['notificationBubbleMode','popup'],['permission','allowed']])
     assert.equal(bridge.islandNotifications('set',{key,value}),false,key);
   assert.equal(validIslandNotificationCommand('reset',{messagesQQ:true}),false);assert.equal(bridge.islandNotifications('authorize',{permission:'allowed'}),false);
-  assert.equal(sent.length,16);assert.deepEqual(sent[1],{version:1,scope:'island-notifications',action:'set',key:'messagesQQ',value:true});
+  assert.equal(sent.length,19);assert.deepEqual(sent[1],{version:1,scope:'island-notifications',action:'set',key:'messagesQQ',value:true});
 });
 test('off-work enable, time and style wait for confirmation and restore confirmed values after failures',()=>{
   let state=reduce(initialState(),{type:'host',message:snapshot({messagesQQ:true})});
@@ -107,7 +117,7 @@ test('off-work enable, time and style wait for confirmation and restore confirme
 });
 test('real island route keeps direct notification sections including wireless battery with no title master switches',()=>{
   const page=islandPage(reduce(initialState(),{type:'host',message:snapshot()}),'notifications');
-  for(const text of ['日常关怀','天气','无线设备电量','消息通知','喝水','久坐','睡眠','下班','下班时间','低电量预警','充电完成提醒','外设连接弹窗','QQ','微信'])assert.ok(page.includes(text),text);
+  for(const text of ['日常关怀','天气','无线设备电量','消息通知','喝水','久坐','睡眠','下班','下班时间','低电量预警','充电完成提醒','外设连接弹窗','QQ','微信','接管全部 Windows 系统通知','通知展示方式','智能分流（推荐）','优先灵动岛','优先 Smooth 气泡'])assert.ok(page.includes(text),text);
   assert.match(page,/notifications-selected-24.png/);assert.doesNotMatch(page,/data-island-notification-key="(?:careEnabled|weatherEnabled|messagesEnabled)"/);
   assert.doesNotMatch(page,/in-module is-disabled|island-editor__empty|data-island-notifications-reset|in-module-note|in-footnote/);
 });

@@ -508,7 +508,7 @@ struct DockWindow::Impl {
     HWND icons = nullptr, bar = nullptr;
     unsigned dpi = 96;
     bool frosted = false, visible = false, hovering = false, reducedMotion = false, contextMenuOpen = false;
-    bool paintPending = false, trackingLeave = false, barComposed = false, animating = false;
+    bool paintPending = false, displayDirty = false, trackingLeave = false, barComposed = false, animating = false;
     mutable bool iconBitmapStale = false;
     DockSystemTrayStatus trayStatus;
     POINT lastBarOrigin{};
@@ -571,6 +571,7 @@ struct DockWindow::Impl {
     float statusStart = 0.f, usageStart = 0.f;
     bool usagePlaced = false;
     bool statusExpanded = false;
+    bool panelOwnsStatus = false, toastOwnsStatus = false;
     float expandedStatusPx = 0;
     std::size_t clickedApp = None;
     float clickedCenterPx = 0;
@@ -621,6 +622,31 @@ struct DockWindow::Impl {
     std::unique_ptr<WidgetCanvas> iconCanvas;
     WidgetBitmap iconBitmap;
     LayeredSurface iconSurface, barSurface;
+    WidgetPixelRect lastIconDirty{};
+    bool hasLastIconDirty = false;
+    unsigned lastIconDirtyW = 0, lastIconDirtyH = 0;
+    POINT lastIconOrigin{};
+    WidgetRect frameDirtyDip{};
+    bool hasFrameDirtyDip = false;
+    void ResetIconDirty() {
+        lastIconDirty = {};
+        hasLastIconDirty = false;
+        lastIconDirtyW = lastIconDirtyH = 0;
+        lastIconOrigin = {};
+    }
+    void MarkDirty(WidgetRect r) {
+        if (!(r.width > 0.f && r.height > 0.f)) return;
+        if (!hasFrameDirtyDip) {
+            frameDirtyDip = r;
+            hasFrameDirtyDip = true;
+            return;
+        }
+        const float left = std::min(frameDirtyDip.x, r.x);
+        const float top = std::min(frameDirtyDip.y, r.y);
+        const float right = std::max(frameDirtyDip.x + frameDirtyDip.width, r.x + r.width);
+        const float bottom = std::max(frameDirtyDip.y + frameDirtyDip.height, r.y + r.height);
+        frameDirtyDip = {left, top, right - left, bottom - top};
+    }
     // Cached full-width acrylic wallpaper strip so hover magnification width changes
     // never re-rasterize the blurred wallpaper + grain on every frame.
     struct AcrylicStripCache {
@@ -797,7 +823,7 @@ struct DockWindow::Impl {
         if (!bar || !icons) { Stop(); return false; }
         if(!window_layer::Register(icons,window_layer::Kind::Desktop)||
            !window_layer::Register(bar,window_layer::Kind::Desktop,icons)){Stop();return false;}
-        desktopLayer.Start(icons, bar);
+        desktopLayer.Start(icons, bar, ports.verification);
         iconCanvas = std::make_unique<WidgetCanvas>();
         // The organizer also hands files to windows marked as drop receivers.
         // Keep this separate from DesktopShelfProp so pinning leaves its icons in place.
@@ -1057,6 +1083,7 @@ struct DockWindow::Impl {
             }
         } else apps.Snap(show);
         carrying = true;
+        ResetIconDirty();
         UpdateOverlayOrigin();
     }
     bool SampleCarry(double now) {
@@ -1140,13 +1167,14 @@ struct DockWindow::Impl {
         }
     }
     bool Position() {
+        ResetIconDirty();
         statusArtDirty = true;  // Show (including item changes), display or DPI change.
         const auto monitor = look.monitor ? MonitorFromRect(&look.monitor->bounds, MONITOR_DEFAULTTONEAREST) :
             MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
         MONITORINFO info{};
         info.cbSize = sizeof(info);
         if (!GetMonitorInfoW(monitor, &info)) return false;
-        if (look.monitor) {
+        if (look.monitor && !displayDirty) {
             // If this matches a live physical monitor, keep its real-time rcWork
             // so switching between auto-hide / small / standard / tall taskbars
             // takes effect immediately without waiting for the session poll.
@@ -1154,6 +1182,8 @@ struct DockWindow::Impl {
             info.rcMonitor = look.monitor->bounds;
             if (!sameMonitor) info.rcWork = look.monitor->work;
         }
+        const auto oldMonitorDpi = monitorDpi;
+        const auto oldDpi = dpi;
         UINT dpiX = 96, dpiY = 96;
         monitorDpi = SUCCEEDED(GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpiX, &dpiY)) && dpiX ? dpiX : 96;
         // The icon size zooms the whole Dock: every DIP below becomes larger.
@@ -1168,6 +1198,14 @@ struct DockWindow::Impl {
         const int available = Vertical() ? info.rcWork.bottom - info.rcWork.top : info.rcWork.right - info.rcWork.left;
         if (needed * static_cast<float>(dpi) / 96 > static_cast<float>(available))
             dpi = std::max(1u, static_cast<unsigned>(std::floor(static_cast<float>(available) * 96 / needed)));
+        if (displayDirty || monitorDpi != oldMonitorDpi || dpi != oldDpi || !EqualRect(&info.rcMonitor, &baseMonitor)) {
+            displayDirty = false;
+            clock.InvalidateDisplay();
+            statusType.cache.clear();
+            statusArt = {};
+            ResetMaterial();
+            if (look.acrylic) ForgetAcrylicWindow(icons);
+        }
         const float workWidth = static_cast<float>(available) * 96 / dpi;
         overlayWidth = std::min(RestWidth() + ExtraWidth + IconSize + Spacing(), workWidth);
         const int width = static_cast<int>(std::lround(Px(overlayWidth)));
@@ -1394,7 +1432,11 @@ struct DockWindow::Impl {
         lastFrame = AnimationSeconds();
         clock.Start(icons, FrameMessage);
     }
-    void SetStatusExpanded(bool expanded) {
+    void SetStatusOwner(bool& owner, bool active) {
+        owner = active;
+        // Both surfaces can overlap in time. Only the last release hands
+        // the pixels and hit targets back to the Dock.
+        const bool expanded = panelOwnsStatus || toastOwnsStatus;
         if (statusExpanded == expanded) return;
         statusExpanded = expanded;
         if (statusFirst == None || !visible) return;
@@ -1681,9 +1723,12 @@ struct DockWindow::Impl {
             for (auto it = mirrors.begin(); it != mirrors.end();)
                 it = it->second.first.expired() ? mirrors.erase(it) : std::next(it);
         }
+        // Begin rebuilds the target and image caches on a DPI change, even at equal pixel dimensions.
         if (!iconCanvas->Begin(Vertical() ? SurfaceDepth : overlayWidth, Vertical() ? overlayWidth : SurfaceDepth, dpi)) {
             visible = false; return false;
         }
+        frameDirtyDip = {};
+        hasFrameDirtyDip = false;
         // The HWND still spans both islands, preserving empty-area commands,
         // summon edges and smart-hide. Only the two actual lenses are visible.
         const auto body = Physical({barLeft, Headroom, barWidth, BarHeight});
@@ -1691,11 +1736,20 @@ struct DockWindow::Impl {
         const auto zone = Physical(StatusFrame(StatusRest()));
         const bool hasApps = AppsRest().width > 0.f;
         const bool hasStatus = statusFirst != None && !statusExpanded;
-        if (!hiding && !desktopLayer.Covered() && !carrying)
-            iconCanvas->Rounded(statusExpanded ? application : body, BarCornerRadius(), 0xffffff, 1.f / 255);
+        if (!hiding && !desktopLayer.Covered() && !carrying) {
+            const auto hitBody = statusExpanded ? application : body;
+            iconCanvas->Rounded(hitBody, BarCornerRadius(), 0xffffff, 1.f / 255);
+            MarkDirty(hitBody);
+        }
         if (look.acrylic) {
-            if (hasApps) PaintCachedAcrylicBody(application, BarCornerRadius() * apps.scale, apps.opacity, acrylicCache.application);
-            if (hasStatus) PaintCachedAcrylicBody(zone, std::min(zone.width, zone.height) * .5f, status.opacity, acrylicCache.capsule);
+            if (hasApps) {
+                PaintCachedAcrylicBody(application, BarCornerRadius() * apps.scale, apps.opacity, acrylicCache.application);
+                MarkDirty(application);
+            }
+            if (hasStatus) {
+                PaintCachedAcrylicBody(zone, std::min(zone.width, zone.height) * .5f, status.opacity, acrylicCache.capsule);
+                MarkDirty(zone);
+            }
         } else {
             acrylicCache.Reset();
             ForgetAcrylicWindow(icons);
@@ -1708,7 +1762,7 @@ struct DockWindow::Impl {
         const bool barChanged = !barComposed || layerAlpha != lastLayerAlpha ||
                                 barOrigin.x != lastBarOrigin.x || barOrigin.y != lastBarOrigin.y ||
                                 barSize.cx != lastBarSize.cx || barSize.cy != lastBarSize.cy;
-        const bool needBarDuringMotion = (!look.transparent && !look.acrylic) || !thumbnails.empty() ||
+        const bool needBarDuringMotion = (layerAlpha != lastLayerAlpha) || !thumbnails.empty() ||
                                          carrying || hiding;
         if (!barComposed || (barChanged && (needBarDuringMotion || !animating))) {
             if (!barSurface.Compose(bar, barOrigin, barSize, {}, layerAlpha)) { visible = false; return false; }
@@ -1717,7 +1771,7 @@ struct DockWindow::Impl {
             lastBarOrigin = barOrigin;
             lastBarSize = barSize;
         }
-        UpdateThumbnails(barOrigin);
+        UpdateThumbnails(lastBarOrigin);
         std::size_t labelled = None;
         for (const auto i : order) {
             if (i == dragged) continue;
@@ -1732,11 +1786,77 @@ struct DockWindow::Impl {
                  dropCollection.empty() && previewIndex == None && !hiding && (!carrying || hideAlpha >= .99f)) DrawUsageLabel();
         if (dragged != None) PaintGhost();
         const unsigned surfaceWidth = iconCanvas->SurfaceWidth(), surfaceHeight = iconCanvas->SurfaceHeight();
+        WidgetPixelRect currentDirty{};
+        if (hasFrameDirtyDip && surfaceWidth > 0 && surfaceHeight > 0) {
+            const float scale = static_cast<float>(dpi) / 96.f;
+            const float pad = std::ceil(Px(12.f));
+            const float rawL = std::floor(frameDirtyDip.x * scale - pad);
+            const float rawT = std::floor(frameDirtyDip.y * scale - pad);
+            const float rawR = std::ceil((frameDirtyDip.x + frameDirtyDip.width) * scale + pad);
+            const float rawB = std::ceil((frameDirtyDip.y + frameDirtyDip.height) * scale + pad);
+            const float maxW = static_cast<float>(surfaceWidth);
+            const float maxH = static_cast<float>(surfaceHeight);
+            const float clL = std::clamp(rawL, 0.f, maxW);
+            const float clT = std::clamp(rawT, 0.f, maxH);
+            const float clR = std::clamp(rawR, clL, maxW);
+            const float clB = std::clamp(rawB, clT, maxH);
+            if (clR > clL && clB > clT) {
+                currentDirty = {
+                    static_cast<unsigned>(clL),
+                    static_cast<unsigned>(clT),
+                    static_cast<unsigned>(clR - clL),
+                    static_cast<unsigned>(clB - clT)
+                };
+            }
+        }
         void* targetPixels = iconSurface.LockTarget(surfaceWidth, surfaceHeight);
-        if (!targetPixels || !iconCanvas->FinishInto(targetPixels, surfaceWidth * 4, surfaceWidth, surfaceHeight) ||
-            !iconSurface.PresentLocked(icons, &overlayOrigin)) {
+        if (!targetPixels) {
             visible = false;
             return false;
+        }
+        if (!hasLastIconDirty || surfaceWidth != lastIconDirtyW || surfaceHeight != lastIconDirtyH ||
+            overlayOrigin.x != lastIconOrigin.x || overlayOrigin.y != lastIconOrigin.y) {
+            if (!iconCanvas->FinishInto(targetPixels, surfaceWidth * 4, surfaceWidth, surfaceHeight) ||
+                !iconSurface.PresentLocked(icons, &overlayOrigin)) {
+                visible = false;
+                return false;
+            }
+            lastIconDirty = currentDirty;
+            lastIconDirtyW = surfaceWidth;
+            lastIconDirtyH = surfaceHeight;
+            lastIconOrigin = overlayOrigin;
+            hasLastIconDirty = true;
+        } else {
+            WidgetPixelRect upload{};
+            if (lastIconDirty.width > 0 && lastIconDirty.height > 0 &&
+                currentDirty.width > 0 && currentDirty.height > 0) {
+                const unsigned left = std::min(lastIconDirty.x, currentDirty.x);
+                const unsigned top = std::min(lastIconDirty.y, currentDirty.y);
+                const unsigned right = std::max(lastIconDirty.x + lastIconDirty.width, currentDirty.x + currentDirty.width);
+                const unsigned bottom = std::max(lastIconDirty.y + lastIconDirty.height, currentDirty.y + currentDirty.height);
+                upload = {left, top, right - left, bottom - top};
+            } else if (lastIconDirty.width > 0 && lastIconDirty.height > 0) {
+                upload = lastIconDirty;
+            } else {
+                upload = currentDirty;
+            }
+            if (!iconCanvas->FinishRectInto(targetPixels, surfaceWidth * 4, upload, currentDirty)) {
+                visible = false;
+                return false;
+            }
+            if (upload.width > 0 && upload.height > 0) {
+                const RECT dirtyWin{
+                    static_cast<LONG>(upload.x),
+                    static_cast<LONG>(upload.y),
+                    static_cast<LONG>(upload.x + upload.width),
+                    static_cast<LONG>(upload.y + upload.height)
+                };
+                if (!iconSurface.PresentLocked(icons, &overlayOrigin, 255, &dirtyWin)) {
+                    visible = false;
+                    return false;
+                }
+            }
+            lastIconDirty = currentDirty;
         }
         iconBitmap = {};
         iconBitmapStale = true;
@@ -1759,10 +1879,13 @@ struct DockWindow::Impl {
         const float unit = static_cast<float>(dpi) / monitorDpi;
         const auto lens = hasApps ? application : zone;
         p.cornerRadius = (hasApps ? BarCornerRadius() * apps.scale : std::min(zone.width, zone.height) * .5f) * unit;
-        if (statusFirst != None || carrying || hiding) {
+        const bool barDeferred = barOrigin.x != lastBarOrigin.x || barOrigin.y != lastBarOrigin.y ||
+                                 barSize.cx != lastBarSize.cx || barSize.cy != lastBarSize.cy;
+        if (statusFirst != None || carrying || hiding || barDeferred) {
+            const float invMonitorScale = 96.f / static_cast<float>(monitorDpi);
             p.lensOverride = 1;
-            p.lensX = (lens.x - body.x) * unit;
-            p.lensY = (lens.y - body.y) * unit;
+            p.lensX = (static_cast<float>(overlayOrigin.x) + Px(lens.x) - static_cast<float>(lastBarOrigin.x)) * invMonitorScale;
+            p.lensY = (static_cast<float>(overlayOrigin.y) + Px(lens.y) - static_cast<float>(lastBarOrigin.y)) * invMonitorScale;
             p.lensWidth = lens.width * unit;
             p.lensHeight = lens.height * unit;
         }
@@ -1792,7 +1915,23 @@ struct DockWindow::Impl {
             p.contactX = lastMaterial.contactX;
             p.contactY = lastMaterial.contactY;
         } else {
-            MaterialContact(bar, lens.width, lens.height, dpi, p.contactX, p.contactY);
+            POINT cursor{};
+            GetCursorPos(&cursor);
+            const float lensLeft = static_cast<float>(overlayOrigin.x) + Px(lens.x);
+            const float lensTop = static_cast<float>(overlayOrigin.y) + Px(lens.y);
+            const float lensW = Px(lens.width);
+            const float lensH = Px(lens.height);
+            const float lx = static_cast<float>(cursor.x) - lensLeft;
+            const float ly = static_cast<float>(cursor.y) - lensTop;
+            if (lx < 0.f || ly < 0.f || lx >= lensW || ly >= lensH) {
+                p.contactX = -.62f;
+                p.contactY = -.85f;
+            } else {
+                const float denomW = lensW > 1.f ? lensW : 1.f;
+                const float denomH = lensH > 1.f ? lensH : 1.f;
+                p.contactX = lx / denomW * 2.f - 1.f;
+                p.contactY = ly / denomH * 2.f - 1.f;
+            }
         }
         SubmitMaterial(material, p, lastMaterial);
         return true;
@@ -1983,6 +2122,7 @@ struct DockWindow::Impl {
         statusType.snap = std::abs(scale - 1.f) < .0001f;
         statusType.dx = dx;
         statusType.dy = dy;
+        MarkDirty(DropTile(frame, StatusGlass::Reach * scale));
         DrawStatusGlass(zone, a);
 
         // Smooth's chunks have no rules between them. Each 32 DIP hot area
@@ -2131,20 +2271,25 @@ struct DockWindow::Impl {
                 StatusZoneItem(items[*std::next(pos)].kind)) return;
             const auto rule = Physical(AppFrame({barLeft + Visual(i) + .5f, Headroom + 28, 0.f, BarHeight - 56}));
             iconCanvas->Line(rule.x, rule.y, rule.x + rule.width, rule.y + rule.height, c.ink, .24f * alpha, 1.f);
+            MarkDirty(DropTile(rule, 1.f));
             return;
         }
         const auto sprite = ItemRect(i);
         const auto r = Physical(sprite);
+        MarkDirty(r);
         const float size = sprite.width, left = sprite.x;
         const float bottom = AppFrame({0, Headroom + BarHeight - IconBottom, 0, 0}).y;
         const bool pulseActive = !reducedMotion && AnimationSeconds() < attentionPulseUntil;
         const auto plate = DropTile(r, std::min(4.f, Spacing() * .4f));
-        if (m.highlight.value > 0.f)
+        if (m.highlight.value > 0.f) {
             iconCanvas->Rounded(plate, size * .24f, c.ink, c.glow * alpha * m.highlight.value);
+            MarkDirty(plate);
+        }
         if (i == discardTarget || (!dropHover.empty() && item.path == dropHover)) {
             const auto target = DropTile(r, 4);
             iconCanvas->Rounded(target, 12, 0x102733, .64f);
             iconCanvas->DashedRounded(target, 12, DropAccent, .98f, 1.6f);
+            MarkDirty(target);
         }
         const auto drawStatusBadges = [&](const WidgetRect& targetRect) {
             if (i == dragged) return;
@@ -2157,9 +2302,11 @@ struct DockWindow::Impl {
                 const float fillW = clamped > 0.f ? std::max(barH, barW * clamped) : 0.f;
                 const std::uint32_t fillRgb = item.progressState == dock::ProgressState::Error ? 0xff453a
                     : item.progressState == dock::ProgressState::Paused ? 0xffb020 : 0x38bdf8;
-                iconCanvas->Rounded(Physical({barX, barY, barW, barH}), barH / 2.f, 0x0f1218, .82f * alpha);
+                const auto progressRect = Physical({barX, barY, barW, barH});
+                iconCanvas->Rounded(progressRect, barH / 2.f, 0x0f1218, .82f * alpha);
                 if (fillW > 0.f)
                     iconCanvas->Rounded(Physical({barX, barY, fillW, barH}), barH / 2.f, fillRgb, .98f * alpha);
+                MarkDirty(progressRect);
             }
             if (item.attention) {
                 const double phase = pulseActive ? .5 + .5 * std::sin(AnimationSeconds() * 4.5) : .55;
@@ -2172,24 +2319,31 @@ struct DockWindow::Impl {
                 iconCanvas->Ellipse(haloRect, 0xff3b30, alpha * (.18f + static_cast<float>(phase) * .26f));
                 iconCanvas->Ellipse(ringRect, 0x14171f, .92f * alpha);
                 iconCanvas->Ellipse(badgeRect, 0xff3b30, alpha * (.95f + static_cast<float>(phase) * .05f));
+                MarkDirty(haloRect);
             }
             if (item.running) {
                 const float dotY = item.progress >= 0.f ? bottom + 9.f : bottom + 6.f;
                 const bool active = item.window && reinterpret_cast<HWND>(item.window) == GetForegroundWindow();
                 const float width = active ? 16.f : 4.f;
-                iconCanvas->Rounded(Physical({left + (size - width) / 2, dotY, width, 3.4f}), 1.7f,
+                const auto dotRect = Physical({left + (size - width) / 2, dotY, width, 3.4f});
+                iconCanvas->Rounded(dotRect, 1.7f,
                                     active ? c.accent : c.ink, alpha * (active ? 1.f : .65f));
+                MarkDirty(dotRect);
             }
         };
         if (item.window) {
             const auto cover = item.kind == dock::Kind::Window && ports.cover ? ports.cover(item) : nullptr;
             const auto found = thumbnails.find(item.window);
             const auto box = WindowBox(i, cover || found == thumbnails.end() ? SIZE{1, 1} : found->second.source);
+            MarkDirty(box);
             if (cover) iconCanvas->ImageBitmap(cover, box, alpha);
             if (cover || (found != thumbnails.end() && found->second.visible)) {
                 const float badge = size * BadgeSize;
-                if (const auto icon = Icon(item))
-                    iconCanvas->ImageBitmap(icon, {box.x + box.width - badge * .78f, box.y + box.height - badge * .86f, badge, badge}, alpha);
+                if (const auto icon = Icon(item)) {
+                    const WidgetRect badgeBox{box.x + box.width - badge * .78f, box.y + box.height - badge * .86f, badge, badge};
+                    iconCanvas->ImageBitmap(icon, badgeBox, alpha);
+                    MarkDirty(badgeBox);
+                }
                 DrawBloom(i, plate, size * .24f, alpha);
                 drawStatusBadges(box);
                 return;
@@ -2220,8 +2374,10 @@ struct DockWindow::Impl {
                 const float reflectionTop = bottom + 1;
                 const float mirrorHeight = size * look.reflectionRatio / 100.f;
                 if (mirrorHeight > 0) {
-                    iconCanvas->ImageBitmap(Mirror(bitmap), Physical({left, reflectionTop, size, mirrorHeight}),
+                    const auto reflectionRect = Physical({left, reflectionTop, size, mirrorHeight});
+                    iconCanvas->ImageBitmap(Mirror(bitmap), reflectionRect,
                                             alpha * (100 - look.reflectionTransparency) / 100.f, 0, false);
+                    MarkDirty(reflectionRect);
                 }
             }
         }
@@ -2717,6 +2873,7 @@ struct DockWindow::Impl {
         y = std::clamp(y, 0.f, std::max(0.f, (Vertical() ? overlayWidth : SurfaceDepth) - height));
         iconCanvas->Rounded({x, y, width, height}, 8, 0x1c1c1e, .72f);
         iconCanvas->Text(text, {x, y, width, height}, 12, 0xffffff, .95f, false, WidgetTextAlign::Center);
+        MarkDirty({x, y, width, height});
     }
     void DrawLabel(std::size_t i) {
         const auto icon = IconRect(i);
@@ -2779,6 +2936,7 @@ struct DockWindow::Impl {
         y = std::clamp(y, 0.f, std::max(0.f, (Vertical() ? overlayWidth : SurfaceDepth) - height));
         iconCanvas->Rounded({x, y, width, height}, 8, 0x1c1c1e, .72f);
         iconCanvas->Text(text, {x, y, width, height}, 12, 0xffffff, .95f, false, WidgetTextAlign::Center);
+        MarkDirty({x, y, width, height});
     }
     // Animated hit test in icon-layer coordinates.
     std::size_t HitAt(float x, float y) {
@@ -3126,7 +3284,7 @@ struct DockWindow::Impl {
     void Stop() {
         visible = false;
         contextMenuOpen = false;
-        paintPending = false;
+        paintPending = displayDirty = false;
         trackingLeave = false;
         barComposed = false;
         animating = false;
@@ -3138,6 +3296,7 @@ struct DockWindow::Impl {
         statusStart = usageStart = 0.f;
         usagePlaced = false;
         statusExpanded = false;
+        panelOwnsStatus = toastOwnsStatus = false;
         clickedApp = None;
         ResetUsageState(false);
         statusType = {};
@@ -3183,6 +3342,7 @@ struct DockWindow::Impl {
         }
         iconCanvas.reset();
         iconBitmap = {};
+        ResetIconDirty();
         motion.clear();
         itemMotion.clear();
         layoutX.clear();
@@ -3355,9 +3515,13 @@ struct DockWindow::Impl {
             self->Animate();
             return 0;
         case FrameMessage: {
-            // Leave room for one queued refresh if Paint crosses a VBlank.
-            // Releasing at frame end would skip every other tick just over budget.
-            self->clock.Consumed();
+            // Release the vblank latch only AFTER this frame finishes painting,
+            // so a 240 Hz FrameClock cannot re-post FrameMessage mid-Paint
+            // and starve lower-priority Win32 input messages (WM_MOUSEMOVE).
+            struct ConsumeGuard {
+                FrameClock& clock;
+                ~ConsumeGuard() { clock.Consumed(); }
+            } consume{self->clock};
             if (!self->visible) { self->animating = false; self->clock.Pause(); return 0; }
             const bool moving = self->Step();
             self->animating = moving;
@@ -3379,7 +3543,17 @@ struct DockWindow::Impl {
             if (!moving && !self->previewSlideStart) self->clock.Pause();
             return 0;
         }
-        case PaintMessage:self->paintPending=false;if(self->visible)self->Paint();return 0;
+        case PaintMessage:
+            self->paintPending = false;
+            if (!self->visible) return 0;
+            if (self->displayDirty) {
+                self->HidePreview();
+                if (!self->Position()) { self->visible = false; return 0; }
+                self->Layout();
+                self->SyncRestBounds();
+                if (self->Paint()) self->RestackVisible();
+            } else self->Paint();
+            return 0;
         case WM_NCHITTEST: {
             POINT client{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
             if (ScreenToClient(hwnd, &client)) {
@@ -3540,18 +3714,12 @@ struct DockWindow::Impl {
         }
         case WM_DISPLAYCHANGE:
         case WM_DPICHANGED:
-            self->clock.InvalidateDisplay();
+            // PresentLocked can synchronously deliver WM_DPICHANGED. Reflow on
+            // the next message, even if the session's monitor list is unchanged.
+            self->displayDirty = true;
             if (self->visible) {
-                if (self->ports.workAreaChanged) {
-                    self->ports.workAreaChanged();
-                } else {
-                    if (!self->Position()) {
-                        self->visible = false;
-                        return message == WM_DPICHANGED ? 0 : DefWindowProcW(hwnd, message, w, l);
-                    }
-                    self->Layout();
-                    if (self->Paint()) self->RestackVisible();
-                }
+                self->RequestPaint();
+                if (self->ports.workAreaChanged) self->ports.workAreaChanged();
             }
             return message == WM_DPICHANGED ? 0 : DefWindowProcW(hwnd, message, w, l);
         case LumeAcrylicChangedMessage:
@@ -3648,6 +3816,12 @@ bool DockWindow::SummonTemporarily(bool allowFullscreen) {
 bool DockWindow::IsTemporarilySummoned() const { return impl_->desktopLayer.Summoned(); }
 bool DockWindow::IsAutoHidden() const { return impl_->desktopLayer.Covered() || impl_->hiding; }
 bool DockWindow::IsObscured() const { return impl_->desktopLayer.IsObscured() || impl_->hiding; }
+bool DockWindow::IsCoveredForNotification() const {
+    // IsObscured already scans normal windows, including in desktop mode.
+    // Use the resident Dock probe directly to avoid enumerating them twice.
+    if (impl_->look.topmost || impl_->desktopLayer.Summoned()) return IsObscured();
+    return IsAutoHidden() || impl_->desktopLayer.ShouldCover() || impl_->desktopLayer.IsOverlappedByWindow();
+}
 bool DockWindow::BusyInteracting() const {
     return impl_->dragged != DockWindow::None || impl_->previewIndex != DockWindow::None || impl_->contextMenuOpen;
 }
@@ -3705,7 +3879,32 @@ void DockWindow::SetTrayStatus(const DockSystemTrayStatus& status) {
     impl_->SetTrayStatus(status);
 }
 void DockWindow::SetStatusExpanded(bool expanded) {
-    impl_->SetStatusExpanded(expanded);
+    impl_->SetStatusOwner(impl_->panelOwnsStatus, expanded);
+}
+void DockWindow::SetStatusCapsuleSuppressed(bool suppressed) {
+    impl_->SetStatusOwner(impl_->toastOwnsStatus, suppressed);
+}
+std::function<void(bool)> DockWindow::StatusCapsuleHost(const RECT& anchor) {
+    // The existing shell port only carries a screen RECT. Match the exact
+    // capsule once, and never keep a raw Dock pointer across message pumps.
+    const auto lookup = [](HWND hwnd) -> Impl* {
+        if (GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId() ||
+            GetClassLongPtrW(hwnd, GCLP_WNDPROC) != reinterpret_cast<ULONG_PTR>(&Impl::Procedure)) return nullptr;
+        auto* s = reinterpret_cast<Impl*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        return s && s->icons == hwnd ? s : nullptr;
+    };
+    HWND hwnd = nullptr;
+    while ((hwnd = FindWindowExW(nullptr, hwnd, IconClass, nullptr)) != nullptr) {
+        auto* s = lookup(hwnd);
+        if (!s || !s->visible || s->statusFirst == None || s->layoutX.size() != s->items.size()) continue;
+        const auto bounds = s->ScreenRect(s->Physical(s->StatusFrame(s->StatusRest())));
+        if (EqualRect(&anchor, &bounds)) {
+            return [hwnd, lookup](bool active) {
+                if (auto* dock = lookup(hwnd)) dock->SetStatusOwner(dock->toastOwnsStatus, active);
+            };
+        }
+    }
+    return {};
 }
 HWND DockWindow::Handle() const { return impl_->icons; }
 HWND DockWindow::BarHandle() const { return impl_->bar; }

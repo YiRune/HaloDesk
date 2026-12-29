@@ -5,7 +5,7 @@
 #include <fstream>
 #include <memory>
 #include <string>
-#include <thread>
+#include <string_view>
 #include <vector>
 using namespace lume::platform::windows;
 using namespace todo_test;
@@ -134,20 +134,46 @@ static void RunEditor(int argc,char **argv){
  Expect(editor.Open(instance,owner,bounds,144,prefs,time,seed,At(2026,9,25),{},[&](const todo::Command&){DestroyWindow(owner);todo::CommandResult r;r.ok=true;return r;}),"destroy owner callback opens");Click(editor.Handle(),106);Expect(!editor.IsOpen(),"synchronous owner destruction safe");
  Pump();if(traceHook)UnhookWindowsHookEx(traceHook);
 }
-int main(int argc,char **argv){
- // Keep the explicit screenshot run on the composited desktop. CTest sends
- // its own input and must bind before creating windows or installing hooks.
- if(argc>1)RunEditor(argc,argv);
- else {
-  const auto name=L"LumeTodoEditor-"+std::to_wstring(GetCurrentProcessId());
-  const auto desktop=CreateDesktopW(name.c_str(),nullptr,nullptr,0,GENERIC_ALL,nullptr);
-  Expect(desktop!=nullptr,"create private todo editor desktop");
-  std::thread run([&]{
-   Expect(SetThreadDesktop(desktop)!=FALSE,"bind todo editor test to private desktop");
-   RunEditor(argc,argv);
-  });
-  run.join();
-  Expect(CloseDesktop(desktop)!=FALSE,"release private todo editor desktop");
+// A renderer can leave helper threads attached after the UI thread returns.
+// Keep the desktop handle in a parent that never binds to the test desktop.
+static void RunPrivateEditor(){
+ wchar_t executable[32768]{};
+ const auto length=GetModuleFileNameW(nullptr,executable,32768);
+ Expect(length&&length<32768,"resolve todo editor test executable");
+ auto name=L"LumeTodoEditor-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
+ const auto desktop=CreateDesktopW(name.c_str(),nullptr,nullptr,0,GENERIC_ALL,nullptr);
+ Expect(desktop!=nullptr,"create private todo editor desktop");
+ STARTUPINFOW startup{};startup.cb=sizeof(startup);startup.lpDesktop=name.data();
+ startup.dwFlags=STARTF_USESTDHANDLES;
+ startup.hStdInput=GetStdHandle(STD_INPUT_HANDLE);
+ startup.hStdOutput=GetStdHandle(STD_OUTPUT_HANDLE);
+ startup.hStdError=GetStdHandle(STD_ERROR_HANDLE);
+ PROCESS_INFORMATION child{};
+ auto command=std::wstring(L"\"")+executable+L"\" --private-editor";
+ const bool started=CreateProcessW(executable,command.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW,
+     nullptr,nullptr,&startup,&child)!=FALSE;
+ DWORD code=1;
+ if(started){
+  CloseHandle(child.hThread);
+  if(WaitForSingleObject(child.hProcess,160000)==WAIT_OBJECT_0){
+   if(!GetExitCodeProcess(child.hProcess,&code))code=1;
+  }else{
+   TerminateProcess(child.hProcess,1);
+   WaitForSingleObject(child.hProcess,2000);
+  }
+  CloseHandle(child.hProcess);
  }
+ Expect(CloseDesktop(desktop)!=FALSE,"release private todo editor desktop");
+ Expect(started&&code==0,"private todo editor process completed successfully");
+}
+int main(int argc,char **argv){
+ if(argc==1)RunPrivateEditor();
+ else if(argc==2&&std::string_view(argv[1])=="--private-editor"){
+  wchar_t name[128]{};DWORD bytes=0;
+  Expect(GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()),UOI_NAME,name,sizeof(name),&bytes)&&
+      std::wstring_view(name).find(L"LumeTodoEditor-")==0,"bind todo editor test to private desktop");
+  RunEditor(1,argv);
+  return 0;
+ }else RunEditor(argc,argv); // Explicit screenshots use the composited desktop.
  std::cout<<"calendar todo editor tests passed\n";
 }

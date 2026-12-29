@@ -23,11 +23,12 @@ void Check(bool value, const char* reason) {
 bool Equal(const WidgetBitmap& a, const WidgetBitmap& b) {
     return a.width == b.width && a.height == b.height && a.pixels == b.pixels;
 }
-int Px(HWND hwnd, float dip) {
-    const auto canvasDpi = static_cast<unsigned>(std::lround(static_cast<float>(GetDpiForWindow(hwnd)) * 1.2f));
-    return static_cast<int>(std::lround(dip * static_cast<float>(canvasDpi) / 96.f));
+LPARAM RowPoint(HWND hwnd) {
+    // Calendar anchors the left slot, so the first task is on the right.
+    RECT client{};
+    Check(GetClientRect(hwnd,&client)!=FALSE,"read fitted two-column geometry");
+    return MAKELPARAM(MulDiv(client.right,380,596),MulDiv(client.bottom,58,182));
 }
-LPARAM RowPoint(HWND hwnd) { return MAKELPARAM(Px(hwnd, 60), Px(hwnd, 68)); }
 // The desktop is never made the input desktop: fixture messages alone own hover.
 unsigned Pump(unsigned milliseconds, HWND subject, HWND reference = nullptr) {
     unsigned frames = 0;
@@ -139,7 +140,7 @@ void ReadyForHover(IslandWindow& subject, HWND reference, LONG finalHeight) {
     do {
         Check(GetClientRect(subject.Handle(), &client) != FALSE, "read actual animated window geometry");
         // Hit() intentionally ignores workspace controls until Expansion() >= .9.
-        // Use the actual target geometry so narrow displays with two rows obey
+        // Use the actual target geometry so narrow displays with scaled cards obey
         // that contract too; 95% leaves time for the remaining spring tail.
         if (static_cast<double>(client.bottom) >= static_cast<double>(finalHeight) * .95) return;
         Pump(2, subject.Handle(), reference);
@@ -182,6 +183,10 @@ void ApplyDuringOpening(IslandWindow& subject, IslandWindow& reference, Inputs& 
 void Scenario(IslandShape shape, bool animations) {
     Inputs inputs;
     IslandWindow subject(GetModuleHandleW(nullptr), {}), reference(GetModuleHandleW(nullptr), {});
+    // The two windows expand at different times. Freeze their decorative
+    // sheen only, preserving spring, press, content and hover animation.
+    subject.SetVerification(true);
+    reference.SetVerification(true);
     inputs.Bind(subject);
     inputs.Bind(reference);
     IslandDisplay display;

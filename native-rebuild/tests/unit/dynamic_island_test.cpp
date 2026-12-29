@@ -7,6 +7,7 @@
 #include "platform/windows/dynamic_island/notification_display_policy.h"
 #include "platform/windows/dynamic_island/island_performance_card.h"
 #include "platform/windows/dynamic_island/island_clock_card.h"
+#include "platform/windows/dynamic_island/system_media_session.h"
 #include "core/calendar/calendar_date.h"
 #include "vendor/nlohmann/json.hpp"
 #include <objbase.h>
@@ -26,6 +27,9 @@
 using namespace lume;
 using ui::PageCommand;
 namespace {
+// 4x4 PNGs with 3 red columns + 1 blue, then 3 green + 1 cyan.
+constexpr char RedCover[]="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEUlEQVR4nGP4z8AAQSCCOA4AppsP8RqoolwAAAAASUVORK5CYII=";
+constexpr char GreenCover[]="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEUlEQVR4nGNg+M8AQwgWfg4A8FET7fVLU9YAAAAASUVORK5CYII=";
 void Check(bool ok,const char* reason){if(!ok){std::cerr<<"FAIL: "<<reason<<'\n';std::exit(1);}}
 struct Files final:settings::IFileStore {
     std::map<std::string,std::string> values;
@@ -123,11 +127,17 @@ void AutoPopupScenario() {
         Check(tucked(),"idle island starts tucked");
         IslandPresentation view;
         view.media.id="lume-song-1";view.media.available=true;view.media.playing=true;view.media.title=L"First song";
+        view.media.artwork=RedCover;
         window.Update(view);window.Settle();
         Check(tucked()&&!window.Expanded(),"starting a Lume song does not bring out the disabled capsule");
         view.media.app="BrowserVideo";view.media.id="system:7:clip-1";view.media.title=L"First video";
+        view.media.artwork=GreenCover;
         window.Update(view);window.Settle();
         Check(tucked(),"switching to external video keeps the island tucked");
+        SendMessageW(hwnd,WM_TIMER,17,0);
+        const auto edge=window.Frame();
+        Check(!edge.pixels.empty()&&std::all_of(edge.pixels.begin(),edge.pixels.end(),
+              [](std::uint32_t p){return (p&0xffffff)==0;}),"a tucked track change leaves the entire edge pure black");
         view.media.playing=false;
         window.Update(view);window.Settle();
         Check(tucked(),"pausing the external video keeps the island tucked");
@@ -199,6 +209,77 @@ void CheckExpansionModes(){
     Check(State(restored)["hover"]==false,"restore defaults returns to click expansion");
     restored.Shutdown();
     std::cout<<"isolated hover: ignored "<<syntheticHoverLeaves<<" unrelated physical-pointer leave events\n";
+}
+void CheckCapsLockHudSettings(){
+    Files files;shell::DynamicIslandSessionOptions options;options.preferencesPath="caps-lock.json";
+    {
+        shell::DynamicIslandSession session(GetModuleHandleW(nullptr),options,&files);
+        Check(session.Restore()&&State(session)["capsLockHudEnabled"]==true,
+            "Caps Lock alert defaults to enabled");
+        const auto off=session.HandlePage(PageCommand::IslandCapsLockHudOff);
+        Check(off&&nlohmann::json::parse(*off)["saved"]==true&&State(session)["capsLockHudEnabled"]==false,
+            "Caps Lock alert can be disabled and confirms save");
+        const auto saved=files.values["caps-lock-display.json"];
+        files.fail=true;
+        const auto failed=session.HandlePage(PageCommand::IslandCapsLockHudOn);
+        Check(failed&&nlohmann::json::parse(*failed)["error"]=="save"&&
+            State(session)["capsLockHudEnabled"]==false&&files.values["caps-lock-display.json"]==saved,
+            "failed Caps Lock alert save preserves confirmed value and file");
+        files.fail=false;
+        session.Shutdown();
+    }
+    {
+        shell::DynamicIslandSession restored(GetModuleHandleW(nullptr),options,&files);
+        Check(restored.Restore()&&State(restored)["capsLockHudEnabled"]==false,
+            "Caps Lock alert preference survives restart");
+        restored.HandlePage(PageCommand::IslandReset);
+        Check(State(restored)["capsLockHudEnabled"]==true,
+            "full reset restores Caps Lock alert default");
+        restored.Shutdown();
+    }
+    for(const auto& bad:{nlohmann::json(0),nlohmann::json("false"),nlohmann::json(nullptr)}){
+        Files invalid;invalid.values["caps-lock-display.json"]=nlohmann::json{{"version",1},{"capsLockHudEnabled",bad}}.dump();
+        const auto before=invalid.values;
+        shell::DynamicIslandSession session(GetModuleHandleW(nullptr),options,&invalid);
+        Check(session.Restore()&&State(session)["capsLockHudEnabled"]==true&&invalid.values==before,
+            "invalid Caps Lock alert field falls back safely without rewriting preferences");
+        session.Shutdown();
+    }
+}
+void CheckSizeSettings(){
+    using namespace platform::windows;
+    Files files;shell::DynamicIslandSessionOptions options;options.preferencesPath="size.json";
+    files.values["size-display.json"]=R"({"version":1,"size":"small"})";
+    {
+        shell::DynamicIslandSession session(GetModuleHandleW(nullptr),options,&files);
+        Check(session.Restore()&&State(session)["sizePercent"]==86,"old small preset retains its exact size");
+        Check(State(session)["glowStyle"]=="aurora","legacy displays default to aurora");
+        session.HandlePage(PageCommand::IslandGlowSubtle);
+        Check(State(session)["glowStyle"]=="subtle"&&
+              nlohmann::json::parse(files.values["size-display.json"])["glowStyle"]=="subtle",
+              "subtle glow is persisted and reflected in state");
+        session.HandlePage(ui::ParsePageCommand(L"v1|dynamicIsland|sizePercent|108"));
+        Check(State(session)["size"]=="standard"&&State(session)["sizePercent"]==108,"custom size retains exact percent");
+        session.Shutdown();
+    }
+    shell::DynamicIslandSession restored(GetModuleHandleW(nullptr),options,&files);
+    Check(restored.Restore()&&State(restored)["sizePercent"]==108,"custom percentage survives reload");
+    Check(State(restored)["glowStyle"]=="subtle","glow survives unrelated changes and restart");
+    restored.HandlePage(PageCommand::IslandGlowNone);
+    Check(State(restored)["glowStyle"]=="none","ambient glow can be disabled");
+    restored.HandlePage(PageCommand::IslandSizeStandard);
+    Check(State(restored)["sizePercent"]==120,"same-category preset replaces custom percent");
+    restored.HandlePage(PageCommand::IslandSizePercentLast);
+    Check(State(restored)["size"]=="large"&&State(restored)["sizePercent"]==150,"maximum size maps to large");
+    restored.HandlePage(PageCommand::IslandResetAppearance);
+    Check(State(restored)["sizePercent"]==120,"appearance reset restores default percent");
+    Check(State(restored)["glowStyle"]=="aurora","appearance reset restores aurora");
+    restored.HandlePage(PageCommand::IslandGlowNone);
+    restored.HandlePage(PageCommand::IslandSizePercentFirst);
+    restored.HandlePage(PageCommand::IslandReset);
+    Check(State(restored)["sizePercent"]==120,"full reset restores default percent");
+    Check(State(restored)["glowStyle"]=="aurora","full reset restores aurora");
+    restored.Shutdown();
 }
 void CheckAnimationSettings(){
     using namespace platform::windows;
@@ -275,7 +356,12 @@ void CheckAnimationSettings(){
         const auto measure=[&](IslandAnimationSpeed speed,bool expanded){
             display.animationSpeed=speed;Check(window.SetDisplay(display),"animation speed applies to the real HWND");
             window.Expand(!expanded);window.Settle();window.Expand(expanded);Pump(140,window.Handle());
-            SendMessageW(window.Handle(),WM_APP+0x6e4,0,0);RECT rect{};GetClientRect(window.Handle(),&rect);window.Settle();return rect.bottom;
+            SendMessageW(window.Handle(),WM_APP+0x6e4,0,0);RECT rect{};GetClientRect(window.Handle(),&rect);
+            const auto frame = window.Frame();
+            Check(frame.width == static_cast<unsigned>(rect.right) && frame.height == static_cast<unsigned>(rect.bottom) &&
+                  frame.pixels.size() == static_cast<std::size_t>(frame.width) * frame.height,
+                  "animation snapshots contain only the visible portion of the backing surface");
+            window.Settle();return rect.bottom;
         };
         const int slowOpen=measure(IslandAnimationSpeed::Slow,true),fastOpen=measure(IslandAnimationSpeed::Fast,true);
         const int slowClose=measure(IslandAnimationSpeed::Slow,false),fastClose=measure(IslandAnimationSpeed::Fast,false);
@@ -430,6 +516,27 @@ void CheckExpandedWidgets(){
         Check(focused["saved"]&&State(session)["expandedLayout"]==focusLayout&&
               nlohmann::json::parse(files.values["expanded-widgets-display.json"])["expandedLayout"]==focusLayout,
               "focus is a released widget and survives a round trip");
+        session.HandlePage(choose(dynamic_island::EncodeExpandedLayout({W::Clock,W::Focus,W::System})));
+        session.HandlePage(PageCommand::IslandFocus);
+        session.HandlePage(PageCommand::IslandExpand);Pump(1000);
+        const auto timerWindow=session.Handle();
+        RECT timerBounds{};GetClientRect(timerWindow,&timerBounds);
+        const auto togglePause=[&]{
+            const auto at=MAKELPARAM(MulDiv(timerBounds.right,548,596),MulDiv(timerBounds.bottom,34,182));
+            SendMessageW(timerWindow,WM_LBUTTONDOWN,0,at);
+            SendMessageW(timerWindow,WM_LBUTTONUP,0,at);
+        };
+        now+=2000;
+        togglePause();
+        now+=1500000;
+        SendMessageW(timerWindow,WM_TIMER,1,0);
+        Check(State(session)["remaining"]==1498,"paused focus ignores elapsed time beyond its original deadline");
+        togglePause();
+        now+=1000;
+        SendMessageW(timerWindow,WM_TIMER,1,0);
+        Check(State(session)["remaining"]==1497,"resuming advances only the active focus clock");
+        session.HandlePage(PageCommand::IslandStopFocus);
+        session.HandlePage(PageCommand::IslandCollapse);
         Check(nlohmann::json::parse(*session.HandlePage(choose(changedLayout)))["saved"].get<bool>(),
               "switch back to the layout without focus");
         const int rightCommand=static_cast<int>(PageCommand::IslandRightWidgetFirst)+5;
@@ -695,7 +802,7 @@ void CheckExpandedWidgets(){
             "every four-to-one preview frame stays inside the retained canvas");
         ++shrinkFrames;
     }while(shrinking.animating&&shrinkFrames<200);
-    Check(!shrinking.animating&&shrinking.width==PreviewPx(372)&&shrinking.height==PreviewPx(182),"four widgets animate back to the standard music layout with navigation");
+    Check(!shrinking.animating&&shrinking.width==PreviewPx(352)&&shrinking.height==PreviewPx(182),"four widgets return to a compact single music card");
     auto large=display;large.size=IslandSize::Large;large.bounce=IslandBounce::Bouncy;
     window.ReleasePreview();window.Preview(large,false);
     unsigned largeFrames=0;IslandPreviewFrame largeFrame;
@@ -707,7 +814,7 @@ void CheckExpandedWidgets(){
     }while(largeFrame.animating&&largeFrames<200);
     Check(!largeFrame.animating&&largeFrames>1,"large four-widget bounce finishes without stopping on a render error");
     display.expandedWidgets={};window.SetDisplay(display);window.Settle();
-    RECT rect{};GetClientRect(before,&rect);Check(window.Expanded()&&rect.bottom==IslandPx(188,static_cast<int>(GetDpiForWindow(before))),"empty layout preserves navigation and its component area");
+    RECT rect{};GetClientRect(before,&rect);Check(window.Expanded()&&rect.bottom==IslandPx(182,static_cast<int>(GetDpiForWindow(before))),"empty layout uses single-card height");
     SaveFrame(window.Frame(),L"expanded-workspace-empty.png");
     window.SetMonitor({L"narrow",{0,0,640,900},{0,0,640,900},true});
     display.expandedWidgets={W::Music,W::CalendarWeather,W::Focus,W::System};window.SetDisplay(display);window.Settle();
@@ -732,8 +839,9 @@ void CheckExpandedWidgets(){
                         visible.pixels.begin()+static_cast<std::size_t>(y)*visible.width);
         return visible;
     };
+    window.SetVerification(true);
     const auto calendarStart=calendarFrame();
-    Click(before,308,40);Pump(500);
+    Click(before,318,29);Pump(500);
     const auto nextMonth=calendarFrame().pixels;
     Check(nextMonth!=calendarStart.pixels,"next-month control turns the calendar");
     SaveFrame(window.Frame(),L"expanded-calendar-next.png");
@@ -749,7 +857,7 @@ void CheckExpandedWidgets(){
     tasks.push_back({"today-three",L"晚上健身",L"19:30",true,false,0x6bd89b});tasks.front().color=0xffa348;
     display.expandedWidgets={W::Music,W::CalendarWeather,W::Todos};window.SetDisplay(display);window.Settle();
     GetClientRect(before,&rect);
-    Check(rect.right>=IslandPx(18*2+232+300+232+18*2,static_cast<int>(GetDpiForWindow(before))),"music, calendar and to-dos share one row");
+    Check(rect.right==IslandPx(596,static_cast<int>(GetDpiForWindow(before))),"three enabled widgets use a two-column shell");
     SaveFrame(window.Frame(),L"expanded-music-calendar-todos.png");
     display.expandedWidgets={W::Todos};window.SetDisplay(display);window.Settle();
     SaveFrame(window.Frame(),L"expanded-todos.png");
@@ -762,12 +870,11 @@ void CheckExpandedWidgets(){
           "vertical wheel over an overflowing to-do card scrolls its rows without changing island pages");
     WheelAt(before,120,85,-WHEEL_DELTA);window.Settle();
     SaveFrame(window.Frame(),L"expanded-todos-scrolled.png");
-    // The list starts at 30 + 28 DIP. Probing from y=55 clicks
-    // empty space and starts a collapse before the checkbox is reached.
+    // The list starts at the card inset plus the 28 DIP heading.
     // Two 36-DIP steps scroll three 24-DIP rows. With completed items last,
     // the first visible checkbox must now belong to todo-scroll-4.
-    constexpr int scrolledRowY=30+28+11;
-    Click(before,18+7,scrolledRowY);
+    constexpr int scrolledRowY=19+28+11;
+    Click(before,24+7,scrolledRowY);
     if(toggledTodo!="todo-scroll-4")
         std::cerr<<"todo scroll target="<<toggledTodo<<" expanded="<<window.Expanded()<<'\n';
     Check(window.Expanded()&&toggledTodo=="todo-scroll-4",
@@ -791,40 +898,30 @@ void CheckExpandedWidgets(){
     display.countdownDate=calendar::DaysSinceUnixEpoch({countdownToday.wYear,countdownToday.wMonth,countdownToday.wDay})+189;
     window.SetDisplay(display);window.Settle();
     GetClientRect(before,&rect);
-    Check(rect.right*20>=(rect.bottom-IslandPx(30,static_cast<int>(GetDpiForWindow(before))))*23,
-          "countdown card keeps its landscape aspect ratio below the navigation");
+    Check(rect.right==IslandPx(352,static_cast<int>(GetDpiForWindow(before))),"countdown uses the shared compact card width");
     SaveFrame(window.Frame(),L"expanded-countdown.png");
     const auto countdownPreview=window.Preview(display,true);
     const auto countdownScene=renderer.Render(countdownPreview,display,{});
     SaveFrame(countdownScene,L"expanded-countdown-preview.png");
-    const auto referenceBluePixels=std::count_if(countdownScene.pixels.begin(),countdownScene.pixels.end(),[](std::uint32_t p){
-        return (p&0x00ffffff)==0x2183c0;
-    });
-    Check(referenceBluePixels>500,"countdown default header matches the supplied blue in the native preview");
+    const auto standard=window.Frame();
     window.ReleasePreview();
-    for(const auto style:{IslandCountdownStyle::Violet}){
-        display.countdownStyle=style;
-        window.SetDisplay(display);window.Settle();
-        const auto frame=window.Frame();
-        const std::uint32_t background=0xf0ecf4;
-        std::uint32_t left=frame.width,top=frame.height,right=0,bottom=0;bool found=false;
-        for(std::uint32_t y=0;y<frame.height;++y)for(std::uint32_t x=0;x<frame.width;++x){
-            if((frame.pixels[static_cast<std::size_t>(y)*frame.width+x]&0xffffff)!=background)continue;
-            found=true;left=std::min(left,x);right=std::max(right,x);top=std::min(top,y);bottom=std::max(bottom,y);
-        }
-        const auto cardWidth=right-left+1,cardHeight=bottom-top+1;
-        Check(found&&cardWidth*100>=cardHeight*210&&cardWidth*100<=cardHeight*235,
-              "horizontal countdown style renders at the compact 20:9 ratio");
-        const auto colored=std::count_if(frame.pixels.begin(),frame.pixels.end(),[background](std::uint32_t pixel){return (pixel&0xffffff)==background;});
-        Check(colored>500,"each horizontal style draws its own native background");
-        SaveFrame(frame,L"expanded-countdown-violet.png");
+    display.countdownStyle=IslandCountdownStyle::Violet;
+    window.SetDisplay(display);window.Settle();
+    const auto horizontal=window.Frame();
+    Check(horizontal.pixels!=standard.pixels,"horizontal and vertical countdown layouts remain distinct");
+    const auto dark=[](std::uint32_t pixel){
+        return ((pixel>>24)&255)>200 && ((pixel>>16)&255)<80 && ((pixel>>8)&255)<90 && (pixel&255)<100;
+    };
+    for(const auto* frame:{&standard,&horizontal}) {
+        const auto background=std::count_if(frame->pixels.begin(),frame->pixels.end(),dark);
+        Check(background>rect.right*rect.bottom/2,"both countdown styles retain a dark high-contrast surface");
     }
-    display.countdownStyle=IslandCountdownStyle::Standard;display.countdownTextColor=0xc00089;display.countdownBackgroundColor=0x388561;
+    SaveFrame(horizontal,L"expanded-countdown-violet.png");
+    display.countdownStyle=IslandCountdownStyle::Standard;
+    display.countdownTextColor=0xc00089;display.countdownBackgroundColor=0x388561;
     window.SetDisplay(display);window.Settle();
     const auto recolored=window.Frame();
-    for(const auto color:{display.countdownTextColor,display.countdownBackgroundColor})
-        Check(std::count_if(recolored.pixels.begin(),recolored.pixels.end(),[color](std::uint32_t pixel){return (pixel&0xffffff)==color;})>100,
-            "saved countdown font and header colors reach the native card");
+    Check(recolored.pixels!=standard.pixels,"saved colors tint the dark countdown card");
     SaveFrame(recolored,L"expanded-countdown-colors.png");
     display.countdownStyle=IslandCountdownStyle::Violet;display.countdownSolidColor=0xc00089;window.SetDisplay(display);window.Settle();
     SaveFrame(window.Frame(),L"expanded-countdown-solid-pink.png");
@@ -1035,8 +1132,8 @@ void CheckClockRendering(){
     window.SetMonitor({L"clock-wide",{0,0,1920,1080},{0,0,1920,1080},true});
     Check(window.SetDisplay(display),"clock combines with all released widgets");window.Settle();
     RECT rect{};GetClientRect(hwnd,&rect);
-    Check(rect.right>IslandPx(880,static_cast<int>(GetDpiForWindow(hwnd)))&&rect.right<=1920&&rect.bottom<=IslandPx(213,static_cast<int>(GetDpiForWindow(hwnd))),
-          "all four released widgets stay on one row on a wide monitor");
+    Check(rect.right==IslandPx(596,static_cast<int>(GetDpiForWindow(hwnd)))&&rect.bottom==IslandPx(182,static_cast<int>(GetDpiForWindow(hwnd))),
+          "the clock and three other widgets share two columns on a wide monitor");
     SaveFrame(window.Frame(),L"expanded-clock-all-wide.png");
     window.ReleasePreview();const auto all=window.Preview(display,true);
     SaveFrame(renderer.Render(all,display,{}),L"expanded-clock-all-preview.png");
@@ -1132,7 +1229,7 @@ void CheckPerformanceRendering(){
         SaveFrame(renderer.Render(single,display,{}),english?L"expanded-performance-preview-en.png":L"expanded-performance-preview.png");
         display.expandedWidgets={W::CalendarWeather,W::Clock,W::Todos,W::Music,W::System};
         window.ReleasePreview();const auto five=window.Preview(display,true);
-        Check(five.width<=960&&five.height<=300&&five.width>five.height*3,"five-component preview remains one complete row below navigation");
+        Check(five.width==PreviewPx(596)&&five.height==PreviewPx(182),"five-component preview keeps the same two columns");
         SaveFrame(renderer.Render(five,display,{}),english?L"expanded-performance-five-preview-en.png":L"expanded-performance-five-preview.png");
         display.expandedWidgets={W::System};
     }
@@ -1145,22 +1242,376 @@ void CheckPerformanceRendering(){
         Check(window.SetDisplay(display),"five-component row applies for monitor and size");window.Settle();
         RECT rect{};GetClientRect(hwnd,&rect);
         Check(rect.right>0&&rect.right<=monitorWidth&&rect.bottom>0&&rect.bottom<=IslandPx(213,static_cast<int>(GetDpiForWindow(hwnd)),1.4f)&&rect.right>rect.bottom*3,
-              "all five widgets stay in one row inside every display at each size");
+              "all five widgets fit the two-column shell on each display");
         const auto file=std::wstring(L"expanded-performance-five-")+std::to_wstring(monitorWidth)+L"-"+
             (size==IslandSize::Small?L"small":size==IslandSize::Large?L"large":L"normal")+L".png";
         SaveFrame(window.Frame(),file.c_str());
     }
-    // The complete row is scaled, so the first calendar's input region must
-    // follow the exact same scale as its pixels on a narrow monitor.
+    // With no music the clock anchors the left, calendar opens on the right.
     RECT fitted{};GetClientRect(hwnd,&fitted);
+    window.SetVerification(true); // Freeze the border for exact content comparison.
     const auto before=window.Frame().pixels;
-    const float rowScale=static_cast<float>(fitted.right)/1348.f;
-    const auto point=MAKELPARAM(static_cast<int>(std::lround(308*rowScale)),
-        IslandPx(30,static_cast<int>(GetDpiForWindow(hwnd)),1.4f)+static_cast<int>(std::lround(10*rowScale)));
+    const auto point=MAKELPARAM(MulDiv(fitted.right,548,596),MulDiv(fitted.bottom,29,182));
     SendMessageW(hwnd,WM_LBUTTONDOWN,0,point);SendMessageW(hwnd,WM_LBUTTONUP,0,point);Pump(500);
-    Check(window.Frame().pixels!=before&&window.Expanded(),"scaled calendar remains clickable inside the five-component row");
+    Check(window.Frame().pixels!=before&&window.Expanded(),"scaled calendar remains clickable in the stack");
     window.ReleasePreview();display.expandedWidgets={W::Clock};window.SetDisplay(display);window.Settle();
     Check(!window.PerformanceReading(),"removing performance releases an unused sampler");
+    window.Stop();
+}
+void CheckTrackArtwork() {
+    platform::windows::media_source_detail::TrackArtwork art;
+    dynamic_island::Media a{1,"a",{},L"song",L"artist",true};
+    art.Select(a,100);
+    Check(art.Due()==100,"read initial thumbnail immediately");
+    art.Complete(a,"first",100);
+    Check(!art.Due()&&art.Current()=="first","distinct artwork completes the refresh");
+    auto b=a;
+    b.artist=L"another artist";
+    art.Select(b,200);
+    Check(art.Current().empty()&&art.Due()==200,"artist-only change clears the cached cover");
+    art.Complete(b,"first",200);
+    art.Select(b,300);
+    Check(art.Current().empty()&&art.Due()==450,"old thumbnail is withheld and polling cannot postpone a retry");
+    art.Complete(b,{},450);
+    Check(art.Current().empty()&&art.Due()==950,"empty stream keeps the next deadline");
+    auto c=b;
+    c.session=2;
+    art.Select(c,500);
+    art.Complete(b,"late",950);
+    Check(art.Current().empty()&&art.Due()==500,"late completion cannot change a new session");
+    art.Complete(c,"first",500);
+    Check(art.Current().empty()&&art.Due()==750,"skipping through an empty track still rejects stale bytes");
+    art.Complete(c,"fresh",750);
+    Check(art.Current()=="fresh"&&!art.Due(),"first distinct retry stops further reads");
+    c.title=L"next song";
+    art.Select(c,1000);
+    art.Complete(c,"fresh",1000);
+    art.Complete(c,"fresh",1750);
+    Check(art.Current().empty()&&art.Due()==2750,"identical cover waits for the last scheduled read");
+    art.Complete(c,"fresh",2750);
+    Check(art.Current()=="fresh"&&!art.Due(),"late independent read confirms shared album art");
+    c.id="different";
+    art.Select(c,3000);
+    art.Complete(c,{},4750);
+    Check(art.Current().empty()&&!art.Due(),"id-only change with no thumbnail exhausts retries without reuse");
+    art.Complete(c,"event",4900);
+    Check(art.Current()=="event","late properties event can still supply a missing image");
+}
+void CheckMusicRedesign(){
+    using namespace platform::windows;
+    CheckTrackArtwork();
+    // FriendlyMediaSourceName mapping & fallback
+    Check(FriendlyMediaSourceName(L"QQMusic.exe")==L"QQ \u97f3\u4e50","FriendlyMediaSourceName maps QQMusic");
+    Check(FriendlyMediaSourceName(L"cloudmusic.exe")==L"\u7f51\u6613\u4e91\u97f3\u4e50","FriendlyMediaSourceName maps cloudmusic");
+    Check(FriendlyMediaSourceName(L"SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify")==L"Spotify","FriendlyMediaSourceName maps Spotify");
+    Check(FriendlyMediaSourceName(L"MSEdge")==L"Edge","FriendlyMediaSourceName maps msedge");
+    const auto fallback=FriendlyMediaSourceName(L"SomeVeryLongCustomMediaPlayerName_abc123!App");
+    Check(!fallback.empty()&&fallback.size()<=14,"FriendlyMediaSourceName strips and caps unknown AUMID");
+
+    // ClampSeekSeconds
+    Check(ClampSeekSeconds(-0.5,180.0)==0.0,"ClampSeekSeconds clamps negative fraction to 0");
+    Check(ClampSeekSeconds(1.8,180.0)==180.0,"ClampSeekSeconds clamps fraction above 1 to duration");
+    Check(std::abs(ClampSeekSeconds(0.25,200.0)-50.0)<1e-6,"ClampSeekSeconds scales normal fraction");
+    Check(ClampSeekSeconds(0.5,0.0)==0.0,"ClampSeekSeconds returns 0 for zero duration");
+    Check(ClampSeekSeconds(std::numeric_limits<double>::quiet_NaN(),120.0)==0.0,"ClampSeekSeconds rejects NaN");
+
+    // IslandDisplay musicStyle default & equality
+    IslandDisplay d1,d2;
+    Check(d1.musicStyle==IslandMusicStyle::Modern,"IslandDisplay musicStyle defaults to Modern");
+    Check(d1==d2,"IslandDisplay equality matches default musicStyle");
+    d2.musicStyle=IslandMusicStyle::Vinyl;
+    Check(d1!=d2,"IslandDisplay inequality detects musicStyle change");
+    d2=d1;d2.glowStyle=IslandGlowStyle::None;
+    Check(d1.glowStyle==IslandGlowStyle::Aurora&&d1!=d2,"display equality includes glow style");
+
+    // JSON persistence round-trip via DynamicIslandSession
+    {
+        Files files;
+        const std::string prefsPath="island-music-style.json";
+        const std::string displayPath="island-music-style-display.json";
+        files.values[displayPath]=R"({"version":1,"musicStyle":"vinyl"})";
+        shell::DynamicIslandSessionOptions opts;
+        opts.preferencesPath=prefsPath;
+        shell::DynamicIslandSession session(GetModuleHandleW(nullptr),std::move(opts),&files);
+        const auto json=nlohmann::json::parse(session.State());
+        Check(json.value("musicStyle","")=="vinyl","DynamicIslandSession loads vinyl musicStyle from display JSON");
+        const auto modern=ui::ParsePageCommand(L"v1|dynamicIsland|musicStyle|modern");
+        const auto vinyl=ui::ParsePageCommand(L"v1|dynamicIsland|musicStyle|vinyl");
+        files.fail=true;
+        session.HandlePage(modern);
+        Check(State(session)["musicStyle"]=="vinyl","failed music style save rolls back");
+        files.fail=false;
+        session.HandlePage(modern);
+        Check(State(session)["musicStyle"]=="modern"&&nlohmann::json::parse(files.values[displayPath])["musicStyle"]=="modern",
+              "modern music style saves to display preferences");
+        session.HandlePage(vinyl);
+        Check(State(session)["musicStyle"]=="vinyl"&&nlohmann::json::parse(files.values[displayPath])["musicStyle"]=="vinyl",
+              "vinyl music style saves to display preferences");
+        session.HandlePage(PageCommand::IslandReset);
+        Check(State(session)["musicStyle"]=="modern"&&nlohmann::json::parse(files.values[displayPath])["musicStyle"]=="modern",
+              "island reset restores modern music style");
+        session.Shutdown();
+    }
+    {
+        Files files;
+        shell::DynamicIslandSessionOptions opts;
+        opts.preferencesPath="island-music-default.json";
+        shell::DynamicIslandSession session(GetModuleHandleW(nullptr),std::move(opts),&files);
+        const auto json=nlohmann::json::parse(session.State());
+        Check(json.value("musicStyle","")=="modern","DynamicIslandSession defaults musicStyle to modern");
+        session.Shutdown();
+    }
+
+    // Preview render smoke checks for both styles (solo and workspace)
+    IslandWindow window(GetModuleHandleW(nullptr),{});
+    for(const auto style:{IslandMusicStyle::Modern,IslandMusicStyle::Vinyl}){
+        IslandDisplay solo;solo.autoHide=false;solo.musicStyle=style;
+        const auto soloFrame=window.Preview(solo,true);
+        Check(soloFrame.pixels.width>0&&soloFrame.pixels.height>0,"solo music preview renders");
+        IslandDisplay ws;ws.autoHide=false;ws.musicStyle=style;
+        ws.expandedWidgets={dynamic_island::ExpandedWidget::Music,dynamic_island::ExpandedWidget::Clock};
+        const auto wsFrame=window.Preview(ws,true);
+        Check(wsFrame.pixels.width>0&&wsFrame.pixels.height>0,"workspace music preview renders");
+    }
+    window.ReleasePreview();
+    // The preview always has sample media. Exercise real hit maps on the private desktop.
+    widget::Preferences prefs;
+    prefs.enabled=true;
+    IslandDisplay display;
+    display.autoHide=false;
+    display.hideFullscreen=false;
+    Check(window.Start(prefs,display),"start music fixture");
+    const auto hwnd=window.Handle();
+    const auto dpi=static_cast<int>(GetDpiForWindow(hwnd));
+    window.Expand(true);
+    window.Settle();
+    Check(!window.Frame().pixels.empty(),"empty music view renders");
+    unsigned seeks=0;
+    double lastSeek=0;
+    window.SetSeekCallback([&](double position){++seeks;lastSeek=position;});
+    IslandPresentation view;
+    auto& media=view.media;
+    media.available=media.positionKnown=media.canSeek=true;
+    media.title=L"Test title";
+    media.artist=L"Artist";
+    media.session=17;
+    media.id="system:17:track";
+    media.duration=200;
+    window.Update(view);
+    window.Settle();
+    const auto point=MAKELPARAM(IslandPx(176,dpi),IslandPx(105,dpi));
+    const auto down=[&]{SendMessageW(hwnd,WM_LBUTTONDOWN,MK_LBUTTON,point);};
+    const auto up=[&]{SendMessageW(hwnd,WM_LBUTTONUP,0,point);};
+    down();up();
+    Check(seeks==1&&std::abs(lastSeek-100)<2&&window.Expanded()&&GetCapture()!=hwnd,
+          "seek releases capture and does not collapse the island");
+    down();
+    media.session=18;
+    window.Update(view);up();
+    Check(seeks==1&&window.Expanded()&&GetCapture()!=hwnd,"a different session cancels seeking");
+    down();
+    window.Update({});up();
+    Check(seeks==1&&window.Expanded()&&GetCapture()!=hwnd,"a disappeared session cancels seeking");
+    media.duration=0;
+    window.Update(view);window.Settle();down();up();
+    Check(seeks==1&&window.Expanded(),"an unknown duration disables seeking");
+    media.duration=200;
+    window.Update(view);window.Settle();down();
+    window.Expand(false);up();window.Settle();
+    Check(seeks==1&&!window.Expanded()&&GetCapture()!=hwnd,"collapse cancels a captured seek");
+    display.musicStyle=IslandMusicStyle::Vinyl;
+    display.expandedWidgets={dynamic_island::ExpandedWidget::Music,dynamic_island::ExpandedWidget::Clock};
+    media.sourceName=L"Browser";
+    media.sourceCount=2;
+    media.playing=true;
+    media.lyrics=std::make_shared<const std::vector<dynamic_island::LyricCue>>(
+        std::vector<dynamic_island::LyricCue>{{0,10,L"Current line"}});
+    window.SetDisplay(display);window.Update(view);window.Expand(true);window.Settle();
+    RECT bounds{};
+    GetClientRect(hwnd,&bounds);
+    // Centre of the pinned 280 DIP music slot and its timeline.
+    const auto mid=MAKELPARAM(MulDiv(bounds.right,152,596),MulDiv(bounds.bottom,105,182));
+    SendMessageW(hwnd,WM_LBUTTONDOWN,MK_LBUTTON,mid);
+    SendMessageW(hwnd,WM_LBUTTONUP,0,mid);
+    Check(seeks==2&&std::abs(lastSeek-100)<2&&window.Expanded(),"vinyl workspace seek follows fitted row geometry");
+    window.SetVerification(true);
+    display.musicStyle=IslandMusicStyle::Modern;
+    window.SetDisplay(display);
+    media.playing=false;
+    media.position=100;
+    media.artwork=RedCover;
+    window.Update(view);window.Settle();
+    const auto first=window.Frame();
+    media.title=L"Second track";
+    media.artwork.clear();
+    window.Update(view);window.Settle();
+    const auto gap=window.Frame();
+    media.artwork=IslandPreviewRenderer::PngDataUrl({4,4,std::vector<std::uint32_t>(16,0xff888888)});
+    Check(!media.artwork.empty(),"encode grayscale cover");
+    window.Update(view);window.Settle();
+    const auto gray=window.Frame();
+    media.artwork=GreenCover;
+    window.Update(view);window.Settle();
+    const auto second=window.Frame();
+    const auto pixel=[](const WidgetBitmap& frame,unsigned x,unsigned y){
+        return frame.pixels.at(static_cast<std::size_t>(frame.height*y/182)*frame.width+frame.width*x/596);
+    };
+    Check(((pixel(first,44,60)>>16)&255)>200&&((pixel(gap,44,60)>>16)&255)<120&&
+          ((pixel(second,44,60)>>8)&255)>200,"art clears on switch and refreshes on delayed arrival");
+    // The opaque part of the seek bar exposes the primary before shell blending.
+    for(const auto* frame:{&first,&second}){
+        const auto p=pixel(*frame,100,105);
+        const auto r=(p>>16)&255,g=(p>>8)&255,b=p&255;
+        const auto peak=std::max({r,g,b});
+        const auto chroma=peak-std::min({r,g,b});
+        Check(peak>=165&&peak<=200&&chroma>=.34*peak&&chroma<=.52*peak,
+              "saturated artwork yields a bounded, muted accent");
+    }
+    Check((pixel(gray,100,105)&0xffffff)==0x7c8db5&&pixel(gray,112,8)==pixel(gap,112,8),
+          "grayscale and missing covers share the cool platinum fallback");
+    // The gutter isolates the shell from artwork, text, card fills and borders.
+    const auto red=[&](const WidgetBitmap& frame,unsigned x){return static_cast<int>((pixel(frame,x,8)>>16)&255);};
+    const auto green=[&](const WidgetBitmap& frame,unsigned x){return static_cast<int>((pixel(frame,x,8)>>8)&255);};
+    const auto blue=[&](const WidgetBitmap& frame,unsigned x){return static_cast<int>(pixel(frame,x,8)&255);};
+    const auto luma=[&](const WidgetBitmap& frame,unsigned x){
+        const auto p=pixel(frame,x,8);
+        return (54*((p>>16)&255)+183*((p>>8)&255)+19*(p&255))/256;
+    };
+    unsigned peak=44;
+    for(unsigned x=48;x<=536;x+=4)if(luma(second,x)>luma(second,peak))peak=x;
+    Check(peak<=178&&luma(second,peak)>luma(second,298)+5&&luma(second,peak)<=48,
+          "the restrained wash peaks over the music card, well before the centre gap");
+    auto previous=luma(second,peak);
+    for(const unsigned x:{230u,298u,370u,450u,520u}){
+        const auto value=luma(second,x);
+        Check(value<previous&&previous-value<11,"aurora tapers continuously across the gap into the right stack");
+        previous=value;
+    }
+    for(const unsigned x:{112u,298u,450u}){
+        Check(green(second,x)>green(first,x)+2&&red(first,x)>red(second,x)+2&&
+              std::abs(blue(first,x)-blue(second,x))<=2,
+              "the dominant colour reaches both cards without picking up the contrasting cover stripe");
+    }
+
+    BOOL animate=TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&animate,0);
+    window.SetVerification(false);
+    media.title=L"Third track";
+    media.artwork=RedCover;
+    window.Update(view);window.Settle();
+    if(animate){
+        // Step only FrameMessage on the private desktop. Leaving SheenTimer
+        // queued holds the ambient drift fixed for exact endpoint comparisons.
+        const auto step=[&](DWORD ms){
+            if(ms)Sleep(ms);
+            SendMessageW(hwnd,WM_APP+0x6e4,0,0);
+            return window.Frame();
+        };
+        const auto start=step(0);
+        const auto early=step(130);
+        const auto middle=step(170);
+        const auto late=step(150);
+        const auto settled=step(245);
+        Check(pixel(start,112,8)==pixel(second,112,8)&&pixel(start,450,8)==pixel(second,450,8),
+              "a switch starts from the previous palette");
+        Check(green(start,112)>green(early,112)+1&&green(early,112)>green(middle,112)&&
+              green(middle,112)>green(settled,112)&&std::abs(green(start,450)-green(early,450))<=1,
+              "the artwork side changes progressively before the far side");
+        Check(green(early,450)>green(late,450)&&green(middle,450)>green(settled,450),
+              "the colour wave reaches the right stack after the left card");
+        for(const auto* frame:{&early,&middle,&late}){
+            for(unsigned x=48;x<=536;x+=8){
+                const auto p=pixel(*frame,x,8);
+                for(const unsigned shift:{0u,8u,16u}){
+                    const auto a=(pixel(start,x,8)>>shift)&255,b=(pixel(settled,x,8)>>shift)&255;
+                    const auto value=(p>>shift)&255;
+                    Check(value<=std::max(a,b)+2&&value+2>=std::min(a,b),
+                          "no travelling flash or dark ring outside the two endpoint colours");
+                }
+            }
+        }
+        for(const unsigned x:{112u,298u,450u})
+            Check(pixel(settled,x,8)==pixel(first,x,8),"the 650 ms wave settles to the new palette without residual glow");
+    }else{
+        Check(pixel(window.Frame(),112,8)==pixel(first,112,8),"reduced motion applies the new palette immediately");
+    }
+    window.SetVerification(true);
+    window.Update({});window.Settle();
+    using W=dynamic_island::ExpandedWidget;
+    display.expandedWidgets={W::Clock,W::Todos,W::Focus,W::Countdown};
+    window.SetDisplay(display);window.Settle();
+    const auto cool=window.Frame();
+    for(const unsigned x:{112u,298u,450u})
+        Check(blue(cool,x)>green(cool,x)&&green(cool,x)>red(cool,x)&&blue(cool,x)-red(cool,x)<=19,
+              "the clock and visible todo card share a muted cool tint across the whole shell");
+    Check(luma(cool,112)<luma(second,112)&&luma(cool,112)>luma(cool,298)&&luma(cool,298)>luma(cool,450),
+          "the quieter card wash also diffuses from left to right");
+    window.SetVerification(false);
+    WheelAt(hwnd,440,90,-WHEEL_DELTA);
+    Check(window.RightStackPage()==1,"scroll selects the focus and countdown pair");
+    const auto from=window.Frame();
+    if(animate){
+        Sleep(190);SendMessageW(hwnd,WM_APP+0x6e4,0,0);
+    }
+    const auto midway=window.Frame();
+    if(animate){
+        Sleep(240);SendMessageW(hwnd,WM_APP+0x6e4,0,0);
+    }
+    const auto warm=window.Frame();
+    Check(red(warm,450)>red(cool,450)&&red(warm,112)>red(cool,112)&&blue(warm,112)>red(warm,112),
+          "the focus card gently warms both sides while retaining the clock tint");
+    // The muted fade spans just a few levels per pixel. Sample a strip to
+    // distinguish the intermediate frame across different raster scales.
+    const auto warmth=[&](const WidgetBitmap& frame){
+        int sum=0;
+        for(unsigned x=96;x<=240;x+=8)sum+=red(frame,x)-blue(frame,x);
+        return sum;
+    };
+    if(animate)Check(warmth(from)<warmth(midway)&&warmth(midway)<warmth(warm),
+                     "the shared hue fades for 400 ms across the shorter stack slide");
+    window.SetVerification(true);
+    display.expandedWidgets={W::CalendarWeather,W::DeviceBattery};
+    dynamic_island::Weather sky;sky.available=true;sky.code=0;
+    window.SetWeather(sky);window.SetDisplay(display);window.Settle();
+    const auto sunny=window.Frame();
+    sky.isDay=false;window.SetWeather(sky);
+    const auto night=window.Frame();
+    sky.isDay=true;sky.code=61;window.SetWeather(sky);
+    const auto rain=window.Frame();
+    Check(warmth(sunny)>warmth(night)&&green(rain,112)>green(night,112),
+          "weather shifts the shared tint between champagne, indigo and slate");
+    auto battery=std::make_shared<device_battery::Snapshot>();
+    battery->devices.emplace_back().percent=20;
+    window.SetDeviceBattery(battery,false);
+    Check(red(window.Frame(),450)>red(rain,450),"a device at 20 percent warms the tail toward champagne");
+
+    display.glowStyle=IslandGlowStyle::None;
+    window.SetDisplay(display);window.Settle();
+    const auto bare=window.Frame();
+    Check(pixel(bare,112,8)==pixel(bare,450,8)&&blue(bare,112)<=23&&red(bare,112)<=13,
+          "none leaves only the unlit obsidian gradient across the gutter");
+    display.glowStyle=IslandGlowStyle::Subtle;
+    window.SetDisplay(display);window.Settle();
+    const auto subtle=window.Frame();
+    const int lift=green(subtle,298)-green(bare,298);
+    Check(lift>0&&lift<=16&&std::abs(lift-(red(subtle,298)-red(bare,298)))<=2,
+          "subtle adds only low-opacity neutral light");
+    window.SetWeather({});
+    Check(pixel(window.Frame(),112,8)==pixel(subtle,112,8),"subtle ignores changes to card hues");
+    display.glowStyle=IslandGlowStyle::Aurora;
+
+    display.expandedWidgets={dynamic_island::ExpandedWidget::Music};
+    window.SetDisplay(display);window.Update(view);window.Settle();
+    const auto soloRed=window.Frame();
+    window.SetVerification(false);
+    media.artwork=GreenCover; // Same track, new decoded palette.
+    window.Update(view);window.Settle();
+    if(animate)Check(pixel(window.Frame(),112,8)==pixel(soloRed,112,8),
+                     "a delayed cover on a solo card starts a wave from the existing colour");
+    window.SetVerification(true);window.Settle();
+    const auto soloGreen=window.Frame();
+    Check(green(soloGreen,112)>green(soloRed,112)+10&&luma(soloGreen,112)>luma(soloGreen,298),
+          "the solo music bloom stays on the artwork side after the cover changes");
     window.Stop();
 }
 void SaveWidgetStyleCards(){
@@ -1180,11 +1631,10 @@ void SaveWidgetStyleCards(){
     window.SetWeather(weather);
     IslandDisplay display;display.autoHide=false;
     for(const auto kind:{W::Music,W::CalendarWeather,W::Todos}){
-        // A second card selects the shared expanded workspace for music too.
-        display.expandedWidgets={kind,W::Clock};window.ReleasePreview();
+        display.expandedWidgets={kind};window.ReleasePreview();
         const auto frame=window.Preview(display,true);
-        const unsigned width=PreviewPx(kind==W::CalendarWeather?300:232),height=PreviewPx(144);
-        const unsigned left=PreviewPx(18),top=PreviewPx(30);
+        const unsigned width=PreviewPx(328),height=PreviewPx(156);
+        const unsigned left=PreviewPx(12),top=PreviewPx(13);
         Check(frame.pixels.width>=left+width&&frame.pixels.height>=top+height,"style card crop stays within production drawing");
         WidgetBitmap card;card.width=width;card.height=height;card.pixels.resize(static_cast<std::size_t>(width)*height);
         for(unsigned y=0;y<height;++y)
@@ -1203,85 +1653,212 @@ void SaveWidgetStyleCards(){
     SaveFrame(performanceCard,english?L"style-system-en.png":L"style-system.png");
     }
 }
-void CheckReminderHistory() {
+// The stack fixture uses a monitor at y=0. Advance only VBlank messages:
+// neither idle nor pointer timers should be needed to finish the retreat.
+void CheckEdgeMotion(platform::windows::IslandWindow& window, platform::windows::IslandDisplay display) {
+    const auto hwnd=window.Handle();
+    const auto rect=[&]{
+        RECT r{};
+        Check(GetWindowRect(hwnd,&r)!=FALSE,"read edge motion bounds");
+        return r;
+    };
+    const auto overlay=[&]{return (GetWindowLongPtrW(hwnd,GWL_EXSTYLE)&WS_EX_TOPMOST)!=0;};
+    const auto step=[&](DWORD ms){
+        Sleep(ms);
+        SendMessageW(hwnd,WM_APP+0x6e4,0,0);
+        return rect();
+    };
+    const auto outside=[&]{SendMessageW(hwnd,WM_APP+0x6e3,0,0);};
+    const auto sliver=IslandPx(6,static_cast<int>(GetDpiForWindow(hwnd)));
+    BOOL animate=TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&animate,0);
+    window.Settle();
+    const auto resident=rect();
+    for(const bool autoHide:{false,true}){
+        display.autoHide=autoHide;
+        window.SetDisplay(display);
+        window.Settle();
+        for(const bool expand:{false,true}){
+            Check(window.SummonFromEdge()&&overlay(),"edge summon raises the compact island");
+            if(animate){
+                const auto start=rect();
+                const auto entering=step(65);
+                Check(std::abs(start.bottom-sliver)<=1&&entering.bottom>start.bottom&&entering.bottom<resident.bottom,
+                      "the first overlay frame slides from the tucked edge even without auto-hide");
+            }
+            window.Settle();
+            if(expand){window.Expand(true);window.Settle();}
+            const auto shown=rect();
+            if(expand&&autoHide)window.Expand(false);
+            else outside();
+            Check(!window.Expanded(),"edge release collapses an expanded island immediately");
+            if(animate){
+                Check(overlay(),"the overlay stays above applications during retreat");
+                const auto moving=step(65);
+                Check(overlay()&&moving.top<shown.top&&moving.bottom<shown.bottom&&moving.bottom>sliver,
+                      "the island slides upward immediately without waiting for a compact pause");
+                if(expand)Check(moving.right-moving.left<shown.right-shown.left,
+                                "expanded width shrinks in the same frame as upward travel");
+                const auto nearEdge=step(75);
+                Check(overlay()&&nearEdge.bottom<=moving.bottom,"the retreat continues upward without a bounce");
+                step(190);
+            }
+            const auto parked=rect();
+            Check(!overlay()&&std::abs(parked.bottom-(autoHide?sliver:resident.bottom))<=1,
+                  "the VBlank endpoint restores the configured desktop position and layer");
+            if(autoHide){
+                const auto hidden=window.Frame();
+                Check(!hidden.pixels.empty()&&std::all_of(hidden.pixels.begin(),hidden.pixels.end(),
+                    [](std::uint32_t p){return (p&0xffffff)==0;}),"edge retreat leaves a pure black sliver");
+            }
+        }
+        if(animate){
+            Check(window.SummonFromEdge(),"repeat summon after a completed retreat");
+            window.Settle();
+            outside();
+            const auto midway=step(65);
+            Check(window.SummonFromEdge()&&overlay(),"a new edge request reverses a running retreat");
+            const auto reverse=rect();
+            Check(reverse.bottom>sliver&&reverse.bottom<=midway.bottom+1&&reverse.bottom<resident.bottom,
+                  "reversal keeps the current position instead of reseeding either endpoint");
+            const auto returning=step(190);
+            Check(overlay()&&returning.bottom>reverse.bottom,"the reversed spring glides down while still raised");
+            window.Settle();
+            outside();
+            window.Settle();
+            Check(!overlay(),"explicit settling also finishes an interrupted edge cycle");
+        }
+    }
+    display.autoHide=false;
+    window.SetDisplay(display);
+    window.Settle();
+}
+void CheckSmartStack() {
     using namespace platform::windows;
     const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    Check(SUCCEEDED(com), "history renderer initializes COM");
+    Check(SUCCEEDED(com), "smart stack fixture initializes COM");
     unsigned opened = 0, shown = 0;
-    std::uint64_t selected = 0, deleted = 0;
-    IslandWindow window(GetModuleHandleW(nullptr), {}, [] { return true; });
-    window.SetHistorySource(std::make_shared<const std::vector<IslandHistoryEntry>>());
+    std::vector<dynamic_island::Action> actions;
+    IslandWindow window(GetModuleHandleW(nullptr), [&](auto action){actions.push_back(action);}, [] { return true; });
+    window.SetVerification(true);
     IslandDisplay display;
     display.autoHide = false;
     widget::Preferences prefs;
     prefs.enabled = true;
-    Check(window.Start(prefs, display), "history fixture starts island");
+    using W=dynamic_island::ExpandedWidget;
+    display.expandedWidgets={W::Music,W::Clock,W::System,W::Focus,W::DeviceBattery,W::Countdown};
+    const auto playing=ArrangeIslandStack(display.expandedWidgets,true);
+    Check(playing.anchor==W::Music && playing.pages.size()==3 &&
+          playing.pages[0].first==W::Clock && !playing.pages[0].second &&
+          playing.pages[1].first==W::System && playing.pages[1].second==W::DeviceBattery &&
+          playing.pages[2].first==W::Focus && playing.pages[2].second==W::Countdown,
+          "music pins left and preferred compact pairs survive interleaving");
+    const auto silent=ArrangeIslandStack(display.expandedWidgets,false);
+    Check(silent.anchor==W::Clock && silent.pages.size()==3 && silent.pages[0].first==W::Music,
+          "clock promotes while playback is unavailable");
+    Check(ArrangeIslandStack({W::Focus,W::Todos,W::CalendarWeather},true).anchor==W::CalendarWeather,
+          "disabled music never displaces the highest priority available widget");
+    const auto odd=ArrangeIslandStack({W::Clock,W::System,W::Focus,W::Countdown},false);
+    Check(odd.pages.size()==2&&!odd.pages.front().second&&odd.pages.back().second==W::Countdown,
+          "a lone compact card occupies a full page");
+    window.SetMonitor({L"Stack",{0,0,2560,1440},{0,0,2560,1400},true});
+    Check(window.Start(prefs, display), "smart stack starts");
+    const auto hwnd=window.Handle();
+    const auto dpi=static_cast<int>(GetDpiForWindow(hwnd));
     window.Expand(true);
     window.Settle();
-    Click(window.Handle(), 54, 14);  // History follows the home icon.
+    RECT bounds{};GetClientRect(hwnd,&bounds);
+    Check(bounds.right==IslandPx(596,dpi)&&bounds.bottom==IslandPx(182,dpi),"two columns have balanced insets");
+    WheelAt(hwnd,100,90,-WHEEL_DELTA);
+    Check(window.RightStackPage()==0,"the left anchor ignores stack wheel gestures");
+    WheelAt(hwnd,440,90,WHEEL_DELTA);
+    WheelAt(hwnd,440,90,WHEEL_DELTA);
+    Check(window.RightStackPage()==2,"wheel wraps and coalesces high resolution bursts");
+    Pump(180);
     window.Settle();
-    Check(window.Expanded() && window.Page() == IslandPage::History, "history opens from the toolbar in an empty profile");
-    const auto empty = window.Frame();
-    auto entries = std::make_shared<std::vector<IslandHistoryEntry>>();
-    for (std::uint64_t i = 0; i < 7; ++i)
-        entries->push_back({L"待办", L"记录 " + std::to_wstring(i), L"提醒详情", L"12-04 10:08", false, i + 1, "todo"});
-    entries->push_back({L"Lume", L"发现新版本", L"Lume 1.1.7", L"12-04 09:55", true, 8, "update"});
-    const auto open = [&](std::uint64_t id) {
-        selected = id;
-        if (id != 8) return false;
-        ++opened;
-        return true;
-    };
-    const auto remove = [&](std::uint64_t id) { deleted = id; };
-    window.SetHistorySource(entries, open, remove);
+    Click(hwnd,345,64);window.Settle();
+    Check(!actions.empty()&&actions.back()==dynamic_island::Action::FocusDuration5,
+          "a mini focus preset retains its duration command");
+    Click(hwnd,533,34);window.Settle();
+    Check(actions.back()==dynamic_island::Action::Focus,"mini focus starts from its pill");
+    IslandPresentation focusing;
+    focusing.focusing=true;focusing.remaining=180;
+    int pauseToggles=0;
+    window.SetFocusPauseCallback([&]{++pauseToggles;});
+    window.Update(focusing);window.Settle();
+    Click(hwnd,533,34);window.Settle();
+    Check(pauseToggles==1,"running mini focus pauses from the same pill");
+    focusing.focusPaused=true;
+    window.Update(focusing);window.Settle();
+    Click(hwnd,533,34);window.Settle();
+    Check(pauseToggles==2,"paused mini focus resumes from the same pill");
+    Click(hwnd,490,34);window.Settle();
+    Check(actions.back()==dynamic_island::Action::CancelFocus,"mini focus retains a separate cancel action");
+    WheelAt(hwnd,440,90,-WHEEL_DELTA);
+    Check(window.RightStackPage()==0,"forward wheel wraps");
     window.Settle();
-    Check(window.Frame().pixels != empty.pixels, "history repaints when the session publishes entries");
-    const auto list = window.Frame();
-    Click(window.Handle(), 100, 92);
-    Check(window.Expanded() && selected == 1 && opened == 0 && window.Frame().pixels != list.pixels,
-          "clicking a regular row opens its details in the same history panel");
+    Click(hwnd,583,91);window.Settle();
+    Check(window.RightStackPage()==1 && window.Expanded(),"middle indicator jumps to hardware");
+    display.expandedWidgets={W::Music,W::Clock};
+    window.SetDisplay(display);window.Settle();
+    Check(window.RightStackPage()==0,"removing pages clamps the stack");
+    display.expandedWidgets={W::Clock};
+    window.SetDisplay(display);window.Settle();
+    GetClientRect(hwnd,&bounds);
+    Check(bounds.right==IslandPx(352,dpi)&&bounds.bottom==IslandPx(182,dpi),"one widget uses a single column");
+    window.Expand(false);window.Settle();
+    CheckEdgeMotion(window,display);
+    Check(window.SummonFromEdge(),"explicit edge summon reveals a compact island");
     window.Settle();
-    Click(window.Handle(), 28, 46);
+    Check(!window.Expanded() && (GetWindowLongPtrW(hwnd,GWL_EXSTYLE)&WS_EX_TOPMOST),
+          "summon raises without expanding or activating");
+    SendMessageW(hwnd,WM_APP+0x6e3,0,0);window.Settle();
+    Check(!(GetWindowLongPtrW(hwnd,GWL_EXSTYLE)&WS_EX_TOPMOST),"outside click restores the desktop layer");
+    window_layer::Context state;
+    state.maximized={{0,0,2560,1440}};
+    window_layer::contextReader=[&]{return state;};
+    window_layer::Start();
+    SendMessageW(hwnd,WM_TIMER,1,0);window.Settle();
+    Check(!window.Shown(),"maximized app hides the resident island");
+    Check(window.SummonFromEdge(),"explicit summon can temporarily cross an ordinary maximized window");
     window.Settle();
-    RECT client{};
-    GetClientRect(window.Handle(), &client);
-    const auto dpi = GetDpiForWindow(window.Handle());
-    const auto panelWidth = MulDiv(client.right, 96, static_cast<int>(std::lround(static_cast<float>(dpi) * 1.2f)));
-    Click(window.Handle(), panelWidth - 39, 92);
-    Check(window.Expanded() && deleted == 1 && selected == 1 && opened == 0,
-          "the right-side delete button acts on the selected ID without opening its row");
-    deleted = 0;
-    const auto held = MAKELPARAM(IslandPx(panelWidth - 39, static_cast<int>(dpi)), IslandPx(92, static_cast<int>(dpi)));
-    SendMessageW(window.Handle(), WM_LBUTTONDOWN, 0, held);
-    auto remaining = std::make_shared<std::vector<IslandHistoryEntry>>(entries->begin() + 1, entries->end());
-    window.SetHistorySource(remaining, open, remove);
-    SendMessageW(window.Handle(), WM_LBUTTONUP, 0, held);
-    Check(deleted == 0, "a newer snapshot cancels a held delete before it can affect the next row");
-    window.Settle();
-    for (int i = 0; i < 10; ++i)
-        WheelAt(window.Handle(), 100, 100, -WHEEL_DELTA);
-    window.Settle();
-    Check(window.Page() == IslandPage::History, "the vertical wheel scrolls history without changing tabs");
-    Click(window.Handle(), 100, 237);
-    Check(!window.Expanded() && opened == 1, "clicking a scrolled update row routes to About");
-    window.Settle();
-    IslandNotification first{"history:other", L"提醒", L"可排队"};
+    Check(IsWindowVisible(hwnd)&&window_layer::Overlay(window_layer::windows.at(hwnd)),
+          "maximized edge summon restores visibility in the overlay band");
+    SendMessageW(hwnd,WM_APP+0x6e3,0,0);window.Settle();
+    Check(!IsWindowVisible(hwnd),"outside click restores maximized-window hiding");
+    state={};
+    window_layer::Update(state);
+    SendMessageW(hwnd,WM_TIMER,1,0);window.Settle();
+    window_layer::Stop();
+    window_layer::contextReader={};
+    IslandNotification first{"test:other", L"提醒", L"可排队"};
     first.shown = [&] { ++shown; };
     IslandNotification update{"lume:update:1.1.7", L"发现新版本", L"Lume 1.1.7", [&] { ++opened; }, "update"};
     update.shown = [&] { ++shown; };
     update.requireImmediate = true;
     Check(window.ShowNotification(first) && shown == 1, "shown fires when the first capsule starts");
     Check(!window.ShowNotification(update) && shown == 1, "an update defers when another capsule is active");
+    window.Expand(true);window.Settle();
+    Check(window.Expanded(),"opening detail protects the current reminder from replacement");
     auto queued = first;
-    queued.id = "history:queued";
-    Check(window.ShowNotification(queued) && shown == 1, "accepted queued notice does not publish its history early");
+    queued.id = "test:queued";
+    Check(window.ShowNotification(queued) && shown == 1, "the detail queue defers the shown callback");
     SendMessageW(window.Handle(), WM_TIMER, 7, 0);
     Check(shown == 2, "queued notice publishes when it reaches the capsule");
     window.ClearNotifications();
     Check(window.ShowNotification(update) && shown == 3, "the available capsule accepts the update");
     window.Settle();
     Click(window.Handle(), 170, 30);
-    Check(opened == 2, "clicking the update capsule invokes its About action");
+    Check(opened == 1, "clicking the update capsule invokes its About action");
+    window_layer::contextReader=[&]{return state;};
+    Check(window.ShowNotice("one",L"first",L"09:00") &&
+          window.ShowNotice("two",L"second",L"09:00",[&]{++shown;}),
+          "due reminders can queue before a fullscreen transition");
+    state.fullscreen={{0,0,2560,1440}};
+    SendMessageW(hwnd,WM_TIMER,7,0);
+    Check(shown==3&&!window.ShowNotice("three",L"third",L"09:00"),
+          "fullscreen blocks queued and newly due reminders before the next policy tick");
+    window_layer::contextReader={};
     window.Stop();
     CoUninitialize();
 }
@@ -1316,6 +1893,36 @@ void CheckNotificationSurface(){
     layer::contextReader = [&]{return policy;}; layer::Start();
     Check(window.Start(prefs, display), "notification surface starts in the desktop layer"); window.Settle();
     const HWND before = GetForegroundWindow();
+    {
+        const auto solid = [](unsigned w, unsigned h, std::uint32_t color) {
+            auto image = std::make_shared<WidgetBitmap>();
+            image->width = w;
+            image->height = h;
+            image->pixels.assign(w * h, color);
+            return image;
+        };
+        const auto rgb = [](const WidgetBitmap& frame, unsigned x, unsigned y, unsigned w, unsigned h) {
+            return frame.pixels.at(static_cast<std::size_t>(frame.height * y / h) * frame.width + frame.width * x / w) & 0xffffffu;
+        };
+        constexpr std::uint32_t app = 0x00ffff, face = 0xff00ff;
+        IslandNotification system{"system:icon", L"Orca", L"Message", {}, "system"};
+        system.appIcon = solid(512, 512, 0xff000000u | app);
+        Check(window.ShowNotification(system), "system notification accepts a full-size Windows app icon");
+        window.Settle();
+        Check(rgb(window.Frame(), 34, 31, 340, 62) == app, "system app icon replaces the fallback bell");
+        system.faceIcon = solid(96, 64, 0xff000000u | face);
+        system.faceRound = true;
+        Check(window.ShowNotification(system), "an active notification accepts a sender avatar");
+        window.Settle();
+        const auto capsule = window.Frame();
+        Check(rgb(capsule, 34, 31, 340, 62) == face && rgb(capsule, 20, 17, 340, 62) != face &&
+              rgb(capsule, 45, 42, 340, 62) == app, "circular avatar and bottom-right app badge share the capsule");
+        Click(window.Handle(), 170, 30); window.Settle();
+        const auto detail = window.Frame();
+        Check(window.Expanded() && rgb(detail, 34, 32, 404, 208) == face && rgb(detail, 43, 41, 404, 208) == app,
+              "notification detail retains both the avatar and app badge");
+        window.ClearNotifications(); window.Settle();
+    }
     Check(window.ShowNotification(first), "notification is accepted over a normal foreground application"); window.Settle();
     Check((GetWindowLongPtrW(window.Handle(), GWL_EXSTYLE) & WS_EX_TOPMOST) != 0 &&
           layer::Overlay(layer::windows.at(window.Handle())), "notification temporarily uses the protected overlay band");
@@ -1333,21 +1940,26 @@ void CheckNotificationSurface(){
     policy.fullscreen.clear();layer::Update(policy);systemState=QUNS_ACCEPTS_NOTIFICATIONS;
     auto update = first; update.body = L"更新后的提醒"; update.activate = [&]{activated += 2;};
     Check(window.ShowNotification(update), "the current notification can be updated without a duplicate");
+    Click(window.Handle(), 170, 30); window.Settle();
+    Check(activated == 2 && !window.Expanded(), "a click activates only the current notification without opening a todo");
+    IslandNotification readingQueue{"test:queue",L"Reminder",L"Reading"};
+    Check(window.ShowNotification(readingQueue),"a reminder can hold the queue open");
+    window.Expand(true);window.Settle();
+    Check(window.Expanded(),"incoming messages wait while the detail page is open");
     for (int i = 0; i < 10; ++i) {
         auto next = first; next.id = "queued:" + std::to_string(i);
         Check(window.ShowNotification(next), "notification queue accepts its bounded capacity");
     }
     auto excess = first; excess.id = "queued:overflow";
     Check(!window.ShowNotification(excess), "notification queue rejects overflow");
-    Click(window.Handle(), 170, 30); window.Settle();
-    Check(activated == 2 && !window.Expanded(), "a click activates only the current notification without opening a todo");
     window.ClearNotifications(); window.Settle();
     Check(!(GetWindowLongPtrW(window.Handle(), GWL_EXSTYLE) & WS_EX_TOPMOST) &&
           !layer::Overlay(layer::windows.at(window.Handle())), "clearing notifications restores the configured desktop band");
     Click(window.Handle(), 60, 15); window.Settle();
     Check(window.Expanded() && window.Page() == IslandPage::Music, "notifications never add entries to todo reminder history");
     window.Expand(false); window.Settle();
-    Check(window.ShowNotification(first), "notification can resume after clearing");
+    Check(window.ShowNotification(readingQueue), "notification can resume after clearing");
+    window.Expand(true);window.Settle();
     auto duplicate = first; duplicate.id = "message:deduplicated";
     Check(window.ShowNotification(duplicate), "a second distinct notification queues");
     duplicate.activate = [&]{activated += 4;};
@@ -1385,6 +1997,11 @@ void CheckNotificationSurface(){
     layer::Update(policy); Pump(30); window.Settle();
     Check(!window.ShowNotification(first) && !(GetWindowLongPtrW(window.Handle(), GWL_EXSTYLE) & WS_EX_TOPMOST),
           "same-display fullscreen overrides APP even when idle fullscreen visibility is allowed");
+    layer::fullscreenProtection=false;
+    SendMessageW(window.Handle(),WM_TIMER,1,0);window.Settle();
+    Check(!window.ShowNotification(first)&&!window.SummonFromEdge(),
+          "neither a notification nor an edge summon can bypass fullscreen through the global preference");
+    layer::fullscreenProtection=true;
     policy.fullscreen.clear(); layer::Update(policy); SendMessageW(window.Handle(), WM_TIMER, 1, 0); window.Settle();
     Check(window.ShowNotification(first), "new notifications work after protection clears");
     window.ClearNotifications(); display.topmost = true;
@@ -1406,18 +2023,49 @@ void CheckNotificationSurface(){
         window.Settle();Click(window.Handle(),170,30);window.Settle();
         Check(firstCalls==0&&latestCalls==1&&!(GetWindowLongPtrW(window.Handle(),GWL_EXSTYLE)&WS_EX_TOPMOST),
               "same-app refresh activates only the latest callback with no stale capsule left in the queue");
-        Check(window.ShowNotification(older)&&window.ShowNotification(other)&&window.ShowNotification(latest),
-              "refreshing one application's capsule preserves another application's queued notification");
+        const auto badge=[](const WidgetBitmap& frame) {
+            std::vector<unsigned> pixels;
+            for(unsigned y=11;y<25;++y)for(unsigned x=301;x<320;++x)
+                pixels.push_back(frame.pixels.at(static_cast<std::size_t>(frame.height*y/62)*frame.width+frame.width*x/340)&255);
+            return pixels;
+        };
+        unsigned published=0;
+        other.shown=[&]{++published;};
+        Check(window.ShowNotification(older),"a new burst starts with one message");
+        window.Settle();
+        const auto single=window.Frame();
+        const auto emptyBadge=badge(single);
+        Check(*std::max_element(emptyBadge.begin(),emptyBadge.end())<64,"a single message has no count pill");
+        Check(window.ShowNotification(other)&&published==1,"a different sender publishes immediately");
+        const auto refresh=window.Frame();
+        const auto immediateBadge=badge(refresh);
+        Check(refresh.width==single.width&&refresh.height==single.height&&
+              *std::max_element(immediateBadge.begin(),immediateBadge.end())>120,
+              "the new count is visible on the first frame without a collapse or entrance fade");
+        BOOL animate=TRUE;
+        if(SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&animate,0)&&animate){
+            Sleep(50);SendMessageW(window.Handle(),WM_APP+0x6e4,0,0);
+            const auto pulse=window.Frame();
+            Check(pulse.width>single.width&&pulse.width<single.width+single.width/50&&pulse.height==single.height,
+                  "the burst produces only a small horizontal spring pulse");
+        }
+        window.Settle();
+        const auto two=badge(window.Frame());
+        Check(window.ShowNotification(latest),"a third message updates the active capsule in place");
+        window.Settle();
+        const auto three=badge(window.Frame());
+        Check(two!=three&&*std::max_element(three.begin(),three.end())>120,"the visible numeral increments with the burst");
+        window.DismissNotificationGroup("wechat");
         window.Settle();Click(window.Handle(),170,30);window.Settle();
-        Check(firstCalls==0&&latestCalls==2&&otherCalls==0&&(GetWindowLongPtrW(window.Handle(),GWL_EXSTYLE)&WS_EX_TOPMOST),
-              "clicking the refreshed QQ capsule advances to the distinct WeChat group");
-        Click(window.Handle(),170,30);window.Settle();
-        Check(otherCalls==1&&!(GetWindowLongPtrW(window.Handle(),GWL_EXSTYLE)&WS_EX_TOPMOST),
-              "another app remains independently actionable without duplicate group backlog");
+        Check(firstCalls==0&&latestCalls==2&&otherCalls==0&&!(GetWindowLongPtrW(window.Handle(),GWL_EXSTYLE)&WS_EX_TOPMOST),
+              "only the latest sender remains actionable and earlier messages do not replay");
+        Check(window.ShowNotification(readingQueue),"another detail can delay grouped notifications");
+        window.Expand(true);window.Settle();
         Check(window.ShowNotification(other)&&window.ShowNotification(older)&&window.ShowNotification(latest),
               "same-app refresh also replaces a queued capsule behind another app");
+        window.Expand(false);
         window.Settle();Click(window.Handle(),170,30);window.Settle();Click(window.Handle(),170,30);window.Settle();
-        Check(firstCalls==0&&latestCalls==3&&otherCalls==2&&!(GetWindowLongPtrW(window.Handle(),GWL_EXSTYLE)&WS_EX_TOPMOST),
+        Check(firstCalls==0&&latestCalls==3&&otherCalls==1&&!(GetWindowLongPtrW(window.Handle(),GWL_EXSTYLE)&WS_EX_TOPMOST),
               "queued coalescing retains only the newest callback for that application");
         latest.id="qq:same-id";latest.activate=[&]{latestCalls+=10;};
         Check(window.ShowNotification(latest),"a grouped notification can start after the queue drains");
@@ -1748,7 +2396,9 @@ void Scenario(){
     CheckExpansionModes();
     CheckNotificationSurface();
     CheckVoiceNotificationSurface();
+    CheckSizeSettings();
     CheckAnimationSettings();
+    CheckCapsLockHudSettings();
     CheckExpandedWidgets();
     CheckClockRendering();
     CheckPerformanceRendering();
@@ -1953,9 +2603,9 @@ void Scenario(){
         Check(State(session)["expanded"]==true,"real capsule click expands");
         PostMessageW(hwnd,WM_APP+0x6e3,0,0);Pump(60);Check(State(session)["expanded"]==false,"outside click collapses");
         Click(hwnd,100,15);Pump(900);Check(State(session)["expanded"]==true,"capsule expands again");
-        GetClientRect(hwnd,&r);Check(r.right==IslandPx(372,dpi)&&r.bottom==IslandPx(182,dpi),"spring settles at the expanded standard size with navigation");
-        Click(hwnd,186,140);Check(controls==1&&last==dynamic_island::Action::Toggle,"real play pause button routes narrow control");
-        Click(hwnd,114,140);Click(hwnd,258,140);Check(controls==3&&last==dynamic_island::Action::Next,"previous next route controls");
+        GetClientRect(hwnd,&r);Check(r.right==IslandPx(352,dpi)&&r.bottom==IslandPx(182,dpi),"spring settles at the single-card size");
+        Click(hwnd,176,135);Check(controls==1&&last==dynamic_island::Action::Toggle,"real play pause button routes narrow control");
+        Click(hwnd,104,135);Click(hwnd,248,135);Check(controls==3&&last==dynamic_island::Action::Next,"previous next route controls");
         Check(State(session)["hideFullscreen"]==true&&State(session)["size"]=="standard","default display options");
         Check(State(session)["shape"]=="capsule","legacy preferences retain floating capsule by default");
         Check(session.SaveCountdownSettings({"距离新年还有",0,false}),"countdown title settings save through the native session");
@@ -2210,12 +2860,7 @@ void Scenario(){
         window.Update({{},L"09:41",L"2026年10月19日 星期一",0,false,false,false});window.Settle();
         SaveFrame(window.Frame(),L"idle.png");
         window.Expand(true);window.Settle();
-        Click(window.Handle(),54,14);window.Settle();
-        Check(window.Page() == IslandPage::Music, "no clipboard tab in the island toolbar");
-        Click(window.Handle(),82,14);window.Settle();
-        Check(window.Page() == IslandPage::Music, "no file staging tab in the island toolbar");
-        Click(window.Handle(),26,14);window.Settle();
-        Check(window.Page()==IslandPage::Music,"the Lume mark returns to the components page");
+        Check(window.Page()==IslandPage::Music,"the workspace opens directly without a toolbar");
         window.Expand(false);window.Settle();
         auto playing=media;playing.spectrum.fill(.5f);playing.spectrum[2]=.9f;playing.energy=.6f;
         window.Update({playing,L"",L"",0,false,false,false});window.Settle();SaveFrame(window.Frame(),L"compact.png");
@@ -2425,6 +3070,18 @@ void Scenario(){
         window.Expand(false);window.Settle();SaveFrame(window.Frame(),L"shape-capsule-compact.png");
         display.size=IslandSize::Small;window.SetDisplay(display);window.Expand(false);window.Settle();
         SaveFrame(window.Frame(),L"compact-small.png");
+        {
+            auto previousFrame=window.Frame();
+            for(const unsigned percent:{95u,108u,130u,0u}){
+                display.sizePercent=percent;
+                if(!percent)display.size=IslandSize::Large;
+                Check(window.SetDisplay(display),"apply continuous or legacy island size");window.Settle();
+                auto currentFrame=window.Frame();
+                Check(currentFrame.width>previousFrame.width&&currentFrame.height>previousFrame.height,
+                      "compact width and height increase from legacy small through 95/108/130 to legacy large");
+                previousFrame=std::move(currentFrame);
+            }
+        }
         display.size=IslandSize::Standard;Check(window.SetDisplay(display),"idle entry uses standard geometry");window.Settle();
         // Idle entry remains available even without a playback session.
         window.Update({{},L"09:41",L"",0,false,false,false});window.Settle();
@@ -2526,6 +3183,7 @@ void Scenario(){
         platform::windows::IslandDisplay display;display.autoHide=false;display.expandedWidgets={dynamic_island::ExpandedWidget::Countdown};
         Check(hoverEditWindow.Start(prefs,display),"start countdown island for explicit-edit interaction check");
         hoverEditWindow.Expand(true);hoverEditWindow.Settle();
+        hoverEditWindow.SetVerification(true); // Hold specular highlight still for the pixel comparison.
         const auto beforeHover=hoverEditWindow.Frame().pixels;
         const auto hwnd=hoverEditWindow.Handle();const auto dpi=static_cast<int>(GetDpiForWindow(hwnd));
         SendMessageW(hwnd,WM_MOUSEMOVE,0,MAKELPARAM(IslandPx(120,dpi),IslandPx(80,dpi)));
@@ -2550,8 +3208,14 @@ int main(int argc,char** argv){
         ImmDisableIME(GetCurrentThreadId()); // Private fixture has no keyboard or text controls.
         Gdiplus::GdiplusStartupInput input;ULONG_PTR token=0;Check(Gdiplus::GdiplusStartup(&token,&input,nullptr)==Gdiplus::Ok,"PNG encoder");
         if(browserOnly)BrowserOverlayScenario();
-        else if(historyOnly)CheckReminderHistory();
-        else {AutoPopupScenario();if(!autoPopupOnly)Scenario();}
+        else if(historyOnly)CheckSmartStack();
+        else {
+            Check(SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)),"music fixture COM");
+            CheckMusicRedesign();
+            CoUninitialize();
+            AutoPopupScenario();
+            if(!autoPopupOnly){CheckSmartStack();Scenario();}
+        }
         Gdiplus::GdiplusShutdown(token);});runner.join();
     const auto closed=CloseDesktop(desktop);
     if(!closed){

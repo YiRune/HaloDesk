@@ -269,6 +269,7 @@ void RunningAreaScenario() {
     // Enabling any quick status tile replaces that standalone button.
     prefs.showStatusNetwork = prefs.showStatusVolume = prefs.showStatusBattery = false;
     prefs.pinned = {"C:\\LumeContextFixture\\running-area-first.exe", "C:\\LumeContextFixture\\running-area-second.exe"};
+    prefs.embedTrayInControlCenter = false;
     Check(dock::Encode(prefs, files.values["running-area.json"]), "encode running-area fixture");
     auto legacy = nlohmann::json::parse(files.values["running-area.json"]);
     legacy.erase("showRunning");
@@ -372,6 +373,16 @@ void RunningAreaScenario() {
     clickSystem(hidden, dock::Kind::NotificationArea);
     RECT dockBounds{};
     Check(trayActivations == 1, "only the separate tray icon opens the tray");
+    const auto baseVisible = disabled.value("visibleItems", std::size_t{0});
+    for (const bool embed : {true, false}) {
+        const auto embedded = session.HandlePage(ui::ParsePageCommand(embed
+            ? L"v1|dock|embedTrayInControlCenter|true" : L"v1|dock|embedTrayInControlCenter|false"));
+        Check(embedded && nlohmann::json::parse(*embedded).value("embedTrayInControlCenter", !embed) == embed &&
+              nlohmann::json::parse(*embedded).value("showNotificationArea", false) &&
+              nlohmann::json::parse(*embedded).value("visibleItems", std::size_t{0}) == (embed ? baseVisible - 1 : baseVisible) &&
+              nlohmann::json::parse(files.values["running-area.json"]).at("embedTrayInControlCenter") == embed,
+              "the embedded tray preference round-trips and toggles NotificationArea without changing provider selection");
+    }
     Check(GetWindowRect(Find(L"LumeNativeDesktopDockBar"), &dockBounds) && trayAnchor.y < dockBounds.top &&
           trayAnchor.x > dockBounds.left && trayAnchor.x < dockBounds.right, "notification overflow is anchored above the Dock bar");
     for (const bool native : {true, false}) {
@@ -435,7 +446,10 @@ void RunningAreaScenario() {
     DockSession reopened(GetModuleHandleW(nullptr), {"running-area.json", true}, {}, {}, {}, [] { return true; }, &files);
     Check(reopened.Snapshot().runningPreview && !reopened.Snapshot().showRunning && reopened.Restore() && reopened.Running(),
           "disabled running area survives session destruction and reopening");
+    reopened.HandlePage(PageCommand::DockEmbedTrayInControlCenterOff);
+    Check(!reopened.Snapshot().embedTrayInControlCenter, "disable embedded tray before resetting Dock settings");
     const auto reset = reopened.HandlePage(PageCommand::DockReset);
+    Check(reopened.Snapshot().embedTrayInControlCenter, "Dock reset enables embedding");
     Check(reset.has_value() && nlohmann::json::parse(*reset).value("saved", false) &&
           reopened.Snapshot().runningPreview && reopened.Snapshot().showRunning && reopened.Snapshot().pinned == prefs.pinned && reopened.Snapshot().controlCenter,
           "restore defaults enables the running area and preserves previews, fixed apps and control center");

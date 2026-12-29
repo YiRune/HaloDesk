@@ -4,7 +4,7 @@ import {glassSettingsSection} from './glass-settings.js';
 import {t} from './localization.js';
 import {expandedWidgetPicker,syncExpandedWidgetPicker,validExpandedLayout,expandedSelectionSummary,decodeExpandedLayout,encodeExpandedLayout} from './expanded-widgets.js';
 import {todoBoardMarkup} from './todo-board.js';
-import {islandNotificationsPage,syncIslandNotifications} from './island-notifications.js';
+import {islandNotificationsPage} from './island-notifications.js';
 import {islandStyles,syncIslandStyles} from './island-styles.js';
 
 // All released expanded widgets including Focus (Pomodoro), music, calendar,
@@ -25,16 +25,22 @@ export function validIslandState(m) {
   const screens=Object.hasOwn(m||{},'screen')&&Array.isArray(m.screens);
   const hasScreenNames=Object.hasOwn(m||{},'screenNames');
   const animation=['hoverDelayMs','animationSpeed','bounce'].some(key=>Object.hasOwn(m||{},key));
+  const hasSizePercent=Object.hasOwn(m||{},'sizePercent');
   const hasAutoPopup=Object.hasOwn(m||{},'autoPopupEnabled');
-  return !!m && typeof m==='object' && !Array.isArray(m) && Object.keys(m).length===keys.length+(Object.hasOwn(m,'expandedLayout')?1:0)+(Object.hasOwn(m,'clockStyle')?1:0)+(Object.hasOwn(m,'calendarStyle')?1:0)+(Object.hasOwn(m,'countdownStyle')?1:0)+(Object.hasOwn(m,'batteryStyle')?1:0)+['countdownDate','countdownTitle','countdownReminder'].filter(key=>Object.hasOwn(m,key)).length+(Object.hasOwn(m,'shape')?1:0)+(compact?2:0)+(screens?2:0)+(hasScreenNames?1:0)+(animation?3:0)+(hasAutoPopup?1:0) &&
+  const hasCapsLockHud=Object.hasOwn(m||{},'capsLockHudEnabled');
+  return !!m && typeof m==='object' && !Array.isArray(m) && Object.keys(m).length===keys.length+(Object.hasOwn(m,'expandedLayout')?1:0)+(Object.hasOwn(m,'clockStyle')?1:0)+(Object.hasOwn(m,'calendarStyle')?1:0)+(Object.hasOwn(m,'musicStyle')?1:0)+(Object.hasOwn(m,'countdownStyle')?1:0)+(Object.hasOwn(m,'batteryStyle')?1:0)+['countdownDate','countdownTitle','countdownReminder'].filter(key=>Object.hasOwn(m,key)).length+(Object.hasOwn(m,'shape')?1:0)+(compact?2:0)+(screens?2:0)+(hasScreenNames?1:0)+(animation?3:0)+(hasSizePercent?1:0)+(hasAutoPopup?1:0)+(hasCapsLockHud?1:0)+(Object.hasOwn(m,'glowStyle')?1:0) &&
+    (!Object.hasOwn(m,'glowStyle')||['aurora','subtle','none'].includes(m.glowStyle)) &&
     keys.every(key=>Object.hasOwn(m,key)) && m.version===1 && m.type==='dynamicIsland-state' &&
     ['enabled','running','locked','expanded','focusing','finished','saved','hideFullscreen','topmost','hover','autoHide'].every(key=>typeof m[key]==='boolean') &&
     (!hasAutoPopup||typeof m.autoPopupEnabled==='boolean') &&
+    (!hasCapsLockHud||typeof m.capsLockHudEnabled==='boolean') &&
+    (!hasSizePercent||validIslandSizePercent(m.sizePercent)) &&
     islandSizes.includes(m.size) && islandMaterials.includes(m.material) &&
     (!Object.hasOwn(m,'shape')||['standard','capsule'].includes(m.shape)) &&
     (!Object.hasOwn(m,'expandedLayout')||validExpandedLayout(m.expandedLayout)) &&
     (!Object.hasOwn(m,'clockStyle')||['simple','progress','digital','date','flip','pixel'].includes(m.clockStyle)) &&
     (!Object.hasOwn(m,'calendarStyle')||['default','chinese-almanac'].includes(m.calendarStyle)) &&
+    (!Object.hasOwn(m,'musicStyle')||['modern','vinyl'].includes(m.musicStyle)) &&
     (!Object.hasOwn(m,'countdownStyle')||['standard','violet'].includes(m.countdownStyle)) &&
     (!Object.hasOwn(m,'batteryStyle')||['cards','rings','bars'].includes(m.batteryStyle)) &&
     (!Object.hasOwn(m,'countdownDate')||Number.isInteger(m.countdownDate)&&m.countdownDate>=0&&m.countdownDate<=2932896) &&
@@ -53,6 +59,17 @@ export const islandSizes=['small','standard','large'];
 export const islandMaterials=['none','liquid-glass','frosted-glass','acrylic'];
 export const islandAnimationSpeeds=['slow','normal','fast'];
 export const islandBounces=['subtle','normal','bouncy'];
+export const validIslandSizePercent=value=>Number.isInteger(value)&&value>=75&&value<=150;
+const sizeProgress=value=>`${(value-75)/75*100}%`;
+export function previewIslandSizePercent(slider,value) {
+  if(!validIslandSizePercent(value))return false;
+  slider.value=String(value);
+  slider.setAttribute('aria-valuetext',`${value}%`);
+  slider.style.setProperty('--range-progress',sizeProgress(value));
+  const output=slider.closest('[data-island-size-range]')?.querySelector('output');
+  if(output)output.textContent=`${value}%`;
+  return true;
+}
 export const validIslandHoverDelay=value=>Number.isInteger(value)&&value>=100&&value<=1000;
 const delayLabel=value=>`${value/1000}s`;
 export function previewIslandHoverDelay(slider,value) {
@@ -65,11 +82,33 @@ export function previewIslandHoverDelay(slider,value) {
 }
 const materialOptions=()=>[['none',t('纯黑','Black')],['liquid-glass',t('液态玻璃','Liquid glass')],['frosted-glass',t('磨砂玻璃','Frosted glass')],['acrylic',t('亚克力材质','Acrylic')]];
 const sizeOptions=()=>[['small',t('小','Small')],['standard',t('标准','Standard')],['large',t('大','Large')]];
-const behaviorToggles=()=>[
-  ['autoHide',t('空闲时隐藏','Hide when idle')],
+const reminders=()=>[
   ['autoPopupEnabled',t('播放弹出','Pop up on playback'),
     t('开始播放或切换歌曲、视频时显示胶囊。','Show the island when a song or video starts or changes.')],
+  ['capsLockHudEnabled',t('大小写提醒','Caps Lock alert'),
+    t('切换大小写锁定状态时在灵动岛显示提醒。','Show a capsule alert when Caps Lock changes.')],
 ];
+function toggleRow(state,[key,label,description]) {
+  const descriptionId=description ? `dynamicIsland-${key}-description` : '';
+  return `<div class="setting-row island-option island-settings__card island-settings__card--toggle">
+    <label>${h(label)}${description ? `<small id="${descriptionId}">${h(description)}</small>` : ''}</label>
+    ${toggle(state.dynamicIsland[key],label,`dynamicIsland-${key}`,busy(state),true,descriptionId)}
+  </div>`;
+}
+function reminderStatus(state,key) {
+  if(state.dynamicIslandStatus==='loading')return t('读取中','Loading');
+  if(state.dynamicIslandStatus==='unavailable')return t('未连接','Disconnected');
+  return state.dynamicIsland[key]?t('已开启','On'):t('已关闭','Off');
+}
+function reminderSummary(state) {
+  return `<section class="hd-related">
+    <strong>${t('通知与提醒 · 键盘与播放','Notifications · Keyboard and playback')}</strong>
+    ${reminders().map(([key,label])=>`<div class="hd-reminder-summary">
+      <button type="button" data-setting-link="dynamicIsland.${key}">${label} →</button>
+      <span data-reminder-status="${key}">${reminderStatus(state,key)}</span>
+    </div>`).join('')}
+  </section>`;
+}
 export function islandStatus(state) {
   const status=state.dynamicIslandStatus;
   if(status==='loading')return t('正在读取设置…','Loading settings…');
@@ -89,12 +128,14 @@ function screenButtons(p,disabled) {
 }
 function islandHome(state) {
   const p=state.dynamicIsland;
+  const pct=p.sizePercent??120;
   return `<div class="island-home" data-island-home>
     <div class="island-home__main" role="region" aria-label="${t('展开态组件与样式','Expanded widgets and styles')}">
     <div class="island-home__components-scroll">
     <section class="island-component-workspace is-expanded" data-island-component-workspace>
     <div class="island-component-workspace__head">
-      <div class="island-component-workspace__title"><h2 data-island-component-title>${t('展开态组件','Expanded widgets')}</h2><span class="island-component-summary" data-island-component-summary aria-label="${t('已启用组件','Enabled widgets')}">${expandedSelectionSummary(p.expandedLayout??1)}</span></div>
+      <div class="island-component-workspace__title"><h2 data-island-component-title>${t('组件与样式','Widgets and styles')}</h2><span class="island-component-summary" data-island-component-summary aria-label="${t('已启用组件','Enabled widgets')}">${expandedSelectionSummary(p.expandedLayout??1)}</span></div>
+      <p>${t('拖动已开启的组件，调整智能堆叠顺序。','Drag enabled widgets to reorder the Smart Stack.')}</p>
     </div>
     <div data-island-expanded-panel>${expandedWidgetPicker(state,availableExpandedWidgets)}</div>
     ${islandStyles(state)}
@@ -102,7 +143,7 @@ function islandHome(state) {
     </div>
     </div>
     <aside class="island-appearance" aria-label="${t('灵动岛设置','Island settings')}">
-      <h2 class="island-inspector-title">${t('设置','Settings')}</h2>
+      <h2 class="island-inspector-title">${t('外观与屏幕','Appearance and display')}</h2>
       <div class="island-appearance__scroll">
       <div class="island-appearance__head"><h2>${t('外观','Appearance')}</h2>${settingsResetButton('dynamicIsland-resetAppearance',busy(state),{title:t('恢复当前样式的默认外观','Restore default appearance for the current style'),className:'island-appearance__reset'})}</div>
       <div class="island-appearance__body">
@@ -119,11 +160,28 @@ function islandHome(state) {
           </div>
         </div>
         <div class="island-appearance__row">
-          <div class="island-appearance__label" id="island-size-label">${t('大小','Size')}</div>
+          <div class="island-appearance__label" id="island-glow-label">${t('卡片光效','Card glow')}</div>
+          <div class="island-appearance__segments" role="group" aria-labelledby="island-glow-label">
+            ${[['aurora',t('流光','Aurora')],['subtle',t('素雅','Subtle')],['none',t('无','None')]].map(([value,label])=>`<button type="button" data-island-preference="glowStyle" data-value="${value}" aria-pressed="${(p.glowStyle||'aurora')===value}" ${busy(state)?'disabled':''}>${label}</button>`).join('')}
+          </div>
+        </div>
+        <div class="island-appearance__row">
+          <div class="setting-range" data-island-size-range>
+            <div class="setting-range-head">
+              <label id="island-size-label" for="island-size-percent">${t('大小','Size')}</label>
+              <output for="island-size-percent">${pct}%</output>
+            </div>
+            <input id="island-size-percent" data-island-size-percent type="range" min="75" max="150" step="1" value="${pct}" aria-valuetext="${pct}%" style="--range-progress:${sizeProgress(pct)}" ${busy(state)?'disabled':''}>
+          </div>
           <div class="island-appearance__segments" role="group" aria-labelledby="island-size-label">
             ${sizeOptions().map(([value,label])=>`<button type="button" data-island-preference="size" data-value="${value}" aria-pressed="${p.size===value}" ${busy(state)?'disabled':''}>${label}</button>`).join('')}
           </div>
         </div>
+      </div>
+      <div class="island-appearance__row">
+        <label for="dynamicIsland-layer">${t('显示层级','Display layer')}</label>
+        ${settingsSelect('dynamicIsland-layer',t('显示层级','Display layer'),p.topmost?'above':'desktop',[
+          ['desktop',t('桌面层','Desktop layer')],['above',t('应用上方','Above applications')]],busy(state))}
       </div>
       <section class="island-display" aria-label="${t('显示','Display')}">
         <div class="island-appearance__head"><h2>${t('显示','Display')}</h2></div>
@@ -136,6 +194,16 @@ function islandHome(state) {
           </div>
         </div>
       </section>
+      <section data-glass-wrap hidden>${glassSettingsSection('dynamicIsland')}</section>
+      </div>
+    </aside>
+  </div>`;
+}
+export function islandPage(state,tab='settings') {
+  state=releaseState(state);
+  const p=state.dynamicIsland,disabled=busy(state);
+  const preferences=
+    `<div class="island-settings" data-island-settings>
       <section class="island-expansion" aria-labelledby="island-expansion-label">
         <div class="island-appearance__head"><h2 id="island-expansion-label">${t('展开模式','Expansion mode')}</h2></div>
         <div class="island-appearance__body">
@@ -172,47 +240,25 @@ function islandHome(state) {
           </div>
         </div>
       </section>
-      </div>
-    </aside>
-  </div>`;
-}
-export function islandPage(state,tab='settings') {
-  state=releaseState(state);
-  const p=state.dynamicIsland,disabled=busy(state);
-  const preferences=
-    `<div class="island-settings" data-island-settings>
-      <section class="island-settings__section" aria-labelledby="island-settings-display">
-        <h2 id="island-settings-display">${t('显示','Display')}</h2>
-        <div class="setting-row island-option island-settings__card island-settings__card--select">
-          <label for="dynamicIsland-layer">${t('显示层级','Display layer')}</label>${settingsSelect('dynamicIsland-layer',t('显示层级','Display layer'),p.topmost?'above':'desktop',[
-            ['desktop',t('桌面层','Desktop layer')],['above',t('应用上方','Above applications')]],disabled)}
-        </div>
-      </section>
-      <section class="island-settings__section" aria-labelledby="island-settings-behavior">
-        <h2 id="island-settings-behavior">${t('行为','Behavior')}</h2>
-        ${behaviorToggles().map(([key,label,description])=>{
-          const descriptionId=description ? `dynamicIsland-${key}-description` : '';
-          return `<div class="setting-row island-option island-settings__card island-settings__card--toggle">
-            <label>${h(label)}${description ? `<small id="${descriptionId}">${h(description)}</small>` : ''}</label>
-            ${toggle(p[key],label,`dynamicIsland-${key}`,disabled,true,descriptionId)}
-          </div>`;
-        }).join('')}
-      </section>
-      <section class="island-settings__section" data-glass-wrap hidden>${glassSettingsSection('dynamicIsland')}</section>
+      ${toggleRow(state,['autoHide',t('空闲时隐藏','Hide when idle')])}
+      ${reminderSummary(state)}
       ${settingsReset('dynamicIsland-reset',disabled,{currentStyle:true})}
     </div>`;
   const details=
     `<div class="settings-details"><h3>${t('功能说明','About the island')}</h3><p>${t('胶囊固定在顶部中央，点击展开或收起；展开后鼠标离开几秒会自动收起。','The capsule stays centered at the top and expands or collapses when clicked; it collapses a few seconds after the pointer leaves.')}</p><p>${t('展开后点击其他任意位置即收起；右键胶囊可切换材质。','When expanded, clicking anywhere else collapses it; right-click the capsule to change the material.')}</p><p>${t('播放音乐时显示封面、歌曲、歌手、进度和节奏频谱，并提供切歌与播放控制。','When music is playing, it shows the cover, track, artist, progress and beat spectrum with playback controls.')}</p></div>`;
   const labels={home:t('首页','Home'),music:t('音乐','Music'),todo:t('待办','To-do'),'quick-launch':t('快捷启动','Quick launch'),clock:t('时钟','Clock'),notifications:t('通知','Notifications'),settings:t('设置','Settings'),details:t('详情','Details')};
-  const body=tab==='home'?islandHome(state):tab==='settings'?preferences:tab==='details'?details:tab==='todo'?todoBoardMarkup('island'):tab==='notifications'?islandNotificationsPage(state):
+  const body=tab==='home'?islandHome(state):tab==='settings'?preferences:tab==='details'?details:tab==='todo'?todoBoardMarkup('island'):tab==='notifications'?islandNotificationsPage(state,reminders().slice().reverse().map(row=>toggleRow(state,row)).join('')):
     `<div class="island-editor"><h2>${labels[tab]||labels.home}</h2><p class="island-editor__empty">${t('此模块的灵动岛参数将在后续接入。','Island options for this module will be added later.')}</p></div>`;
   return settingsFrame({title:t('灵动岛','Dynamic Island'),description:t('音乐播放信息与控制','Music playback information and controls'),
-    tab,body,status:islandStatus(state),error:state.dynamicIslandStatus==='error',scope:'dynamicIsland',backLabel:t('返回桌面美化','Back to desktop styles'),variant:'island',pageTitle:tab==='settings'?t('设置','Settings'):undefined});
+    tab,body,status:islandStatus(state),error:state.dynamicIslandStatus==='error',scope:'dynamicIsland',backLabel:t('返回桌面美化','Back to desktop styles'),variant:'island',pageTitle:tab==='settings'?t('展开与行为','Expansion and behavior'):undefined});
 }
 export function syncIslandControls(root,state) {
-  syncIslandNotifications(root,state);
   const pendingPanel=root.querySelector('[data-settings-scope="dynamicIsland"]');
-  if(!pendingPanel?.querySelector('[data-island-notifications]'))syncSettingsPending(pendingPanel || root.querySelector('[data-action="island-toggle"]'),state.dynamicIslandStatus==='saving');
+  const reminderPanel=pendingPanel?.querySelector('.hd-reminders');
+  syncSettingsPending(reminderPanel || pendingPanel || root.querySelector('[data-action="island-toggle"]'),state.dynamicIslandStatus==='saving');
+  root.querySelectorAll('[data-reminder-status]').forEach(node=>{
+    node.textContent=reminderStatus(state,node.dataset.reminderStatus);
+  });
   state=releaseState(state);
   const p=state.dynamicIsland,disabled=busy(state);
   const syncBusy=(control,inactive=disabled)=>{
@@ -229,10 +275,6 @@ export function syncIslandControls(root,state) {
       button.setAttribute('aria-pressed',String(button.dataset.islandShape===(p.shape||'capsule')));
       syncBusy(button);
     });
-    home.querySelectorAll('[data-island-preference]').forEach(button=>{
-      button.setAttribute('aria-pressed',String(p[button.dataset.islandPreference]===button.dataset.value));
-      syncBusy(button);
-    });
     const screens=home.querySelector('[data-island-screen-options]');
     if(screens){
       const ids=screenIds(p).join(',');
@@ -241,11 +283,31 @@ export function syncIslandControls(root,state) {
     }
     const unavailable=home.querySelector('[data-island-screen-unavailable]');
     if(unavailable)unavailable.hidden=!(p.screen>0&&!screenIds(p).includes(p.screen));
-    home.querySelectorAll('[data-island-expansion]').forEach(button=>{
+    const size=home.querySelector('[data-island-size-percent]');
+    if(size){
+      const submitted=Number(size.dataset.submitted);
+      const pending=state.dynamicIslandStatus==='saving';
+      if(!size.matches(':active')||disabled)
+        previewIslandSizePercent(size,pending&&validIslandSizePercent(submitted)?submitted:(p.sizePercent??120));
+      if(!pending)delete size.dataset.submitted;
+      syncBusy(size);
+    }
+    syncIslandStyles(home,state);
+    syncExpandedWidgetPicker(home,state);
+  }
+  const inspector=home||root.querySelector('[data-island-settings]');
+  if(inspector) {
+    inspector.querySelectorAll('[data-island-preference]').forEach(button=>{
+      const key=button.dataset.islandPreference;
+      const selected=key==='glowStyle'?(p.glowStyle||'aurora'):p[key];
+      button.setAttribute('aria-pressed',String(selected===button.dataset.value));
+      syncBusy(button);
+    });
+    inspector.querySelectorAll('[data-island-expansion]').forEach(button=>{
       button.setAttribute('aria-pressed',String(p.hover===(button.dataset.islandExpansion==='hover')));
       syncBusy(button);
     });
-    const delay=home.querySelector('[data-island-hover-delay]');
+    const delay=inspector.querySelector('[data-island-hover-delay]');
     if(delay){
       const submitted=Number(delay.dataset.submitted);
       const pending=state.dynamicIslandStatus==='saving';
@@ -253,10 +315,8 @@ export function syncIslandControls(root,state) {
       if(!pending)delete delay.dataset.submitted;
       syncBusy(delay);
     }
-    syncIslandStyles(home,state);
-    syncExpandedWidgetPicker(home,state);
   }
-  const behavior=behaviorToggles();
+  const behavior=[['autoHide'],...reminders()];
   for(const [action,value] of [['toggle',p.enabled],...behavior.map(([key])=>[key,p[key]])]) {
     root.querySelectorAll(`[data-action="dynamicIsland-${action}"]`).forEach(button=>{
       button.classList.toggle('checked',value);button.setAttribute('aria-checked',String(value));

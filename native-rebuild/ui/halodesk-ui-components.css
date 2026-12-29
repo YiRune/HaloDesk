@@ -1,0 +1,696 @@
+/* ==========================================================================
+   Dynamic Island Settings & Notifications
+   ========================================================================== */
+.settings--island .settings-body .island-settings__card {
+  border: 1px solid var(--hd-line);
+  border-radius: var(--hd-radius-lg);
+  background: var(--hd-surface);
+  box-shadow: var(--hd-shadow-sm);
+}
+.settings--island .settings-body .island-settings__card > label,
+.island-inspector-title,
+.island-component-workspace__title h2,
+.island-styles > h2,
+.island-styles__content > h3 {
+  color: var(--hd-text);
+}
+.settings--island .island-settings .setting-select-trigger,
+.settings--island .island-settings .setting-select-options {
+  border-color: var(--hd-line-strong);
+  background: var(--hd-control);
+  color: var(--hd-text);
+}
+.island-home {
+  grid-template-columns: minmax(0, 62fr) minmax(276px, 24fr);
+}
+.island-appearance {
+  border-left: 1px solid var(--hd-line);
+}
+.island-appearance__scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--hd-scrollbar) transparent;
+  padding-right: 4px;
+}
+.island-appearance__scroll::-webkit-scrollbar {
+  width: 5px;
+}
+.island-appearance__scroll::-webkit-scrollbar-thumb {
+  background: var(--hd-scrollbar);
+  border-radius: 999px;
+}
+.island-appearance .island-appearance__segments {
+  flex-wrap: nowrap;
+  gap: 3px;
+}
+.island-appearance .island-appearance__segments:has(> button:nth-child(4)) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.island-appearance .island-appearance__segments button {
+  flex: 1 1 0;
+  min-width: 0;
+  color: var(--hd-text-secondary);
+}
+.island-appearance .island-appearance__segments button[aria-pressed="true"] {
+  color: var(--hd-accent-ink) !important;
+  background: var(--hd-accent);
+}
+.island-appearance__segments [data-lume-motion-indicator] {
+  background: var(--hd-accent) !important;
+  border-radius: 7px !important;
+}
+.island-animation__delay {
+  background: var(--hd-control);
+  border: 1px solid var(--hd-line);
+}
+.island-expanded-chip {
+  border-color: var(--hd-line);
+  background: var(--hd-surface);
+  border-radius: var(--hd-radius-md);
+}
+.island-expanded-chip > button {
+  color: var(--hd-text);
+}
+.island-expanded-chip.is-enabled {
+  border-color: var(--hd-accent);
+  box-shadow: 0 0 0 2px var(--hd-accent-soft);
+}
+.island-style-card {
+  border-color: var(--hd-line);
+  background: var(--hd-surface);
+  color: var(--hd-text);
+  border-radius: var(--hd-radius-md);
+}
+.island-style-card:hover {
+  border-color: var(--hd-line-strong);
+}
+.island-style-card[aria-pressed="true"] {
+  border-color: var(--hd-accent);
+  box-shadow: 0 0 0 1px var(--hd-accent);
+}
+.island-styles__categories button {
+  border-color: var(--hd-line);
+  background: var(--hd-surface);
+}
+.island-styles__categories button[aria-pressed="true"] {
+  border-color: var(--hd-accent);
+  background: var(--hd-accent-soft);
+}
+.island-styles {
+  border-top-color: var(--hd-line);
+}
+
+.island-notifications {
+  --in-surface: var(--hd-surface);
+  --in-control: var(--hd-control);
+  --in-line: var(--hd-line);
+  --in-text: var(--hd-text);
+  --in-muted: var(--hd-text-secondary);
+}
+.island-notifications .in-card {
+  border: 1px solid var(--hd-line);
+  border-radius: var(--hd-radius-lg);
+  box-shadow: var(--hd-shadow-sm);
+}
+.island-notifications .in-module__head h2 {
+  color: var(--hd-text);
+}
+.island-notifications .in-row-shell + .in-row-shell,
+.island-notifications .in-connection {
+  border-top-color: var(--hd-line);
+}
+.island-notifications .in-switch {
+  background: var(--hd-switch-off);
+}
+.island-notifications .in-switch > span {
+  background: var(--hd-switch-thumb);
+}
+.island-notifications .in-switch[aria-checked="true"] {
+  background: var(--hd-accent);
+}
+.island-notifications .in-switch[aria-checked="true"] > span {
+  background: #ffffff;
+}
+.island-notifications .in-state-tag {
+  background: var(--hd-control);
+  color: var(--hd-text-secondary);
+}
+.island-notifications .in-preview__stage {
+  border-color: var(--hd-line);
+  background: var(--hd-control);
+}
+.island-notifications .in-preview__pill {
+  border-color: var(--hd-line);
+  background: var(--hd-surface);
+}
+.island-notifications .in-preview__pill strong {
+  color: var(--hd-text);
+}
+.island-notifications .in-preview__app {
+  background: var(--hd-accent-soft);
+  color: var(--hd-accent);
+}
+
+/* ==========================================================================
+   Todo Board & Device Battery
+   ========================================================================== */
+.todo-board {
+  --tb-surface: var(--hd-surface);
+  --tb-surface-2: var(--hd-control);
+  --tb-line: var(--hd-line);
+  --tb-text: var(--hd-text);
+  --tb-dim: var(--hd-text-secondary);
+  --tb-faint: var(--hd-text-muted);
+  --tb-accent: var(--hd-accent);
+  --tb-red: var(--hd-danger);
+}
+.tb-column,
+.tb-side,
+.tb-search,
+.tb-filters,
+.tb-stepper,
+.tb-seg {
+  background: var(--hd-surface);
+  box-shadow: inset 0 0 0 1px var(--hd-line);
+}
+.tb-card {
+  background: var(--hd-control);
+  box-shadow: inset 0 0 0 1px var(--hd-line);
+}
+.tb-card:hover {
+  background: var(--hd-control-hover);
+  box-shadow: inset 0 0 0 1px var(--hd-line-strong), var(--hd-shadow-sm);
+}
+.tb-primary,
+.tb-filters__thumb,
+.tb-seg__thumb {
+  background: linear-gradient(135deg, #0369a1, #1d4ed8);
+  color: #ffffff !important;
+  box-shadow: 0 4px 14px rgba(3, 105, 161, 0.3);
+}
+.tb-primary:disabled {
+  opacity: 0.76;
+  color: #ffffff !important;
+}
+.tb-filters button[aria-selected="true"],
+.tb-seg button[aria-checked="true"] {
+  background: linear-gradient(135deg, #0369a1, #1d4ed8);
+  color: #ffffff !important;
+  border-radius: 9px;
+}
+.tb-day.is-selected > span:first-child {
+  background: linear-gradient(135deg, #0369a1, #1d4ed8);
+  color: #ffffff !important;
+  box-shadow: 0 3px 10px rgba(3, 105, 161, 0.35);
+}
+.tb-today,
+.tb-pill.is-active,
+.tb-hint {
+  background: var(--hd-accent-soft);
+  color: var(--hd-accent) !important;
+}
+.tb-sheet__panel {
+  background: var(--hd-surface);
+  border: 1px solid var(--hd-line-strong);
+  box-shadow: var(--hd-shadow-lg);
+}
+.tb-sheet__panel input,
+.tb-sheet__panel textarea,
+.tb-select select {
+  background: var(--hd-control);
+  color: var(--hd-text);
+  box-shadow: inset 0 0 0 1px var(--hd-line);
+}
+.tb-sheet__foot {
+  border-top-color: var(--hd-line);
+  background: var(--hd-control);
+}
+.tb-step-add,
+.tb-steps li,
+.tb-quick {
+  background: var(--hd-control);
+  box-shadow: inset 0 0 0 1px var(--hd-line);
+  color: var(--hd-text);
+}
+.tb-sub__list {
+  background: color-mix(in srgb, var(--hd-control) 75%, transparent);
+}
+.clock-preview-disclosure,
+.calendar-stage-note {
+  color: var(--hd-text-secondary);
+}
+:root[data-ui-theme="halodesk-light"] .clock-preview,
+:root[data-ui-theme="light-blue"] .clock-preview {
+  color: var(--hd-text);
+}
+.hd-card__open:hover .hd-card__title {
+  color: var(--hd-text);
+}
+.island-expanded-chip__order {
+  border-color: var(--hd-line-strong);
+  background: var(--hd-surface-raised);
+  box-shadow: var(--hd-shadow-sm);
+}
+.island-expanded-chip__order button {
+  color: var(--hd-text-secondary);
+}
+.island-expanded-chip__order button:hover {
+  background: var(--hd-control-hover);
+  color: var(--hd-text);
+}
+.dock-shortcut-clear {
+  background: var(--hd-line-strong);
+  color: var(--hd-text);
+}
+
+.db-device-row {
+  background: var(--hd-control);
+  border-color: var(--hd-line);
+  border-radius: var(--hd-radius-md);
+}
+.db-alias-input {
+  background: var(--hd-surface);
+  border-color: var(--hd-line);
+  color: var(--hd-text);
+}
+.db-device-reading {
+  color: var(--hd-text);
+}
+.db-device-meta,
+.db-head-hint,
+.db-empty {
+  color: var(--hd-text-secondary);
+}
+.db-refresh-btn,
+.db-chip-btn {
+  background: var(--hd-control);
+  border-color: var(--hd-line-strong);
+  color: var(--hd-text);
+}
+.db-refresh-btn:hover:not(:disabled),
+.db-chip-btn:hover:not(:disabled) {
+  background: var(--hd-control-hover);
+  border-color: var(--hd-accent);
+}
+
+/* ==========================================================================
+   Modal & Toast Notice
+   ========================================================================== */
+.lume-modal {
+  border: 1px solid var(--hd-line-strong);
+  border-radius: var(--hd-radius-xl);
+  background: var(--hd-surface);
+  color: var(--hd-text);
+  box-shadow: var(--hd-shadow-lg);
+}
+.lume-modal__brand svg {
+  color: var(--hd-accent);
+}
+.lume-modal__version,
+.lume-modal__body {
+  color: var(--hd-text-secondary);
+}
+.lume-modal__button {
+  border-color: var(--hd-line-strong);
+  background: var(--hd-control);
+  color: var(--hd-text);
+}
+.lume-modal__button--primary {
+  border-color: var(--hd-accent);
+  background: var(--hd-accent);
+  color: var(--hd-accent-ink);
+}
+.lume-modal__button--primary:hover {
+  background: var(--hd-accent-strong);
+}
+#notice {
+  border: 1px solid var(--hd-line-strong);
+  border-radius: 14px;
+  background: var(--hd-surface-raised);
+  color: var(--hd-text);
+  box-shadow: var(--hd-shadow-md);
+}
+
+/* ==========================================================================
+   Smooth Responsive Layout (fluid resize without jarring jumps)
+   ========================================================================== */
+.hd-shell {
+  transition: grid-template-columns 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.hd-sidebar {
+  transition: padding 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+@media (max-width: 1020px) {
+  .hd-shell {
+    grid-template-columns: 188px minmax(0, 1fr);
+  }
+  .hd-topbar {
+    padding: 14px 152px 10px 22px;
+  }
+  .hd-content {
+    padding: 6px 22px 26px;
+  }
+}
+@media (max-width: 920px) {
+  .island-appearance {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  .island-appearance__inspector {
+    border-left: 0 !important;
+    border-top: 1px solid var(--hd-line) !important;
+    padding-left: 0 !important;
+    padding-top: 16px !important;
+  }
+  :is(.settings--sidebar, .application-settings) .settings-side-nav {
+    padding: 10px 196px 10px 16px;
+    gap: 10px;
+  }
+}
+@media (max-width: 840px) {
+  .hd-shell {
+    grid-template-columns: 68px minmax(0, 1fr);
+  }
+  .hd-sidebar {
+    padding: 16px 10px;
+    align-items: center;
+  }
+  .hd-brand {
+    padding: 4px 0 14px;
+    justify-content: center;
+    width: 100%;
+  }
+  .hd-brand__text,
+  .hd-nav-section-label,
+  .hd-nav__label,
+  .hd-nav__badge {
+    display: none;
+  }
+  .hd-nav,
+  .hd-sidebar__footer {
+    width: 100%;
+    align-items: center;
+  }
+  .hd-nav__item {
+    justify-content: center;
+    padding: 0;
+    width: 44px;
+  }
+  .hd-nav__item.is-active::before,
+  .hd-nav__item[aria-current="page"]::before {
+    left: -12px;
+  }
+  .hd-topbar {
+    padding: 14px 144px 10px 18px;
+  }
+  .hd-topbar__subtitle {
+    display: none;
+  }
+  .hd-content {
+    padding: 4px 18px 24px;
+  }
+  .hd-status-strip {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+}
+
+@media (max-width: 680px) {
+  .hd-topbar {
+    flex-wrap: wrap;
+    padding-right: 138px;
+  }
+  .hd-shell .ModuleSearch {
+    width: 180px;
+  }
+  .hd-theme-picker {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  #app,
+  .hd-shell,
+  .hd-sidebar,
+  .hd-view-enter,
+  .hd-card,
+  .hd-nav__item,
+  .hd-pill,
+  .hd-theme-option {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+/* ==========================================================================
+   Dual-Theme Contrast & Disabled/Selected State Safeguards (WCAG AA)
+   Overrides legacy dark-only selectors across dynamic-island, choice, todo,
+   notifications, glass-settings, dock, modal & disabled states.
+   ========================================================================== */
+.island-expanded-chip.is-enabled {
+  background: color-mix(in srgb, var(--hd-accent) 10%, var(--hd-surface)) !important;
+  border-color: var(--hd-accent) !important;
+  box-shadow: 0 0 0 2px var(--hd-accent-soft);
+}
+.island-expanded-chip.is-enabled > button {
+  color: var(--hd-text) !important;
+}
+.island-expanded-chip:has(> button:disabled):not(.is-enabled) {
+  background: var(--hd-control) !important;
+  border-color: var(--hd-line) !important;
+}
+.island-expanded-chip:has(> button:disabled):not(.is-enabled) > button {
+  color: var(--hd-text-secondary) !important;
+  opacity: 0.72;
+}
+.island-expanded-chip__order button:disabled,
+.island-expanded-chip__order button[aria-disabled="true"] {
+  opacity: 0.45 !important;
+  color: var(--hd-text-muted) !important;
+}
+.island-widget-enable {
+  background: var(--hd-control);
+  border-color: var(--hd-line-strong);
+}
+
+/* Segmented buttons: keep selected contrast crisp even when disabled */
+.island-appearance__segments button[aria-pressed="true"],
+.island-appearance .island-appearance__segments button[aria-pressed="true"] {
+  background: var(--hd-accent) !important;
+  color: var(--hd-accent-ink) !important;
+}
+.island-appearance__segments button[aria-pressed="true"]:disabled:not([data-island-pending]):not([data-settings-pending]),
+.island-appearance .island-appearance__segments button[aria-pressed="true"]:disabled:not([data-island-pending]):not([data-settings-pending]),
+.island-appearance__segments button[aria-pressed="true"][aria-disabled="true"]:not([data-island-pending]):not([data-settings-pending]),
+.island-appearance .island-appearance__segments button[aria-pressed="true"][aria-disabled="true"]:not([data-island-pending]):not([data-settings-pending]) {
+  background: var(--hd-accent) !important;
+  color: var(--hd-accent-ink) !important;
+  opacity: 0.78 !important;
+}
+.island-appearance__segments button:disabled:not([aria-pressed="true"]):not([data-island-pending]):not([data-settings-pending]),
+.island-appearance .island-appearance__segments button:disabled:not([aria-pressed="true"]):not([data-island-pending]):not([data-settings-pending]),
+.island-appearance__segments button[aria-disabled="true"]:not([aria-pressed="true"]):not([data-island-pending]):not([data-settings-pending]),
+.island-appearance .island-appearance__segments button[aria-disabled="true"]:not([aria-pressed="true"]):not([data-island-pending]):not([data-settings-pending]) {
+  color: var(--hd-text-secondary) !important;
+  opacity: 0.74 !important;
+}
+
+/* Style cards, category icons & hints */
+.island-style-card[aria-pressed="true"] .island-style-card__check {
+  background: var(--hd-accent) !important;
+  color: var(--hd-accent-ink) !important;
+}
+.island-style-card:not([aria-pressed="true"]) .island-style-card__check {
+  background: transparent !important;
+  color: transparent !important;
+}
+.island-styles__categories button:hover:not([aria-pressed="true"]) {
+  background: var(--hd-control-hover) !important;
+  border-color: var(--hd-line-strong) !important;
+}
+.island-styles__empty,
+.island-display__hint,
+.island-editor__empty {
+  color: var(--hd-text-secondary) !important;
+}
+.island-component-summary {
+  background: var(--hd-control);
+  border: 1px solid var(--hd-line);
+}
+.island-component-summary__empty {
+  color: var(--hd-text-secondary);
+}
+
+/* Time / choice picker popup & disabled triggers (avoid double opacity collapse) */
+.settings-choice.is-disabled {
+  opacity: 0.78 !important;
+}
+.settings-choice.is-disabled .settings-choice__trigger,
+.settings-choice__trigger:disabled,
+.settings-choice__trigger[aria-disabled="true"],
+.application-settings .settings-choice.is-disabled .settings-choice__trigger {
+  opacity: 1 !important;
+  color: var(--hd-text-secondary) !important;
+}
+.settings-choice-popup {
+  color-scheme: inherit;
+}
+[data-settings-choice-column="minute"] .settings-choice__option[aria-selected="true"] {
+  background: var(--hd-accent-soft) !important;
+  color: var(--hd-accent) !important;
+}
+.settings-choice__heading {
+  color: var(--hd-text-secondary);
+}
+.settings-choice__actions button {
+  background: var(--hd-control);
+  border-color: var(--hd-line-strong);
+  color: var(--hd-text);
+}
+.settings-choice__actions button:hover {
+  background: var(--hd-control-hover);
+}
+.settings-choice__actions [data-settings-choice-apply] {
+  background: var(--hd-accent);
+  border-color: var(--hd-accent);
+  color: var(--hd-accent-ink);
+}
+.settings-choice__actions [data-settings-choice-apply]:hover {
+  background: var(--hd-accent-strong);
+  border-color: var(--hd-accent-strong);
+}
+
+/* Dock shortcut recorder */
+.dock-shortcut-record {
+  color: var(--hd-text) !important;
+}
+.dock-shortcut-record[data-empty] {
+  color: var(--hd-text-muted) !important;
+}
+.dock-shortcut-record:hover:not(:disabled) {
+  color: var(--hd-accent) !important;
+}
+
+/* Glass & multi-instance tabs + notes */
+.glass-settings__tabs button:hover:not([aria-selected="true"]) {
+  color: var(--hd-text) !important;
+  background: var(--hd-control-hover);
+}
+.glass-settings__note {
+  color: var(--hd-text-secondary);
+}
+.glass-settings__note--error {
+  color: var(--hd-danger);
+}
+
+/* Island notifications readability in both themes */
+.island-notifications .in-value {
+  color: var(--hd-text);
+}
+.island-notifications .in-value:hover:not(:disabled) {
+  color: var(--hd-accent);
+}
+.island-notifications .in-module:not(.is-disabled) .in-value:disabled,
+.island-notifications .in-module.is-disabled .in-row__text,
+.island-notifications .in-module.is-disabled .in-value {
+  opacity: 0.72;
+}
+.island-notifications .in-connection__heading {
+  color: var(--hd-text);
+}
+.island-notifications .in-connection__symbol,
+.island-notifications .in-preview__label,
+.island-notifications .in-preview__pill div > span,
+.island-notifications .in-status {
+  color: var(--hd-text-secondary);
+}
+.island-notifications .in-status.is-error {
+  color: var(--hd-danger);
+}
+.island-notifications .in-access,
+.island-notifications .in-icon--update {
+  color: var(--hd-accent);
+}
+.island-notifications .in-time {
+  color-scheme: inherit;
+}
+.island-notifications .in-switch--small:disabled {
+  opacity: 0.68;
+}
+
+/* Todo board dual-theme details */
+.todo-board,
+.tb-sheet__panel {
+  color-scheme: inherit;
+}
+.tb-step-check {
+  box-shadow: inset 0 0 0 1.5px var(--hd-line-strong);
+}
+.tb-sub__chip:hover,
+.tb-sub__chip[aria-expanded="true"] {
+  color: var(--hd-accent) !important;
+}
+.tb-sub__chip.is-complete {
+  color: var(--hd-success) !important;
+}
+.tb-ghost {
+  border-color: var(--hd-line-strong);
+}
+.tb-day.is-today > span:first-child {
+  color: var(--hd-accent);
+}
+.tb-banner,
+.tb-chip.is-overdue,
+.tb-card__actions button:hover,
+.tb-link.is-danger:hover {
+  color: var(--hd-danger);
+}
+:root[data-ui-theme="halodesk-light"] .tb-sheet__colors button[data-tb-color="none"]::after {
+  background: var(--hd-text-muted);
+}
+:root[data-ui-theme="halodesk-light"] .tb-sheet__colors button[aria-checked="true"] {
+  box-shadow: 0 0 0 2px var(--hd-surface), 0 0 0 4px var(--hd-text);
+}
+:root[data-ui-theme="halodesk-light"] .todo-board input[type="search"]::-webkit-search-cancel-button,
+:root[data-ui-theme="halodesk-light"] .todo-board input[type="date"]::-webkit-calendar-picker-indicator {
+  filter: none;
+}
+
+/* Disabled controls, modal, device battery, clock & legacy fallbacks */
+.settings--sidebar .settings-reset-button:disabled:not([data-settings-pending]),
+.settings--sidebar .settings-reset-button[aria-disabled="true"]:not([data-settings-pending]),
+.clock-position-button:disabled:not([data-settings-pending]),
+.island-appearance button:disabled:not([data-island-pending]):not([data-settings-pending]) {
+  opacity: 0.74 !important;
+  color: var(--hd-text-secondary) !important;
+}
+.switch:disabled:not([data-settings-pending]),
+.switch[aria-disabled="true"]:not([data-settings-pending]) {
+  opacity: 0.72 !important;
+}
+.db-device-reading.is-low {
+  color: var(--hd-danger) !important;
+}
+.lume-modal__close {
+  color: var(--hd-text-secondary);
+}
+.lume-modal__close:hover {
+  color: var(--hd-text);
+  background: var(--hd-control-hover);
+}
+.lume-modal button:focus-visible {
+  outline: 2px solid var(--hd-accent);
+}
+.settings-head p,
+.application-settings__privacy {
+  color: var(--hd-text-secondary);
+}
+:root[data-ui-theme="halodesk-light"] .welfare .clock-day,
+:root[data-ui-theme="halodesk-light"] .insideDream .clock-date {
+  color: var(--hd-text-secondary);
+}
+:root[data-ui-theme="halodesk-light"] .lume-icon-button[aria-pressed="true"] {
+  background: var(--hd-accent-soft);
+  color: var(--hd-accent);
+}
+

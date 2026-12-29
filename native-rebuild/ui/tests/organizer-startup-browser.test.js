@@ -264,7 +264,11 @@ test('真实 Edge：收纳合并、分开和新建后均可切换到对应组件
     assert.equal(await title.locator('img').count(),0,'收纳名作为文本显示');
     assert.equal(await panel.locator('[data-action="organizer-rename"]').count(),0);
     assert.equal((await title.locator('..').textContent()).trim(),renamed.title);
-    const titleBounds=await title.boundingBox(),rowBounds=await title.locator('..').boundingBox();
+    // Resize animates the sidebar. Compare both bounds in the same animation frame.
+    const [titleBounds,rowBounds]=await title.evaluate(node=>[node,node.parentElement].map(element=>{
+      const {x,width}=element.getBoundingClientRect();
+      return {x,width};
+    }));
     assert.ok(Math.abs(titleBounds.x-rowBounds.x)<=1&&titleBounds.x+titleBounds.width<=680,
       '窄窗口的长名称仍在名称行左侧');
     const input=panel.locator('[data-organizer-title-input]');
