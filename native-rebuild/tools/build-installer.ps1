@@ -2,7 +2,7 @@
 param(
     [string]$BuildDir = '',
     [string]$OutputDir = '',
-    [string]$Version = '2.5.1',
+    [string]$Version = '2.5.2',
     [string]$IsccPath = ''
 )
 
