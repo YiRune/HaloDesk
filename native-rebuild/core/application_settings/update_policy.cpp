@@ -108,6 +108,56 @@ bool IsOfficialUpdateUrl(std::string_view url) noexcept {
            host == "release-assets.githubusercontent.com" ||
            host == "github-releases.githubusercontent.com";
 }
+bool IsOfficialManifestUrl(std::string_view url) noexcept {
+    constexpr std::string_view prefix = "https://";
+    if (url.empty() || url.size() > 4096 || url.substr(0, prefix.size()) != prefix) return false;
+    for (const unsigned char c : url) {
+        if (c <= 32 || c >= 127 || c == '\\' || c == '#') return false;
+    }
+    const auto end = url.find('/', prefix.size());
+    if (end == url.npos) return false;
+    const auto authority = url.substr(prefix.size(), end - prefix.size());
+    if (authority.empty() || authority.find('@') != authority.npos || authority.find('?') != authority.npos)
+        return false;
+    const auto path = url.substr(end);
+    const auto query = path.find('?');
+    const auto pathOnly = query == path.npos ? path : path.substr(0, query);
+    // Reject any ".." segment in the path before the query string.
+    std::size_t pos = 0;
+    while (pos < pathOnly.size()) {
+        const auto next = pathOnly.find('/', pos);
+        const auto seg = pathOnly.substr(pos, next == pathOnly.npos ? pathOnly.size() - pos : next - pos);
+        if (seg == "..") return false;
+        if (next == pathOnly.npos) break;
+        pos = next + 1;
+    }
+    if (authority == "github.com") {
+        constexpr std::string_view latest = "/YiRune/HaloDesk/releases/latest/download/updates.json";
+        if (path == latest) return true;
+        constexpr std::string_view tagPrefix = "/YiRune/HaloDesk/releases/download/";
+        constexpr std::string_view fileSuffix = "/updates.json";
+        if (path.size() <= tagPrefix.size() + fileSuffix.size()) return false;
+        if (path.substr(0, tagPrefix.size()) != tagPrefix) return false;
+        if (path.substr(path.size() - fileSuffix.size()) != fileSuffix) return false;
+        const auto tag = path.substr(tagPrefix.size(), path.size() - tagPrefix.size() - fileSuffix.size());
+        return !tag.empty() && tag.find('/') == tag.npos && tag.find('?') == tag.npos && tag.find("..") == tag.npos;
+    }
+    if (authority == "objects.githubusercontent.com" ||
+        authority == "release-assets.githubusercontent.com" ||
+        authority == "github-releases.githubusercontent.com") {
+        return path.size() > 1 && path.front() == '/';
+    }
+    return false;
+}
+std::string SanitizeHttpEtag(std::string_view value) {
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.remove_prefix(1);
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.remove_suffix(1);
+    if (value.empty() || value.size() > 256) return {};
+    for (const unsigned char c : value) {
+        if (c < 0x21 || c >= 0x7F) return {};
+    }
+    return std::string(value);
+}
 ManifestResult EvaluateManifest(std::string_view body, std::string_view current) noexcept {
     if (body.size() > 262144) return {{"error", {}, 0}, "update-too-large"};
     try {

@@ -19,6 +19,44 @@ namespace {
 using namespace application_settings;
 using Clock = std::chrono::steady_clock;
 constexpr DWORD MaxBytes = 262144;
+constexpr DWORD StaticMaxBytes = 65536;
+bool ReadLocationHeader(HINTERNET request, std::string& outUrl) {
+    DWORD locBytes = 0;
+    WinHttpQueryHeaders(request, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
+        WINHTTP_NO_OUTPUT_BUFFER, &locBytes, WINHTTP_NO_HEADER_INDEX);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || locBytes < 2 || locBytes > 8192)
+        return false;
+    std::wstring nextWide(locBytes / sizeof(wchar_t), L'\0');
+    if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
+        nextWide.data(), &locBytes, WINHTTP_NO_HEADER_INDEX)) return false;
+    nextWide.resize(wcsnlen(nextWide.c_str(), nextWide.size()));
+    std::string nextUrl;
+    nextUrl.reserve(nextWide.size());
+    for (wchar_t ch : nextWide) {
+        if (ch <= 32 || ch >= 127) return false;
+        nextUrl.push_back(static_cast<char>(ch));
+    }
+    outUrl = std::move(nextUrl);
+    return true;
+}
+std::string ReadEtagHeader(HINTERNET request) {
+    DWORD etagBytes = 0;
+    WinHttpQueryHeaders(request, WINHTTP_QUERY_ETAG, WINHTTP_HEADER_NAME_BY_INDEX,
+        WINHTTP_NO_OUTPUT_BUFFER, &etagBytes, WINHTTP_NO_HEADER_INDEX);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || etagBytes < 2 || etagBytes > 1024)
+        return {};
+    std::wstring wide(etagBytes / sizeof(wchar_t), L'\0');
+    if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_ETAG, WINHTTP_HEADER_NAME_BY_INDEX,
+        wide.data(), &etagBytes, WINHTTP_NO_HEADER_INDEX)) return {};
+    wide.resize(wcsnlen(wide.c_str(), wide.size()));
+    std::string narrow;
+    narrow.reserve(wide.size());
+    for (wchar_t ch : wide) {
+        if (ch >= 0x7F) return {};
+        narrow.push_back(static_cast<char>(ch));
+    }
+    return SanitizeHttpEtag(narrow);
+}
 struct InternetHandle {
     HINTERNET value = nullptr;
     explicit InternetHandle(HINTERNET handle) : value(handle) {}
@@ -94,6 +132,28 @@ private:
     std::mutex mutex_;
     std::condition_variable condition_;
 };
+std::string ReadResponseBody(Request& request, DWORD maxBytes, const Cancellation& cancellation, Clock::time_point deadline, bool& ok) {
+    ok = false;
+    DWORD expected = 0, size = sizeof(expected);
+    const bool hasLength = WinHttpQueryHeaders(request.Get(), WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_HEADER_NAME_BY_INDEX, &expected, &size, WINHTTP_NO_HEADER_INDEX);
+    if (hasLength && expected > maxBytes) return "update-too-large";
+    std::string body;
+    for (;;) {
+        request.Begin();
+        if (!request.Await(WinHttpReadData(request.Get(), request.buffer.data(),
+            static_cast<DWORD>(request.buffer.size()), nullptr), WINHTTP_CALLBACK_STATUS_READ_COMPLETE,
+            cancellation, deadline)) return request.Error(cancellation, deadline);
+        const auto bytes = request.Bytes();
+        if (!bytes) break;
+        if (bytes > request.buffer.size() || bytes > maxBytes - body.size()) return "update-too-large";
+        body.append(request.buffer.data(), bytes);
+    }
+    if (cancellation.cancelled) return "update-cancelled";
+    if (hasLength && expected != body.size()) return "update-response";
+    ok = true;
+    return body;
+}
 class UpdateTransport final : public IUpdateTransport {
 public:
     explicit UpdateTransport(bool verification) : verification_(verification) {}
@@ -106,23 +166,48 @@ public:
                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC));
             if (!session.value || !WinHttpSetTimeouts(session.value, 5000, 5000, 5000, 5000))
                 return {{}, "update-network"};
-            // Fixed official GitHub Releases API endpoint, no caller-supplied URLs or redirects.
-            InternetHandle connection(WinHttpConnect(session.value, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0));
+            // Primary path: static updates.json asset (no GitHub API rate limit).
+            // Fall back to api.github.com only when this release returns HTTP 404.
+            bool notFound = false;
+            auto primary = FetchStaticManifest(session.value, cancellation, deadline, notFound);
+            if (!notFound) return primary;
+            return FetchApiFallback(session.value, cancellation, deadline);
+        } catch (...) { return {{}, "update-network"}; }
+    }
+private:
+    static bool ConfigureRequest(Request& request) {
+        DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        DWORD disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+        DWORD autologon = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
+        return request.Attach() &&
+            WinHttpSetOption(request.Get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects)) &&
+            WinHttpSetOption(request.Get(), WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled)) &&
+            WinHttpSetOption(request.Get(), WINHTTP_OPTION_AUTOLOGON_POLICY, &autologon, sizeof(autologon));
+    }
+    static ManifestResponse FetchStaticManifest(HINTERNET session, const Cancellation& cancellation,
+                                                Clock::time_point deadline, bool& notFound) {
+        notFound = false;
+        std::string currentUrl = ManifestUrl;
+        for (int hop = 0; hop <= 3; ++hop) {
+            if (cancellation.cancelled) return {{}, "update-cancelled"};
+            if (!IsOfficialManifestUrl(currentUrl)) return {{}, "update-redirect"};
+            std::wstring url(currentUrl.begin(), currentUrl.end());
+            URL_COMPONENTS parts{}; parts.dwStructSize = sizeof(parts);
+            parts.dwHostNameLength = parts.dwUrlPathLength = parts.dwExtraInfoLength = static_cast<DWORD>(-1);
+            if (!WinHttpCrackUrl(url.c_str(), 0, 0, &parts) || parts.nScheme != INTERNET_SCHEME_HTTPS)
+                return {{}, "update-redirect"};
+            const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
+            std::wstring path(parts.lpszUrlPath, parts.dwUrlPathLength);
+            if (parts.dwExtraInfoLength) path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
+            InternetHandle connection(WinHttpConnect(session, host.c_str(), parts.nPort, 0));
             if (!connection.value) return {{}, "update-network"};
-            Request request(WinHttpOpenRequest(connection.value, L"GET", L"/repos/YiRune/HaloDesk/releases/latest", nullptr,
+            Request request(WinHttpOpenRequest(connection.value, L"GET", path.c_str(), nullptr,
                 WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
-            if (!request.Attach()) return {{}, "update-network"};
-            DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-            DWORD disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
-            DWORD autologon = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
-            if (!WinHttpSetOption(request.Get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects)) ||
-                !WinHttpSetOption(request.Get(), WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled)) ||
-                !WinHttpSetOption(request.Get(), WINHTTP_OPTION_AUTOLOGON_POLICY, &autologon, sizeof(autologon)))
-                return {{}, "update-network"};
+            if (!ConfigureRequest(request)) return {{}, "update-network"};
             if (cancellation.cancelled) return {{}, "update-cancelled"};
             request.Begin();
             if (!request.Await(WinHttpSendRequest(request.Get(),
-                L"Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\nAccept-Encoding: identity\r\nCache-Control: no-cache\r\n",
+                L"Accept: application/json\r\nAccept-Encoding: identity\r\n",
                 static_cast<DWORD>(-1L), WINHTTP_NO_REQUEST_DATA, 0, 0, reinterpret_cast<DWORD_PTR>(&request)),
                 WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, cancellation, deadline))
                 return {{}, request.Error(cancellation, deadline)};
@@ -134,33 +219,90 @@ public:
             if (!WinHttpQueryHeaders(request.Get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                 WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX))
                 return {{}, "update-response"};
-            if (status >= 300 && status < 400) return {{}, "update-redirect"};
-            if (status == 404) return {{}, "update-no-release"};
+            if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                if (hop == 3) return {{}, "update-redirect"};
+                std::string nextUrl;
+                if (!ReadLocationHeader(request.Get(), nextUrl) || !IsOfficialManifestUrl(nextUrl))
+                    return {{}, "update-redirect"};
+                currentUrl = std::move(nextUrl);
+                continue;
+            }
+            if (status == 404) {
+                notFound = true;
+                return {{}, "update-no-release"};
+            }
             if (status == 403 || status == 429) return {{}, "update-rate-limit"};
             if (status != 200) return {{}, "update-http"};
-            DWORD expected = 0;
-            size = sizeof(expected);
-            const bool hasLength = WinHttpQueryHeaders(request.Get(), WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
-                WINHTTP_HEADER_NAME_BY_INDEX, &expected, &size, WINHTTP_NO_HEADER_INDEX);
-            if (hasLength && expected > MaxBytes) return {{}, "update-too-large"};
-            std::string body;
-            for (;;) {
-                request.Begin();
-                if (!request.Await(WinHttpReadData(request.Get(), request.buffer.data(),
-                    static_cast<DWORD>(request.buffer.size()), nullptr), WINHTTP_CALLBACK_STATUS_READ_COMPLETE,
-                    cancellation, deadline)) return {{}, request.Error(cancellation, deadline)};
-                const auto bytes = request.Bytes();
-                if (!bytes) break;
-                if (bytes > request.buffer.size() || bytes > MaxBytes - body.size()) return {{}, "update-too-large"};
-                body.append(request.buffer.data(), bytes);
-            }
-            if (cancellation.cancelled) return {{}, "update-cancelled"};
-            if (hasLength && expected != body.size()) return {{}, "update-response"};
-            return {std::move(body), {}};
-        } catch (...) { return {{}, "update-network"}; }
+            bool ok = false;
+            auto payload = ReadResponseBody(request, StaticMaxBytes, cancellation, deadline, ok);
+            if (!ok) return {{}, std::move(payload)};
+            return {std::move(payload), {}};
+        }
+        return {{}, "update-redirect"};
     }
-private:
+    ManifestResponse FetchApiFallback(HINTERNET session, const Cancellation& cancellation, Clock::time_point deadline) {
+        if (cancellation.cancelled) return {{}, "update-cancelled"};
+        // Fallback: fixed official GitHub Releases API endpoint with ETag/304 caching.
+        const std::string_view apiUrl = FallbackManifestUrl;
+        std::wstring url(apiUrl.begin(), apiUrl.end());
+        URL_COMPONENTS parts{}; parts.dwStructSize = sizeof(parts);
+        parts.dwHostNameLength = parts.dwUrlPathLength = parts.dwExtraInfoLength = static_cast<DWORD>(-1);
+        if (!WinHttpCrackUrl(url.c_str(), 0, 0, &parts) || parts.nScheme != INTERNET_SCHEME_HTTPS)
+            return {{}, "update-network"};
+        const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
+        const std::wstring path(parts.lpszUrlPath, parts.dwUrlPathLength);
+        InternetHandle connection(WinHttpConnect(session, host.c_str(), parts.nPort, 0));
+        if (!connection.value) return {{}, "update-network"};
+        Request request(WinHttpOpenRequest(connection.value, L"GET", path.c_str(), nullptr,
+            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
+        if (!ConfigureRequest(request)) return {{}, "update-network"};
+        std::wstring headers = L"Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\nAccept-Encoding: identity\r\n";
+        {
+            std::lock_guard<std::mutex> lock(cacheMutex_);
+            if (!apiEtag_.empty()) {
+                headers += L"If-None-Match: ";
+                headers.append(apiEtag_.begin(), apiEtag_.end());
+                headers += L"\r\n";
+            }
+        }
+        if (cancellation.cancelled) return {{}, "update-cancelled"};
+        request.Begin();
+        if (!request.Await(WinHttpSendRequest(request.Get(), headers.c_str(),
+            static_cast<DWORD>(-1L), WINHTTP_NO_REQUEST_DATA, 0, 0, reinterpret_cast<DWORD_PTR>(&request)),
+            WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, cancellation, deadline))
+            return {{}, request.Error(cancellation, deadline)};
+        request.Begin();
+        if (!request.Await(WinHttpReceiveResponse(request.Get(), nullptr),
+            WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, cancellation, deadline))
+            return {{}, request.Error(cancellation, deadline)};
+        DWORD status = 0, size = sizeof(status);
+        if (!WinHttpQueryHeaders(request.Get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX))
+            return {{}, "update-response"};
+        if (status == 304) {
+            std::lock_guard<std::mutex> lock(cacheMutex_);
+            if (apiBody_.empty()) return {{}, "update-response"};
+            return {apiBody_, {}};
+        }
+        if (status >= 300 && status < 400) return {{}, "update-redirect"};
+        if (status == 404) return {{}, "update-no-release"};
+        if (status == 403 || status == 429) return {{}, "update-rate-limit"};
+        if (status != 200) return {{}, "update-http"};
+        bool ok = false;
+        auto payload = ReadResponseBody(request, MaxBytes, cancellation, deadline, ok);
+        if (!ok) return {{}, std::move(payload)};
+        auto etag = ReadEtagHeader(request.Get());
+        {
+            std::lock_guard<std::mutex> lock(cacheMutex_);
+            apiEtag_ = std::move(etag);
+            apiBody_ = payload;
+        }
+        return {std::move(payload), {}};
+    }
     bool verification_ = false;
+    std::mutex cacheMutex_;
+    std::string apiEtag_;
+    std::string apiBody_;
 };
 
 class Sha256 {
@@ -288,21 +430,8 @@ public:
                     WINHTTP_HEADER_NAME_BY_INDEX, &status, &length, WINHTTP_NO_HEADER_INDEX)) return {{}, "update-response"};
                 if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
                     if (hop == 3) return {{}, "update-redirect"};
-                    DWORD locBytes = 0;
-                    WinHttpQueryHeaders(request.Get(), WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
-                        WINHTTP_NO_OUTPUT_BUFFER, &locBytes, WINHTTP_NO_HEADER_INDEX);
-                    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || locBytes < 2 || locBytes > 8192)
-                        return {{}, "update-redirect"};
-                    std::wstring nextWide(locBytes / sizeof(wchar_t), L'\0');
-                    if (!WinHttpQueryHeaders(request.Get(), WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
-                        nextWide.data(), &locBytes, WINHTTP_NO_HEADER_INDEX)) return {{}, "update-redirect"};
-                    nextWide.resize(wcsnlen(nextWide.c_str(), nextWide.size()));
                     std::string nextUrl;
-                    nextUrl.reserve(nextWide.size());
-                    for (wchar_t ch : nextWide) {
-                        if (ch <= 32 || ch >= 127) return {{}, "update-redirect"};
-                        nextUrl.push_back(static_cast<char>(ch));
-                    }
+                    if (!ReadLocationHeader(request.Get(), nextUrl)) return {{}, "update-redirect"};
                     currentUrl = std::move(nextUrl);
                     continue;
                 }

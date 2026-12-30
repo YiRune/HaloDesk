@@ -14,7 +14,8 @@ namespace lume::application_settings {
 inline constexpr char CurrentVersion[] = "2.5.1";
 inline constexpr char NativeRuntime[] = "native-win32";
 inline constexpr char NativeChannel[] = "standalone";
-inline constexpr char ManifestUrl[] = "https://api.github.com/repos/YiRune/HaloDesk/releases/latest";
+inline constexpr char ManifestUrl[] = "https://github.com/YiRune/HaloDesk/releases/latest/download/updates.json";
+inline constexpr char FallbackManifestUrl[] = "https://api.github.com/repos/YiRune/HaloDesk/releases/latest";
 inline constexpr char DefaultLaunchpadHotkey[] = "Alt+Space";
 inline constexpr char DefaultClipboardHotkey[] = "Ctrl+Shift+V";
 inline constexpr char DefaultScreenshotHotkey[] = "Alt+A";
@@ -184,6 +185,8 @@ std::string EncodePreferences(const Preferences& preferences);
 std::optional<int> CompareVersions(std::string_view left, std::string_view right) noexcept;
 ManifestResult EvaluateManifest(std::string_view body, std::string_view current = CurrentVersion) noexcept;
 bool IsOfficialUpdateUrl(std::string_view value) noexcept;
+bool IsOfficialManifestUrl(std::string_view value) noexcept;
+std::string SanitizeHttpEtag(std::string_view value);
 std::optional<std::wstring> StartupCommand(std::wstring_view executable) noexcept;
 StartupEntry EnabledStartupEntry(std::wstring_view command);
 bool SameStartupEntry(const StartupEntry& left, const StartupEntry& right) noexcept;

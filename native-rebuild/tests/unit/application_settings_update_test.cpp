@@ -55,6 +55,68 @@ int main(int argc, char** argv) {
                             "https://github.com/YiRune/HaloDesk/releases/download/v1.0.4/x.exe#fragment"})
         Check(!IsOfficialUpdateUrl(bad), "strict official URL policy");
 
+    // Static updates.json manifest URL allowlist
+    Check(std::string(ManifestUrl) == "https://github.com/YiRune/HaloDesk/releases/latest/download/updates.json",
+          "primary manifest uses static release updates.json URL");
+    Check(std::string(FallbackManifestUrl) == "https://api.github.com/repos/YiRune/HaloDesk/releases/latest",
+          "fallback manifest uses GitHub Releases API URL");
+    for (const auto* okUrl : {
+             "https://github.com/YiRune/HaloDesk/releases/latest/download/updates.json",
+             "https://github.com/YiRune/HaloDesk/releases/download/v2.5.1/updates.json",
+             "https://objects.githubusercontent.com/github-production-release-asset-2e65be/123/updates.json?sp=r",
+             "https://release-assets.githubusercontent.com/github-production-release-asset-2e65be/123/updates.json",
+             "https://github-releases.githubusercontent.com/12345/updates.json"})
+        Check(IsOfficialManifestUrl(okUrl), "allow official manifest URLs and GitHub asset CDNs");
+    for (const auto* badUrl : {
+             "",
+             "http://github.com/YiRune/HaloDesk/releases/latest/download/updates.json",
+             "https://github.com/OtherUser/HaloDesk/releases/latest/download/updates.json",
+             "https://github.com/YiRune/HaloDesk/releases/latest/download/HaloDesk-Setup-2.5.1.exe",
+             "https://github.com/YiRune/HaloDesk/releases/download/v2.5.1/HaloDesk-Setup-2.5.1.exe",
+             "https://github.com/YiRune/HaloDesk/releases/download/../v2.5.1/updates.json",
+             "https://github.com/YiRune/HaloDesk/releases/download/v2..5/updates.json",
+             "https://objects.githubusercontent.com/a/../updates.json",
+             "https://objects.githubusercontent.com/a/..",
+             "https://github.com/YiRune/HaloDesk/releases/download//updates.json",
+             "https://github.com/YiRune/HaloDesk/releases/download/v2.5.1/sub/updates.json",
+             "https://github.com/YiRune/HaloDesk/releases/latest/download/updates.json/",
+             "https://user@github.com/YiRune/HaloDesk/releases/latest/download/updates.json",
+             "https://github.com/YiRune/HaloDesk/releases/latest/download/updates.json#frag",
+             "https://github.com.evil.test/YiRune/HaloDesk/releases/latest/download/updates.json",
+             "https://api.github.com/repos/YiRune/HaloDesk/releases/latest",
+             "https://github.com/YiRune/HaloDesk/releases/latest/download/updates.json\\x",
+             "https://github.com/YiRune/HaloDesk/releases/download/v2.5.1/updates.json?x=1"})
+        Check(!IsOfficialManifestUrl(badUrl), "reject non-manifest or unsafe redirect URLs");
+
+    // HTTP ETag sanitization
+    Check(SanitizeHttpEtag("\"abc123\"") == "\"abc123\"", "accept standard ETag");
+    Check(SanitizeHttpEtag("W/\"abc123\"") == "W/\"abc123\"", "accept weak ETag");
+    Check(SanitizeHttpEtag("  \t\"etag-val\"\t ") == "\"etag-val\"", "trim leading and trailing spaces/tabs");
+    Check(SanitizeHttpEtag(std::string(256, 'e')).size() == 256, "accept 256-byte ETag boundary");
+    for (const auto* badEtag : {"", "   \t  ", "\"a\"\r\nX-Evil: 1", "\"a\nb\"", "\"a b\"", "\"é\""})
+        Check(SanitizeHttpEtag(badEtag).empty(), "reject empty, whitespace, CRLF, space, or non-ASCII ETag");
+    Check(SanitizeHttpEtag(std::string(257, 'e')).empty(), "reject ETag longer than 256 bytes");
+
+    // Exact updates.json schema emitted by build-installer.ps1
+    const std::string emittedSha = "c6199cb3173581d906c830f30a466a52982fd22eb56ad1174ae57f255c8717b0";
+    const std::string emittedUrl = "https://github.com/YiRune/HaloDesk/releases/download/v2.5.1/HaloDesk-Setup-2.5.1.exe";
+    const std::string emittedJson =
+        "{\n"
+        "  \"version\": \"2.5.1\",\n"
+        "  \"runtime\": \"native-win32\",\n"
+        "  \"channel\": \"standalone\",\n"
+        "  \"downloadUrl\": \"" + emittedUrl + "\",\n"
+        "  \"sha256\": \"" + emittedSha + "\",\n"
+        "  \"size\": 30456559\n"
+        "}\n";
+    const auto emittedAvail = EvaluateManifest(emittedJson, "2.5.0");
+    Check(emittedAvail.update.status == "available" && emittedAvail.update.version == "2.5.1" &&
+          emittedAvail.error.empty() && emittedAvail.installer.url == emittedUrl &&
+          emittedAvail.installer.sha256 == emittedSha && emittedAvail.installer.size == 30456559,
+          "updates.json emitted by build-installer.ps1 produces exact available descriptor");
+    Check(EvaluateManifest(emittedJson, "2.5.1").update.status == "current",
+          "updates.json matching current version returns current");
+
     const auto sizeField = valid.find("\"size\":1024");
     for (const auto* size : {"true", "1", "1073741825", "1.0", "\"1024\""}) {
         auto invalidSize = valid;

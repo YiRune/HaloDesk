@@ -172,9 +172,22 @@ if (-not (Test-Path $installerExe)) {
 
 $info = Get-Item -LiteralPath $installerExe
 $sha256 = (Get-FileHash -LiteralPath $installerExe -Algorithm SHA256).Hash
+$sha256Lower = $sha256.ToLowerInvariant()
 Write-Host ''
 [IO.File]::WriteAllText("$installerExe.sha256", "$sha256  $($info.Name)`n", [Text.Encoding]::ASCII)
+$updatesJsonPath = Join-Path $OutputDir 'updates.json'
+$updatesManifest = [ordered]@{
+    version     = $Version
+    runtime     = 'native-win32'
+    channel     = 'standalone'
+    downloadUrl = "https://github.com/YiRune/HaloDesk/releases/download/v$Version/$($info.Name)"
+    sha256      = $sha256Lower
+    size        = [int64]$info.Length
+}
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+[IO.File]::WriteAllText($updatesJsonPath, ($updatesManifest | ConvertTo-Json -Depth 4) + "`n", $utf8NoBom)
 Write-Host '=== Installer Ready ==='
-Write-Host ("Path:   {0}" -f $info.FullName)
-Write-Host ("Size:   {0:N2} MB ({1:N0} bytes)" -f ($info.Length / 1MB), $info.Length)
-Write-Host ("SHA256: {0}" -f $sha256)
+Write-Host ("Path:    {0}" -f $info.FullName)
+Write-Host ("Size:    {0:N2} MB ({1:N0} bytes)" -f ($info.Length / 1MB), $info.Length)
+Write-Host ("SHA256:  {0}" -f $sha256)
+Write-Host ("Updates: {0}" -f $updatesJsonPath)
