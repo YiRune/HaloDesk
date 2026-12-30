@@ -1,5 +1,28 @@
 # HaloDesk 新功能开发交接
 
+## 2026-12-30 HaloDesk v2.5.2 纯修复补丁构建、全量静默回归与安装包 + updates.json 打包完成（待协调者推送与发布 Release）
+
+本轮在 `halodesk-recovery`（`YiRune/halodesk-recovery`，基于 `e315989`）完成 **v2.5.2**（纯修复补丁：更新检查优先静态 `updates.json` + 仅 404 回退 `api.github.com` 与 `ETag`/`304` 缓存）全部 15 个版本文件升版（提交 `d9efba8`），**严格保持 `native-rebuild/ui/whats-new.js` 为 `WHATS_NEW_VERSION = "2.5.1"` 未动**。清理 24 个受影响 `.obj`/`.res`（保留 `smooth-cargo` 与 `LumeGlass.dll`），完成全目标 Release 构建、`test-quiet.ps1 -Suite All` 全绿回归、打包并逐项校验 `HaloDesk-Setup-2.5.2.exe` / `.sha256` / `updates.json`，清理 `installer-stage`，并更新 `RELEASE-NOTES-v2.5.2.md`、`CHANGELOG.md`、`README.md`、`AGENTS.md` 与本交接记录。**未执行 `git push`、`git tag`、`gh release`，未触碰 `D:\Program Files\HaloDesk\`。**
+
+- **相关提交**：
+  - `e315989`：`fix(update): prefer static updates.json and cache API fallback with ETag`
+  - `d9efba8`：`chore(release): bump HaloDesk to v2.5.2`
+- **构建与产物校验**（`HaloDesk.exe` FileVersion/ProductVersion **`2.5.2.0`**；全目标构建 **`225`/`228`** 步，耗时 **`28.4 s`**，exit `0`；安装器编译 **`10.813 s`**，268 个 UI 文件双份校验）：
+  - `release\HaloDesk-Setup-2.5.2.exe`：**`30457568`** 字节（**`29.05 MiB`**），FileVersion/ProductVersion **`2.5.2.0`**，SHA-256：**`5C9A363EBD64CD805DCA36E9124A3A28DD80E0E12AC3497B4BF6DA3B8C470A97`**
+  - `release\HaloDesk-Setup-2.5.2.exe.sha256`：**`91`** 字节，SHA-256：`38CC37963203EFF2E2CFD259F70A27EC7279C5006EB8B9C8A665AFD705D9A767`（与实算一致）
+  - `release\updates.json`：**`293`** 字节，UTF-8 无 BOM（`HAS_BOM=False`），SHA-256：`C59063368C75E2DB10BC792D5553EB6D47BA4C82BEF523C4A9F2B8E20B2D1352`；已核对 `version=="2.5.2"`、`runtime=="native-win32"`、`channel=="standalone"`、`downloadUrl=="https://github.com/YiRune/HaloDesk/releases/download/v2.5.2/HaloDesk-Setup-2.5.2.exe"`、`sha256`（小写）与 `size`（`30457568`）全部精确匹配。
+  - `HaloDesk.exe`：`12302848` 字节（`11.73 MiB`），SHA-256：`46e6ebd5cb406856daaf4928ff3094241d6fa6a31062cadd32cdce2ea5d7100e`
+  - `HaloDeskIconHost.exe`：`278016` 字节，SHA-256：`05c7bab41d6af315e1f0e4ff959b72b45dd7614969e6e33fd779f834e3d0de38`
+  - `LumeGlass.dll`：`972288` 字节，SHA-256：`23d9bbdf71d2fca527de66b776b9431a893de98b8977838ba22efc16174a71aa`
+- **验证结果**（无 Pointer/可见桌面测试，仓库内无 `rust/target/`）：
+  - `source-boundaries-test.mjs`：**通过**（`621` 文件，`1314` include，`0` 违规，`0` 环，`0` 未解析内部头）。
+  - `git diff --check e315989..HEAD`：exit `0`。
+  - JS 测试：`release-version.test.js` **`4/4`** 通过（`241 ms`）；无 `whats-new.test.js`。
+  - 定向版本 CTest（`-j 1`）：**`3/3` 通过**（`1.11 s`）——`lume-application-settings-update-test`（`0.04 s`）、`lume-weather-provider-test`（`0.57 s`）、`lume-ui-integrity-test`（`0.48 s`）。
+  - `test-quiet.ps1 -Suite All`（报告：`build-artifacts/quiet-tests/20261230-224156-30040`）：**`374/374` 通过，0 失败，0 跳过**——`native` **`69/69`**（`126.43 s`）、`receiver`（3x）**`3/3`**（`12.45 s`）、`ui` **`292/292`**（`18.15 s`）、`browser` **`5/5`**（`10.90 s`）、`motion` **`5/5`**（`27.02 s`）。
+- **已清理**：`build-artifacts\native-rebuild\installer-stage` 已删除。
+- **待协调者执行**：`git push`、`git tag v2.5.2`、创建 GitHub Release 并上传 `HaloDesk-Setup-2.5.2.exe`、`HaloDesk-Setup-2.5.2.exe.sha256`、`updates.json`。
+
 ## 2026-12-30 HaloDesk v2.5.1 版本构建、全量静默回归与安装包打包完成（待协调者推送与发布 Release）
 
 本轮按用户明确发布指令在 `halodesk-recovery`（`YiRune/halodesk-recovery`，基于 `3b82985`）完成 **v2.5.1** 全部 15 个版本文件与 `native-rebuild/ui/whats-new.js` 更新（提交 `728d5d3`），清理 24 个受影响 `.obj`/`.res` 文件（保留 `smooth-cargo` 与 `LumeGlass.dll`），重编全部 Release 目标、完成 `test-quiet.ps1 -Suite All` 全绿回归、生成并校验 `HaloDesk-Setup-2.5.1.exe`，并更新 `RELEASE-NOTES-v2.5.1.md`、`CHANGELOG.md`、`README.md`、`AGENTS.md` 与本交接记录。**未执行 `git push`、`git tag`、`gh release`，未触碰 `D:\Program Files\HaloDesk\`（交由协调者统一推送与发布 Release）。**

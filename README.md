@@ -33,7 +33,7 @@
 <p>
   <a href="https://github.com/YiRune/HaloDesk/releases/latest"><b>⬇️ 下载最新正式版</b></a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="RELEASE-NOTES-v2.5.1.md"><b>🚀 发行说明</b></a>
+  <a href="RELEASE-NOTES-v2.5.2.md"><b>🚀 发行说明</b></a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="CHANGELOG.md"><b>📝 更新日志</b></a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
@@ -61,25 +61,18 @@
 
 ---
 
-## ✨ v2.5.1 · 全组件 Smooth 材质与零闪烁桌面体验升级
+## ✨ v2.5.2 · 修复更新检查触发 GitHub API 限流
 
-在 `v2.5.0` 的智能堆叠、通知分流与设置搜索基础上，这一版同步升级全部组件的 Smooth 材质质感、桌面层级稳态与启动响应速度。
+`v2.5.2` 是纯修复补丁版，解决共享出口 IP 下检查更新触发 GitHub API 60 次/小时 `403` 限流的问题：优先拉取免限流的 Release 静态清单 `updates.json`（含严格域名与重定向白名单校验），仅在 404 时回退 `api.github.com` 并启用 `ETag` / `If-None-Match` 304 缓存；打包脚本自动产出 `updates.json`。本修复需首次从旧版升级至 `v2.5.2` 后生效。
 
-| 入口 | 可以试试 |
-| --- | --- |
-| 材质 | 全部 14 个组件与灵动岛升级 16-tap mip 磨砂玻璃与烟熏遮罩，白底白字清晰；亚克力增加高饱和柔焦、景深渐变与 1px 高光边。 |
-| 桌面层 | 桌面组件、Dock 与玻璃材质层由独立轻量 `DesktopDisplayHost` 呈现线程托管，从应用返回或空桌面按 `Win+D` 稳态不闪。 |
-| 开始菜单 | 新增 96 项有界 LRU 图标缓存与首帧热目录直出，反复打开秒现已缓存图标。 |
-| Dock | 固定区与运行区之间升级双层高对比分隔线，无材质覆盖纯白窗口时依然清晰。 |
-
-查看 [v2.5.1 发行说明与已知限制](RELEASE-NOTES-v2.5.1.md)，或回顾 [v2.5.0](RELEASE-NOTES-v2.5.0.md) 和 [v2.4.0](RELEASE-NOTES-v2.4.0.md)。
+查看 [v2.5.2 发行说明](RELEASE-NOTES-v2.5.2.md)，或回顾 [v2.5.1 全组件 Smooth 材质与零闪烁桌面升级](RELEASE-NOTES-v2.5.1.md) 和 [v2.5.0](RELEASE-NOTES-v2.5.0.md)。
 
 <details>
 <summary>预览更新引导界面（图为 v2.3.0 历史截图）</summary>
 
 ![HaloDesk v2.3.0 更新引导界面历史截图](docs/assets/whats-new-2.3.0.png)
 
-更新后首次打开设置会展示 v2.5.1 新功能引导，关闭后可在「设置 → 关于 → 查看更新亮点」里再次打开。
+`v2.5.2` 为纯修复补丁，保留 `v2.5.1` 新功能引导（可在「设置 → 关于 → 查看更新亮点」中随时打开）。
 
 </details>
 
@@ -244,9 +237,9 @@
 
 <div align="center">
 
-| 指标 | HaloDesk `v2.5.1` | 说明 |
+| 指标 | HaloDesk `v2.5.2` | 说明 |
 | :--- | :---: | :--- |
-| **主程序体积** | **`11.72 MiB`** | `12,292,608` 字节原生 Release 主程序 |
+| **主程序体积** | **`11.73 MiB`** | `12,302,848` 字节原生 Release 主程序 |
 | **校验 UI 文件数** | **`268 个`** | SHA-256 逐文件完整性清单校验（含 `ui-recovery` 双备份） |
 | **渲染路径** | **零拷贝 + 按显示器 VBlank 同步（支持 240Hz）** | `LockTarget` + `FinishTo` + `PresentLocked`；静止 `HQ-Cubic` 锐利显示 |
 | **内存管理** | **按需释放** | WebView2 隐藏 60s 自动释放（省 ~220 MB）；Launchpad 隐藏释放缓冲；空闲工作集裁剪 |
@@ -275,12 +268,12 @@
 | :--- | :--- |
 | **操作系统** | Windows 10 / 11 x64 |
 | **依赖运行时** | Microsoft Edge WebView2 Runtime（Windows 11 默认内置） |
-| **最新安装包** | [HaloDesk-Setup-2.5.1.exe](https://github.com/YiRune/HaloDesk/releases/download/v2.5.1/HaloDesk-Setup-2.5.1.exe)，30456559 字节（29.05 MiB），未数字签名 |
+| **最新安装包** | [HaloDesk-Setup-2.5.2.exe](https://github.com/YiRune/HaloDesk/releases/download/v2.5.2/HaloDesk-Setup-2.5.2.exe)，30457568 字节（29.05 MiB），未数字签名 |
 
-SHA-256 C6199CB3173581D906C830F30A466A52982FD22EB56AD1174AE57F255C8717B0
+SHA-256 5C9A363EBD64CD805DCA36E9124A3A28DD80E0E12AC3497B4BF6DA3B8C470A97
 
 1. 已安装 HaloDesk 的用户可通过「设置 → 关于 → 检查更新」在线升级。
-2. 手动安装可从 [Releases](https://github.com/YiRune/HaloDesk/releases) 或上方链接下载 `HaloDesk-Setup-2.5.1.exe`，运行 `Get-FileHash .\HaloDesk-Setup-2.5.1.exe -Algorithm SHA256` 核对上方校验值后再运行。
+2. 手动安装可从 [Releases](https://github.com/YiRune/HaloDesk/releases) 或上方链接下载 `HaloDesk-Setup-2.5.2.exe`，运行 `Get-FileHash .\HaloDesk-Setup-2.5.2.exe -Algorithm SHA256` 核对上方校验值后再运行。
 3. 本版安装包未数字签名，Windows SmartScreen 提示时请确认下载来源为官方 GitHub Releases 页面。覆盖升级保留现有偏好和待办数据，首次从 Lume SE 或 Lume 迁移时会复制旧配置，原目录不动。
 
 ---
@@ -295,8 +288,8 @@ chcp 65001
 cmake -S native-rebuild -B build-artifacts/native-rebuild/release --preset windows-release
 cmake --build build-artifacts/native-rebuild/release --target LumeShell LumeIconHost LumeSetupShutdown lume-material-dll
 
-# 2. 打包生成安装程序（输出至 release\HaloDesk-Setup-2.5.1.exe）
-pwsh -NoProfile -ExecutionPolicy Bypass -File native-rebuild/tools/build-installer.ps1 -Version 2.5.1
+# 2. 打包生成安装程序（输出至 release\HaloDesk-Setup-2.5.2.exe）
+pwsh -NoProfile -ExecutionPolicy Bypass -File native-rebuild/tools/build-installer.ps1 -Version 2.5.2
 ```
 
 详细依赖与测试命令见 [**BUILDING.md**](BUILDING.md)。

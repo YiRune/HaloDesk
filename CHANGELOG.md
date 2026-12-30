@@ -4,6 +4,14 @@
 
 ---
 
+## v2.5.2（2026-12-30）
+
+- 修复共享出口 IP（公共代理节点 / 校园网 NAT）下检查更新触发 GitHub API 60 次/小时 `403` 限流的问题：优先拉取无 API 限流的 Release 静态清单 `updates.json`（手动 3 跳严格白名单校验）。
+- 仅在主路径返回 HTTP 404 时回退 `api.github.com`，并新增线程安全的 `ETag` / `If-None-Match` 304 缓存与 `SanitizeHttpEtag` 校验。
+- `build-installer.ps1` 自动生成 UTF-8 无 BOM 的 `release/updates.json`；本版为纯修复补丁，保留 `v2.5.1` 的「更新亮点」引导页。
+
+[查看 v2.5.2 完整发行说明](RELEASE-NOTES-v2.5.2.md)
+
 ## v2.5.1（2026-12-30）
 
 - 全部 14 个组件与灵动岛同步升级 Smooth 16-tap mip 磨砂玻璃与高饱和亚克力，白底文字清晰度与景深边缘质感显著提升。

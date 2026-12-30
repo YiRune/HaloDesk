@@ -5,7 +5,7 @@ This file is the shared handbook for all coding agents (OpenAI Codex / ChatGPT, 
 ## 1. Project Overview & Key Paths
 
 - **Product**: HaloDesk — native Windows 10/11 x64 C++17 Win32 / Direct2D / WebView2 desktop shell (Dock, Launchpad, Dynamic Island, Desktop Widgets & Organizer, Taskbar Runtime, Wireless Battery).
-- **Current Released Version**: `v2.5.1` (`main`, GitHub repo `https://github.com/YiRune/HaloDesk`).
+- **Current Released Version**: `v2.5.2` (`main`, GitHub repo `https://github.com/YiRune/HaloDesk`).
 - **Repository Root**: `D:\lume_se`
   - C++ & UI source: `D:\lume_se\native-rebuild\`
   - Release build output: `D:\lume_se\build-artifacts\native-rebuild\release\`
