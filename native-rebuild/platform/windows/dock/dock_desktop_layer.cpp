@@ -223,14 +223,20 @@ DesktopScan ScanDesktop(HWND bar, HWND host, const RECT* restBounds, OverlapChec
     return out;
 }
 constexpr UINT Flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-HWND NextVisible(HWND window) {
-    for (window=GetWindow(window,GW_HWNDNEXT);window&&!IsWindowVisible(window);window=GetWindow(window,GW_HWNDNEXT)) {}
-    return window;
+bool DockVisual(HWND window, HWND icons, HWND bar) {
+    if (!GetPropW(window, lume::window_ids::DisplayHostThreadProp)) return false;
+    const auto owner = desktop_level::SurfaceOwner(window);
+    return owner == icons || owner == bar;
 }
-bool OverlayAbove(HWND icons) {
+HWND NextVisible(HWND window, HWND icons, HWND bar) {
+    for (HWND below=GetWindow(window,GW_HWNDNEXT); below; below=GetWindow(below,GW_HWNDNEXT))
+        if (IsWindowVisible(below) && !DockVisual(below, icons, bar)) return below;
+    return nullptr;
+}
+bool OverlayAbove(HWND icons, HWND bar) {
     for (HWND window=GetWindow(icons,GW_HWNDPREV);window;window=GetWindow(window,GW_HWNDPREV))
         if (IsWindowVisible(window) && !(GetWindowLongPtrW(window,GWL_EXSTYLE)&WS_EX_TOPMOST) &&
-            OwnOverlay(window)) return true;
+            !DockVisual(window, icons, bar) && OwnOverlay(window)) return true;
     return false;
 }
 void Demote(HWND window) {
@@ -241,12 +247,22 @@ void Demote(HWND window) {
 }
 }  // namespace
 
-void DockDesktopLayer::Start(HWND icons, HWND bar, bool verification) {
+void DockDesktopLayer::Display(DisplayMode mode, HWND anchor) {
+    if (!iconsDisplay_.id || !barDisplay_.id) return;
+    if (window_layer::Suppressed(icons_) || window_layer::Suppressed(bar_)) mode = DisplayMode::Hidden;
+    DesktopDisplayHost::SetGroupState(groupId_, ++displayEpoch_, mode, anchor);
+}
+bool DockDesktopLayer::Start(HWND icons, HWND bar, bool verification) {
     Stop();
     icons_ = icons;
     bar_ = bar;
+    groupId_ = reinterpret_cast<std::uintptr_t>(icons);
+    barDisplay_ = DesktopDisplayHost::Register(bar, DisplayBand::Dock, groupId_, 0);
+    iconsDisplay_ = DesktopDisplayHost::Register(icons, DisplayBand::Dock, groupId_, 1);
+    if (!barDisplay_.id || !iconsDisplay_.id) { Stop(); return false; }
+    Display(DisplayMode::Hidden); // Place first checks fullscreen, SmartHide and the application ceiling.
     verification_ = verification;
-    if (verification_) return;
+    if (verification_) return true;
     watchers.push_back(this);
     constexpr DWORD ranges[][2]{{EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND},
         {EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND},
@@ -260,8 +276,12 @@ void DockDesktopLayer::Start(HWND icons, HWND bar, bool verification) {
     // Keep a bounded fallback only if Windows could not install every hook.
     fallback_ = std::find(hooks_.begin(), hooks_.end(), nullptr) != hooks_.end();
     if (fallback_) SetTimer(icons_, FallbackTimer, 1500, nullptr);
+    return true;
 }
 void DockDesktopLayer::Stop() {
+    DesktopDisplayHost::Retire(iconsDisplay_);
+    DesktopDisplayHost::Retire(barDisplay_);
+    iconsDisplay_ = barDisplay_ = {};
     if (summoned_) Restore();
     if (icons_) window_layer::SetAboveApplications(icons_, false);
     if (bar_) window_layer::SetAboveApplications(bar_, false);
@@ -384,6 +404,13 @@ void DockDesktopLayer::LocationTimerElapsed() {
 }
 void CALLBACK DockDesktopLayer::Event(HWINEVENTHOOK hook, DWORD event, HWND window, LONG object,
                                       LONG child, DWORD, DWORD) {
+    // The shared watcher handles the desktop container's reorder for all
+    // residents, including this pair. A standalone Dock has only this hook.
+    if (desktop_level::detail::DesktopReorder(event, window, object, child)) {
+        if (!desktop_level::Watcher::WatchesReorders())
+            desktop_level::detail::RepairRaisedHost(desktop_level::Host());
+        return;
+    }
     if (event == EVENT_OBJECT_LOCATIONCHANGE) {
         if (object != OBJID_WINDOW || child != CHILDID_SELF) return;
         if (!window || !IsWindow(window) || window == GetDesktopWindow() || GetAncestor(window, GA_ROOT) != window) return;
@@ -436,7 +463,11 @@ void CALLBACK DockDesktopLayer::Event(HWINEVENTHOOK hook, DWORD event, HWND wind
         if (object != OBJID_WINDOW || child != CHILDID_SELF) return;
         if (IsWindow(window) && window != GetDesktopWindow() && GetAncestor(window, GA_ROOT) != window) return;
         if (OwnOverlay(window)) return;  // our own placements cannot feed back
-        if (event != EVENT_OBJECT_DESTROY && IsWindow(window) && ShellOrTaskbar(window)) return;
+        if (event != EVENT_OBJECT_DESTROY && IsWindow(window) && ShellOrTaskbar(window)) {
+            if (window_layer::ShellDesktop(window) && !desktop_level::Watcher::WatchesReorders())
+                desktop_level::detail::RepairRaisedHost(desktop_level::Host());
+            return;
+        }
     }
     const bool highFreqObject = event == EVENT_OBJECT_REORDER;
     for (auto* watcher : watchers)
@@ -474,6 +505,7 @@ void DockDesktopLayer::Place(bool allowHide) {
                 SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, Flags | SWP_SHOWWINDOW);
             }
         }
+        Display(DisplayMode::Summoned, bar_);
         desktop_level::KeepOwnedGlassBelow(bar_);
         return;
     }
@@ -482,22 +514,23 @@ void DockDesktopLayer::Place(bool allowHide) {
         // Dock needs neither its own recovery timer nor a desktop Z-order scan.
         KillTimer(icons_,FallbackTimer);
         covered_=true;
+        Display(DisplayMode::Hidden);
         window_layer::SetAboveApplications(icons_, false);
         window_layer::SetAboveApplications(bar_, false);
         window_layer::Apply(icons_);
         window_layer::Apply(bar_);
         return;
     }
-    window_layer::RestoreDesktop(icons_);
     // The bar follows the icon root, including its minimized state. Its
     // application ceiling and visibility are restored as the same pair below.
-    if (desktop_level::DesktopForeground() && !window_layer::Suppressed(icons_)) {
+    const HWND host = desktop_level::Host();
+    if ((IsIconic(icons_) || IsIconic(bar_)) && desktop_level::DesktopForeground(host) &&
+        !window_layer::Suppressed(icons_)) {
         if (IsIconic(icons_)) ShowWindow(icons_, SW_SHOWNOACTIVATE);
         if (IsIconic(bar_)) ShowWindow(bar_, SW_SHOWNOACTIVATE);
     }
-    const HWND host = desktop_level::Host();
     const RECT* rest = hasRestBounds_ ? &restBounds_ : nullptr;
-    const bool fullscreen = window_layer::Suppressed(icons_) || FullscreenProtected(bar_, rest);
+    const bool fullscreen = window_layer::Suppressed(icons_) || window_layer::Suppressed(bar_) || FullscreenProtected(bar_, rest);
     const auto overlap = smartHide_ ? OverlapCheck::SmartHide : OverlapCheck::None;
     const DesktopScan scan = fullscreen ? DesktopScan{} : ScanDesktop(bar_, host, rest, overlap, true);
     const bool covered = fullscreen || (allowHide && scan.overlapped);
@@ -510,6 +543,7 @@ void DockDesktopLayer::Place(bool allowHide) {
         else KillTimer(icons_, FallbackTimer);
     }
     const HWND ceiling = covered_ ? nullptr : scan.ceiling;
+    if (covered_) Display(DisplayMode::Hidden);
     // Explorer destroys many child/IME HWNDs while navigating. A queued
     // destroy event no longer tells us whether its HWND was a top-level app.
     // Reconcile real changes, but never move an already-correct Dock pair:
@@ -518,9 +552,10 @@ void DockDesktopLayer::Place(bool allowHide) {
         !IsIconic(icons_) && !IsIconic(bar_) &&
         !(GetWindowLongPtrW(icons_,GWL_EXSTYLE)&WS_EX_TOPMOST) &&
         !(GetWindowLongPtrW(bar_,GWL_EXSTYLE)&WS_EX_TOPMOST) &&
-        NextVisible(icons_)==bar_ && desktop_level::Above(bar_,host) &&
-        (!ceiling || desktop_level::Above(ceiling,icons_)) && !OverlayAbove(icons_)) {
-        const HWND below=NextVisible(bar_);
+        NextVisible(icons_,icons_,bar_)==bar_ && desktop_level::Above(bar_,host) &&
+        (!ceiling || desktop_level::Above(ceiling,icons_)) && !OverlayAbove(icons_,bar_)) {
+        Display(DisplayMode::Desktop, bar_);
+        const HWND below=NextVisible(bar_,icons_,bar_);
         if (!below || desktop_level::SurfaceOwner(below)!=bar_)
             desktop_level::KeepOwnedGlassBelow(bar_);
         return;
@@ -562,28 +597,28 @@ void DockDesktopLayer::Place(bool allowHide) {
     // Raising the group retains the opposite order below: icons, bar, glass.
     if (anchor != HWND_TOP && anchor != HWND_BOTTOM && desktop_level::Above(icons_, anchor)) {
         desktop_level::PlacementScope placement(bar_);
-        if (SetWindowPos(bar_, anchor, 0, 0, 0, 0, Flags | SWP_SHOWWINDOW))
+        if (SetWindowPos(bar_, anchor, 0, 0, 0, 0, Flags))
             desktop_level::KeepOwnedGlassBelow(bar_);
     }
     {
         desktop_level::PlacementScope placement(icons_);
-        UINT flags = Flags | SWP_SHOWWINDOW;
+        UINT flags = Flags;
         if ((ceiling && desktop_level::Above(ceiling, icons_) &&
              (!host || desktop_level::Above(icons_, host))) ||
             (anchor == HWND_TOP && (!GetWindow(icons_, GW_HWNDPREV) ||
              (GetWindowLongPtrW(GetWindow(icons_, GW_HWNDPREV), GWL_EXSTYLE) & WS_EX_TOPMOST))))
             flags |= SWP_NOZORDER;
-        // A lower-integrity process cannot insert a window relative to a
-        // higher-integrity or protected one: the ceiling or anchor here can be
-        // such a window (a system overlay right above the desktop), and the
-        // refused call would leave the Dock hidden. Retry against the desktop
-        // host, then show it without a z-order request.
+        // RequestPlacement retries a refused protected anchor against the
+        // desktop host. Visibility was already reconciled above.
         desktop_level::RequestPlacement(icons_,anchor,flags,host);
     }
     {
         desktop_level::PlacementScope placement(bar_);
-        SetWindowPos(bar_, icons_, 0, 0, 0, 0, Flags | SWP_SHOWWINDOW);
+        SetWindowPos(bar_, icons_, 0, 0, 0, 0, Flags);
     }
+    // The lower input is now below the application ceiling. Use it as the
+    // final insertion point before the worker rebinds both visuals to Explorer.
+    Display(DisplayMode::Desktop, bar_);
     desktop_level::KeepOwnedGlassBelow(bar_);
 }
 void DockDesktopLayer::PlaceBehindTaskbar() {
@@ -596,11 +631,7 @@ void DockDesktopLayer::PlaceBehindTaskbar() {
     struct FindTray { HMONITOR target; HWND tray; } search{target, nullptr};
     EnumWindows([](HWND w, LPARAM data) -> BOOL {
         auto& s = *reinterpret_cast<FindTray*>(data);
-        if (!IsWindowVisible(w)) return TRUE;
-        wchar_t cls[32]{};
-        if (!GetClassNameW(w, cls, 32) ||
-            (wcscmp(cls, L"Shell_TrayWnd") != 0 && wcscmp(cls, L"Shell_SecondaryTrayWnd") != 0))
-            return TRUE;
+        if (!IsWindowVisible(w) || !IsExplorerTaskbar(w)) return TRUE;
         if (MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) == s.target) {
             s.tray = w;
             return FALSE;
@@ -619,6 +650,7 @@ void DockDesktopLayer::PlaceBehindTaskbar() {
         desktop_level::PlacementScope placement(bar_);
         SetWindowPos(bar_, icons_, 0, 0, 0, 0, Flags);
     }
+    Display(DisplayMode::BehindTray, search.tray);
     desktop_level::KeepOwnedGlassBelow(bar_);
 }
 bool DockDesktopLayer::Summon(bool allowFullscreen) {
@@ -632,6 +664,7 @@ bool DockDesktopLayer::Summon(bool allowFullscreen) {
     } else if (FullscreenProtected(bar_, hasRestBounds_ ? &restBounds_ : nullptr)) {
         return false;
     }
+    const bool wasBehindTray = retractingBehindTaskbar_;
     summonFullscreenBypass_ = allowFullscreen;
     retractingBehindTaskbar_ = false;
     summoned_ = true;
@@ -641,11 +674,15 @@ bool DockDesktopLayer::Summon(bool allowFullscreen) {
     window_layer::SetAboveApplications(icons_, true);
     window_layer::SetAboveApplications(bar_, true);
     bool ok = true;
-    for (const HWND window : {bar_, icons_}) {
-        desktop_level::PlacementScope placement(window);
-        ok = SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, Flags | SWP_SHOWWINDOW) != FALSE && ok;
+    if (wasBehindTray || !IsWindowVisible(bar_) || !IsWindowVisible(icons_) || !(GetWindowLongPtrW(bar_, GWL_EXSTYLE) & WS_EX_TOPMOST) ||
+        !(GetWindowLongPtrW(icons_, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
+        for (const HWND window : {bar_, icons_}) {
+            desktop_level::PlacementScope placement(window);
+            ok = SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, Flags | SWP_SHOWWINDOW) != FALSE && ok;
+        }
     }
     if (!ok) { Restore(); return false; }
+    Display(DisplayMode::Summoned, bar_);
     desktop_level::KeepOwnedGlassBelow(bar_);
     return true;
 }

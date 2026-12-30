@@ -638,7 +638,15 @@ int main(int argc,char** argv) {
     Check(actions.empty(),"Start queues initial position without synchronous callback");
     const auto hwnd=window.Handle(); const auto dpi=GetDpiForWindow(hwnd);
     const auto ex=GetWindowLongPtrW(hwnd,GWL_EXSTYLE), style=GetWindowLongPtrW(hwnd,GWL_STYLE);
-    Check((ex&WS_EX_LAYERED)&&(ex&WS_EX_TOOLWINDOW)&&!(ex&WS_EX_TOPMOST)&&(style&WS_POPUP),"layered popup desktop styles");
+    HWND visual=nullptr;
+    const auto readyBy=GetTickCount64()+1500;
+    do {
+        PumpFor(5);
+        visual=window_ids::DisplayForInput(hwnd);
+    } while(!IsWindowVisible(visual)&&GetTickCount64()<readyBy);
+    Check((ex&WS_EX_NOREDIRECTIONBITMAP)&&!(ex&WS_EX_LAYERED)&&(ex&WS_EX_TOOLWINDOW)&&!(ex&WS_EX_TOPMOST)&&
+          (style&WS_POPUP)&&!GetWindow(hwnd,GW_OWNER)&&IsWindowVisible(visual)&&
+          (GetWindowLongPtrW(visual,GWL_EXSTYLE)&WS_EX_LAYERED),"unowned calendar input and layered visual");
     Check(GetForegroundWindow()==foreground,"startup does not steal focus");
     RECT bounds{}; GetWindowRect(hwnd,&bounds);
     Check(bounds.right-bounds.left==MulDiv(820,static_cast<int>(dpi),96)&&bounds.bottom-bounds.top==MulDiv(500,static_cast<int>(dpi),96),"default DIP size");

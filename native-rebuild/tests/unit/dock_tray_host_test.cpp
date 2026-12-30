@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cwchar>
+#include <cstring>
 #include <future>
 #include <iostream>
 #include <iterator>
@@ -299,6 +300,104 @@ NOTIFYICONDATAW MakeNotifyIcon(HWND owner, UINT id) {
     return data;
 }
 
+// Only the inactive test desktop gets a shell. Keep it in another process
+// so the production shell-PID, destruction hook and restart paths all run.
+constexpr UINT kFinishTaskbar = WM_APP + 0x45;
+constexpr UINT kRecreateTaskbar = WM_APP + 0x46;
+constexpr auto kBridge = L"Windows.UI.Composition.DesktopWindowContentBridge";
+
+LRESULT CALLBACK ShellFixtureProc(HWND bar, UINT msg, WPARAM w, LPARAM l) {
+    if (msg == kFinishTaskbar) {
+        const auto bridge = CreateWindowExW(0, kBridge, nullptr, WS_CHILD, 0, 0, 16, 16, bar,
+                                             nullptr, GetModuleHandleW(nullptr), nullptr);
+        return bridge && SetPropW(bar, L"TaskbandHWND", bridge);
+    }
+    if (msg == kRecreateTaskbar) {
+        DestroyWindow(bar);
+        return reinterpret_cast<LRESULT>(CreateWindowExW(0, L"Shell_TrayWnd", nullptr, WS_POPUP,
+            0, 100, 640, 40, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr));
+    }
+    if (msg == WM_COMMAND && !l && w == 0x1234) return SetPropW(bar, L"Test.Command", bar);
+    if (msg == 0x574) return SetPropW(bar, L"Test.Start", bar);
+    if (msg == WM_CLOSE) PostQuitMessage(0);
+    return DefWindowProcW(bar, msg, w, l);
+}
+
+int RunShellFixture() {
+    if (!OnPrivateDesktop() || GetShellWindow()) return 2;
+    using SetShell = BOOL(WINAPI*)(HWND);
+    SetShell publish = nullptr;
+    const auto entry = GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetShellWindow");
+    static_assert(sizeof(entry) == sizeof(publish));
+    std::memcpy(&publish, &entry, sizeof(entry));
+    const auto instance = GetModuleHandleW(nullptr);
+    const auto shell = CreateWindowExW(0, L"Static", nullptr, WS_POPUP, 0, 0, 100, 100,
+                                       nullptr, nullptr, instance, nullptr);
+    if (!shell || !publish || !publish(shell) || GetShellWindow() != shell) return 3;
+    WNDCLASSW cls{};
+    cls.hInstance = instance;
+    cls.lpszClassName = kBridge;
+    cls.lpfnWndProc = DefWindowProcW;
+    if (!RegisterClassW(&cls)) return 4;
+    cls.lpszClassName = L"Shell_TrayWnd";
+    cls.lpfnWndProc = ShellFixtureProc;
+    if (!RegisterClassW(&cls)) return 5;
+    if (!CreateWindowExW(0, cls.lpszClassName, nullptr, WS_POPUP, 0, 100, 640, 40,
+                         nullptr, nullptr, instance, nullptr)) return 6;
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) DispatchMessageW(&msg);
+    DestroyWindow(shell);
+    return 0;
+}
+
+HWND FirstTrayProxy() {
+    HWND h = FindWindowW(L"Shell_TrayWnd", nullptr);
+    DWORD pid = 0;
+    if (h) GetWindowThreadProcessId(h, &pid);
+    return pid == GetCurrentProcessId() ? h : nullptr;
+}
+
+struct ShellFixture {
+    HANDLE process = nullptr;
+    HWND bar = nullptr;
+    bool Start() {
+        STARTUPINFOW startup{};
+        GetStartupInfoW(&startup);
+        wchar_t exe[32768]{};
+        GetModuleFileNameW(nullptr, exe, ARRAYSIZE(exe));
+        auto cmd = std::wstring(L"\"") + exe + L"\" --shell-fixture";
+        PROCESS_INFORMATION pi{};
+        if (!OnPrivateDesktop() || !CreateProcessW(exe, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                                                    nullptr, nullptr, &startup, &pi)) return false;
+        CloseHandle(pi.hThread);
+        process = pi.hProcess;
+        if (!PumpUntil(2000, [&] {
+            bar = lume::platform::windows::FindExplorerTaskbar();
+            DWORD pid = 0;
+            return bar && GetWindowThreadProcessId(bar, &pid) && pid == pi.dwProcessId;
+        })) return false;
+        return Finish();
+    }
+    bool Finish() {
+        Pump(320);
+        Check(!FirstTrayProxy(), "uninitialized taskbar never gets shadowed by the proxy");
+        if (!SendMessageW(bar, kFinishTaskbar, 0, 0)) return false;
+        return PumpUntil(2000, [&] {
+            const auto proxy = FirstTrayProxy();
+            return proxy && GetPropW(proxy, L"TaskbandHWND") == GetPropW(bar, L"TaskbandHWND");
+        });
+    }
+    void Stop() {
+        if (!process) return;
+        if (bar) PostMessageW(bar, WM_CLOSE, 0, 0);
+        Check(WaitForSingleObject(process, 1500) == WAIT_OBJECT_0, "private shell exits");
+        CloseHandle(process);
+        process = nullptr;
+        bar = nullptr;
+    }
+    ~ShellFixture() { Stop(); }
+};
+
 // Dock deliberately skips its own process. A second process on this same
 // inactive desktop gives the tray owner real, independently enumerable windows.
 constexpr auto PreviewClass = L"LumeTrayHostTestPreview";
@@ -546,7 +645,8 @@ void TestPanelOrder(NOTIFYICONDATAW first, NOTIFYICONDATAW second, WindowInbox& 
     QuickPanel panel;
     Check(panel.StartTray([&](const TrayItem& item) { attention.push_back(item); },
                           [&](const auto& paths) { programs = paths; ++programUpdates; }), "start isolated panel tray");
-    Check(!lume::platform::windows::FindExplorerTaskbar(), "receiver is not a real taskbar");
+    Check(FirstTrayProxy() && lume::platform::windows::FindExplorerTaskbar() &&
+          FirstTrayProxy() != lume::platform::windows::FindExplorerTaskbar(), "receiver is not a real taskbar");
     Check(Shell_NotifyIconW(NIM_ADD, &first) && Shell_NotifyIconW(NIM_ADD, &second), "populate panel");
     Pump(50);
     Check(attention.empty(), "startup registrations do not report unread activity");
@@ -1500,13 +1600,32 @@ int RunChildScenario() {
     TrayCatalog catalog;
     const bool started = catalog.Start(targetHwnd, kCatalogChangedMsg);
     Check(started, "TrayCatalog::Start succeeds on private desktop");
-    Check(FindWindowW(L"Shell_TrayWnd", nullptr) != nullptr,
-          "Start ensures Shell_TrayWnd is ready before returning");
+    Check(!FindWindowW(L"Shell_TrayWnd", nullptr), "host waits without a proxy before Explorer starts");
+    ShellFixture shell;
     if (!started) {
         DestroyWindow(appHwnd);
         DestroyWindow(targetHwnd);
         return 1;
     }
+
+    Check(shell.Start(), "host attaches only after shell, taskband and XAML are ready");
+    if (gFailures) return 1;
+    const auto beforeRecreate = FirstTrayProxy();
+    SendMessageW(beforeRecreate, WM_COMMAND, 0x1234, 0);
+    SendMessageW(beforeRecreate, 0x574, 0, 0);
+    Check(PumpUntil(700, [&] {
+        return GetPropW(shell.bar, L"Test.Command") && GetPropW(shell.bar, L"Test.Start");
+    }), "menu commands and taskbar startup reach the attached shell asynchronously");
+    shell.bar = reinterpret_cast<HWND>(SendMessageW(shell.bar, kRecreateTaskbar, 0, 0));
+    Check(shell.bar && PumpUntil(1200, [&] { return !IsWindow(beforeRecreate) && !FirstTrayProxy(); }),
+          "same-process taskbar destruction releases the proxy before the maintenance timer");
+    Check(shell.bar && shell.Finish(), "a new taskbar in the same process waits for readiness");
+    const auto oldProxy = FirstTrayProxy();
+    shell.Stop();
+    Check(PumpUntil(1200, [&] { return !IsWindow(oldProxy) && !FirstTrayProxy(); }),
+          "shell exit destroys the proxy before the next maintenance interval");
+    Check(shell.Start(), "host reattaches to a replacement shell without restarting the catalog");
+    if (gFailures) return 1;
 
     wchar_t selfPathBuffer[32768]{};
     const DWORD selfPathLen =
@@ -1774,6 +1893,8 @@ int RunChildScenario() {
     appInbox.callbacks.clear();
     Check(qq_wake::hosts.Wake(GetCurrentProcessId(), leftPt) == qq_wake::Result::Missing,
           "non-QQ registrations cannot receive an island QQ wake");
+    Check(qq_wake::hosts.WakeWeChat(GetCurrentProcessId(), leftPt) == qq_wake::Result::Missing,
+          "non-WeChat registrations cannot receive an island WeChat wake");
     Check(!catalog.Invoke(staleAlpha, TrayClick::Left, POINT{360, 520}),
           "Invoke refuses deleted/stale TrayItem");
     Check(!catalog.Hover(staleAlpha.registration, TrayHover::Move, leftPt) &&
@@ -1787,7 +1908,9 @@ int RunChildScenario() {
     Check(SUCCEEDED(getIconRect(appHwnd, 102u).first), "anchor active before Stop");
     catalog.Stop();
     Pump(50);
-    Check(FindWindowW(L"Shell_TrayWnd", nullptr) == nullptr, "Stop tears down private Shell_TrayWnd");
+    Check(FindWindowW(L"Shell_TrayWnd", nullptr) == shell.bar, "Stop leaves only the simulated Explorer taskbar");
+    Check(qq_wake::hosts.WakeWeChat(0, leftPt) == qq_wake::Result::Missing,
+          "Stop revokes the WeChat callback");
     Check(catalog.Read({}).empty(), "Read returns empty after Stop");
     Check(qq_wake::hosts.Wake(0, leftPt) == qq_wake::Result::Missing,
           "Stop revokes the island wake before destroying its host");
@@ -1802,7 +1925,7 @@ int RunChildScenario() {
 
     const unsigned programChangesBeforeRestart = targetInbox.programChangeCount;
     Check(catalog.Start(targetHwnd, kCatalogChangedMsg), "TrayCatalog restarts cleanly after Stop");
-    Check(FindWindowW(L"Shell_TrayWnd", nullptr) != nullptr, "Shell_TrayWnd is ready after restart");
+    Check(FirstTrayProxy() != nullptr, "Shell_TrayWnd is ready after restart");
 
     NOTIFYICONDATAW nidGamma = MakeNotifyIcon(appHwnd, 103u);
     nidGamma.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
@@ -1891,6 +2014,7 @@ int RunChildScenario() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--shell-fixture") return RunShellFixture();
     if (argc == 2 && std::string_view(argv[1]) == "--preview-process") return RunPreviewProcess();
     if (argc == 2 && std::string_view(argv[1]) == "--inspect-explorer") return InspectExplorer();
     if (argc >= 2 && std::string_view(argv[1]) == "--isolated-child") {

@@ -610,6 +610,15 @@ AcrylicRuntime& Runtime() {
     return runtime;
 }
 
+double Luma(int red, int green, int blue) {
+    return .213 * red + .715 * green + .072 * blue;
+}
+
+double SmoothStep(double value) {
+    const double t = std::clamp(value, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
 WidgetBitmap DrawPane(const FrameKey& key, const PaintInputs& inputs) {
     auto frame = WidgetBitmap{};
     const auto scale = std::min(1.0, key.rasterLimit / std::max(key.width, key.height));
@@ -617,8 +626,15 @@ WidgetBitmap DrawPane(const FrameKey& key, const PaintInputs& inputs) {
     frame.height = std::max(1u, static_cast<unsigned>(std::lround(key.height * scale)));
     frame.pixels.resize(static_cast<std::size_t>(frame.width) * frame.height);
     const auto tint = key.settings.color;
-    const auto tintStrength = static_cast<int>(key.settings.opacity);
-    const auto tintAlpha = std::max(1, tintStrength * 255 / 100);  // Keep the pane hit-testable at zero.
+    const int tintRed = Channel(tint, 16), tintGreen = Channel(tint, 8), tintBlue = Channel(tint, 0);
+    const auto tintAlpha = std::max(1u, key.settings.opacity * 255 / 100);  // Keep the pane hit-testable at zero.
+    const double opacity = key.settings.opacity / 100.0;
+    // Taper both adjustments at the slider endpoints, preserving raw blur and solid tint.
+    const double headroom = opacity * (1.0 - opacity);
+    const double guard = .40 * headroom * SmoothStep((110.0 - Luma(tintRed, tintGreen, tintBlue)) / 30.0);
+    const double effectStrength = std::min(1.0, opacity / .66);
+    const double saturation = 1.0 + .40 * effectStrength;
+    const double rimWidth = key.scale / 96.0 * scale;  // One DIP in the reduced raster.
     const double shiftFrom = key.settings.blur * (BlurLevels - 1) / 100.0;
     const auto low = static_cast<unsigned>(shiftFrom);
     const auto high = std::min(low + 1, BlurLevels - 1);
@@ -629,11 +645,14 @@ WidgetBitmap DrawPane(const FrameKey& key, const PaintInputs& inputs) {
     for (unsigned y = 0; y < frame.height; ++y) {
         const double localY = (y + .5) * key.height / frame.height;
         const double dy = std::abs(localY - halfHeight) - (halfHeight - radius);
+        const double t = localY / key.height;
+        const double rowTint = opacity + .28 * (t - .5) * headroom;
+        const double rowRim = .16 * effectStrength * (1.0 - .70 * t);
         for (unsigned x = 0; x < frame.width; ++x) {
             const double localX = (x + .5) * key.width / frame.width;
             const double dx = std::abs(localX - halfWidth) - (halfWidth - radius);
-            double distance = std::hypot(std::max(dx, 0.0), std::max(dy, 0.0)) +
-                std::min(std::max(dx, dy), 0.0) - radius;
+            // Only the corner quadrants need a Euclidean distance.
+            double distance = (dx > 0 && dy > 0 ? std::hypot(dx, dy) : std::max(dx, dy)) - radius;
             if (cutout > 0) distance = std::max(distance, cutout - std::hypot(localX - halfWidth, localY - halfHeight));
             const double coverage = std::clamp(.5 - distance * scale, 0.0, 1.0);
             if (coverage <= 0) continue;
@@ -646,21 +665,52 @@ WidgetBitmap DrawPane(const FrameKey& key, const PaintInputs& inputs) {
                     break;
                 }
             }
-            const auto first = atlas ? atlas->Pixel(low, screenX, screenY) : tint;
-            const auto second = atlas && blend ? atlas->Pixel(high, screenX, screenY) : first;
+            const auto index = static_cast<std::size_t>(y) * frame.width + x;
+            const int alpha = static_cast<int>(coverage * (atlas ? 255 : tintAlpha) + .5);
+            const auto premultiply = [alpha](int value) { return (value * alpha + 127) / 255; };
+            double red = tintRed, green = tintGreen, blue = tintBlue;
+            if (atlas && opacity < 1) {
+                const auto first = atlas->Pixel(low, screenX, screenY);
+                int r = Channel(first, 16), g = Channel(first, 8), b = Channel(first, 0);
+                if (blend) {
+                    const auto second = atlas->Pixel(high, screenX, screenY);
+                    const auto interpolate = [&](int value, unsigned offset) {
+                        return (value * (100 - blend) + Channel(second, offset) * blend) / 100;
+                    };
+                    r = interpolate(r, 16);
+                    g = interpolate(g, 8);
+                    b = interpolate(b, 0);
+                }
+                if (!key.settings.opacity) {
+                    frame.pixels[index] = Bgr(premultiply(r), premultiply(g), premultiply(b), alpha);
+                    continue;
+                }
+                const double luma = Luma(r, g, b);
+                // Deepen dark tints gradually over bright wallpaper, without clipping its hue.
+                const double weight = rowTint + guard * SmoothStep((luma - 150.0) / 105.0);
+                const auto mix = [&](int sample, int tintChannel) {
+                    const double vibrant = std::clamp(luma + saturation * (sample - luma), 0.0, 255.0);
+                    return vibrant + weight * (tintChannel - vibrant);
+                };
+                red = mix(r, tintRed);
+                green = mix(g, tintGreen);
+                blue = mix(b, tintBlue);
+            }
             // A deterministic grayscale grain keeps the texture still while dragging.
             auto seed = (x + 23) * 0x45d9f3bu ^ (y + 57) * 0x9e3779b9u;
             seed = (seed ^ (seed >> 16)) * 0x45d9f3bu;
             const int grain = (static_cast<int>(seed >> 25) - 64) * static_cast<int>(key.settings.grain) / 320;
-            const int highlight = distance >= -1.5 && key.settings.opacity > 0 ?
-                static_cast<int>(std::lround(15 * (1.0 - localY / key.height))) : 0;
-            const int alpha = static_cast<int>(std::lround(coverage * (atlas ? 255 : tintAlpha)));
-            const auto channel = [&](unsigned offset) {
-                const int backdrop = (Channel(first, offset) * (100 - blend) + Channel(second, offset) * blend) / 100;
-                const int color = (backdrop * (100 - tintStrength) + Channel(tint, offset) * tintStrength) / 100;
-                return (std::clamp(color + grain + highlight, 0, 255) * alpha + 127) / 255;
+            if (distance <= 0 && distance * scale > -rimWidth - .5) {
+                const double rim = rowRim * std::min(1.0, rimWidth + .5 + distance * scale);
+                red += rim * (255.0 - red);
+                green += rim * (255.0 - green);
+                blue += rim * (255.0 - blue);
+            }
+            const auto channel = [&](double color) {
+                const int lit = std::clamp(static_cast<int>(color + .5) + grain, 0, 255);
+                return alpha == 255 ? lit : premultiply(lit);
             };
-            frame.pixels[static_cast<std::size_t>(y) * frame.width + x] = Bgr(channel(16), channel(8), channel(0), alpha);
+            frame.pixels[index] = Bgr(channel(red), channel(green), channel(blue), alpha);
         }
     }
     return frame;
@@ -738,11 +788,12 @@ WidgetBitmap RenderAcrylicPreview(const AcrylicPreviewBackdrop& backdrop, std::u
     const auto width = static_cast<double>(bounds.right - bounds.left);
     const auto height = static_cast<double>(bounds.bottom - bounds.top);
     PaintInputs inputs;
-    inputs.displayCount = 1;
+    const auto settings = Runtime().Settings(scope);
+    inputs.displayCount = settings.blur ? 1 : 0;
     inputs.displays[0] = {atlas->area, atlas};
     try {
         return DrawPane({static_cast<double>(bounds.left), static_cast<double>(bounds.top), width, height, radius, 0, 96, 1024,
-            Runtime().Settings(scope), 0}, inputs);
+            settings, 0}, inputs);
     } catch (...) { return {}; }
 }
 }

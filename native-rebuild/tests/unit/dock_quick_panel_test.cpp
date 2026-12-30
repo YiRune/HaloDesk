@@ -22,6 +22,9 @@
 
 namespace lume::platform::windows::control_center::quick_panel_internal {
 std::optional<TrayClick> HideAndOpenTrayAction(const PanelView&, const TrayItem&, TrayClick);
+HIMC SelectInputPage(PanelView&, Page, HIMC);
+LPARAM ImeContextFlags(WPARAM, LPARAM);
+bool ApplySearchComposition(PanelView&, LPARAM, const std::wstring&, std::wstring, LONG);
 }
 
 namespace {
@@ -31,6 +34,38 @@ namespace motion = lume::smooth;
 
 void Check(bool valid, const char* what) {
     if (!valid) throw std::runtime_error(what);
+}
+
+void TestSearchIme() {
+    using namespace quick_panel_internal;
+    PanelView view;
+    const auto context = reinterpret_cast<HIMC>(static_cast<std::uintptr_t>(1));
+    for (const auto from : {Page::Main, Page::Background, Page::Wifi}) {
+        Check(!SelectInputPage(view, from, context), "no IME on normal pages or Wi-Fi password");
+        Check(ImeContextFlags(TRUE, ISC_SHOWUIALL) == (ISC_SHOWUIGUIDELINE | ISC_SHOWUIALLCANDIDATEWINDOW),
+              "focused panel suppresses composition before navigating to Start");
+        Check(SelectInputPage(view, Page::Start, context) == context && view.page == Page::Start,
+              "Start is current before its input context can be associated");
+        Check(ImeContextFlags(TRUE, ISC_SHOWUICOMPOSITIONWINDOW | 4) == 4 &&
+              ImeContextFlags(FALSE, ISC_SHOWUIALL) == ISC_SHOWUIALL, "preserve candidate and deactivation flags");
+    }
+    for (int i = 0; i < 2; ++i)
+        Check(!ApplySearchComposition(view, GCS_COMPSTR, {}, L"zhong", 5) && view.search.empty() &&
+              view.preedit == L"zhong", "same preedit only updates inline text");
+    Check(ApplySearchComposition(view, GCS_RESULTSTR | GCS_COMPSTR, L"中", L"wen", 1) &&
+          view.search == L"中" && view.preedit == L"wen" && view.preeditCursor == 1,
+          "Start commits once and keeps the next syllable separate");
+    Check(ApplySearchComposition(view, GCS_RESULTSTR, L"文", {}, -1) && view.search == L"中文" &&
+          view.preedit.empty(), "Start clears inline text on final result");
+    view.category = L"Tools";
+    Check(!SelectInputPage(view, Page::Start, context) &&
+          !ApplySearchComposition(view, GCS_RESULTSTR, L"字", {}, -1) && view.search == L"中文",
+          "popup blocks late search results");
+    view.category.clear();
+    Check(SelectInputPage(view, Page::Start, context) == context, "dismissal restores Start input");
+    Check(!SelectInputPage(view, Page::Wifi, context) &&
+          !ApplySearchComposition(view, GCS_COMPSTR, {}, L"pin", 3) && view.preedit.empty(),
+          "Wi-Fi rejects late Start composition");
 }
 
 void TestNativeFlyoutTransition() {
@@ -1788,6 +1823,7 @@ int main() {
     int result = 0;
     try {
         TestMotion();
+        TestSearchIme();
         TestNativeFlyoutTransition();
         TestCancelAnchorGuard();
         TestBackendSupersedeBehavior();

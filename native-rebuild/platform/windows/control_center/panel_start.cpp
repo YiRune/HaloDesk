@@ -25,6 +25,7 @@
 #include <mutex>
 #include <system_error>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 
 namespace lume::platform::windows::control_center {
@@ -818,6 +819,75 @@ std::shared_ptr<const WidgetBitmap> Drawn(IShellItem* item, IWICImagingFactory* 
 
 }  // namespace
 
+StartIconCache::StartIconCache(std::size_t capacity) : capacity_(capacity) {}
+
+std::size_t StartIconCache::Size() const {
+    std::lock_guard lock(mutex_);
+    return entries_.size();
+}
+
+StartIconCache::Image StartIconCache::Get(const std::wstring& id) {
+    std::lock_guard lock(mutex_);
+    const auto it = index_.find(id);
+    if (it == index_.end()) return {};
+    entries_.splice(entries_.begin(), entries_, it->second);
+    return it->second->image;
+}
+
+void StartIconCache::Put(std::wstring id, Image image) {
+    if (id.empty() || !image || capacity_ == 0) return;
+    std::lock_guard lock(mutex_);
+    if (const auto it = index_.find(id); it != index_.end()) {
+        it->second->image = std::move(image);
+        entries_.splice(entries_.begin(), entries_, it->second);
+        return;
+    }
+    while (entries_.size() >= capacity_) {
+        index_.erase(entries_.back().id);
+        entries_.pop_back();
+    }
+    entries_.push_front({std::move(id), std::move(image)});
+    index_.emplace(entries_.front().id, entries_.begin());
+}
+
+void StartIconCache::Prune(const std::vector<StartApp>& liveApps) {
+    std::unordered_set<std::wstring_view> live;
+    live.reserve(liveApps.size());
+    for (const auto& app : liveApps) live.insert(app.id);
+    std::lock_guard lock(mutex_);
+    for (auto it = entries_.begin(); it != entries_.end(); ) {
+        if (live.find(it->id) == live.end()) {
+            index_.erase(it->id);
+            it = entries_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void StartIconCache::Clear() {
+    std::lock_guard lock(mutex_);
+    index_.clear();
+    entries_.clear();
+}
+
+StartIconCache& SharedStartIconCache() {
+    static auto* const iconCache = new StartIconCache(kStartIconCacheLimit);
+    return *iconCache;
+}
+
+std::optional<StartCatalog> CachedStartApps() {
+    auto& cache = Cache();
+    std::lock_guard guard(cache.mutex);
+    if (!cache.snapshot) return std::nullopt;
+    return cache.snapshot->catalog;
+}
+
+std::shared_ptr<const WidgetBitmap> CachedStartIcon(const std::wstring& id) {
+    if (id.empty()) return {};
+    return SharedStartIconCache().Get(id);
+}
+
 StartCatalog ReadStartApps() {
     auto& cache = Cache();
     std::shared_ptr<const Snapshot> snapshot;
@@ -840,12 +910,16 @@ StartCatalog ReadStartApps() {
         }
         snapshot = cache.snapshot;
     }
+    bool updatedSnapshot = false;
     if (refresh) {
         // Only refreshes serialize. Icon extraction and launch continue using
         // the previous snapshot without waiting on Shell or PowerShell I/O.
         bool exported = false;
         try {
-            if (auto updated = LoadSnapshot(exported)) snapshot = std::move(updated);
+            if (auto updated = LoadSnapshot(exported)) {
+                snapshot = std::move(updated);
+                updatedSnapshot = true;
+            }
         } catch (...) {
             // Wake all waiting readers even if a provider or JSON conversion failed.
             exported = false;
@@ -864,11 +938,13 @@ StartCatalog ReadStartApps() {
             cache.refreshing = false;
         }
         cache.ready.notify_all();
+        if (updatedSnapshot && snapshot) SharedStartIconCache().Prune(snapshot->catalog.apps);
     }
     return snapshot ? snapshot->catalog : StartCatalog{};
 }
 
 std::shared_ptr<const WidgetBitmap> ReadStartIcon(const std::wstring& id) {
+    if (auto cached = CachedStartIcon(id)) return cached;
     const auto target = Lookup(id);
     PinAccess access;
     if (!access.Verify(target)) return {};
@@ -877,12 +953,16 @@ std::shared_ptr<const WidgetBitmap> ReadStartIcon(const std::wstring& id) {
     if (FAILED(SHCreateItemFromIDList(static_cast<PCIDLIST_ABSOLUTE>(target.pidl.get()), IID_PPV_ARGS(&item))) || !item ||
         FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_PPV_ARGS(&factory))) || !factory) return {};
-    if (auto image = Drawn(item.Get(), factory.Get())) return image;
+    auto remember = [&](std::shared_ptr<const WidgetBitmap> image) {
+        if (image) SharedStartIconCache().Put(id, image);
+        return image;
+    };
+    if (auto image = Drawn(item.Get(), factory.Get())) return remember(std::move(image));
     if (target.local && !target.local->executable.path.empty()) {
         ComPtr<IShellItem> executable;
         if (SUCCEEDED(SHCreateItemFromParsingName(target.local->executable.path.c_str(), nullptr,
                                                   IID_PPV_ARGS(&executable))) && executable) {
-            if (auto image = Drawn(executable.Get(), factory.Get())) return image;
+            if (auto image = Drawn(executable.Get(), factory.Get())) return remember(std::move(image));
         }
     }
 
@@ -897,7 +977,7 @@ std::shared_ptr<const WidgetBitmap> ReadStartIcon(const std::wstring& id) {
     for (const auto alpha : {WICBitmapUsePremultipliedAlpha, WICBitmapUseAlpha}) {
         ComPtr<IWICBitmap> source;
         if (SUCCEEDED(factory->CreateBitmapFromHBITMAP(bitmap.value, nullptr, alpha, &source))) {
-            if (auto image = Pixels(source.Get())) return image;
+            if (auto image = Pixels(source.Get())) return remember(std::move(image));
         }
     }
     return {};

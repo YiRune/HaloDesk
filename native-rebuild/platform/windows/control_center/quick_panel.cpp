@@ -15,6 +15,20 @@ WidgetRect CapsuleRect(const RECT& a, const RECT& screen, float scale) {
 }
 }  // namespace
 
+namespace quick_panel_internal {
+// ImmAssociateContext may synchronously send WM_IME_SETCONTEXT on a
+// previously focused panel. Publish the destination before returning its HIMC.
+HIMC SelectInputPage(PanelView& view, Page page, HIMC context) {
+    view.page = page;
+    return page == Page::Start && !view.HasPopup() ? context : nullptr;
+}
+
+LPARAM ImeContextFlags(WPARAM active, LPARAM flags) {
+    // This HWND has only one IME client, the inline Start search field.
+    return active ? flags & ~static_cast<LPARAM>(ISC_SHOWUICOMPOSITIONWINDOW) : flags;
+}
+}  // namespace quick_panel_internal
+
 QuickPanel::Impl::~Impl() {
     Hide();
     ResetFlyout(true);
@@ -374,11 +388,16 @@ bool QuickPanel::Impl::Toggle(PanelAnchor next, const DockSnapshot& snapshot, Ac
     reduced = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &motion, 0) && !motion;
     view.theme = WindowsTheme();
     if (darkOverride) view.theme.dark = *darkOverride;
+    const auto inputContext = SelectInputPage(view, page, defaultIme);
     if (page == Page::Start) {
-        ImmAssociateContext(hwnd, defaultIme);
-        view.message = L"正在读取应用…";
+        if (auto cached = CachedStartApps(); cached && !cached->apps.empty()) {
+            start.catalog = std::move(*cached);
+            view.message.clear();
+            start.Project(anchor, view);
+        } else {
+            view.message = L"正在读取应用…";
+        }
     }
-    view.page = page;
     view.embedTray = embedTray;
     view.embedTrayRow = 0;
     if (page == Page::Main) {
@@ -394,6 +413,8 @@ bool QuickPanel::Impl::Toggle(PanelAnchor next, const DockSnapshot& snapshot, Ac
     SetStatus(snapshot);
     RefreshClock(snapshot, true);
     open = true;
+    ImmAssociateContext(hwnd, inputContext);
+    if (!open) return true;
     // Publish the guard before dismissing the toast. Restoring its Dock
     // capsule can dispatch messages before our first frame is visible.
     if (anchor.opening) anchor.opening();
@@ -1008,22 +1029,24 @@ LRESULT CALLBACK QuickPanel::Impl::Procedure(HWND window, UINT msg, WPARAM w, LP
         return 0;
     }
     case WM_IME_SETCONTEXT:
-        if (self->view.page == Page::Start && w) l &= ~static_cast<LPARAM>(ISC_SHOWUICOMPOSITIONWINDOW);
-        break;
+        return DefWindowProcW(window, msg, w, ImeContextFlags(w, l));
     case WM_IME_STARTCOMPOSITION:
-        if (!self->SearchActive()) break;
+        if (!self->SearchActive()) return 0;
         self->composing = true;
         self->PositionCandidates();
         return 0;
     case WM_IME_COMPOSITION:
-        if (self->SearchActive() && self->Compose(l)) return 0;
-        break;
+        if (self->SearchActive()) self->Compose(l);
+        return 0;
     case WM_IME_ENDCOMPOSITION:
-        if (!self->SearchActive()) break;
+        if (!self->SearchActive()) return 0;
         self->composing = false;
         self->view.preedit.clear();
         self->Invalidate();
         return 0;
+    case WM_IME_CHAR:
+        if (!self->SearchActive()) return 0;
+        break;
     case WM_PASTE:
         self->PasteSearch();
         return 0;

@@ -733,6 +733,123 @@ void TestIconBatchDedupLimitAndEviction() {
     Check(populated <= 84 && view.start[allSlots[0]].image != nullptr,
           "Supply evicts non-visible icons past 108 entries while retaining visible spot");
 }
+
+void TestStartCatalogEqualityAndLruHydration() {
+    using lume::platform::windows::control_center::CachedStartApps;
+    using lume::platform::windows::control_center::CachedStartIcon;
+    using lume::platform::windows::control_center::kStartIconCacheLimit;
+    using lume::platform::windows::control_center::SameStartCatalog;
+    using lume::platform::windows::control_center::SharedStartIconCache;
+    using lume::platform::windows::control_center::StartIconCache;
+
+    // 1. SameStartCatalog checks synced and every StartApp field.
+    StartCatalog a;
+    a.synced = true;
+    a.apps.push_back({L"app.a", L"Alpha", L"Tools", LR"(C:\A.exe)", LR"(C:\A.exe)", 0, true, true});
+    a.apps.push_back({L"app.b", L"Beta", L"Tools", {}, LR"(shell:AppsFolder\app.b)", -1, false, false});
+    StartCatalog b = a;
+    Check(SameStartCatalog(a, b), "SameStartCatalog returns true for identical catalogs");
+    b.synced = false;
+    Check(!SameStartCatalog(a, b), "SameStartCatalog detects synced change");
+    b = a; b.apps[0].id = L"app.a2";
+    Check(!SameStartCatalog(a, b), "SameStartCatalog detects id change");
+    b = a; b.apps[0].name = L"Alpha 2";
+    Check(!SameStartCatalog(a, b), "SameStartCatalog detects name change");
+    b = a; b.apps[0].group = L"Other";
+    Check(!SameStartCatalog(a, b), "SameStartCatalog detects group change");
+    b = a; b.apps[0].pin = 1;
+    Check(!SameStartCatalog(a, b), "SameStartCatalog detects pin change");
+    b = a; b.apps[0].filePath = LR"(C:\A2.exe)";
+    Check(!SameStartCatalog(a, b), "SameStartCatalog detects filePath change");
+    b = a; b.apps[0].shellPath = LR"(C:\A2.exe)";
+    Check(!SameStartCatalog(a, b), "SameStartCatalog detects shellPath change");
+    b = a; b.apps[0].canRunAsAdmin = false;
+    Check(!SameStartCatalog(a, b), "SameStartCatalog detects canRunAsAdmin change");
+    b = a; b.apps[0].canOpenLocation = false;
+    Check(!SameStartCatalog(a, b), "SameStartCatalog detects canOpenLocation change");
+    b = a; b.apps.pop_back();
+    Check(!SameStartCatalog(a, b), "SameStartCatalog detects size change");
+
+    // 2. Bounded LRU icon cache stays within 96 items and evicts least-recently-used.
+    StartIconCache lru;
+    Check(lru.Capacity() == 96 && kStartIconCacheLimit == 96, "StartIconCache defaults to 96 entries");
+    std::vector<std::shared_ptr<WidgetBitmap>> bitmaps;
+    bitmaps.reserve(100);
+    for (int i = 0; i < 96; ++i) {
+        auto bmp = MakeBitmap(0xff000000u + static_cast<std::uint32_t>(i));
+        bitmaps.push_back(bmp);
+        lru.Put(L"lru." + std::to_wstring(i), bmp);
+    }
+    Check(lru.Size() == 96, "LRU holds exactly 96 entries at capacity");
+    // Touch lru.0 so lru.1 becomes least-recently-used.
+    Check(lru.Get(L"lru.0") == bitmaps[0], "LRU Get hits and promotes lru.0");
+    auto extra = MakeBitmap(0xffabcdefu);
+    lru.Put(L"lru.96", extra);
+    Check(lru.Size() == 96, "LRU stays capped at 96 after overflow Put");
+    Check(lru.Get(L"lru.0") == bitmaps[0], "LRU retains recently used lru.0");
+    Check(!lru.Get(L"lru.1"), "LRU evicts least-recently-used lru.1");
+    Check(lru.Get(L"lru.96") == extra, "LRU retains newly inserted lru.96");
+    // Prune drops uninstalled app IDs while keeping live ones.
+    std::vector<StartApp> liveApps;
+    liveApps.push_back({L"lru.0", L"App 0", L"Tools", {}, {}, -1});
+    liveApps.push_back({L"lru.96", L"App 96", L"Tools", {}, {}, -1});
+    lru.Prune(liveApps);
+    Check(lru.Size() == 2 && lru.Get(L"lru.0") == bitmaps[0] && lru.Get(L"lru.96") == extra,
+          "LRU Prune removes uninstalled IDs and retains live apps");
+
+    // 3. Cold CachedStartApps returns nullopt without Shell I/O.
+    Check(!CachedStartApps().has_value(), "CachedStartApps is empty before first ReadStartApps");
+
+    // 4. StartPage::Project hydrates cached icons immediately without queuing them in MissingIcons.
+    auto& shared = SharedStartIconCache();
+    shared.Clear();
+    const auto warmBmp = MakeBitmap(0xff22aa44u);
+    shared.Put(L"warm.0", warmBmp);
+    Check(CachedStartIcon(L"warm.0") == warmBmp, "CachedStartIcon reads from shared LRU cache");
+
+    StartPage page;
+    page.catalog.synced = true;
+    page.catalog.apps.push_back({L"warm.0", L"Warm App", L"Tools", {}, {}, 0});
+    page.catalog.apps.push_back({L"cold.1", L"Cold App", L"Tools", {}, {}, -1});
+    PanelAnchor anchor;
+    PanelView view;
+    view.page = Page::Start;
+    page.Project(anchor, view);
+    const std::size_t warmPinSlot = FindTile(view, page, L"warm.0", true);
+    const std::size_t warmAllSlot = FindTile(view, page, L"warm.0", false);
+    const std::size_t coldAllSlot = FindTile(view, page, L"cold.1", false);
+    Check(warmPinSlot != static_cast<std::size_t>(-1) && view.start[warmPinSlot].image == warmBmp,
+          "StartPage::Project hydrates cached icon on pinned tile immediately");
+    Check(warmAllSlot != static_cast<std::size_t>(-1) && view.start[warmAllSlot].image == warmBmp,
+          "StartPage::Project hydrates cached icon on all-apps tile immediately");
+    Check(coldAllSlot != static_cast<std::size_t>(-1) && !view.start[coldAllSlot].image,
+          "StartPage::Project leaves uncached icon empty for async load");
+    view.spots.clear();
+    view.spots.push_back({{Command::LaunchApp, static_cast<std::uint32_t>(warmPinSlot)}, {}});
+    view.spots.push_back({{Command::LaunchApp, static_cast<std::uint32_t>(warmAllSlot)}, {}});
+    view.spots.push_back({{Command::LaunchApp, static_cast<std::uint32_t>(coldAllSlot)}, {}});
+    const auto missing = page.MissingIcons(view);
+    Check(missing.size() == 1 && missing[0].second == L"cold.1",
+          "MissingIcons skips hydrated cached icons and only queues uncached apps");
+
+    // 5. ReplaceCatalog bumps generation, resets fetching, and re-hydrates by app ID across shifted indices.
+    const auto genBefore = page.CatalogGeneration();
+    StartCatalog shifted;
+    shifted.synced = true;
+    shifted.apps.push_back({L"new.0", L"New App", L"Tools", {}, {}, -1});
+    shifted.apps.push_back({L"warm.0", L"Warm App", L"Tools", {}, {}, 0});
+    page.ReplaceCatalog(std::move(shifted));
+    Check(page.CatalogGeneration() == genBefore + 1 && !page.fetching,
+          "ReplaceCatalog increments generation and clears fetching");
+    page.Project(anchor, view);
+    const std::size_t shiftedWarmSlot = FindTile(view, page, L"warm.0", false);
+    const std::size_t shiftedNewSlot = FindTile(view, page, L"new.0", false);
+    Check(shiftedWarmSlot != static_cast<std::size_t>(-1) && view.start[shiftedWarmSlot].image == warmBmp,
+          "ReplaceCatalog re-hydrates warm app icon by ID after index shift");
+    Check(shiftedNewSlot != static_cast<std::size_t>(-1) && !view.start[shiftedNewSlot].image,
+          "ReplaceCatalog does not reuse stale index icon for newly inserted app");
+    shared.Clear();
+}
 }  // namespace
 
 int main() {
@@ -760,6 +877,7 @@ int main() {
     TestLocalFileSearch();
     TestCategoryPreviewIconsAndEviction();
     TestIconBatchDedupLimitAndEviction();
+    TestStartCatalogEqualityAndLruHydration();
     if (failures) return 1;
     std::cout << "panel_start_test: passed\n";
     return 0;

@@ -40,6 +40,8 @@ fn visible_pixels(p: Pixels) -> Option<Arc<Pixels>> {
 // Only use the live process path. Extract once per registration, never from
 // tooltip text, Explorer registry hints or per-frame NIM_MODIFY callbacks.
 fn executable_icon(path: &str) -> Option<Arc<Pixels>> {
+    // Avoid opening UNC paths on the synchronous WM_COPYDATA path.
+    if !matches!(path.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\', ..]) { return None; }
     let wide: Vec<_> = path.encode_utf16().chain([0]).collect();
     let mut icon = HICON::default();
     unsafe {
@@ -105,7 +107,10 @@ impl Icon {
 
     /// Volume, network, battery and notifications, which Windows itself puts there.
     pub fn of_windows(&self) -> bool {
-        (0x7820_AE73..=0x7820_AE76).contains(&(self.guid as u32))
+        // GUIDs in the wire packet are little-endian Windows structs. A
+        // third-party GUID can share Data1 without belonging to this family.
+        (0x7820_AE73..=0x7820_AE76).contains(&(self.guid as u32)) &&
+            self.guid >> 32 == 0x9c5b_7db6_1ce4_c182_4229_23e3
     }
 
     pub(super) fn guid(&self) -> u128 {
@@ -198,8 +203,14 @@ impl Request {
     // Partial changes cannot tell us the callback, version or hidden state of
     // a missed registration. Ask the verified owner for its original ADD.
     pub(super) fn missing_owner(&self, accepted: bool, unreadable: bool) -> Option<(isize, u32)> {
-        ((unreadable || (!accepted && matches!(self.what, MODIFY | SETVERSION))) && self.hwnd != 0
-            && (self.flags & NIF_GUID.0 == 0 || self.guid == 0)).then_some((self.hwnd, self.uid))
+        if self.hwnd == 0 || !(unreadable || (!accepted && matches!(self.what, MODIFY | SETVERSION))) {
+            return None;
+        }
+        let key = (self.hwnd, self.uid);
+        if self.flags & NIF_GUID.0 != 0 && self.guid != 0 {
+            crate::tray_recovery::remember_guid(key, self.guid);
+        }
+        Some(key)
     }
 }
 
@@ -291,6 +302,19 @@ pub(super) fn apply(
     alert: impl FnOnce(&Icon),
     removed: impl FnOnce(&Icon),
 ) -> Option<bool> {
+    apply_with(list, r, image, alert, removed, |icon| {
+        if icon.live() { executable_icon(&icon.path) } else { None }
+    })
+}
+
+fn apply_with(
+    list: &mut Vec<Icon>,
+    r: &Request,
+    image: impl FnOnce(isize) -> Option<Pixels>,
+    alert: impl FnOnce(&Icon),
+    removed: impl FnOnce(&Icon),
+    fallback: impl FnOnce(&Icon) -> Option<Arc<Pixels>>,
+) -> Option<bool> {
     let by_guid = r.flags & NIF_GUID.0 != 0 && r.guid != 0;
     let guid = if by_guid { r.guid } else { 0 };
     let at = list.iter().position(|i| i.matches(guid, r.hwnd, r.uid));
@@ -320,12 +344,16 @@ pub(super) fn apply(
             // GUID-only updates intentionally omit the HWND. Never dispatch a stale
             // gesture to a re-registered icon, even if the OS recycled its HWND.
             if r.hwnd != 0 && (r.what == ADD || r.hwnd != o.hwnd || r.uid != o.uid) {
-                if is_qq(&o.path) { o.image = None; }
+                // Keep the last visible frame on repeat ADD from the same
+                // live owner, but never carry artwork onto a different app.
+                if o.hwnd != r.hwnd || !o.live() || is_qq(&o.path) { o.image = None; }
                 o.bind(r, by_guid);
                 o.blink = Blink::default();
                 if r.what == ADD {
                     o.version = 0;
                     o.callback = 0;
+                    o.hidden = false;
+                    o.tip.clear();
                 }
             }
             if r.flags & NIF_MESSAGE.0 != 0 {
@@ -356,6 +384,12 @@ pub(super) fn apply(
                         o.image = next;
                     }
                 }
+            }
+            // A first frame can be absent, unreadable or intentionally blank.
+            // Never feed the fallback into Blink or re-extract on animation.
+            if (before.token != o.token || before.hidden) && !o.hidden && !o.of_windows() &&
+                o.image.is_none() && !is_qq(&o.path) {
+                o.image = fallback(o);
             }
             // Keep the last visible artwork during blank frames. Internal
             // timing state must not invalidate the tray grid.
@@ -622,6 +656,63 @@ mod tests {
         assert!(list[0].available());
         assert_eq!((list[0].callback, list[0].tip.as_str()), (1234, "original"));
         assert_eq!(change.missing_owner(true, false), None);
+    }
+    #[test]
+    fn guid_misses_require_a_window_and_a_partial_or_unreadable_request() {
+        for what in [MODIFY, SETVERSION, ADD, DELETE] {
+            let mut r = parse(&wire(what, 0, NIF_GUID.0, "")).unwrap();
+            r.guid = 7;
+            let owner = Some((r.hwnd, 0));
+            assert_eq!(r.missing_owner(false, false), if matches!(what, MODIFY | SETVERSION) { owner } else { None });
+            assert_eq!(r.missing_owner(true, false), None);
+            if what == ADD { assert_eq!(r.missing_owner(true, true), owner); }
+            r.hwnd = 0;
+            assert_eq!(r.missing_owner(false, true), None);
+        }
+    }
+    #[test]
+    fn windows_icons_require_the_full_reserved_guid() {
+        for id in 0x7820_AE73..=0x7820_AE76 {
+            let mut icon = Icon { guid: 0x9c5b_7db6_1ce4_c182_4229_23e3_0000_0000 | id, ..Default::default() };
+            assert!(icon.of_windows());
+            icon.guid ^= 1 << 91;
+            assert!(!icon.of_windows());
+        }
+    }
+    #[test]
+    fn first_missing_frame_uses_fallback_until_real_frames_arrive() {
+        let frame = |value| Pixels { w: 1, h: 1, bgra: vec![value; 4] };
+        for (flags, handle, decoded) in [(0, 0, None), (NIF_ICON.0, 0, None),
+                (NIF_ICON.0, 42, None), (NIF_ICON.0, 42, Some(frame(0)))] {
+            let mut list = vec![];
+            let mut add = parse(&wire(ADD, 7, flags, "")).unwrap();
+            add.hicon = handle;
+            apply_with(&mut list, &add, |_| decoded, |_| panic!(), |_| panic!(), |_| Some(Arc::new(frame(64))));
+            assert!(list[0].available());
+            assert_eq!(list[0].image.as_deref(), Some(&frame(64)));
+            assert!(list[0].blink.current.is_none());
+            let change = parse(&wire(MODIFY, 7, NIF_ICON.0, "")).unwrap();
+            let mut alerts = 0;
+            for value in [255, 0, 255] {
+                list[0].blink.changed = Some(Instant::now() - Duration::from_millis(500));
+                apply_with(&mut list, &change, |_| Some(frame(value)), |_| alerts += 1, |_| panic!(), |_| panic!());
+                assert_eq!(list[0].image.as_deref(), Some(&frame(255)));
+            }
+            assert_eq!(alerts, 1);
+        }
+    }
+    #[test]
+    fn hidden_registration_defers_fallback_and_new_add_resets_visibility() {
+        let mut list = vec![];
+        let mut add = parse(&wire(ADD, 7, NIF_STATE.0, "")).unwrap();
+        add.mask = NIS_HIDDEN.0;
+        add.state = NIS_HIDDEN.0;
+        apply_with(&mut list, &add, |_| panic!(), |_| panic!(), |_| panic!(), |_| panic!());
+        assert!(list[0].hidden && !list[0].available());
+        let visible = parse(&wire(ADD, 7, 0, "")).unwrap();
+        let image = Arc::new(Pixels { w: 1, h: 1, bgra: vec![255; 4] });
+        apply_with(&mut list, &visible, |_| panic!(), |_| panic!(), |_| panic!(), |_| Some(image));
+        assert!(list[0].available());
     }
     #[test]
     fn blink_signals_once_and_rearms_after_a_pause() {

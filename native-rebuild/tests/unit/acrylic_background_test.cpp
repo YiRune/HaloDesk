@@ -3,6 +3,8 @@
 
 #include <objbase.h>
 
+#include <algorithm>
+#include <cmath>
 #include <iostream>
 
 namespace {
@@ -12,6 +14,62 @@ void Check(bool result, const char* message) {
     if (result) return;
     passed = false;
     std::cerr << message << '\n';
+}
+
+double WhiteContrast(std::uint32_t pixel) {
+    const auto linear = [pixel](unsigned shift) {
+        const double s = ((pixel >> shift) & 255) / 255.0;
+        return s <= .04045 ? s / 12.92 : std::pow((s + .055) / 1.055, 2.4);
+    };
+    return 1.05 / (.05 + .2126 * linear(16) + .7152 * linear(8) + .0722 * linear(0));
+}
+
+void CheckAcrylicFinish(std::uint32_t scope) {
+    const auto solid = [](std::uint32_t pixel) {
+        return PrepareAcrylicPreview({64, 64, std::vector<std::uint32_t>(64 * 64, pixel)});
+    };
+    const auto white = solid(0xffffffffu), warm = solid(0xffb08050u);
+    Check(white && warm, "prepare solid acrylic backdrops");
+    if (!white || !warm) return;
+    const auto render = [scope](const AcrylicPreviewBackdrop& backdrop, AcrylicSettings settings) {
+        SetAcrylicSettings(scope, &settings);
+        return RenderAcrylicPreview(backdrop, scope, {0, 0, 64, 64}, 0);
+    };
+    const auto pane = render(*white, {});
+    Check(pane.pixels.size() == 64 * 64, "render default acrylic over white");
+    if (pane.pixels.size() != 64 * 64) return;
+    double minimum = 21;
+    for (unsigned y = 1; y < 63; ++y)
+        for (unsigned x = 1; x < 63; ++x)
+            minimum = std::min(minimum, WhiteContrast(pane.pixels[y * 64 + x]));
+    Check(minimum >= 5.0, "default dark tint keeps white text readable across the interior, including grain");
+    Check(render(*white, {}).pixels == pane.pixels, "fresh wallpaper renders reproduce identical grain");
+
+    // Disable grain to measure the depth gradient and the one-pixel rim independently.
+    AcrylicSettings settings;
+    settings.grain = 0;
+    const auto smooth = render(*white, settings);
+    const auto green = [&](unsigned y) { return static_cast<int>((smooth.pixels.at(y * 64 + 32) >> 8) & 255); };
+    const int depth = green(8) - green(55);
+    Check(depth >= 5 && depth <= 16, "the bottom interior is slightly deeper on uniform white wallpaper");
+    const int topLift = green(0) - green(1), bottomLift = green(63) - green(62);
+    Check(topLift >= 18 && topLift <= 28 && bottomLift >= 5 && bottomLift <= 10 &&
+        green(0) > green(63), "a crisp white rim lights the top more than the bottom");
+
+    const auto colored = render(*warm, settings).pixels.at(32 * 64 + 32);
+    const int warmth = static_cast<int>((colored >> 16) & 255) - static_cast<int>(colored & 255);
+    Check(warmth >= 20 && warmth <= 26, "vibrancy preserves warm wallpaper through the cool tint");
+    settings.opacity = 100;
+    Check(render(*warm, settings).pixels.at(64 + 32) == 0xff203942u,
+        "full tint stays opaque even in the airy upper half");
+    settings.opacity = 0;
+    settings.grain = 100;
+    Check(render(*warm, settings).pixels == std::vector<std::uint32_t>(64 * 64, 0xffb08050u),
+        "zero tint preserves raw blurred colors without grain or rim");
+    const auto light = render(*white, {0x909090, 66, 60, 0}).pixels.at(32 * 64 + 32);
+    Check((light & 255) >= 181 && (light & 255) <= 182, "light tints skip the dark readability veil");
+    Check(render(*white, {0x406080, 50, 0, 0}).pixels.at(32 * 64 + 32) == 0x7f203040u,
+        "a blur-disabled preview uses the same premultiplied tint as a live pane");
 }
 }
 
@@ -49,6 +107,15 @@ int main() {
     Check(sample(tinted, 0, 0) == 0, "acrylic preserves transparent corners");
     const auto ring = paint(16);
     Check(sample(ring, 32, 32) == 0 && sample(ring, 32, 8) > 0, "annular acrylic preserves the center cutout");
+
+    WidgetBitmap scaledRing;
+    Check(canvas->Begin(64, 64, 192), "start double-DPI acrylic ring");
+    PaintAcrylic(*canvas, window, instance, {0, 0, 64, 64}, 32, nullptr, 16, 192);
+    Check(canvas->Finish(scaledRing), "finish double-DPI acrylic ring");
+    const auto ringPixel = [&](unsigned y) { return scaledRing.pixels.at(y * 128 + 64); };
+    Check(ringPixel(1) > ringPixel(2) && ringPixel(2) == 0x7f203040u &&
+        ringPixel(30) > ringPixel(29) && ringPixel(29) == ringPixel(2) && ringPixel(64) == 0,
+        "one DIP lights two pixels along both ring boundaries at double DPI");
 
     settings = {0x803020, 80, 0, 100};
     SetAcrylicSettings(instance, &settings);
@@ -95,6 +162,15 @@ int main() {
     Check(lowBlurred.pixels != blurred.pixels, "distinct blur values produce distinct full-res output");
     Check(((lowBlurred.pixels[64 * 128 + 56] >> 16) & 255) > ((blurred.pixels[64 * 128 + 56] >> 16) & 255),
         "low blur retains sharper edge than high blur");
+    const auto edgeRed = [&](unsigned blur) {
+        lowBlur.blur = blur;
+        SetAcrylicSettings(otherScope, &lowBlur);
+        const auto pixel = RenderAcrylicPreview(*previewBackdrop, otherScope, {60, 64, 61, 65}, 0);
+        return (pixel.pixels.at(0) >> 16) & 255;
+    };
+    const auto red60 = edgeRed(60), red70 = edgeRed(70), red80 = (midLeft >> 16) & 255;
+    Check(red60 > red80 && red70 == (red60 + red80) / 2, "an intermediate blur blends adjacent levels exactly");
+    CheckAcrylicFinish(otherScope);
     SetAcrylicSettings(otherScope, nullptr);
 
     // Switching blur back to 0 releases cached wallpaper atlases without error.

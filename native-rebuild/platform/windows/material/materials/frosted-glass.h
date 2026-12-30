@@ -39,8 +39,8 @@ float3 knownColor(float2 samplePoint, float3 fallback) {
   return lerp(fallback, tap.rgb / max(tap.a, 0.0001), saturate(tap.a));
 }
 
-// The wallpaper's colour around a point: a coarse mip level of the scene, read
-// over a 5 x 5 grid drawn part of the way towards the pane's middle, so a widget takes
+// Legacy tinted overlays only. Read the scene's coarse mip level over a
+// 5 x 5 grid drawn part of the way towards the pane's middle, so a widget takes
 // one colour and a long Dock still follows what lies behind it. Every distance
 // is in screen pixels. The scene texture follows the lens, so its size and
 // origin change while a Dock magnifies; a level or reach taken from that size
@@ -106,7 +106,7 @@ float islandCoverage(float2 p,float2 size,float shoulder,float radius,float caps
 float roundedPixelCoverage(float2 p, float2 halfSize, float radius, float distance) {
   // Actual coverage of one physical pixel, matching the shared liquid pane.
   // Work is limited to the boundary; no supersized offscreen surface.
-  [branch] if (abs(distance) >= 0.708) return distance < 0.0 ? 1.0 : 0.0;
+  if (abs(distance) >= 0.708) return distance < 0.0 ? 1.0 : 0.0;
   float coverage = 0.0;
   [unroll] for (int y = 0; y < 8; ++y) {
     [unroll] for (int x = 0; x < 8; ++x) {
@@ -118,7 +118,7 @@ float roundedPixelCoverage(float2 p, float2 halfSize, float radius, float distan
 }
 
 float annularPixelCoverage(float2 p, float innerRadius, float outerRadius, float distance) {
-  [branch] if (abs(distance) >= 0.708) return distance < 0.0 ? 1.0 : 0.0;
+  if (abs(distance) >= 0.708) return distance < 0.0 ? 1.0 : 0.0;
   float coverage = 0.0;
   [unroll] for (int y = 0; y < 8; ++y) {
     [unroll] for (int x = 0; x < 8; ++x) {
@@ -129,6 +129,21 @@ float annularPixelCoverage(float2 p, float innerRadius, float outerRadius, float
   }
   return coverage / 64.0;
 }
+// One separable binomial stencil on the captured scene's existing mip chain.
+// Keep premultiplied alpha until all 16 filtered samples have been combined.
+float4 blurredScene(float2 screenPoint, float stride) {
+  float level = log2(max(stride, 1.0));
+  float4 sum = 0.0;
+  static const float kernel[4] = {0.125, 0.375, 0.375, 0.125};
+  [unroll] for (int y = 0; y < 4; ++y) {
+    [unroll] for (int x = 0; x < 4; ++x) {
+      float2 tap = screenPoint + (float2(x, y) - 1.5) * stride;
+      sum += desktopTexture.SampleLevel(linearClamp, sampleUv(tap), level) * kernel[x] * kernel[y];
+    }
+  }
+  return sum;
+}
+
 // Smooth 54532c4 compose/glass.rs, shadow_pixels and Glass::style. Evaluate
 // the same distance field on the existing animated lens instead of allocating
 // another overlay, nine-grid surface or full-size CPU blur.
@@ -139,20 +154,9 @@ float4 launchpadGlass(float2 screenPoint, float2 p, float dpi, float inside, flo
   float wide = 1.0 - saturate(d / reach + 0.12);
   float tight = 1.0 - saturate(d / (reach * 0.22));
   float shadow = 0.65 * saturate(wide * wide * wide * 0.62 + tight * tight * 0.30);
-  [branch] if (mask <= 0.0) return float4(0, 0, 0, shadow);
+  if (mask <= 0.0) return float4(0, 0, 0, shadow);
 
-  // Mips already belong to the shared captured scene. A separable binomial
-  // stencil on a coarse mip keeps large panels at 16 filtered reads per pixel.
-  float stride = 16.0 * dpi;
-  float level = log2(stride);
-  float4 sum = 0.0;
-  static const float kernel[4] = {0.125, 0.375, 0.375, 0.125};
-  [unroll] for (int y = 0; y < 4; ++y) {
-    [unroll] for (int x = 0; x < 4; ++x) {
-      float2 tap = screenPoint + (float2(x, y) - 1.5) * stride;
-      sum += desktopTexture.SampleLevel(linearClamp, sampleUv(tap), level) * kernel[x] * kernel[y];
-    }
-  }
+  float4 sum = blurredScene(screenPoint, 16.0 * dpi);
   float3 rgb = sum.rgb / max(sum.a, 0.0001);
   float luma = dot(rgb, float3(0.213, 0.715, 0.072));
   float3 behind = lerp(readability.rgb, saturate(luma + 1.55 * (rgb - luma)), saturate(sum.a));
@@ -162,6 +166,47 @@ float4 launchpadGlass(float2 screenPoint, float2 p, float dpi, float inside, flo
   float rim = saturate(dpi + 0.5 - inside) * readability.w * lerp(1.0, 0.30, t);
   color = lerp(color, float3(1.0, 1.0, 1.0), rim);
   return float4(color * mask, mask + shadow * (1.0 - mask));
+}
+)" R"(
+float4 frostedPane(float2 screenPoint, float2 p, float dpi, float inside, float mask, float shadow) {
+  bool island = optical.y < -0.5;
+  float stride = lerp(4.0, 18.0, motion.y);
+  // Reach 10 DIP by 15% on the Dock and island without a jump or a flat
+  // section of the slider. Rejoin the ordinary curve before the 60% default.
+  if (island || optical.y >= 2.5)
+    stride = max(stride, 4.0 + 8.0 * motion.y / (motion.y + 0.05));
+  float4 sum = blurredScene(screenPoint, stride * dpi);
+  if (sum.a < 0.0001) return float4(0, 0, 0, 0);
+
+  static const float3 weights = float3(0.213, 0.715, 0.072);
+  float3 soft = sum.rgb / sum.a;
+  float luma = dot(soft, weights);
+  float3 chroma = soft - luma;
+  float3 behind = saturate(luma + lerp(1.15, 1.55, motion.x) * chroma);
+  float t = saturate(p.y / max(lensSize.y, 1.0) + 0.5);
+  float brightness = motion.z - 0.5;
+  bool lightForeground = readability.y >= 0.5;
+  float depth = island ? 0.04 : 0.0;
+  float3 base = lightForeground ? float3(0.068, 0.075, 0.087) : float3(0.965, 0.975, 0.990);
+  base += 0.04 * brightness - (lightForeground ? 0.02 : 0.04) * t;
+  base = saturate(base + 0.07 * motion.x * chroma);
+  float opacity = lightForeground ? 0.62 + 0.08 * t - 0.12 * brightness + depth
+                                  : 0.70 - 0.08 * t + 0.12 * brightness;
+  float3 color = lerp(behind, base, opacity);
+
+  // Compress highlights smoothly toward the ceiling, or shadows toward the
+  // floor by working in inverse RGB. Scale together to preserve hue.
+  float limit = lightForeground ? 0.40 + 0.08 * brightness - depth : 0.38 - 0.08 * brightness;
+  float3 shade = lightForeground ? color : 1.0 - color;
+  float intensity = dot(shade, weights);
+  float excess = max(intensity - (limit - 0.08), 0.0);
+  shade *= 1.0 - excess * excess / ((0.08 + excess) * max(intensity, 0.001));
+  color = lightForeground ? shade : 1.0 - shade;
+
+  float rim = saturate(dpi + 0.5 - inside) * (lightForeground ? 0.16 : 0.20) * lerp(1.0, 0.30, t);
+  color = lerp(color, float3(1.0, 1.0, 1.0), rim);
+  float alpha = mask * saturate(sum.a);
+  return float4(color * alpha, alpha + shadow * (1.0 - alpha));
 }
 
 float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
@@ -213,6 +258,10 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
   if(optical.y<-.5)shadow=0;
   if (optical.x > 0.0) shadow = 0.0;
   if (mask <= 0.0) return float4(0, 0, 0, shadow);
+  bool tinted = motion.w > 0.5;
+  [branch] if (pane && tinted)
+    return frostedPane(screenPoint, p, dpi, inside, mask, shadow);
+
   float edge = 1.0 - smoothstep(0.0, 6.5 * scale, inside);
   float2 samplePoint = pane ? screenPoint : screenPoint + direction * edge * 2.8 * scale;
   // Contiguous bilinear Gaussian taps prevent fine desktop detail from
@@ -225,7 +274,6 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
   // motion carries the three controls of 磨砂玻璃 (pick-up, blur, brightness)
   // and 1; all zero for the overlays of a liquid glass, which keep the
   // earlier frost.
-  bool tinted = motion.w > 0.5;
   if (tinted) spread = max(spread, lerp(1.0, 6.0, motion.y));
   static const float weights[9] = {0.0474670, 0.0894924, 0.1388139, 0.1771513, 0.0941508,
       0.1771513, 0.1388139, 0.0894924, 0.0474670};
@@ -243,7 +291,6 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
   }
   if (sum.a < 0.0001) return float4(0, 0, 0, 0);
   float3 soft = sum.rgb / sum.a;
-  if (tinted) soft = frostTone(soft, ambientColor(screenPoint, soft), motion.xyz);
   if (pane) {
     // Two frost families:
     //  - profiles 0-2 (desktop widgets, calendar editors, their inner panels and
@@ -254,7 +301,7 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
     float paneBorder = 1.0 - smoothstep(0.0, 1.25 * dpi, inside);
     float3 color;
     [branch] if (optical.y >= 2.5) {
-      color = tinted ? soft * 0.92 : soft * 0.486 + 0.045;
+      color = soft * 0.486 + 0.045;
       float sheen = (1.0 - smoothstep(0.0, 14.0 * dpi, p.y + lensSize.y * 0.5)) * 0.05;
       color += sheen;
       color = lerp(color, float3(1.0, 1.0, 1.0), paneBorder * 0.28);
@@ -263,16 +310,13 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
     } else {
       // Scale the backdrop, never add to it: an additive lift compresses the
       // channel differences and turns a blue wallpaper into neutral grey.
-      color = tinted ? soft : soft * 0.58;
+      color = soft * 0.58;
     }
-    // 磨砂玻璃: a touch lighter towards the top, and a thin bright rim that is
-    // strongest along the top edge.
-    float topness = saturate(0.5 - p.y / max(lensSize.y, 1.0));
-    if (tinted) color *= 0.97 + 0.06 * topness;
-    color = lerp(color, float3(1.0, 1.0, 1.0), paneBorder * (tinted ? 0.20 + 0.16 * topness : 0.10));
+    color = lerp(color, float3(1.0, 1.0, 1.0), paneBorder * 0.10);
     float alpha = mask * saturate(sum.a);
     return float4(saturate(color) * alpha, alpha + shadow * (1.0 - alpha));
   }
+  if (tinted) soft = frostTone(soft, ambientColor(screenPoint, soft), motion.xyz);
   // Profile 3 (Dock, launchpad): no colour fringe or lower shade band at the rim.
   float softEdge = step(2.5, optical.y);
   float2 dispersion = direction * (0.65 * scale * edge) * (1.0 - 0.85 * softEdge);

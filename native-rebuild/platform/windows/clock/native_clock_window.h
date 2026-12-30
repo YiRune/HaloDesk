@@ -4,7 +4,7 @@
 #include "core/widget/widget_registry.h"
 #include "platform/windows/clock/clock_renderer.h"
 #include "platform/windows/material/widget_material_runtime.h"
-#include "platform/windows/widget_ui/layered_surface.h"
+#include "platform/windows/widget_ui/desktop_display_host.h"
 #include "platform/windows/widget_ui/widget_snap_controller.h"
 #include "platform/windows/widget_ui/widget_canvas.h"
 #include <windows.h>
@@ -63,7 +63,7 @@ private:
     clock::Appearance appearance_;
     std::unique_ptr<ClockRenderer> renderer_;
     ClockBitmap bitmap_;
-    LayeredSurface surface_;
+    DesktopWidgetDisplay display_;
     std::unique_ptr<WidgetCanvas> acrylicCanvas_;
     WidgetBitmap acrylicBackground_;
     std::uint32_t glassScope_ = 12;  // glass_scope::Clock

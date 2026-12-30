@@ -1192,9 +1192,9 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
                 ? tray_chevron::WindowOwnerPid(visible) == req.preferredPid : !search.multipleQQ)) &&
             ActivateTargetWindow(visible, req.source)) return;
 
+        POINT point{};
+        GetCursorPos(&point);
         if (req.source == "qq") {
-            POINT point{};
-            GetCursorPos(&point);
             const auto wakeResult = qq_wake::hosts.Wake(req.preferredPid, point);
             if (wakeResult == qq_wake::Result::Dispatched) {
                 ObserveQQWake(req.preferredPid ? req.preferredPid : (search.multipleQQ ? 0 : search.firstQQ));
@@ -1206,7 +1206,16 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
                     ? "open-app-qq-tray-delivery-failed" : "open-app-qq-tray-skipped");
                 return;
             }
+        } else if (req.source == "wechat") {
+            const auto result = qq_wake::hosts.WakeWeChat(req.preferredPid, point);
+            if (result != qq_wake::Result::Missing) {
+                diag::Log("island-notifications", result == qq_wake::Result::Dispatched
+                    ? "open-app-wechat-tray-dispatched" : result == qq_wake::Result::DeliveryFailed
+                    ? "open-app-wechat-tray-delivery-failed" : "open-app-wechat-tray-skipped");
+                return;
+            }
         }
+        if (stopped.load()) return;
 
         // 2. When WeChat/QQ is hidden in the system tray, wake via its native
         //    tray icon (UIA Invoke) so Qt/Electron runs its own restore + input-surface

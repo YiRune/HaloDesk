@@ -5,77 +5,45 @@ import { escapeHTML as h } from "./dom.js";
 import { t } from "./localization.js";
 import { HALODESK_LOGO, hdIcon } from "./halodesk-icons.js";
 
-export const WHATS_NEW_VERSION = "2.5.0";
+export const WHATS_NEW_VERSION = "2.5.1";
 const STORAGE_KEY = "halodesk.seenWhatsNewVersion";
 
 const RELEASES = [
   {
-    version: "v2.5.0",
+    version: "v2.5.1",
     badge: () => t("新版本", "New"),
-    title: () => t("灵动岛、通知与设置体验升级", "A new look for Dynamic Island, notifications and settings"),
+    title: () => t("全组件 Smooth 材质与零闪烁桌面体验升级", "Smooth materials across every card and flicker-free desktop layering"),
     items: [
       {
-        icon: "notifications",
-        title: () => t("选择通知出现的位置", "Choose where alerts appear"),
+        icon: "beauty",
+        title: () => t("全组件 Smooth 磨砂玻璃与亚克力升级", "Upgraded Smooth frosted glass and acrylic"),
         desc: () => t(
-          "设置 → 通知与提醒 → 系统通知与展示。默认在本机接管 Windows 通知，按「智能分流」展示，也可选「优先灵动岛」或「优先 Smooth 气泡」。关闭接管即可恢复原来的系统提示音设置。",
-          "Settings → Notifications & Reminders → System notifications and display. Local handling is on by default. Keep Smart split or choose Prefer Dynamic Island or Prefer Smooth bubbles. Turn handling off to restore your Windows sound settings."
+          "全部 14 个组件与灵动岛同步升级：磨砂玻璃改用 16 次粗 mip 柔焦与烟熏高可读遮罩，更省显卡且纯白背景下白字清晰；亚克力新增高饱和壁纸柔焦、纵向景深渐变与顶部 1px 高光边。",
+          "All 14 components and Dynamic Island share the new look: frosted glass uses a lighter 16-tap blur with a smoked contrast veil so white text stays crisp over bright windows, while acrylic adds vibrant wallpaper blur, depth tinting and a subtle top rim."
+        ),
+      },
+      {
+        icon: "monitor",
+        title: () => t("独立呈现线程，Win+D 稳态不闪", "Dedicated display host for flicker-free Win+D"),
+        desc: () => t(
+          "全部桌面组件、Dock 与玻璃材质层由独立轻量呈现线程与桌面宿主协同跟随，从应用返回桌面或空桌面按 Win+D 均保持稳定可见，主界面与热键零阻塞。",
+          "Desktop widgets, the Dock and glass surfaces now present on a lightweight dedicated display host bound to the desktop layer so Win+D stays steady from apps or an empty desktop without blocking the main UI."
         ),
       },
       {
         icon: "controlCenter",
-        title: () => t("在控制中心首页整理后台应用", "Organize background apps on the home page"),
+        title: () => t("Smooth 开始菜单图标缓存秒开", "Instant Start menu icon reopen"),
         desc: () => t(
-          "设置 → 控制中心 → 面板与托盘。默认内嵌两行托盘图标，滚轮平滑滚动，拖动排序，保留未读红点并自动隐藏 Dock 的 ^。关闭内嵌可用独立后台页，也可切回 Windows 托盘。两项新开关都保留已保存的关闭选择。",
-          "Settings → Control Center → Panel and tray. Two rows of icons appear by default. Scroll with spring motion or drag to reorder. Unread dots remain and the Dock chevron hides. Turn embedding off for a separate page or select Windows tray. Both new switches respect saved opt-outs."
-        ),
-      },
-      {
-        icon: "dynamicIsland",
-        title: () => t("滚轮翻看智能堆叠", "Scroll through Smart Stack"),
-        desc: () => t(
-          "设置 → 灵动岛 → 组件与样式。用滚轮翻看自适应双栏卡片。移到屏幕顶缘唤起，移开后连贯收回。专注计时可暂停、继续，也可单独取消。",
-          "Settings → Dynamic Island → Widgets and styles. Scroll through adaptive two-column cards. Move to the top edge to reveal the island and away to retract it smoothly. Pause or resume a focus timer, or cancel it with a separate control."
-        ),
-      },
-      {
-        icon: "music",
-        title: () => t("音乐极光与卡片外观", "Album colors and card styles"),
-        desc: () => t(
-          "在「组件与样式」选 Modern（默认）或 Vinyl，拖动进度、切换音源，极光随封面变色。在「灵动岛 → 外观与屏幕」选流光（默认）、素雅或无，或拖动尺寸滑杆在 75%–150% 间调整。三档预设为 86%、120%（默认）和 140%。",
-          "Under Widgets and styles, choose Modern (default) or Vinyl. Seek, switch sources and watch the glow follow album colors. In Dynamic Island → Appearance and display, choose Aurora (default), Subtle or None. Slide from 75% to 150% or pick 86%, 120% (default) or 140%."
-        ),
-      },
-      {
-        icon: "clock",
-        title: () => t("从气泡到时钟页", "From bubbles to the clock page"),
-        desc: () => t(
-          "320 DIP 宽的气泡显示应用图标和圆形发送者头像，连发时计数轻弹。灵动岛和时钟页同步显示来源图标，点开后自动标记已读并清除对应记录。大小写提醒和播放弹出已移至「通知与提醒 → 键盘与播放」。",
-          "The 320 DIP bubble shows app icons and round sender photos when available. The count pulses for bursts. The island and clock page show source icons too. Open an alert to mark it read and clear it across views. Find Caps Lock and playback pop-ups in Notifications & Reminders → Keyboard and playback."
-        ),
-      },
-      {
-        icon: "taskbar",
-        title: () => t("从状态胶囊打开控制中心", "Open Control Center from the status capsule"),
-        desc: () => t(
-          "设置 → 控制中心 → 状态胶囊。选择要显示的状态项。打开时钟页可拖动播放进度、切换音源。控制中心的页面和列表采用统一的轻量 GPU 弹簧动效。",
-          "Settings → Control Center → Status capsule. Choose visible indicators. On the clock page, drag to seek or switch media sources. Pages and lists share lightweight GPU spring animations."
-        ),
-      },
-      {
-        icon: "search",
-        title: () => t("按 Ctrl+K 搜索 750 多项设置", "Search 750+ settings with Ctrl+K"),
-        desc: () => t(
-          "任意设置页顶栏均可用简体中文、繁体中文或英文搜索，选择结果直接聚焦控件。八项侧栏单列「控制中心」和「通知与提醒」。托盘说明随 16 种组合实时变化，高级材质参数默认折叠，窄窗自动重排。",
-          "Use the top bar on any settings page to search in Simplified Chinese, Traditional Chinese or English. Select a result to focus it. The eight-section sidebar includes Control Center and Notifications & Reminders. Hints explain 16 tray combinations. Advanced material options start collapsed and layouts adapt to narrow windows."
+          "开始菜单新增 96 项有界 LRU 图标缓存与首帧热目录直出，反复打开瞬间显示已缓存图标，不再闪烁重载；应用列表变动时自动更新并清理。",
+          "Smooth Start now keeps a bounded 96-icon LRU cache and renders warm catalogs on frame one so reopening Start shows icons immediately without reloading, while still refreshing automatically when apps change."
         ),
       },
       {
         icon: "dock",
-        title: () => t("电池供电与多屏缩放", "Battery power and mixed-DPI displays"),
+        title: () => t("Dock 固定区与运行区高对比分隔线", "High-contrast Dock section divider"),
         desc: () => t(
-          "电池供电和节能模式下，Dock 动画更流畅。跨屏切换时，开始菜单、控制中心、启动台、Dock、灵动岛和桌面组件会按目标屏幕的缩放比例调整。",
-          "Dock animations run more smoothly on battery and in Energy Saver. Start, Control Center, Launchpad, the Dock, Dynamic Island and desktop widgets adapt to the target display’s scale as you switch screens."
+          "固定区与运行区之间的分隔线升级为双层对比描边，在无材质模式下覆盖纯白网页或浅色窗口时同样一眼清晰。",
+          "The divider between pinned and running Dock apps now uses a subtle dual-tone stroke so it stays clear over bright white windows even with No material enabled."
         ),
       },
     ],

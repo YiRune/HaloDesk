@@ -8,10 +8,91 @@
 #include <string>
 #include <vector>
 using namespace lume::platform::windows;
+namespace lume::platform::windows::direct_write_edit::internal {
+bool Attach(HWND,void (*)(HWND,LPARAM,std::wstring&,std::wstring&,LONG&));
+}
 namespace {
 int failures=0;
 void Check(bool ok,const char* label){if(!ok){++failures;std::cerr<<"FAIL "<<label<<'\n';}}
 std::wstring Text(HWND w){std::wstring s(static_cast<size_t>(GetWindowTextLengthW(w))+1,L'\0');s.resize(static_cast<size_t>(GetWindowTextW(w,s.data(),static_cast<int>(s.size()))));return s;}
+#ifndef DIRECT_WRITE_EDIT_BASELINE
+WNDPROC nativeEdit=nullptr;
+LPARAM contextFlags=0;
+int forwarded=0;
+LRESULT CALLBACK ObserveEdit(HWND hwnd,UINT msg,WPARAM w,LPARAM l){
+    if(msg==WM_IME_SETCONTEXT){contextFlags=l;return 1;}
+    if(msg==WM_IME_STARTCOMPOSITION||msg==WM_IME_COMPOSITION||msg==WM_IME_ENDCOMPOSITION)++forwarded;
+    return CallWindowProcW(nativeEdit,hwnd,msg,w,l);
+}
+std::wstring pending,committed;
+LONG cursor=-1;
+void ReadIme(HWND,LPARAM flags,std::wstring& result,std::wstring& preedit,LONG& at){
+    if(flags&GCS_RESULTSTR)result=committed;
+    if(flags&GCS_COMPSTR)preedit=pending;
+    at=cursor;
+}
+void CheckComposition(HWND owner){
+    const HWND edit=CreateWindowExW(0,L"EDIT",L"AoldB",WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL,
+        0,0,260,34,owner,nullptr,GetModuleHandleW(nullptr),nullptr);
+    nativeEdit=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(edit,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(ObserveEdit)));
+    SetFocus(edit);
+    contextFlags=0;
+    Check(direct_write_edit::internal::Attach(edit,ReadIme),"attach focused edit with deterministic IME");
+    constexpr LPARAM visible=ISC_SHOWUIALLCANDIDATEWINDOW|ISC_SHOWUIGUIDELINE;
+    Check(contextFlags==visible,"late attach hides composition only");
+    SendMessageW(edit,WM_IME_SETCONTEXT,FALSE,ISC_SHOWUIALL);
+    Check(contextFlags==ISC_SHOWUIALL,"deactivation flags unchanged");
+    SendMessageW(edit,WM_IME_SETCONTEXT,TRUE,ISC_SHOWUICOMPOSITIONWINDOW|2);
+    Check(contextFlags==2,"activation preserves requested candidate list");
+    const auto displayed=[edit]{
+        wchar_t line[64]{};
+        *reinterpret_cast<WORD*>(line)=63;
+        const auto size=SendMessageW(edit,EM_GETLINE,0,reinterpret_cast<LPARAM>(line));
+        return std::wstring(line,static_cast<size_t>(size));
+    };
+    SendMessageW(edit,EM_SETSEL,1,4);
+    SendMessageW(edit,WM_IME_STARTCOMPOSITION,0,0);
+    pending=L"ni";
+    SendMessageW(edit,WM_IME_COMPOSITION,0,GCS_COMPSTR);
+    SendMessageW(edit,WM_IME_COMPOSITION,0,GCS_COMPSTR);
+    Check(displayed()==L"AniB"&&Text(edit)==L"AoldB","repeated preedit previews selection once");
+    const auto end=SendMessageW(edit,EM_POSFROMCHAR,4,0);
+    cursor=1;
+    SendMessageW(edit,WM_IME_COMPOSITION,0,GCS_CURSORPOS);
+    Check(GET_X_LPARAM(SendMessageW(edit,EM_POSFROMCHAR,4,0))<GET_X_LPARAM(end),"cursor-only composition update");
+    pending=L"n";
+    SendMessageW(edit,WM_IME_COMPOSITION,0,GCS_COMPSTR);
+    Check(displayed()==L"AnB"&&Text(edit)==L"AoldB","preedit backspace leaves native text alone");
+    SendMessageW(edit,WM_IME_COMPOSITION,0,0);
+    Check(displayed()==L"AoldB"&&SendMessageW(edit,EM_GETSEL,0,0)==MAKELONG(1,4),"cancel restores selected text");
+    committed=L"你";pending=L"hao";
+    SendMessageW(edit,WM_IME_COMPOSITION,0,GCS_RESULTSTR|GCS_COMPSTR);
+    Check(Text(edit)==L"A你B"&&displayed()==L"A你haoB","partial result replaces selection before next preedit");
+    committed=L"好";
+    SendMessageW(edit,WM_IME_COMPOSITION,0,GCS_RESULTSTR);
+    SendMessageW(edit,WM_IME_ENDCOMPOSITION,0,0);
+    Check(Text(edit)==L"A你好B"&&displayed()==Text(edit)&&forwarded==0,"commit once without native composition");
+    SendMessageW(edit,WM_CHAR,VK_BACK,1);
+    Check(Text(edit)==L"A你B","normal backspace after commit");
+    SetWindowTextW(edit,L"ni");
+    SendMessageW(edit,EM_SETSEL,0,0);
+    SendMessageW(edit,WM_IME_STARTCOMPOSITION,0,0);
+    pending=L"ni";
+    SendMessageW(edit,WM_IME_COMPOSITION,0,GCS_COMPSTR);
+    Check(displayed()==L"nini"&&Text(edit)==L"ni","identical committed suffix is independent of preedit");
+    SendMessageW(edit,WM_IME_ENDCOMPOSITION,0,0);
+    Check(displayed()==L"ni","cancel removes only preedit");
+    SendMessageW(edit,EM_SETSEL,0,2);
+    committed=L"你好";
+    SendMessageW(edit,WM_IME_COMPOSITION,0,GCS_RESULTSTR);
+    Check(Text(edit)==L"你好"&&SendMessageW(edit,WM_UNDO,0,0)&&Text(edit)==L"ni",
+          "result without a start message is a single undoable edit");
+    SendMessageW(edit,EM_SETREADONLY,TRUE,0);
+    SendMessageW(edit,WM_IME_COMPOSITION,0,GCS_RESULTSTR);
+    Check(Text(edit)==L"ni","IME commit respects read-only edits");
+    DestroyWindow(edit);
+}
+#endif
 struct Dib {
     HDC dc=CreateCompatibleDC(nullptr);HBITMAP bitmap=nullptr;HGDIOBJ old=nullptr;std::uint32_t* pixels=nullptr;int width,height;
     Dib(int w,int h):width(w),height(h){BITMAPINFO b{};b.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);b.bmiHeader.biWidth=w;b.bmiHeader.biHeight=-h;b.bmiHeader.biPlanes=1;b.bmiHeader.biBitCount=32;void* p=nullptr;bitmap=CreateDIBSection(dc,&b,DIB_RGB_COLORS,&p,nullptr,0);pixels=static_cast<std::uint32_t*>(p);old=SelectObject(dc,bitmap);}
@@ -84,6 +165,9 @@ int main(){
     INITCOMMONCONTROLSEX init{sizeof(init),ICC_STANDARD_CLASSES};InitCommonControlsEx(&init);
     WNDCLASSW wc{};wc.lpfnWndProc=Parent;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"LumeDirectWriteEditTest";RegisterClassW(&wc);
     const auto owner=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,wc.lpszClassName,L"",WS_POPUP|WS_VISIBLE,-32000,-32000,900,600,nullptr,nullptr,wc.hInstance,nullptr);
+#ifndef DIRECT_WRITE_EDIT_BASELINE
+    CheckComposition(owner);
+#endif
     for(const int dpi:{96,120,144,192}){
         const int width=MulDiv(260,dpi,96),height=MulDiv(34,dpi,96);
     const auto font=CreateFontW(-MulDiv(17,dpi,96),0,0,0,400,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");

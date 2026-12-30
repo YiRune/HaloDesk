@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MONITORINF
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_MAPPED, PAGE_READWRITE};
-use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId, OpenProcess, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::Shell::{SHLockShared, SHUnlockShared, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETTASKBARPOS};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -112,22 +112,102 @@ impl Drop for ClassGuard {
 
 thread_local!(static HOST: RefCell<Option<Arc<Shared>>> = const { RefCell::new(None) });
 
-fn explorer() -> Option<HWND> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Explorer {
+    shell: HWND,
+    bar: HWND,
+    pid: u32,
+}
+
+fn explorer() -> Option<Explorer> {
     // Only the primary taskbar belonging to the current shell can be a relay
     // target. Never relay to another proxy, another desktop or this process.
     unsafe {
         let mut shell = 0;
-        GetWindowThreadProcessId(GetShellWindow(), Some(&mut shell));
+        let desktop = GetShellWindow();
+        GetWindowThreadProcessId(desktop, Some(&mut shell));
         if shell == 0 || shell == GetCurrentProcessId() { return None; }
         let mut prev = None;
         while let Ok(h) = FindWindowExW(None, prev, w!("Shell_TrayWnd"), None) {
             let mut pid = 0;
             GetWindowThreadProcessId(h, Some(&mut pid));
-            if pid == shell { return Some(h); }
+            if pid == shell { return Some(Explorer { shell: desktop, bar: h, pid }); }
             prev = Some(h);
         }
         None
     }
+}
+
+const CLASSIC_GRACE: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+struct Readiness {
+    classic: Option<(Explorer, Instant)>,
+}
+
+impl Readiness {
+    fn observe(&mut self, candidate: Option<Explorer>, win11: bool, bridge: bool,
+               notify: bool, now: Instant) -> Option<Explorer> {
+        let Some(bar) = candidate.filter(|_| win11 && !bridge) else {
+            self.classic = None;
+            return candidate;
+        };
+        if !notify {
+            self.classic = None;
+            return None;
+        }
+        if self.classic.is_none_or(|(old, _)| old != bar) {
+            self.classic = Some((bar, now));
+        }
+        self.classic.filter(|(_, since)| now.duration_since(*since) >= CLASSIC_GRACE).map(|(bar, _)| bar)
+    }
+}
+
+fn windows_11() -> bool {
+    // OSVERSIONINFOW (five DWORDs followed by 128 WCHARs). RtlGetVersion
+    // reads the actual build even if the embedding executable has no manifest.
+    #[link(name = "ntdll")]
+    extern "system" { fn RtlGetVersion(version: *mut u32) -> i32; }
+    let mut version = [0u32; 69];
+    version[0] = std::mem::size_of_val(&version) as u32;
+    unsafe { RtlGetVersion(version.as_mut_ptr()) != 0 || version[3] >= 22000 }
+}
+
+fn explorer_ready(wait: &mut Readiness, win11: bool) -> Option<Explorer> {
+    #[derive(Default)]
+    struct Children { pid: u32, bridge: bool, notify: bool }
+    unsafe extern "system" fn inspect(h: HWND, data: LPARAM) -> BOOL {
+        let found = unsafe { &mut *(data.0 as *mut Children) };
+        if window_pid(h.0 as isize) == found.pid {
+            let mut name = [0; 96];
+            let len = unsafe { GetClassNameW(h, &mut name) } as usize;
+            let name = &name[..len];
+            found.bridge |= name == unsafe { w!("Windows.UI.Composition.DesktopWindowContentBridge").as_wide() };
+            found.notify |= name == unsafe { w!("TrayNotifyWnd").as_wide() };
+        }
+        (!found.bridge).into()
+    }
+    let candidate = explorer().filter(|e| taskbar_rect(e.bar).is_some()
+        && !unsafe { GetPropW(e.bar, w!("TaskbandHWND")) }.is_invalid());
+    let mut found = Children::default();
+    if let Some(e) = candidate.filter(|_| win11) {
+        found.pid = e.pid;
+        unsafe { let _ = EnumChildWindows(Some(e.bar), Some(inspect), LPARAM(&mut found as *mut _ as isize)); }
+    }
+    wait.observe(candidate, win11, found.bridge, found.notify, Instant::now())
+}
+
+// Never redirect a packet addressed to an old receiver into a booting shell.
+thread_local!(static ATTACHED: Cell<Option<Explorer>> = const { Cell::new(None) });
+fn same_route(attached: Explorer, current: Option<Explorer>) -> bool {
+    current == Some(attached)
+}
+
+fn relay_target() -> Option<HWND> {
+    let e = ATTACHED.get()?;
+    if same_route(e, explorer()) { return Some(e.bar); }
+    invalidate_route();
+    None
 }
 
 // A taskbar and an icon have different geometry. Some owners cache the
@@ -195,7 +275,7 @@ fn write_bar_reply(bytes: &[u8], r: RECT, edge: u32) -> bool {
 }
 
 fn reply_taskbar_position(bytes: &[u8]) -> bool {
-    let Some(r) = explorer().and_then(taskbar_rect) else { return false; };
+    let Some(r) = relay_target().and_then(taskbar_rect) else { return false; };
     let mut screen = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     unsafe {
         let monitor = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
@@ -205,7 +285,7 @@ fn reply_taskbar_position(bytes: &[u8]) -> bool {
 }
 
 fn forward_timeout(m: u32, w: WPARAM, l: LPARAM, timeout_ms: u32) -> LRESULT {
-    let Some(h) = explorer() else { return LRESULT(0) };
+    let Some(h) = relay_target() else { return LRESULT(0) };
     let mut out = 0usize;
     unsafe {
         let _ = SendMessageTimeoutW(
@@ -224,7 +304,7 @@ fn forward(m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
 unsafe fn lend_tasks(h: HWND) {
     const NAME: PCWSTR = w!("TaskbandHWND");
     unsafe {
-        let real = explorer().map(|e| GetPropW(e, NAME)).unwrap_or_default();
+        let real = relay_target().map(|e| GetPropW(e, NAME)).unwrap_or_default();
         if real == GetPropW(h, NAME) {
             return;
         }
@@ -241,10 +321,10 @@ fn window_pid(h: isize) -> u32 {
     pid
 }
 
-fn maintain_route(h: HWND, state: &Arc<Shared>, announced: &mut Option<HWND>, initial: bool) {
+fn maintain_route(h: HWND, state: &Arc<Shared>, announced: &mut bool, initial: bool) {
     unsafe {
         if !initial { lend_tasks(h); }
-        let real = explorer();
+        let real = relay_target();
         let in_front = FindWindowW(w!("Shell_TrayWnd"), None).ok() == Some(h);
         if !initial && !state.stopping.load(Ordering::Acquire) {
             let bar = real.map_or(0, |e| e.0 as isize);
@@ -268,7 +348,7 @@ fn maintain_route(h: HWND, state: &Arc<Shared>, announced: &mut Option<HWND>, in
                 }
             }
         }
-        let Some(real) = real else { *announced = None; return };
+        let Some(real) = real else { return };
         sync_taskbar_rect(h, real);
         if FindWindowW(w!("Shell_TrayWnd"), None).ok() == Some(real) {
             state.recovery().route_changed();
@@ -277,10 +357,10 @@ fn maintain_route(h: HWND, state: &Arc<Shared>, announced: &mut Option<HWND>, in
         if state.stopping.load(Ordering::Acquire) || FindWindowW(w!("Shell_TrayWnd"), None).ok() != Some(h) {
             return;
         }
-        if *announced != Some(real) {
+        if !*announced {
             let msg = RegisterWindowMessageW(w!("TaskbarCreated"));
             if msg != 0 && SendNotifyMessageW(HWND_BROADCAST, msg, WPARAM(0), LPARAM(0)).is_ok() {
-                *announced = Some(real);
+                *announced = true;
                 state.recovery().route_changed();
             }
         }
@@ -335,16 +415,7 @@ fn program_members(icons: &[Icon]) -> Vec<(u32, String)> {
 
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
-        let (stopping, stop_msg) = HOST.with_borrow(|state| match state.as_ref() {
-            Some(s) => (s.stopping.load(Ordering::Acquire), s.stop_msg),
-            None => (true, 0),
-        });
-        if stop_msg != 0 && m == stop_msg && stopping {
-            let _ = KillTimer(Some(h), RAISE);
-            let _ = RemovePropW(h, w!("TaskbandHWND"));
-            let _ = DestroyWindow(h);
-            return LRESULT(0);
-        }
+        let stopping = HOST.with_borrow(|s| s.as_ref().is_none_or(|s| s.stopping.load(Ordering::Acquire)));
         match m {
             WM_COPYDATA if l.0 != 0 => {
                 let c = &*(l.0 as *const COPYDATASTRUCT);
@@ -431,48 +502,17 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 let through = forward(m, w, l);
                 if applied.is_some() { LRESULT(1) } else { through }
             }
-            WM_TIMER if w.0 == RAISE => {
-                if stopping {
-                    let _ = KillTimer(Some(h), RAISE);
-                    return LRESULT(0);
-                }
-                HOST.with_borrow(|state| {
-                    if let Some(shared) = state {
-                        if shared.stopping.load(Ordering::Acquire) {
-                            return;
-                        }
-                        let (changed, programs_changed) = {
-                            let mut icons = shared.icons();
-                            let n = icons.len();
-                            let mut lost = Vec::new();
-                            icons.retain(|icon| {
-                                let live = icon.live();
-                                if !live && !icon.of_windows() && !icon.path.is_empty() { lost.push(icon.pid); }
-                                live
-                            });
-                            let mut anchor = shared.anchor();
-                            if anchor.as_ref().is_some_and(|a| !icons.iter().any(|i| a.matches_icon(i))) {
-                                *anchor = None;
-                            }
-                            (n != icons.len(), lost.iter().any(|pid| !icons.iter().any(|i| i.pid == *pid && !i.of_windows())))
-                        };
-                        if programs_changed { shared.programs_changed(); }
-                        if changed { shared.changed(); }
-                    }
-                });
-                LRESULT(0)
-            }
             WM_CLOSE => LRESULT(0),
             WM_DESTROY => {
-                let _ = KillTimer(Some(h), RAISE);
                 let _ = RemovePropW(h, w!("TaskbandHWND"));
-                PostQuitMessage(0);
                 LRESULT(0)
             }
             // Explorer sends 0x574 while starting its taskbar; forwarding it synchronously
             // causes Explorer to re-enter startup inside our send. Post it instead.
-            WM_USER..=0xbfff if m == START_TASKBAR => {
-                if let Some(real) = explorer() {
+            // Forward shell menu/accelerator commands without relaying child
+            // notifications or opening the entire WM_USER range through UIPI.
+            START_TASKBAR | WM_COMMAND if m == START_TASKBAR || (l.0 == 0 && w.0 >> 16 <= 1) => {
+                if let Some(real) = relay_target() {
                     let _ = PostMessageW(Some(real), m, w, l);
                 }
                 LRESULT(0)
@@ -484,6 +524,98 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             ),
             _ => DefWindowProcW(h, m, w, l),
         }
+    }
+}
+
+fn prune(shared: &Shared) {
+    let (changed, programs_changed) = {
+        let mut icons = shared.icons();
+        let n = icons.len();
+        let mut lost = Vec::new();
+        icons.retain(|icon| {
+            let live = icon.live();
+            if !live && !icon.of_windows() && !icon.path.is_empty() { lost.push(icon.pid); }
+            live
+        });
+        let mut anchor = shared.anchor();
+        if anchor.as_ref().is_some_and(|a| !icons.iter().any(|i| a.matches_icon(i))) {
+            *anchor = None;
+        }
+        (n != icons.len(), lost.iter().any(|pid| !icons.iter().any(|i| i.pid == *pid && !i.of_windows())))
+    };
+    if programs_changed { shared.programs_changed(); }
+    if changed { shared.changed(); }
+}
+
+// Out-of-context, scoped to the shell process. Watch destruction as well
+// as process exit: Explorer can replace its taskbar without changing PID.
+const RECHECK: u32 = WM_APP + 7;
+#[link(name = "user32")]
+extern "system" {
+    fn SetWinEventHook(first: u32, last: u32, module: HMODULE,
+        callback: unsafe extern "system" fn(isize, u32, HWND, i32, i32, u32, u32),
+        pid: u32, tid: u32, flags: u32) -> isize;
+    fn UnhookWinEvent(hook: isize) -> BOOL;
+}
+
+fn invalidate_route() {
+    // The WinEvent or a reentrant IPC call may run inside another send.
+    // Stop relaying immediately and destroy only from the outer message loop.
+    if ATTACHED.take().is_some() {
+        unsafe { let _ = PostThreadMessageW(GetCurrentThreadId(), RECHECK, WPARAM(0), LPARAM(0)); }
+    }
+}
+
+unsafe extern "system" fn destroyed(_: isize, _: u32, h: HWND, object: i32, child: i32, _: u32, _: u32) {
+    if object == 0 && child == 0 && ATTACHED.get().is_some_and(|e| h == e.bar || h == e.shell) {
+        invalidate_route();
+    }
+}
+
+struct Proxy {
+    window: HWND,
+    process: Option<HANDLE>,
+    hook: isize,
+    announced: bool,
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        ATTACHED.set(None);
+        unsafe {
+            let _ = DestroyWindow(self.window);
+            if self.hook != 0 { let _ = UnhookWinEvent(self.hook); }
+            if let Some(process) = self.process { let _ = CloseHandle(process); }
+        }
+    }
+}
+
+fn attach(hi: HMODULE, e: Explorer) -> Option<Proxy> {
+    let r = taskbar_rect(e.bar)?;
+    unsafe {
+        if explorer() != Some(e) || GetPropW(e.bar, w!("TaskbandHWND")).is_invalid() { return None; }
+        let flags = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let h = CreateWindowExW(flags, w!("Shell_TrayWnd"), None, WS_POPUP,
+            r.left, r.top, r.right - r.left, r.bottom - r.top,
+            None, None, Some(hi.into()), None).ok()?;
+        ATTACHED.set(Some(e));
+        let proxy = Proxy {
+            window: h,
+            process: OpenProcess(PROCESS_SYNCHRONIZE, false, e.pid).ok(),
+            hook: SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, HMODULE::default(),
+                destroyed, e.pid, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS),
+            announced: false,
+        };
+        let _ = CreateWindowExW(Default::default(), w!("Static"), None, WS_CHILD,
+            0, 0, 0, 0, Some(h), None, Some(hi.into()), None);
+        lend_tasks(h);
+        if GetPropW(h, w!("TaskbandHWND")).is_invalid() { return None; }
+        // Allow only the required cross-integrity IPC. The proxy has no
+        // commands of its own and never acts on Explorer's private payload.
+        for msg in [WM_COPYDATA, START_TASKBAR, WM_COMMAND] {
+            ChangeWindowMessageFilterEx(h, msg, MSGFLT_ALLOW, None).ok()?;
+        }
+        Some(proxy)
     }
 }
 
@@ -500,38 +632,73 @@ fn serve(state: Arc<Shared>, ready: mpsc::Sender<(u32, isize)>) {
         }
         ACTIVE_HOSTS.fetch_add(1, Ordering::AcqRel);
         let _class = ClassGuard { instance: hi, class };
+        // The stop address survives any number of Explorer restarts. A
+        // message-only Static is never visible to FindWindow or broadcasts.
+        let Ok(control) = CreateWindowExW(Default::default(), w!("Static"), None, WS_CHILD,
+            0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(hi.into()), None) else { return };
         HOST.set(Some(state.clone()));
-        let flags = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-        let initial = explorer().and_then(taskbar_rect).unwrap_or_default();
-        if let Ok(h) = CreateWindowExW(flags, class, None, WS_POPUP,
-            initial.left, initial.top, initial.right - initial.left, initial.bottom - initial.top,
-            None, None, Some(hi.into()), None) {
-            let _ = CreateWindowExW(Default::default(), w!("Static"), None, WS_CHILD, 0, 0, 0, 0, Some(h), None, Some(hi.into()), None);
-            let _ = ChangeWindowMessageFilterEx(h, WM_COPYDATA, MSGFLT_ALLOW, None);
-            lend_tasks(h);
-            state.restart().set_bar(explorer().map_or(0, |e| e.0 as isize));
-            let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            SetTimer(Some(h), RAISE, 2000, None);
-            if ready.send((GetCurrentThreadId(), h.0 as isize)).is_ok() {
-                let mut announced = None;
-                maintain_route(h, &state, &mut announced, true);
-                if !state.stopping.load(Ordering::Acquire) {
-                    let mut m = MSG::default();
-                    while GetMessageW(&mut m, None, 0, 0).0 > 0 {
-                        if m.hwnd == h && m.message == WM_TIMER && m.wParam.0 == RAISE
-                            && !state.stopping.load(Ordering::Acquire) {
-                            maintain_route(h, &state, &mut announced, false);
-                        }
-                        DispatchMessageW(&m);
-                    }
+        let win11 = windows_11();
+        let mut wait = Readiness::default();
+        let mut proxy: Option<Proxy> = None;
+        let mut first = true;
+        let mut refresh = true;
+        let mut restarting = false;
+        while !state.stopping.load(Ordering::Acquire) {
+            if refresh {
+                refresh = false;
+                if proxy.is_some() && relay_target().is_none() {
+                    drop(proxy.take());
+                    state.restart().tick(0, false, |_, _, _| false, window_pid);
+                    wait = Readiness::default();
+                    restarting = true;
+                    // A destroy notification can precede actual HWND removal.
+                    // Leave one discovery interval entirely free of proxies.
+                    if SetTimer(Some(control), RAISE, 250, None) == 0 { break; }
+                    continue;
                 }
+                let initial = proxy.is_none();
+                if initial {
+                    proxy = explorer_ready(&mut wait, win11).and_then(|e| attach(hi, e));
+                    if let Some(e) = ATTACHED.get() {
+                        if restarting {
+                            state.restart().tick(e.bar.0 as isize, false, |_, _, _| false, window_pid);
+                        } else {
+                            state.restart().set_bar(e.bar.0 as isize);
+                        }
+                    }
+                    let interval = if proxy.as_ref().is_some_and(|p| p.hook != 0 && p.process.is_some()) {
+                        2000
+                    } else { 250 };
+                    if SetTimer(Some(control), RAISE, interval, None) == 0 { break; }
+                }
+                if first {
+                    first = false;
+                    if ready.send((GetCurrentThreadId(), control.0 as isize)).is_err() { break; }
+                }
+                if let Some(p) = &mut proxy {
+                    maintain_route(p.window, &state, &mut p.announced, initial);
+                }
+                if !initial { prune(&state); }
             }
-            if IsWindow(Some(h)).as_bool() {
-                let _ = KillTimer(Some(h), RAISE);
-                let _ = RemovePropW(h, w!("TaskbandHWND"));
-                let _ = DestroyWindow(h);
+            let handles = proxy.as_ref().and_then(|p| p.process.as_ref()).map(std::slice::from_ref);
+            let status = MsgWaitForMultipleObjectsEx(handles, u32::MAX, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if status == WAIT_FAILED { break; }
+            if handles.is_some() && status == WAIT_OBJECT_0 {
+                ATTACHED.set(None);
+                refresh = true;
+                continue;
             }
+            let mut msg = MSG::default();
+            if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() { continue; }
+            if msg.message == WM_QUIT || (msg.hwnd == control && msg.message == state.stop_msg
+                && state.stopping.load(Ordering::Acquire)) { break; }
+            refresh = (msg.hwnd == control && msg.message == WM_TIMER && msg.wParam.0 == RAISE)
+                || (proxy.is_some() && msg.hwnd.is_invalid() && msg.message == RECHECK);
+            if !refresh { DispatchMessageW(&msg); }
         }
+        drop(proxy);
+        let _ = KillTimer(Some(control), RAISE);
+        let _ = DestroyWindow(control);
         HOST.set(None);
     }
 }
@@ -733,6 +900,48 @@ pub extern "C" fn hd_tray_wake_qq(host: &Host, preferred: u32, x: i32, y: i32) -
     }
 }
 
+fn wechat_registration(
+    icons: &[Icon], preferred: u32, verified: impl Fn(&Icon) -> bool,
+) -> std::result::Result<Option<&Icon>, ()> {
+    let mut selected = None;
+    let mut other = false;
+    for icon in icons {
+        let leaf = icon.path.rsplit(['\\', '/']).next().unwrap_or_default();
+        if !(leaf.eq_ignore_ascii_case("wechat.exe") || leaf.eq_ignore_ascii_case("weixin.exe"))
+            || icon.pid == 0 || icon.token == 0 || icon.hidden || icon.of_windows() || !verified(icon) {
+            continue;
+        }
+        if preferred != 0 && preferred != icon.pid {
+            other = true;
+            continue;
+        }
+        if selected.replace(icon).is_some() { return Err(()); }
+    }
+    if selected.is_none() && other { return Err(()); }
+    Ok(selected)
+}
+
+#[no_mangle]
+pub extern "C" fn hd_tray_wake_wechat(host: &Host, preferred: u32, x: i32, y: i32) -> u32 {
+    if host.shared.stopping.load(Ordering::Acquire) { return 0; }
+    let target = {
+        let icons = host.shared.icons();
+        let current = unsafe { GetCurrentProcessId() };
+        wechat_registration(&icons, preferred, |i| {
+            i.pid != current && i.live() && tray::process_path(i.pid).as_deref() == Some(i.path.as_str())
+        }).map(|icon| icon.cloned())
+    };
+    match target {
+        Err(()) => 2,
+        Ok(Some(icon)) if !host.shared.stopping.load(Ordering::Acquire) => {
+            // Match the panel's standalone open gesture. Never hold the
+            // inventory lock across the synchronous, bounded callbacks.
+            if tray::click(&icon, tray::Click::Open, x, y) { 1 } else { 3 }
+        }
+        _ => 0,
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn hd_tray_invoke(host: &Host, token: u64, action: u32, x: i32, y: i32) -> bool {
     if host.shared.stopping.load(Ordering::Acquire) {
@@ -761,6 +970,61 @@ thread_local!(static MENU: Cell<Option<Menu>> = const { Cell::new(None) });
 #[cfg(test)]
 mod placement_tests {
     use super::*;
+
+    #[test]
+    fn shell_readiness_waits_for_bridge_or_a_continuous_classic_interval() {
+        let mut wait = Readiness::default();
+        let bar = Explorer { shell: hwnd(1), bar: hwnd(2), pid: 3 };
+        let t = Instant::now();
+        assert_eq!(wait.observe(None, true, true, true, t), None);
+        assert_eq!(wait.observe(Some(bar), false, false, false, t), Some(bar));
+        assert_eq!(wait.observe(Some(bar), true, false, false, t), None);
+        assert_eq!(wait.observe(Some(bar), true, true, false, t), Some(bar));
+        assert_eq!(wait.observe(Some(bar), true, false, true, t), None);
+        assert_eq!(wait.observe(Some(bar), true, false, true, t + CLASSIC_GRACE - Duration::from_millis(1)), None);
+        assert_eq!(wait.observe(Some(bar), true, false, true, t + CLASSIC_GRACE), Some(bar));
+        assert_eq!(wait.observe(Some(bar), true, false, false, t + CLASSIC_GRACE), None);
+        assert_eq!(wait.observe(Some(bar), true, false, true, t + CLASSIC_GRACE), None);
+    }
+
+    #[test]
+    fn old_receiver_yields_on_loss_or_replacement_and_never_lends_its_grace_period() {
+        let bar = Explorer { shell: hwnd(1), bar: hwnd(2), pid: 3 };
+        assert!(same_route(bar, Some(bar)));
+        let t = Instant::now();
+        for next in [None, Some(Explorer { pid: 4, ..bar }), Some(Explorer { bar: hwnd(4), ..bar }),
+                     Some(Explorer { shell: hwnd(4), ..bar })] {
+            assert!(!same_route(bar, next));
+            let mut wait = Readiness::default();
+            assert_eq!(wait.observe(Some(bar), true, false, true, t), None);
+            assert_eq!(wait.observe(next, true, false, true, t + CLASSIC_GRACE), None);
+            assert_eq!(wait.observe(next, true, true, true, t + CLASSIC_GRACE), next);
+        }
+    }
+
+    #[test]
+    fn wechat_wake_requires_one_verified_registration_and_respects_preferred_pid() {
+        let icon = |pid, path: &str| {
+            let mut i = Icon::default();
+            i.pid = pid;
+            i.path = path.into();
+            i.token = pid.into();
+            i
+        };
+        let mut items = vec![icon(1, r"C:\WeChatAppEx.exe"), icon(2, "MyWeChat.exe"), icon(3, "QQ.exe")];
+        assert_eq!(wechat_registration(&items, 0, |_| true), Ok(None));
+        items.push(icon(4, r"C:\Apps\WeChat.EXE"));
+        assert_eq!(wechat_registration(&items, 0, |_| false), Ok(None));
+        assert_eq!(wechat_registration(&items, 0, |_| true), Ok(items.last()));
+        assert!(wechat_registration(&items, 5, |_| true).is_err());
+        items.push(icon(5, "Apps/Weixin.exe"));
+        assert!(wechat_registration(&items, 0, |_| true).is_err());
+        assert_eq!(wechat_registration(&items, 5, |_| true), Ok(items.last()));
+        items.push(icon(5, "Weixin.exe"));
+        assert!(wechat_registration(&items, 5, |_| true).is_err());
+        items[5].hidden = true;
+        assert_eq!(wechat_registration(&items, 5, |_| true), Ok(items.get(4)));
+    }
 
     #[test]
     fn distinguish_position_from_state_and_foreign_appbar_requests() {

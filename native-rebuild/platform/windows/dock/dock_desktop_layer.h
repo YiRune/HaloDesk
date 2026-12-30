@@ -1,4 +1,5 @@
 #pragma once
+#include "platform/windows/widget_ui/desktop_display_host.h"
 #include <windows.h>
 #include <array>
 
@@ -17,7 +18,9 @@ public:
     DockDesktopLayer(const DockDesktopLayer&) = delete;
     DockDesktopLayer& operator=(const DockDesktopLayer&) = delete;
     ~DockDesktopLayer() { Stop(); }
-    void Start(HWND icons, HWND bar, bool verification = false);
+    bool Start(HWND icons, HWND bar, bool verification = false);
+    DisplayToken IconsDisplay() const { return iconsDisplay_; }
+    DisplayToken BarDisplay() const { return barDisplay_; }
     void Stop();
     void Place(bool allowHide = true);
     void SetSmartHide(bool enabled);
@@ -39,6 +42,9 @@ public:
     bool FullscreenBypass() const { return summoned_ && summonFullscreenBypass_; }
     bool Covered() const { return covered_; }
 private:
+    void Display(DisplayMode mode, HWND anchor = nullptr);
+    DisplayToken iconsDisplay_{}, barDisplay_{};
+    std::uint64_t groupId_ = 0, displayEpoch_ = 0;
     void Request();
     void RequestDebounced();
     void UpdateLocationHook(HWND foreground);

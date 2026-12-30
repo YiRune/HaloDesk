@@ -2,9 +2,10 @@
 //! only. Never turn a cached image, a process name or a guessed callback into
 //! a tray item. The application must send a normal registration to the host.
 use crate::tray::{hwnd, process_path};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Mutex, atomic::{AtomicUsize, Ordering}};
 use std::time::{Duration, Instant};
-use windows::core::{w, PCWSTR, PWSTR};
+use windows::core::{w, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
@@ -25,6 +26,8 @@ pub struct Pending {
 
 impl Pending {
     pub fn read(&mut self, now: Instant) {
+        // A response to a two-second maintenance tick may itself trigger a
+        // read. Leave a longer idle gap before treating reads as panel opens.
         if self.last_read.replace(now).is_none_or(|t| now.duration_since(t) >= Duration::from_secs(3)) {
             self.route_changed();
         }
@@ -38,8 +41,10 @@ impl Pending {
     }
 
     pub fn take(&mut self, now: Instant) -> Option<(bool, HashSet<Key>)> {
+        // The host ticks every two seconds. Coalesce bursts within a tick,
+        // but do not make a new route or direct miss wait multiple ticks.
         if (!self.scan && self.owners.is_empty()) ||
-            self.last_run.is_some_and(|t| now.duration_since(t) < Duration::from_secs(15)) {
+            self.last_run.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) {
             return None;
         }
         self.last_run = Some(now);
@@ -49,10 +54,33 @@ impl Pending {
     }
 }
 
+#[derive(Default)]
+struct Hints {
+    ids: Vec<u32>,
+    guids: Vec<(String, u32, GUID)>,
+}
+
+impl Hints {
+    fn add(&mut self, path: String, uid: Option<u32>, guid: Option<GUID>) {
+        if uid.is_none() && guid.is_none() { return; }
+        let uid = uid.unwrap_or(0);
+        if !self.ids.contains(&uid) { self.ids.push(uid); }
+        if let Some(guid) = guid {
+            let hint = (path, uid, guid);
+            if !self.guids.contains(&hint) { self.guids.push(hint); }
+        }
+    }
+}
+
+fn parse_guid(value: &str) -> Option<GUID> {
+    let value = value.strip_prefix('{').and_then(|s| s.strip_suffix('}')).unwrap_or(value);
+    GUID::try_from(value).ok().filter(|g| *g != GUID::zeroed())
+}
+
 // Windows 11 stores a history of notification IDs. Older systems can lack
 // this key and still use the normal TaskbarCreated and partial-update paths.
-fn id_hints() -> HashMap<String, Vec<u32>> {
-    let mut hints = HashMap::<String, Vec<u32>>::new();
+fn id_hints() -> HashMap<String, Hints> {
+    let mut hints = HashMap::<String, Hints>::new();
     unsafe {
         let mut root = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, w!("Control Panel\\NotifyIconSettings"), None,
@@ -65,17 +93,24 @@ fn id_hints() -> HashMap<String, Vec<u32>> {
             let key = PCWSTR(name.as_ptr());
             let mut uid = 0u32;
             let mut size = size_of_val(&uid) as u32;
-            if RegGetValueW(root, key, w!("UID"), RRF_RT_REG_DWORD, None,
-                            Some((&mut uid as *mut u32).cast()), Some(&mut size)).is_err() { continue; }
+            let uid = RegGetValueW(root, key, w!("UID"), RRF_RT_REG_DWORD, None,
+                            Some((&mut uid as *mut u32).cast()), Some(&mut size)).is_ok().then_some(uid);
+            let mut value = [0u16; 40];
+            let mut bytes = size_of_val(&value) as u32;
+            let guid = if RegGetValueW(root, key, w!("IconGuid"), RRF_RT_REG_SZ, None,
+                            Some(value.as_mut_ptr().cast()), Some(&mut bytes)).is_ok() {
+                parse_guid(&String::from_utf16_lossy(&value[..(bytes as usize / 2).saturating_sub(1)]))
+            } else { None };
+            if uid.is_none() && guid.is_none() { continue; }
             let mut path = [0u16; 1024];
             let mut bytes = size_of_val(&path) as u32;
             if RegGetValueW(root, key, w!("ExecutablePath"), RRF_RT_REG_SZ, None,
                             Some(path.as_mut_ptr().cast()), Some(&mut bytes)).is_err() { continue; }
-            // Known-folder prefixes vary. Use the leaf only to narrow the
-            // search. Shell_NotifyIconGetRect checks the exact HWND and UID.
+            // The executable leaf narrows numeric queries only. GUID
+            // fallback needs a separate full-path and uniqueness check.
             let path = String::from_utf16_lossy(&path[..(bytes as usize / 2).saturating_sub(1)]);
             if let Some(file) = path.rsplit('\\').next().filter(|s| !s.is_empty()) {
-                hints.entry(file.to_lowercase()).or_default().push(uid);
+                hints.entry(file.to_lowercase()).or_default().add(path.to_lowercase(), uid, guid);
             }
         }
         let _ = RegCloseKey(root);
@@ -95,41 +130,164 @@ unsafe extern "system" fn collect(window: HWND, data: LPARAM) -> windows::core::
     (windows.len() < 4096).into()
 }
 
-pub fn candidates(known: &HashSet<(u32, u32)>) -> Vec<Key> {
-    let hints = id_hints();
-    if hints.is_empty() { return Vec::new(); }
+fn owner_windows() -> Vec<HWND> {
     let mut windows = Vec::<HWND>::new();
     unsafe { let _ = EnumWindows(Some(collect), LPARAM((&mut windows as *mut Vec<HWND>) as isize)); }
-    let mut processes = HashMap::new();
-    let mut result = Vec::new();
-    let mut secondary = Vec::new();
-    for window in windows {
-        let id = pid(window);
-        let ids = processes.entry(id).or_insert_with(|| {
-            let path = process_path(id)?;
-            hints.get(&path.rsplit('\\').next()?.to_lowercase())
-        });
-        if let Some(ids) = ids {
-            for &uid in *ids {
-                // Prioritize missing processes, but two windows of the same
-                // process may legitimately register the same numeric ID.
-                let keys = if known.contains(&(id, uid)) { &mut secondary } else { &mut result };
-                keys.push((window.0 as isize, uid));
-            }
-        }
+    let top_level = windows.len();
+    // Message-only windows never receive HWND_BROADCAST. Bound this pass
+    // independently in case windows disappear or are reordered as we walk.
+    let mut previous = None;
+    let mut seen = HashSet::new();
+    for _ in 0..4096 {
+        let Ok(next) = (unsafe { FindWindowExW(Some(HWND_MESSAGE), previous, None, None) }) else { break };
+        if !seen.insert(next.0) { break; }
+        windows.push(next);
+        previous = Some(next);
     }
-    result.extend(secondary);
-    result
+    windows.rotate_left(top_level);
+    windows
 }
 
-pub fn registered((window, uid): Key) -> bool {
-    let owner = pid(hwnd(window));
-    if owner == 0 { return false; }
-    let identifier = NOTIFYICONIDENTIFIER {
-        cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
-        hWnd: hwnd(window), uID: uid, ..Default::default()
+// The host passes only (HWND, UID) to its short-lived reconciliation thread.
+// Retain GUIDs from actual partial updates briefly, bound to that HWND's PID.
+struct Observation {
+    key: Key,
+    pid: u32,
+    guid: GUID,
+    time: Instant,
+}
+static OBSERVED: Mutex<VecDeque<Observation>> = Mutex::new(VecDeque::new());
+
+pub(super) fn remember_guid(key: Key, wire: u128) {
+    let owner = pid(hwnd(key.0));
+    if owner == 0 { return; }
+    let guid = GUID::from_values(wire as u32, (wire >> 32) as u16, (wire >> 48) as u16,
+                                 ((wire >> 64) as u64).to_le_bytes());
+    let mut recent = OBSERVED.lock().unwrap_or_else(|e| e.into_inner());
+    recent.retain(|r| r.key != key);
+    if recent.len() >= 128 { recent.pop_front(); }
+    recent.push_back(Observation { key, pid: owner, guid, time: Instant::now() });
+}
+
+// GUID queries ignore hWnd and uID. Never fan a GUID hit out to every
+// browser window or another copy of the same executable. Registry-only
+// matches require one candidate window and the exact live image path.
+thread_local! {
+    static SCAN_GUIDS: std::cell::RefCell<HashMap<Key, (u32, Vec<GUID>)>> = Default::default();
+}
+
+fn same_path(hint: &str, actual: &str) -> bool {
+    use windows::Win32::UI::Shell as shell;
+    if hint == actual { return true; }
+    let Some((folder, tail)) = hint.split_once('\\') else { return false };
+    let (env, suffix) = match parse_guid(folder) {
+        Some(shell::FOLDERID_ProgramFilesX64 | shell::FOLDERID_ProgramFiles) => ("ProgramFiles", ""),
+        Some(shell::FOLDERID_ProgramFilesX86) => ("ProgramFiles(x86)", ""),
+        Some(shell::FOLDERID_Windows) => ("SystemRoot", ""),
+        Some(shell::FOLDERID_System) => ("SystemRoot", "\\system32"),
+        Some(shell::FOLDERID_LocalAppData) => ("LOCALAPPDATA", ""),
+        Some(shell::FOLDERID_UserProgramFiles) => ("LOCALAPPDATA", "\\programs"),
+        Some(shell::FOLDERID_RoamingAppData) => ("APPDATA", ""),
+        _ => return false,
     };
-    unsafe { Shell_NotifyIconGetRect(&identifier) }.is_ok() && pid(hwnd(window)) == owner
+    std::env::var(env).is_ok_and(|root| format!("{}{suffix}\\{tail}", root.to_lowercase()) == actual)
+}
+
+struct Process<'a> {
+    pid: u32,
+    windows: Vec<isize>,
+    ids: &'a [u32],
+}
+
+const MAX_PROBES: usize = 512;
+
+fn interleave(mut groups: Vec<Process>, known: &HashSet<(u32, u32)>, round: usize) -> Vec<Key> {
+    let present: HashSet<_> = known.iter().map(|&(pid, _)| pid).collect();
+    // One pair per process per round. Rotate the starting point on later
+    // scans so even a time-limited probe can reach the tail of a large app.
+    groups.sort_by_key(|g| present.contains(&g.pid));
+    groups.truncate(MAX_PROBES);
+    let mut queues: Vec<_> = groups.iter().map(|group| {
+        let mut ids = group.ids.to_vec();
+        ids.sort_by_key(|&uid| known.contains(&(group.pid, uid)));
+        let n = group.windows.len();
+        let count = n * ids.len();
+        (0..count).map(move |i| {
+            // Advance by a slice of a large search space, not by one pair
+            // per panel opening. Small groups wrap within one scan.
+            let stride = count.div_ceil(16);
+            let pos = round.wrapping_mul(stride).wrapping_add(i) % count;
+            (group.windows[pos % n], ids[pos / n])
+        })
+    }).collect();
+    let mut keys = Vec::new();
+    while !queues.is_empty() && keys.len() < MAX_PROBES {
+        queues.retain_mut(|queue| {
+            if keys.len() >= MAX_PROBES { return false; }
+            if let Some(key) = queue.next() { keys.push(key); true } else { false }
+        });
+    }
+    keys
+}
+
+pub fn candidates(known: &HashSet<(u32, u32)>) -> Vec<Key> {
+    static ROUND: AtomicUsize = AtomicUsize::new(0);
+    SCAN_GUIDS.with_borrow_mut(|map| map.clear());
+    let hints = id_hints();
+    if hints.is_empty() { return Vec::new(); }
+    let mut windows = HashMap::<u32, Vec<isize>>::new();
+    for window in owner_windows() {
+        let id = pid(window);
+        if id != 0 { windows.entry(id).or_default().push(window.0 as isize); }
+    }
+    let mut groups = Vec::new();
+    let mut unique = HashMap::<GUID, Option<(Key, u32)>>::new();
+    for (id, windows) in windows {
+        let Some(path) = process_path(id).map(|s| s.to_lowercase()) else { continue };
+        let Some(hint) = hints.get(path.rsplit('\\').next().unwrap_or_default()) else { continue };
+        for (expected, uid, guid) in &hint.guids {
+            if !same_path(expected, &path) { continue; }
+            let target = (windows.len() == 1 && !known.iter().any(|&(p, _)| p == id))
+                .then_some(((windows[0], *uid), id));
+            unique.entry(*guid).and_modify(|old| *old = None).or_insert(target);
+        }
+        groups.push(Process { pid: id, windows, ids: &hint.ids });
+    }
+    SCAN_GUIDS.with_borrow_mut(|map| {
+        for (guid, target) in unique {
+            if let Some((key, owner)) = target {
+                map.entry(key).or_insert_with(|| (owner, Vec::new())).1.push(guid);
+            }
+        }
+    });
+    interleave(groups, known, ROUND.fetch_add(1, Ordering::Relaxed))
+}
+
+fn probe(key: Key, owner: u32, mut query: impl FnMut(&NOTIFYICONIDENTIFIER) -> bool) -> bool {
+    let mut identifier = NOTIFYICONIDENTIFIER {
+        cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+        hWnd: hwnd(key.0), uID: key.1, ..Default::default()
+    };
+    if query(&identifier) { return true; }
+    let observed = OBSERVED.lock().unwrap_or_else(|e| e.into_inner()).iter().rev()
+        .find(|r| r.key == key && r.pid == owner && r.time.elapsed() < Duration::from_secs(10))
+        .map(|r| r.guid);
+    if let Some(guid) = observed {
+        identifier.guidItem = guid;
+        return query(&identifier);
+    }
+    let fallback = SCAN_GUIDS.with_borrow_mut(|map| map.remove(&key));
+    let Some((id, guids)) = fallback else { return false };
+    id == owner && guids.into_iter().take(4).any(|guid| {
+        identifier.guidItem = guid;
+        query(&identifier)
+    })
+}
+
+pub fn registered(key: Key) -> bool {
+    let owner = pid(hwnd(key.0));
+    owner != 0 && probe(key, owner, |id| unsafe { Shell_NotifyIconGetRect(id) }.is_ok())
+        && pid(hwnd(key.0)) == owner
 }
 
 /// One request per live owner window, even if it owns multiple missing IDs.
@@ -143,7 +301,7 @@ pub fn recover(keys: impl Iterator<Item = Key>, mut current: impl FnMut() -> boo
     let start = Instant::now();
     for key @ (window, _) in keys {
         if sent.contains(&window) || !seen.insert(key) { continue; }
-        if seen.len() > 256 || start.elapsed() >= Duration::from_millis(500) || !current() { break; }
+        if seen.len() > MAX_PROBES || start.elapsed() >= Duration::from_millis(500) || !current() { break; }
         if missing(key) && registered(key) && current() && missing(key) {
             sent.insert(window);
             request(window);
@@ -295,6 +453,86 @@ impl AnchorProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_only_owner_is_enumerated_and_guid_probe_checks_pid() {
+        let window = unsafe {
+            CreateWindowExW(WINDOW_EX_STYLE::default(), w!("STATIC"), None, WINDOW_STYLE::default(),
+                0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None)
+        }.unwrap();
+        let windows = owner_windows();
+        let key = (window.0 as isize, 0);
+        let owner = pid(window);
+        remember_guid(key, 0x9c5b_7db6_1ce4_c182_4229_23e3_1234_5678);
+        unsafe { DestroyWindow(window).unwrap(); }
+        assert_eq!(windows.iter().filter(|&&h| h == window).count(), 1);
+        let guid = parse_guid("{12345678-23E3-4229-82C1-E41CB67D5B9C}").unwrap();
+        let mut calls = 0;
+        assert!(probe(key, owner, |id| {
+            calls += 1;
+            assert_eq!((id.hWnd, id.uID), (window, 0));
+            id.guidItem == guid
+        }));
+        assert_eq!(calls, 2);
+        assert!(!probe(key, owner + 1, |id| id.guidItem == guid));
+        assert!(!registered(key));
+    }
+
+    #[test]
+    fn hints_deduplicate_ids_and_allow_guid_without_uid() {
+        let mut hints = Hints::default();
+        let guid = parse_guid("12345678-23e3-4229-82c1-e41cb67d5b9c").unwrap();
+        for _ in 0..3 {
+            hints.add("app".into(), Some(7), None);
+            hints.add("app".into(), None, Some(guid));
+            hints.add("app".into(), Some(0), None);
+        }
+        assert_eq!(hints.ids, [7, 0]);
+        assert_eq!(hints.guids, [("app".into(), 0, guid)]);
+        assert_eq!(parse_guid("bad-guid"), None);
+        assert_eq!(parse_guid("{00000000-0000-0000-0000-000000000000}"), None);
+        assert!(!same_path(r"c:\old\app.exe", r"c:\new\app.exe"));
+        let key = (888, 0);
+        SCAN_GUIDS.with_borrow_mut(|map| map.insert(key, (777, vec![guid])));
+        assert!(probe(key, 777, |id| id.guidItem == guid));
+        assert!(!probe(key, 777, |id| id.guidItem == guid));
+    }
+
+    #[test]
+    fn interleave_reaches_small_apps_and_other_windows_before_the_budget() {
+        let groups = || vec![
+            Process { pid: 1, windows: (1..=100).collect(), ids: &[1, 2, 3, 4, 5, 6] },
+            Process { pid: 2, windows: vec![201, 202], ids: &[1, 2] },
+            Process { pid: 3, windows: vec![301], ids: &[1] },
+        ];
+        let known = HashSet::from([(2, 1)]);
+        let keys = interleave(groups(), &known, 0);
+        assert_eq!(&keys[..5], &[(1, 1), (301, 1), (201, 2), (2, 1), (202, 2)]);
+        assert!(keys.contains(&(202, 1)));
+        assert_eq!(keys.len(), MAX_PROBES);
+        assert_eq!(keys.iter().collect::<HashSet<_>>().len(), MAX_PROBES);
+        let next = interleave(groups(), &known, 3);
+        assert!(next.contains(&(100, 6)));
+    }
+
+    #[test]
+    fn reopen_and_route_change_can_run_on_next_host_tick() {
+        let mut pending = Pending::default();
+        let now = Instant::now();
+        pending.read(now);
+        assert!(pending.take(now).unwrap().0);
+        pending.route_changed();
+        assert!(pending.take(now + Duration::from_millis(100)).is_none());
+        assert!(pending.take(now + Duration::from_secs(2)).unwrap().0);
+        pending.read(now + Duration::from_secs(4));
+        assert!(pending.take(now + Duration::from_secs(4)).unwrap().0);
+        pending.owner((7, 2));
+        pending.read(now + Duration::from_secs(6));
+        assert!(!pending.take(now + Duration::from_secs(6)).unwrap().0);
+        pending.owner((7, 2));
+        pending.read(now + Duration::from_secs(8));
+        assert!(pending.take(now + Duration::from_secs(8)).is_none());
+    }
 
     #[test]
     fn restart_ignores_pre_explorer_boot_deletes() {

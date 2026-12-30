@@ -33,7 +33,7 @@
 <p>
   <a href="https://github.com/YiRune/HaloDesk/releases/latest"><b>⬇️ 下载最新正式版</b></a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="RELEASE-NOTES-v2.5.0.md"><b>🚀 发行说明</b></a>
+  <a href="RELEASE-NOTES-v2.5.1.md"><b>🚀 发行说明</b></a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="CHANGELOG.md"><b>📝 更新日志</b></a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
@@ -61,28 +61,25 @@
 
 ---
 
-## ✨ v2.5.0 · 灵动岛智能堆叠、通知分流与设置搜索
+## ✨ v2.5.1 · 全组件 Smooth 材质与零闪烁桌面体验升级
 
-在 `v2.4.0` 的托盘与控制中心独立选择基础上，这一版让你决定通知显示在哪里，也能直接搜索设置项。
+在 `v2.5.0` 的智能堆叠、通知分流与设置搜索基础上，这一版同步升级全部组件的 Smooth 材质质感、桌面层级稳态与启动响应速度。
 
 | 入口 | 可以试试 |
 | --- | --- |
-| 灵动岛 | 用滚轮翻看双栏卡片，切歌时看极光底色随专辑封面变化。 |
-| 通知 | 本地接管默认开启，可选智能分流（默认）、优先灵动岛或优先 Smooth 气泡。打开通知后，时钟页同步移除对应记录。 |
-| 控制中心 | Smooth 首页默认内嵌两行后台应用，滚动查看或拖动排序。在时钟页拖动播放进度、切换音源。 |
-| 设置 | 按 `Ctrl+K` 搜索简体中文、繁体中文或英文关键词，选择结果直达对应设置。 |
-| 多屏 | 在缩放比例不同的显示器间切换，Dock、灵动岛和启动台会按目标屏幕调整大小。 |
+| 材质 | 全部 14 个组件与灵动岛升级 16-tap mip 磨砂玻璃与烟熏遮罩，白底白字清晰；亚克力增加高饱和柔焦、景深渐变与 1px 高光边。 |
+| 桌面层 | 桌面组件、Dock 与玻璃材质层由独立轻量 `DesktopDisplayHost` 呈现线程托管，从应用返回或空桌面按 `Win+D` 稳态不闪。 |
+| 开始菜单 | 新增 96 项有界 LRU 图标缓存与首帧热目录直出，反复打开秒现已缓存图标。 |
+| Dock | 固定区与运行区之间升级双层高对比分隔线，无材质覆盖纯白窗口时依然清晰。 |
 
-新安装和旧配置缺少对应选项时，两项新功能默认开启。已明确保存的关闭选择会保留。可在「控制中心 → 面板与托盘」关闭内嵌，在「通知与提醒 → 系统通知与展示」关闭接管并恢复原来的系统提示音设置。
-
-查看 [v2.5.0 发行说明与已知限制](RELEASE-NOTES-v2.5.0.md)，或回顾 [v2.4.0](RELEASE-NOTES-v2.4.0.md) 和 [v2.3.0](RELEASE-NOTES-v2.3.0.md)。
+查看 [v2.5.1 发行说明与已知限制](RELEASE-NOTES-v2.5.1.md)，或回顾 [v2.5.0](RELEASE-NOTES-v2.5.0.md) 和 [v2.4.0](RELEASE-NOTES-v2.4.0.md)。
 
 <details>
 <summary>预览更新引导界面（图为 v2.3.0 历史截图）</summary>
 
 ![HaloDesk v2.3.0 更新引导界面历史截图](docs/assets/whats-new-2.3.0.png)
 
-更新后首次打开设置会展示 v2.5.0 新功能引导，关闭后可在「设置 → 关于 → 查看更新亮点」里再次打开。
+更新后首次打开设置会展示 v2.5.1 新功能引导，关闭后可在「设置 → 关于 → 查看更新亮点」里再次打开。
 
 </details>
 
@@ -247,14 +244,14 @@
 
 <div align="center">
 
-| 指标 | HaloDesk `v2.5.0` | 说明 |
+| 指标 | HaloDesk `v2.5.1` | 说明 |
 | :--- | :---: | :--- |
-| **主程序体积** | **`11.60 MiB`** | `12,165,120` 字节原生 Release 主程序 |
+| **主程序体积** | **`11.72 MiB`** | `12,292,608` 字节原生 Release 主程序 |
 | **校验 UI 文件数** | **`268 个`** | SHA-256 逐文件完整性清单校验（含 `ui-recovery` 双备份） |
 | **渲染路径** | **零拷贝 + 按显示器 VBlank 同步（支持 240Hz）** | `LockTarget` + `FinishTo` + `PresentLocked`；静止 `HQ-Cubic` 锐利显示 |
 | **内存管理** | **按需释放** | WebView2 隐藏 60s 自动释放（省 ~220 MB）；Launchpad 隐藏释放缓冲；空闲工作集裁剪 |
-| **线程与稳态** | **零阻塞 · 零空转** | 单 MTA `TelemetryWorker` 收敛遥测/音频（消除 WASAPI 死锁）；红点脉动 2.4s 静置 |
-| **版本验证** | **4 项 CTest、14 项 Node 测试通过** | 覆盖更新策略、天气请求、UI 完整性、私有消息、设置与诊断 |
+| **线程与稳态** | **零阻塞 · 零空转** | 单 MTA `TelemetryWorker` 收敛遥测/音频 + 独立 `DesktopDisplayHost` 呈现线程；红点脉动 2.4s 静置 |
+| **版本验证** | **静默回归 374/374 通过** | `native` 69/69、`receiver` 3/3、`ui` 292/292、`browser` 5/5、`motion` 5/5 + 版本/边界/完整性测试 |
 
 </div>
 
@@ -278,12 +275,12 @@
 | :--- | :--- |
 | **操作系统** | Windows 10 / 11 x64 |
 | **依赖运行时** | Microsoft Edge WebView2 Runtime（Windows 11 默认内置） |
-| **最新安装包** | [HaloDesk-Setup-2.5.0.exe](https://github.com/YiRune/HaloDesk/releases/download/v2.5.0/HaloDesk-Setup-2.5.0.exe)，30417984 字节（29.01 MiB），未数字签名 |
+| **最新安装包** | [HaloDesk-Setup-2.5.1.exe](https://github.com/YiRune/HaloDesk/releases/download/v2.5.1/HaloDesk-Setup-2.5.1.exe)，30456559 字节（29.05 MiB），未数字签名 |
 
-SHA-256 F972ED0C760D27FA3B1683E369BD868D65FA7E359CBEBB5553F90C36CB2C5264
+SHA-256 C6199CB3173581D906C830F30A466A52982FD22EB56AD1174AE57F255C8717B0
 
 1. 已安装 HaloDesk 的用户可通过「设置 → 关于 → 检查更新」在线升级。
-2. 手动安装可从 [Releases](https://github.com/YiRune/HaloDesk/releases) 或上方链接下载 `HaloDesk-Setup-2.5.0.exe`，运行 `Get-FileHash .\HaloDesk-Setup-2.5.0.exe -Algorithm SHA256` 核对上方校验值后再运行。
+2. 手动安装可从 [Releases](https://github.com/YiRune/HaloDesk/releases) 或上方链接下载 `HaloDesk-Setup-2.5.1.exe`，运行 `Get-FileHash .\HaloDesk-Setup-2.5.1.exe -Algorithm SHA256` 核对上方校验值后再运行。
 3. 本版安装包未数字签名，Windows SmartScreen 提示时请确认下载来源为官方 GitHub Releases 页面。覆盖升级保留现有偏好和待办数据，首次从 Lume SE 或 Lume 迁移时会复制旧配置，原目录不动。
 
 ---
@@ -298,8 +295,8 @@ chcp 65001
 cmake -S native-rebuild -B build-artifacts/native-rebuild/release --preset windows-release
 cmake --build build-artifacts/native-rebuild/release --target LumeShell LumeIconHost LumeSetupShutdown lume-material-dll
 
-# 2. 打包生成安装程序（输出至 release\HaloDesk-Setup-2.5.0.exe）
-pwsh -NoProfile -ExecutionPolicy Bypass -File native-rebuild/tools/build-installer.ps1 -Version 2.5.0
+# 2. 打包生成安装程序（输出至 release\HaloDesk-Setup-2.5.1.exe）
+pwsh -NoProfile -ExecutionPolicy Bypass -File native-rebuild/tools/build-installer.ps1 -Version 2.5.1
 ```
 
 详细依赖与测试命令见 [**BUILDING.md**](BUILDING.md)。

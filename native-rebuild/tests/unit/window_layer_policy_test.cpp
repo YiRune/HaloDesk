@@ -1,4 +1,5 @@
 #include "platform/windows/widget_ui/desktop_level.h"
+#include "platform/windows/widget_ui/desktop_display_host.h"
 #include <cstdio>
 #include "apps/shell/balanced_game_policy.h"
 #include <atomic>
@@ -168,6 +169,7 @@ void BlockedMaterialRestackScenario(){
     HWND owner=Make(L"LumeNativeDesktopBlockedMaterialOwner",{40,40,240,200});
     HWND display=Make(L"LumeBlockedMaterialDisplay",{40,40,240,200});
     SetPropW(display,lume::window_ids::DesktopCompanionOwnerProp,owner);
+    window_layer::RegisterDisplayCompanion(owner,display);
     WNDCLASSW type{};type.hInstance=GetModuleHandleW(nullptr);type.lpfnWndProc=BlockedGlassProc;
     type.lpszClassName=L"LumeBlockedMaterialWorker";RegisterClassW(&type);
     const HANDLE ready=CreateEventW(nullptr,TRUE,FALSE,nullptr),release=CreateEventW(nullptr,TRUE,FALSE,nullptr),
@@ -663,6 +665,152 @@ void ImmediateRestackScenario(){
     desktop_level::foregroundDesktop=nullptr;desktop_level::desktopPlacementAnchor.Reset();
     DestroyWindow(widget);DestroyWindow(view);DestroyWindow(host);
 }
+struct RaisedHostFixture {
+    HWND host = nullptr;
+    unsigned events = 0, batches = 0, changes = 0, visibility = 0, bottom = 0;
+};
+RaisedHostFixture* raisedHost = nullptr;
+void CALLBACK ReorderProbe(HWINEVENTHOOK, DWORD event, HWND window, LONG object, LONG child, DWORD, DWORD) {
+    if (!raisedHost || !desktop_level::detail::DesktopReorder(event,window,object,child)) return;
+    ++raisedHost->events;
+    if (desktop_level::detail::RepairRaisedHost(raisedHost->host)) ++raisedHost->batches;
+}
+LRESULT CALLBACK ObserveResident(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+    if (m == WM_WINDOWPOSCHANGING && l) {
+        desktop_level::Changing(l);
+        const auto& p = *reinterpret_cast<WINDOWPOS*>(l);
+        if (p.flags & (SWP_HIDEWINDOW | SWP_SHOWWINDOW)) ++raisedHost->visibility;
+        if (!(p.flags & SWP_NOZORDER)) {
+            ++raisedHost->changes;
+            if (p.hwndInsertAfter == HWND_BOTTOM) ++raisedHost->bottom;
+        }
+    }
+    return DefSubclassProc(h,m,w,l);
+}
+void RaisedHostScenario(const wchar_t* hostClass) {
+    namespace dl = desktop_level;
+    namespace layer = window_layer;
+    constexpr UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    constexpr RECT rect{30,30,230,200};
+    const HWND host = Make(hostClass,{0,0,800,600});
+    const HWND view = Make(L"SHELLDLL_DefView",{0,0,1,1},0,host,WS_CHILD|WS_VISIBLE);
+    Check(dl::Host()==host,"resolve the isolated Explorer icon host");
+    const HWND bottom = Make(L"LumeNativeDesktopSpectrumProbe",rect);
+    const HWND widget = Make(L"LumeNativeDesktopWidgetProbe",rect);
+    const HWND shelf = Make(L"LumeNativeDesktopShelfProbe",rect);
+    const HWND bar = Make(lume::window_ids::DockBarClass,rect);
+    const HWND icons = Make(lume::window_ids::DockIconsClass,rect);
+    SetPropW(bottom,lume::window_ids::DesktopBottomProp,reinterpret_cast<HANDLE>(1));
+    SetPropW(shelf,lume::window_ids::DesktopShelfProp,reinterpret_cast<HANDLE>(1));
+    const HWND residents[]{icons,bar,shelf,widget,bottom};
+    RaisedHostFixture fixture{host};
+    raisedHost = &fixture;
+    HWND after = nullptr;
+    for (HWND h : residents) {
+        SetWindowPos(h,after,0,0,0,0,flags);
+        after = h;
+        Check(SetWindowSubclass(h,ObserveResident,1,0) && layer::Register(h,layer::Kind::Desktop,h==bar?icons:nullptr),
+            "register a guarded desktop resident");
+        SendMessageW(h,WM_SYSCOMMAND,SC_MINIMIZE,0);
+        Check(!IsIconic(h),"resident rejects system minimize commands");
+    }
+    SetWindowPos(host,HWND_BOTTOM,0,0,0,0,flags);
+    const auto ordered = [&] {
+        return dl::Above(icons,bar) && dl::Above(bar,shelf) && dl::Above(shelf,widget) &&
+               dl::Above(widget,bottom) && dl::Above(bottom,host);
+    };
+    Check(ordered(),"initial Dock, shelf, widget and decoration bands");
+    const HWND app = Make(L"LumeRaisedDesktopApp",rect,0);
+    const HWND manager = Make(lume::window_ids::ManagerClass,rect,0);
+    const HWND glass = Make(L"ManagerGlassProbe",rect);
+    SetPropW(glass,lume::window_ids::GlassSurfaceOwnerProp,manager);
+    SetWindowPos(manager,app,0,0,0,0,flags);
+    SetWindowPos(glass,manager,0,0,0,0,flags);
+    SetWindowPos(host,glass,0,0,0,0,flags);
+    Check(dl::ManagerCeiling()==glass && dl::ApplicationCeiling(host)==glass,"manager material is the last app ceiling");
+    Check(dl::detail::RepairRaisedHost(host) && ordered() && dl::Above(glass,icons),
+        "repair before foreground handoff stays below applications and manager glass");
+    DestroyWindow(glass); DestroyWindow(manager);
+    SetWindowPos(host,HWND_TOP,0,0,0,0,flags);
+    Check(dl::Above(host,app) && !dl::detail::RepairRaisedHost(host) && dl::Above(app,icons),
+        "host movement alone cannot bypass a still active application ceiling");
+    dl::foregroundDesktop = host;
+    Check(!dl::detail::RepairRaisedHost(host,app) && dl::Above(app,icons),
+        "an application taking focus overrides the cached desktop state before foreground delivery");
+    dl::Watcher::ForegroundChanged(host);
+    Check(ordered(),"desktop activation repairs all bands before posted messages run");
+    DestroyWindow(app);
+    Pump();
+
+    // Observe the real top-level parent event on the isolated thread only.
+    // No foreground change, policy timer, simulated input or desktop switch.
+    fixture = {host};
+    HWINEVENTHOOK hook = SetWinEventHook(EVENT_OBJECT_REORDER,EVENT_OBJECT_REORDER,nullptr,ReorderProbe,
+        GetCurrentProcessId(),GetCurrentThreadId(),WINEVENT_OUTOFCONTEXT);
+    Check(hook!=nullptr,"listen to the private desktop reorder");
+    const HWND foreground = GetForegroundWindow();
+    for (unsigned n=1; n<=3; ++n) {
+        SetWindowPos(host,HWND_TOP,0,0,0,0,flags);
+        Check(dl::Above(host,icons),"raising the host buries both Dock layers and widgets");
+        const auto start = GetTickCount64();
+        do {
+            Pump();
+            if (fixture.batches < n) Sleep(1);
+        } while (fixture.batches < n && GetTickCount64()-start < 100);
+        Check(fixture.events && fixture.batches==n && ordered(),"one immediate repair per empty desktop raise");
+        Check(fixture.changes==5*n && !fixture.visibility && !fixture.bottom,
+              "each visible resident moves once without show, hide or bottom jumps");
+        Check(!dl::detail::RepairRaisedHost(host),"valid bands are a no-op");
+        dl::Place(widget,true);
+        Check(fixture.changes==5*n && !fixture.visibility && GetForegroundWindow()==foreground,
+            "already visible placement preserves foreground and z-order");
+    }
+    if (hook) UnhookWinEvent(hook);
+    layer::SetAboveApplications(icons,true);
+    layer::SetAboveApplications(bar,true);
+    for (HWND h : {bar,icons}) {
+        dl::PlacementScope scope(h);
+        SetWindowPos(h,HWND_TOPMOST,0,0,0,0,flags);
+    }
+    SetWindowPos(host,HWND_TOP,0,0,0,0,flags);
+    Check(dl::detail::RepairRaisedHost(host) && ordered() &&
+          (GetWindowLongPtrW(icons,GWL_EXSTYLE)&WS_EX_TOPMOST) && (GetWindowLongPtrW(bar,GWL_EXSTYLE)&WS_EX_TOPMOST),
+          "a summoned Dock stays topmost throughout host recovery");
+    layer::SetAboveApplications(icons,false);
+    layer::SetAboveApplications(bar,false);
+    for (HWND h : {bar,icons}) {
+        dl::PlacementScope scope(h);
+        SetWindowPos(h,HWND_NOTOPMOST,0,0,0,0,flags);
+    }
+    Check(ordered() && !(GetWindowLongPtrW(icons,GWL_EXSTYLE)&WS_EX_TOPMOST) &&
+          !(GetWindowLongPtrW(bar,GWL_EXSTYLE)&WS_EX_TOPMOST),"Dock returns to the normal band");
+    layer::Context state;
+    layer::contextReader = [&] { return state; };
+    dl::Watcher watcher;
+    Check(watcher.Start(GetModuleHandleW(nullptr)),"start isolated policy watcher");
+    state.fullscreen.push_back({0,0,800,600});
+    layer::Refresh();
+    SetWindowPos(host,HWND_TOP,0,0,0,0,flags);
+    Check(!dl::detail::RepairRaisedHost(host),"host repair leaves fullscreen suppression alone");
+    for (HWND h : residents) Check(!IsWindowVisible(h),"fullscreen protection still hides the family");
+    fixture = {host};
+    state.fullscreen.clear();
+    layer::Refresh();
+    for (HWND h : residents) Check(IsWindowVisible(h),"fullscreen exit restores every resident");
+    Check(ordered() && !fixture.bottom,"fullscreen exit shows directly in band without a bottom jump");
+    ShowWindow(icons,SW_HIDE);
+    fixture = {host};
+    for (int n=0; n<3; ++n) SendMessageW(icons,layer::RestackMessage(),0,0);
+    Check(layer::WantsDesktop(icons) && !IsWindowVisible(icons) && !fixture.visibility,
+        "generic recovery defers a hidden Dock pair to its own SmartHide decision");
+    watcher.Stop();
+    layer::contextReader = {};
+    for (HWND h : residents) DestroyWindow(h);
+    raisedHost = nullptr;
+    dl::foregroundDesktop = nullptr;
+    dl::desktopPlacementAnchor.Reset();
+    DestroyWindow(view); DestroyWindow(host);
+}
 void NestedMenuOwnerScenario(){
     using namespace window_layer;
     contextReader=[] { return Context{}; };
@@ -684,6 +832,199 @@ void NestedMenuOwnerScenario(){
           "a single refresh cancels the whole menu when its desktop owner disappears");
     Stop();contextReader={};
     for(HWND window:{child,menu,widget})DestroyWindow(window);
+}
+template<class Predicate> bool Await(Predicate ready, DWORD timeout=1600) {
+    const auto end=GetTickCount64()+timeout;
+    do {
+        Pump();
+        if(ready())return true;
+        MsgWaitForMultipleObjectsEx(0,nullptr,5,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+    } while(GetTickCount64()<end);
+    return false;
+}
+// Only the display thread on this test's private desktop is hooked.
+HANDLE entered=nullptr,resume=nullptr;
+std::atomic<HWND> observeDemotion=nullptr;
+std::atomic<bool> demotedBeforeBind=false;
+LRESULT CALLBACK ObserveDisplay(int code,WPARAM w,LPARAM l) {
+    if(code>=0){
+        const auto& msg=*reinterpret_cast<CWPSTRUCT*>(l);
+        if(msg.message==WM_APP+672){
+            SetEvent(entered);WaitForSingleObject(resume,1000);
+        }
+        if(msg.hwnd==observeDemotion&&msg.message==WM_WINDOWPOSCHANGING){
+            const auto& p=*reinterpret_cast<WINDOWPOS*>(msg.lParam);
+            if(!(p.flags&SWP_NOZORDER)&&p.hwndInsertAfter&&p.hwndInsertAfter!=HWND_TOPMOST&&
+               p.hwndInsertAfter!=HWND_NOTOPMOST&&!GetWindow(msg.hwnd,GW_OWNER)) demotedBeforeBind=true;
+        }
+    }
+    return CallNextHookEx(nullptr,code,w,l);
+}
+bool VisualPixels(HWND display){
+    BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth=40;info.bmiHeader.biHeight=-32;info.bmiHeader.biBitCount=32;info.bmiHeader.biPlanes=1;
+    void* bits=nullptr;
+    HDC dc=CreateCompatibleDC(nullptr);
+    HBITMAP dib=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&bits,nullptr,0);
+    auto old=SelectObject(dc,dib);
+    DWORD_PTR result=0;
+    const bool printed=SendMessageTimeoutW(display,WM_PRINTCLIENT,reinterpret_cast<WPARAM>(dc),
+        PRF_CLIENT,SMTO_ABORTIFHUNG,500,&result)!=0;
+    GdiFlush();
+    const auto* pixels=static_cast<const unsigned*>(bits);
+    const bool clean=printed&&pixels&&pixels[41]==0xff55aa33&&pixels[42]==0&&pixels[43]==0;
+    SelectObject(dc,old);DeleteObject(dib);DeleteDC(dc);
+    return clean;
+}
+void DisplayHostScenario(){
+    using Host=DesktopDisplayHost;
+    using namespace lume::window_ids;
+    constexpr auto flags=SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_NOMOVE|SWP_NOSIZE;
+    constexpr auto inputStyle=WS_EX_NOREDIRECTIONBITMAP|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW;
+    const auto makeInput=[=](const wchar_t* name) {return Make(name,{80,80,120,112},inputStyle);};
+    window_layer::Context context;
+    window_layer::contextReader=[&]{return context;};
+    window_layer::Start();
+    HWND input=makeInput(L"LumeNativeDesktopVisualWidget");
+    DesktopWidgetDisplay widget;
+    std::vector<std::uint32_t> pixels(40*32,0x01010101);
+    pixels[0]=0;pixels[41]=0xff55aa33;pixels[43]=0x01000000;
+    for(int y=10;y<20;++y)for(int x=10;x<30;++x)pixels[y*40+x]=0;
+    Check(window_layer::Register(input,window_layer::Kind::Desktop)&&widget.Start(input)&&
+          widget.Present(input,40,32,pixels),"widget publishes a per-pixel mask on its unowned input");
+    HWND display=nullptr;
+    Check(Await([&]{display=DisplayForInput(input);return display&&IsWindowVisible(display);}),
+          "hostless isolated desktop still presents the frame");
+    if(!display){widget.Stop();DestroyWindow(input);window_layer::Stop();window_layer::contextReader={};return;}
+    const auto tid=GetWindowThreadProcessId(display,nullptr);
+    const auto ex=GetWindowLongPtrW(display,GWL_EXSTYLE);
+    constexpr auto visualStyle=WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE;
+    Check(Host::IsHealthy()&&tid!=GetCurrentThreadId()&&(ex&visualStyle)==visualStyle&&
+          !GetWindow(input,GW_OWNER)&&!GetWindow(display,GW_OWNER)&&
+          (GetWindowLongPtrW(input,GWL_EXSTYLE)&(WS_EX_NOREDIRECTIONBITMAP|WS_EX_LAYERED))==WS_EX_NOREDIRECTIONBITMAP,
+          "a separate click-through worker owns the layered HWND only");
+    Check(window_layer::ResolveCompanions(input).second==display&&
+          GetPropW(display,DesktopCompanionOwnerProp)==input,"bidirectional visual registration");
+    HWND stale=Make(L"LumeDisplayStale",{0,0,1,1},WS_EX_TOOLWINDOW,nullptr,WS_POPUP);
+    SetPropW(input,OwnerDisplaySurfaceProp,stale);
+    Check(!window_layer::ResolveCompanions(input).second,"mismatched display cannot revive a stale cached HWND");
+    SetPropW(input,OwnerDisplaySurfaceProp,display);
+    DestroyWindow(stale);
+    Check(VisualPixels(display),"hit-only white and black alpha-one pixels never reach the visual");
+    Check(WindowFromPoint({82,81})==input&&WindowFromPoint({80,80})!=input&&
+          WindowFromPoint({95,95})!=input,"shape keeps a grip, rounded edge and central hole");
+    Check(widget.SetShape(input,{{0,0,4,4},{12,12,4,4}},192)&&
+          WindowFromPoint({87,87})==input&&WindowFromPoint({90,90})!=input&&WindowFromPoint({105,105})==input,
+          "fixed spectrum rectangles follow DPI and preserve gaps");
+    SetWindowPos(input,nullptr,130,100,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+    Check(Await([&]{RECT r{};GetWindowRect(display,&r);return r.left==130&&r.top==100;})&&VisualPixels(display),
+          "input drag moves the last uploaded frame without a repaint");
+
+    HWND host=Make(L"Progman",{0,0,800,600});
+    Make(L"SHELLDLL_DefView",{0,0,1,1},0,host,WS_CHILD|WS_VISIBLE);
+    SetWindowPos(host,HWND_BOTTOM,0,0,0,0,flags);
+    Host::NotifyHostChanged();
+    Check(Await([&]{return GetWindow(display,GW_OWNER)==host&&desktop_level::Above(display,host);}),
+          "a late Progman binds the existing visual");
+    HWND glass=Make(L"LumeHostVisualGlass",{130,100,170,132});
+    SetPropW(glass,GlassSurfaceOwnerProp,input);
+    SetPropW(input,window_layer::OwnerGlassSurfaceProp,glass);
+    SetWindowPos(input,host,0,0,0,0,flags);
+    desktop_level::KeepOwnedGlassBelow(input);
+    Check(desktop_level::Above(display,host)&&desktop_level::Above(glass,host)&&
+          desktop_level::Above(host,input),"Win+D lagging input cannot drag either visual below Progman");
+    RemovePropW(input,window_layer::OwnerGlassSurfaceProp);
+    DestroyWindow(glass);
+    SetWindowPos(input,HWND_TOP,0,0,0,0,flags);
+    context.allDisplays=true;window_layer::Update(context);
+    Check(Await([&]{return !IsWindowVisible(display);}),"fullscreen suppression hides the visual");
+    context={};window_layer::Update(context);
+    Check(Await([&]{return IsWindowVisible(display)&&GetWindow(display,GW_OWNER)==host;}),
+          "unsuppress restores the existing frame and binding");
+
+    const HWND icons=makeInput(DockIconsClass),bar=makeInput(DockBarClass);
+    const HWND shelf=makeInput(L"LumeNativeDesktopVisualShelf"),bottom=makeInput(L"LumeNativeDesktopVisualBottom");
+    SetPropW(shelf,DesktopShelfProp,reinterpret_cast<HANDLE>(1));
+    SetPropW(bottom,DesktopBottomProp,reinterpret_cast<HANDLE>(1));
+    const auto a=Host::Register(icons,DisplayBand::Dock,42,1),b=Host::Register(bar,DisplayBand::Dock,42,0);
+    const auto c=Host::Register(shelf,DisplayBand::Shelf,43,0),d=Host::Register(bottom,DisplayBand::Bottom,44,0);
+    auto frame=std::make_shared<WidgetBitmap>();
+    frame->width=40;frame->height=32;frame->pixels=pixels;
+    for(auto token:{a,b,c,d})Host::Publish(token,1,{80,80},{40,32},frame);
+    HWND top=nullptr,lower=nullptr;
+    const auto ordered=[&] {
+        top=DisplayForInput(icons);lower=DisplayForInput(bar);
+        const auto high=DisplayForInput(shelf),low=DisplayForInput(bottom);
+        return IsWindowVisible(top)&&IsWindowVisible(lower)&&IsWindowVisible(high)&&IsWindowVisible(low)&&
+            desktop_level::Above(top,lower)&&desktop_level::Above(lower,high)&&desktop_level::Above(high,display)&&
+            desktop_level::Above(display,low)&&desktop_level::Above(low,host);
+    };
+    Check(Await(ordered)&&GetWindowThreadProcessId(top,nullptr)==tid,"one worker preserves all four bands and Dock roles");
+    Host::SetGroupState(42,1,DisplayMode::Summoned);
+    Check(Await([&]{return (GetWindowLongPtrW(top,GWL_EXSTYLE)&WS_EX_TOPMOST)&&!GetWindow(top,GW_OWNER)&&
+        !GetWindow(lower,GW_OWNER)&&GetWindow(top,GW_HWNDNEXT)==lower;}),"summoned group detaches and promotes in role order");
+    entered=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    resume=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    HHOOK hook=SetWindowsHookExW(WH_CALLWNDPROC,ObserveDisplay,nullptr,tid);
+    observeDemotion=top;
+    Host::SetGroupState(42,2,DisplayMode::Desktop,icons);
+    Check(Await([&]{return GetWindow(top,GW_OWNER)==host&&GetWindow(lower,GW_OWNER)==host&&
+        !(GetWindowLongPtrW(top,GWL_EXSTYLE)&WS_EX_TOPMOST)&&ordered();})&&demotedBeforeBind,
+        "group demotes below a real anchor before binding the desktop owner");
+    observeDemotion=nullptr;
+    const HWND tray=Make(L"LumeVisualTray",{10,700,810,740},WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE);
+    Host::SetGroupState(42,3,DisplayMode::BehindTray,tray);
+    Check(Await([&]{return !GetWindow(top,GW_OWNER)&&GetWindow(tray,GW_HWNDNEXT)==top&&GetWindow(top,GW_HWNDNEXT)==lower;}),
+          "behind-tray group tucks directly below the tray");
+    Host::SetGroupState(42,4,DisplayMode::Hidden);
+    Host::SetGroupState(42,3,DisplayMode::Summoned);
+    Check(Await([&]{return !IsWindowVisible(top)&&!IsWindowVisible(lower);}),"stale group epochs cannot restore hidden members");
+    Host::SetGroupState(42,5,DisplayMode::Desktop,icons);
+    Check(Await(ordered),"hidden group restores in its desktop band");
+    DestroyWindow(tray);
+
+    Check(hook&&SendNotifyMessageW(top,WM_APP+672,0,0)&&Await([]{return WaitForSingleObject(entered,0)==WAIT_OBJECT_0;}),
+          "stall only the isolated presenter");
+    const auto start=GetTickCount64();
+    for(unsigned n=2;n<=500;++n)Host::Publish(a,n,{static_cast<LONG>(n),120},{n==500?39:40,32},frame);
+    Host::Publish(a,3,{20,10},{20,10},frame);
+    Host::Publish({a.id,a.generation+1},999,{20,10},{20,10},frame);
+    Host::Move(a,{512,121});
+    Host::Retire(b);
+    Check(GetTickCount64()-start<250&&!GetPropW(bar,OwnerDisplaySurfaceProp)&&IsWindow(lower),
+          "publication and retirement do not wait for a busy display thread");
+    SetEvent(resume);
+    Host::Publish(b,999,{0,0},{1,1},frame);
+    Check(Await([&]{RECT r{};GetWindowRect(top,&r);return !IsWindow(lower)&&r.left==512&&r.top==121&&r.right==551;}),
+          "latest frame and move win, retired and stale-generation work is discarded");
+    if(hook)UnhookWindowsHookEx(hook);
+    CloseHandle(entered);CloseHandle(resume);
+    for(auto token:{a,c,d})Host::Retire(token);
+    for(auto h:{icons,bar,shelf,bottom})DestroyWindow(h);
+    DestroyWindow(host);
+    Host::NotifyHostChanged();
+    Check(Await([&]{return DisplayForInput(input)==display&&!GetWindow(display,GW_OWNER)&&IsWindowVisible(display);}),
+          "visual survives loss of the desktop owner");
+    host=Make(L"WorkerW",{0,0,800,600});
+    Make(L"SHELLDLL_DefView",{0,0,1,1},0,host,WS_CHILD|WS_VISIBLE);
+    SetWindowPos(host,HWND_BOTTOM,0,0,0,0,flags);
+    Host::NotifyHostChanged();
+    Check(Await([&]{return GetWindow(display,GW_OWNER)==host;}),"replacement WorkerW adopts surviving visual");
+    widget.Stop();
+    Check(!GetPropW(input,OwnerDisplaySurfaceProp)&&Await([&]{return !IsWindow(display);}),
+          "retirement clears reverse property immediately and destroys asynchronously");
+    const auto cancelled=Host::Register(input,DisplayBand::Widget,51,0);
+    Host::Publish(cancelled,1,{80,80},{40,32},frame);
+    Host::Retire(cancelled);
+    const auto replacement=Host::Register(input,DisplayBand::Widget,51,0);
+    Host::Publish(replacement,1,{67,78},{40,32},frame);
+    Host::Publish(cancelled,2,{80,80},{20,10},frame);
+    Check(Await([&]{RECT r{};display=DisplayForInput(input);return IsWindowVisible(display)&&
+        GetWindowRect(display,&r)&&r.left==67&&r.right==107;}),"late creation cannot replace a new registration");
+    DestroyWindow(input);
+    Check(Await([&]{return !IsWindow(display);}),"destroying an input also retires its visual");
+    DestroyWindow(host);
+    window_layer::Stop();window_layer::contextReader={};
 }
 void MaximizedRefreshNoOpScenario(){
     using namespace window_layer;
@@ -737,7 +1078,9 @@ int main(){
     wchar_t name[80]{};swprintf_s(name,L"LumeLayerPolicy-%lu",GetCurrentProcessId());
     HDESK desktop=CreateDesktopW(name,nullptr,nullptr,0,GENERIC_ALL,nullptr);
     if(!desktop)return 2;
-    std::thread test([&]{if(!SetThreadDesktop(desktop)){++failures;return;}BalancedGames();FullscreenProtectionDisabled();PopupContentOcclusion();DesktopPeekScenario();BlockedMaterialRestackScenario();ShellTransitionScenario();NotificationGateScenario();MaximizedWorkAreaTransitionScenario();FullscreenInputReleaseScenario();Scenario();DesktopRestoreScenario();DesktopMenuScenario();ImmediateRestackScenario();NestedMenuOwnerScenario();MaximizedRefreshNoOpScenario();});test.join();CloseDesktop(desktop);
-    if(!failures)std::puts("PASS isolated display policy: fullscreen, multimonitor, families, late callbacks and application ceilings");
+    std::thread test([&]{if(!SetThreadDesktop(desktop)){++failures;return;}BalancedGames();FullscreenProtectionDisabled();PopupContentOcclusion();DesktopPeekScenario();BlockedMaterialRestackScenario();ShellTransitionScenario();NotificationGateScenario();MaximizedWorkAreaTransitionScenario();FullscreenInputReleaseScenario();Scenario();DesktopRestoreScenario();DesktopMenuScenario();ImmediateRestackScenario();
+        RaisedHostScenario(L"WorkerW"); RaisedHostScenario(L"Progman");
+        NestedMenuOwnerScenario();MaximizedRefreshNoOpScenario();DisplayHostScenario();});test.join();CloseDesktop(desktop);
+    if(!failures)std::puts("PASS isolated display policy: WorkerW/Progman reorder, fullscreen, multimonitor, families, late callbacks and application ceilings");
     return failures?1:0;
 }

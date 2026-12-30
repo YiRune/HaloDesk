@@ -108,6 +108,7 @@ lume_enable_native_warnings(lume-window-surface)
 
 add_library(lume-widget-ui STATIC
   platform/windows/material/acrylic_background.cpp
+  platform/windows/widget_ui/desktop_display_host.cpp
   platform/windows/widget_ui/widget_canvas.cpp
   platform/windows/widget_ui/icon_art.cpp
   platform/windows/widget_ui/direct_write_text.cpp
@@ -121,7 +122,16 @@ add_library(lume-widget-ui STATIC
 target_include_directories(lume-widget-ui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(lume-widget-ui PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 target_link_libraries(lume-widget-ui PRIVATE lume-core lume-window-surface lume-wallpaper-static-image gdiplus dwmapi user32 gdi32 comctl32 uxtheme d2d1 dwrite windowscodecs ole32 uuid imm32 msimg32 shell32 shcore)
+if(MSVC)
+  # DesktopDisplayHost and DirectWriteTooltip call GetWindowSubclass. When a
+  # consumer also pulls windowsapp.lib, the linker can emit a named import
+  # from comctl32.dll, which system comctl32 v5.82 exports only by ordinal 411.
+  target_link_options(lume-widget-ui INTERFACE
+    "/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'")
+endif()
 lume_enable_native_warnings(lume-widget-ui)
+# The isolated policy fixture is declared by tests/unit after the platform layer.
+cmake_language(DEFER CALL target_link_libraries lume-window-layer-policy-test PRIVATE lume-widget-ui)
 
 add_library(lume-native-clock STATIC
   platform/windows/clock/clock_renderer.cpp

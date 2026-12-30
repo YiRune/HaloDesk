@@ -6,6 +6,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <string>
 #include <iostream>
@@ -38,6 +39,12 @@ bool Contains(const RECT& outer,const RECT& inner){
 }
 void ExpectShellSafeSurface(HWND owner,unsigned bottomInset=0){
  const HWND surface=SurfaceFor(owner);Expect(surface!=nullptr,"material owns a native composition surface");
+ constexpr LONG required=WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_NOREDIRECTIONBITMAP;
+ Expect((GetWindowLongW(surface,GWL_EXSTYLE)&required)==required,"all lenses keep cross-thread click-through styles");
+ BYTE alpha=0;DWORD flags=0;
+ Expect(GetLayeredWindowAttributes(surface,nullptr,&alpha,&flags)&&(flags&LWA_ALPHA)&&alpha==255,
+        "layered glass preserves composition alpha");
+ Expect(SendMessageW(surface,WM_NCHITTEST,0,0)==HTTRANSPARENT,"material never claims a hit");
  Expect(GetPropW(surface,L"NonRudeHWND")!=nullptr,"composition surface opts out of shell fullscreen detection");
  RECT bounds{};Expect(GetWindowRect(surface,&bounds)!=FALSE,"composition surface bounds available");
  MONITORINFO monitor{sizeof(monitor)};
@@ -253,6 +260,140 @@ void ExplicitCanvasScenario(LumeMaterialAttachFn attach,LumeMaterialUpdateFn upd
  detach(handle);DestroyWindow(owner);
  std::cout<<"PASS V7 explicit lens, foreground, reserved timeline and anchored-owner motion\n";
 }
+// An opt-in Explorer test. All fixture windows are non-activating, fully
+// transparent and click-through. No real input, cursor or shell changes.
+void SplitSurfaceScenario(LumeMaterialAttachFn attach,LumeMaterialUpdateFn update,
+                          LumeMaterialDetachFn detach,LumeMaterialInspectFn inspect){
+ constexpr wchar_t displayProp[]=L"LumeOwnerDisplaySurface";
+ const HWND host=GetShellWindow();
+ Expect(host&&IsWindowVisible(host),"Explorer desktop available");
+ const auto fixture=[]{
+   constexpr DWORD styles=WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TRANSPARENT|WS_EX_LAYERED|WS_EX_NOREDIRECTIONBITMAP;
+   const HWND window=CreateWindowExW(styles,L"STATIC",L"",WS_POPUP,120,120,120,120,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+   Expect(window&&SetLayeredWindowAttributes(window,0,0,LWA_ALPHA),"invisible fixture created");
+   return window;
+ };
+ const HWND input=fixture();
+ ShowWindow(input,SW_SHOWNOACTIVATE);
+ std::promise<HWND> created;
+ std::thread thread([&]{
+   const HWND window=fixture();
+   created.set_value(window);
+   MSG message{};
+   while(IsWindow(window)&&GetMessageW(&message,nullptr,0,0)>0)DispatchMessageW(&message);
+ });
+ const HWND display=created.get_future().get();
+ SetWindowLongPtrW(display,GWLP_HWNDPARENT,reinterpret_cast<LONG_PTR>(host));
+ constexpr UINT flags=SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE|SWP_NOOWNERZORDER;
+ Expect(GetWindow(display,GW_OWNER)==host&&
+        SetWindowPos(display,GetWindow(host,GW_HWNDPREV),0,0,0,0,flags|SWP_SHOWWINDOW),"display above desktop");
+ Expect(SetPropW(input,displayProp,display)&&SetPropW(display,lume::window_ids::DesktopCompanionOwnerProp,input),
+        "publish both ends of the split pair");
+ LumeMaterialParameters p{};p.size=sizeof(p);p.owner=input;p.frosted=1;p.opacityEnabled=1;p.opacity=0;
+ const auto handle=attach(&p);Expect(handle!=0,"split owner attaches");
+ LumeMaterialStatus status{};status.size=sizeof(status);
+ const auto waitFor=[&](auto predicate,const char* reason){
+   for(int n=0;n<400;++n){
+     Pump(10);
+     Expect(inspect(handle,&status)&&!status.failed,"inspect split material");
+     if(predicate(SurfaceFor(input)))return;
+   }
+   std::cerr<<"split frames="<<status.frames<<" ready="<<status.readySources<<"/"<<status.sources<<'\n';
+   Expect(false,reason);
+ };
+ const auto ordered=[&](HWND anchor,HWND parent){
+   return [&,anchor,parent](HWND surface){
+     return surface&&status.frameReady&&IsWindowVisible(surface)&&GetWindow(surface,GW_OWNER)==parent&&
+         GetWindow(anchor,GW_HWNDNEXT)==surface;
+   };
+ };
+ const auto restack=[&]{
+   PostMessageW(SurfaceFor(input),lume::window_ids::GlassRestackMessage,0,0);
+   Expect(update(handle,&p)!=0,"change split presentation");
+ };
+ waitFor(ordered(display,host),"glass follows the visual thread and desktop owner");
+ ExpectShellSafeSurface(input);
+ Expect(!SurfaceFor(display)&&GetPropW(input,lume::window_ids::GlassOwnerProp),"logical lease retained on input");
+ HWND below=SurfaceFor(input);
+ for(unsigned n=0;below&&below!=host&&n<4096;++n)below=GetWindow(below,GW_HWNDNEXT);
+ Expect(below==host,"owned surface still reaches Explorer in top-level Z order");
+ const auto first=status.frames;
+ // Reach the DLL's 120-frame desktop-icon diagnostic even on static wallpaper.
+ waitFor([&](HWND){
+   if(status.readySources&&status.frames>=120&&status.frames>first)return true;
+   Expect(update(handle,&p)!=0,"request another desktop frame");
+   return false;
+ },"desktop source remains live");
+ std::cout<<"PASS desktop frames="<<first<<"->"<<status.frames<<" ready="<<status.readySources<<"/"<<status.sources<<'\n';
+
+ // The transparent display contributes no WGC pixels. Only its glass feed
+ // should augment the desktop, unless we request the calendar's own stack.
+ const HWND panel=fixture();
+ Expect(SetWindowPos(panel,GetWindow(display,GW_HWNDPREV),0,0,0,0,flags|SWP_SHOWWINDOW)!=FALSE,"panel above split display");
+ auto popup=p;popup.owner=panel;
+ const auto panelHandle=attach(&popup);Expect(panelHandle!=0,"popup attaches");
+ LumeMaterialStatus upper{};upper.size=sizeof(upper);
+ const auto checkStack=[&](unsigned extra){
+   const auto prior=upper.frames;
+   waitFor([&](HWND){
+     Expect(inspect(panelHandle,&upper)&&!upper.failed,"inspect popup sources");
+     if(upper.frameReady&&upper.frames>prior&&upper.readySources==status.readySources+extra&&
+        upper.sources==status.sources+extra)return true;
+     return false;
+   },"popup samples expected stack");
+   std::cout<<"PASS popup ready="<<upper.readySources<<"/"<<upper.sources<<" extra="<<extra<<'\n';
+ };
+ checkStack(1);
+ popup.sceneAnchor=input;
+ Expect(update(panelHandle,&popup)!=0,"use calendar scene anchor");
+ checkStack(0);
+ detach(panelHandle);DestroyWindow(panel);
+
+ const HWND original=SurfaceFor(input);
+ Expect(SetWindowPos(input,nullptr,128,120,0,0,SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOSIZE)!=FALSE,
+        "move the logical lens to trigger a replacement canvas");
+ restack();
+ waitFor([&](HWND current){return current!=original&&ordered(display,host)(current);},
+         "replacement preserves owner and visual order");
+ ExpectShellSafeSurface(input);
+ std::cout<<"PASS replacement canvas follows the same desktop display\n";
+ SetWindowLongPtrW(display,GWLP_HWNDPARENT,0);
+ Expect(SetWindowPos(display,HWND_TOPMOST,0,0,0,0,flags)!=FALSE,"summon visual");
+ restack();
+ waitFor(ordered(display,nullptr),"summoned glass detaches from Explorer");
+ const HWND surface=SurfaceFor(input);
+ const HWND hit=WindowFromPoint({180,180});
+ Expect((GetWindowLongW(surface,GWL_EXSTYLE)&WS_EX_TOPMOST)&&hit&&hit!=surface&&hit!=display&&
+        GetWindowThreadProcessId(surface,nullptr)!=GetCurrentThreadId(),
+        "cross-thread hit testing skips the glass");
+ std::cout<<"PASS cross-thread hit test exstyle=0x"<<std::hex<<GetWindowLongW(surface,GWL_EXSTYLE)<<std::dec<<'\n';
+ Expect(SetWindowPos(display,HWND_NOTOPMOST,0,0,0,0,flags)!=FALSE,"return display to desktop band");
+ SetWindowLongPtrW(display,GWLP_HWNDPARENT,reinterpret_cast<LONG_PTR>(host));
+ restack();
+ waitFor(ordered(display,host),"glass reattaches to Explorer");
+ Expect(!(GetWindowLongW(SurfaceFor(input),GWL_EXSTYLE)&WS_EX_TOPMOST),"desktop glass relinquishes topmost");
+ Expect(SetPropW(display,lume::window_ids::LayerSuppressedProp,reinterpret_cast<HANDLE>(1))!=FALSE,"suppress display only");
+ restack();
+ waitFor([](HWND current){return !current;},"suppressed display retires its glass");
+ RemovePropW(display,lume::window_ids::LayerSuppressedProp);
+ waitFor(ordered(display,host),"unsuppressed display restores glass");
+ Expect(SetPropW(input,lume::window_ids::LayerSuppressedProp,reinterpret_cast<HANDLE>(1))!=FALSE,"suppress input only");
+ restack();
+ waitFor([](HWND current){return !current;},"suppressed input retires its glass");
+ RemovePropW(input,lume::window_ids::LayerSuppressedProp);
+ waitFor(ordered(display,host),"unsuppressed input restores glass");
+ RemovePropW(display,lume::window_ids::DesktopCompanionOwnerProp);
+ restack();
+ waitFor(ordered(input,nullptr),"missing backlink falls back to input");
+ PostMessageW(display,WM_CLOSE,0,0);thread.join();
+ restack();
+ waitFor(ordered(input,nullptr),"destroyed display falls back to input");
+ RemovePropW(input,displayProp);
+ restack();
+ waitFor(ordered(input,nullptr),"legacy owner still works without display");
+ detach(handle);DestroyWindow(input);
+ std::cout<<"PASS split display validation, suppression and legacy fallback\n";
+}
 int main(int argc,char**argv){
  wchar_t temp[32768]{};GetTempPathW(32768,temp);
  const auto diagnosticRoot=std::filesystem::path(temp)/(L"lume-material-诊断-"+std::to_wstring(GetCurrentProcessId()));
@@ -260,13 +401,22 @@ int main(int argc,char**argv){
  const auto diagnosticLog=diagnosticRoot/L"material.log";
  wchar_t priorLog[32768]{};const auto priorLength=GetEnvironmentVariableW(L"LUME_MATERIAL_DIAGNOSTIC_LOG",priorLog,32768);
  SetEnvironmentVariableW(L"LUME_MATERIAL_DIAGNOSTIC_LOG",diagnosticLog.c_str());
- Expect(argc==2,"DLL path supplied");HMODULE module=LoadLibraryA(argv[1]);Expect(module!=nullptr,"shared native material module loads");
+ const bool splitOnly=argc==3&&std::strcmp(argv[2],"--split-only")==0;
+ Expect(argc==2||splitOnly,"DLL path supplied");HMODULE module=LoadLibraryA(argv[1]);Expect(module!=nullptr,"shared native material module loads");
  const auto attach=Resolve<LumeMaterialAttachFn>(module,"LumeMaterialAttach");
  const auto update=Resolve<LumeMaterialUpdateFn>(module,"LumeMaterialUpdate");
  const auto detach=Resolve<LumeMaterialDetachFn>(module,"LumeMaterialDetach");
  const auto inspect=Resolve<LumeMaterialInspectFn>(module,"LumeMaterialInspect");
  const auto statistics=Resolve<LumeMaterialStatisticsFn>(module,"LumeMaterialStatistics");
  Expect(attach&&update&&detach&&inspect&&statistics,"all ABI symbols present");
+ if(splitOnly){
+   SplitSurfaceScenario(attach,update,detach,inspect);
+   LumeMaterialStatisticsData stats{};stats.size=sizeof(stats);
+   Expect(material_test::Released(statistics,stats,Pump),"split material releases its captures");
+   FreeLibrary(module);
+   std::filesystem::remove_all(diagnosticRoot);
+   return 0;
+ }
  LumeMaterialParameters p{};p.size=sizeof(p);Expect(attach(&p)==0,"invalid HWND rejected");
  HWND background=CreateWindowExW(WS_EX_TOOLWINDOW,L"STATIC",L"Native material isolated verification",WS_POPUP|WS_VISIBLE|SS_BLACKRECT,50,50,800,520,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
  HWND owner=CreateWindowExW(WS_EX_LAYERED|WS_EX_TOOLWINDOW,L"STATIC",L"",WS_POPUP,120,120,380,320,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);

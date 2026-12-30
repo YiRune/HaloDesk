@@ -7,7 +7,7 @@
 #include "platform/windows/widget_ui/desktop_level.h"
 #include "platform/windows/widget_ui/widget_placement.h"
 #include "platform/windows/widget_ui/display_layout_memory.h"
-#include "platform/windows/widget_ui/layered_surface.h"
+#include "platform/windows/widget_ui/desktop_display_host.h"
 #include "platform/windows/widget_ui/gdiplus_runtime.h"
 #include <windowsx.h>
 #include <shellapi.h>
@@ -18,8 +18,6 @@
 namespace lume::platform::windows {
 namespace {
 constexpr wchar_t ClassName[]=L"LumeNativeDesktopWidget";
-// Deliberately outside the desktop class prefix: it is a surface, not a widget.
-constexpr wchar_t DisplayClassName[]=L"LumeWidgetDisplaySurface";
 constexpr UINT_PTR SnapTimer=0x6a41,RemoteSnapTimer=0x6a42,TopologySettleTimer=0x6a43;
 void DesktopLevel(HWND window){desktop_level::Place(window,true);}
 }
@@ -166,7 +164,7 @@ struct NativeWidgetWindow::State {
         wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);wc.lpszClassName=ClassName;wc.style=CS_DBLCLKS;
         if(!RegisterClassExW(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return false;
         configuring=true;
-        window=CreateWindowExW(WS_EX_LAYERED|WS_EX_TOOLWINDOW|(ports.bottom?WS_EX_NOACTIVATE:0),ClassName,title.c_str(),WS_POPUP,
+        window=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP|WS_EX_TOOLWINDOW|(ports.bottom?WS_EX_NOACTIVATE:0),ClassName,title.c_str(),WS_POPUP,
             prefs.x,prefs.y,1,1,nullptr,nullptr,instance,this);
         if(!window){configuring=false;return false;}
         if(!window_layer::Register(window,window_layer::Kind::Desktop)){configuring=false;Stop();return false;}
@@ -178,7 +176,8 @@ struct NativeWidgetWindow::State {
         if(ports.bottom)SetPropW(window,lume::window_ids::DesktopBottomProp,reinterpret_cast<HANDLE>(1));
         if(ports.shelf)SetPropW(window,lume::window_ids::DesktopShelfProp,reinterpret_cast<HANDLE>(1));
         SetPropW(window,widget_snap::Capability,reinterpret_cast<HANDLE>(1));snap.Bind(window);
-        if(ports.hitShape&&!CreateDisplay()){configuring=false;Stop();return false;}
+        const auto band=ports.bottom?DisplayBand::Bottom:ports.shelf?DisplayBand::Shelf:DisplayBand::Widget;
+        if(!display.Start(window,band)){configuring=false;Stop();return false;}
         canvas=std::make_unique<WidgetCanvas>();hitDirty=true;
         bool restoredAtStart=false;
         if(!ports.layoutKey.empty()){
@@ -213,36 +212,9 @@ struct NativeWidgetWindow::State {
     }
     void Stop(){
         stopping=true;PublishVisibility();moveStart=MoveStart::Cursor;moveAnchored=false;interacting=false;ClearSnapGuides();material.Detach();
-        const HWND oldWindow=window;
+        display.Stop();
         if(window){auto old=window;window=nullptr;KillTimer(old,TopologySettleTimer);if(GetCapture()==old)ReleaseCapture();DestroyWindow(old);}
-        if(display){window_layer::UnregisterDisplayCompanion(oldWindow,display);RemovePropW(display,lume::window_ids::DesktopCompanionOwnerProp);DestroyWindow(display);display=nullptr;}
-        surface.Release();displaySurface.Release();canvas.reset();hover=false;edgeHover=false;closeHover=false;pressed=false;stopping=false;
-    }
-    // The click-through window that shows a hitShape widget's frames. It is
-    // not owned (an owned window would stay above the widget): the desktop
-    // layer keeps it directly below, and it never takes or passes on input.
-    bool CreateDisplay(){
-        WNDCLASSEXW wc{};wc.cbSize=sizeof(wc);wc.hInstance=instance;wc.lpfnWndProc=DefWindowProcW;wc.lpszClassName=DisplayClassName;
-        if(!RegisterClassExW(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return false;
-        // Not WS_EX_NOACTIVATE: glass above samples a transparent window only
-        // when it is not also no-activate, so the Dock still refracts the bars.
-        display=CreateWindowExW(WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW,DisplayClassName,title.c_str(),WS_POPUP,
-            prefs.x,prefs.y,1,1,nullptr,nullptr,instance,nullptr);
-        if(!display)return false;
-        window_layer::Register(display,window_layer::Kind::Desktop,window);
-        SetPropW(display,lume::window_ids::DesktopCompanionOwnerProp,window);
-        window_layer::RegisterDisplayCompanion(window,display);
-        return true;
-    }
-    // Follows the widget's position and visibility, directly below it.
-    void SyncDisplay(){
-        if(!display||!window)return;
-        if(!IsWindowVisible(window)){if(IsWindowVisible(display))ShowWindow(display,SW_HIDE);return;}
-        RECT r{};GetWindowRect(window,&r);
-        UINT flags=SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOOWNERZORDER;
-        if(GetWindow(window,GW_HWNDNEXT)==display)flags|=SWP_NOZORDER;
-        if(!IsWindowVisible(display)){if(!displaySurface.Width())return;flags|=SWP_SHOWWINDOW;}
-        SetWindowPos(display,window,r.left,r.top,0,0,flags);
+        bitmap={};canvas.reset();hover=false;edgeHover=false;closeHover=false;pressed=false;stopping=false;
     }
     void ClearSnapGuides(){
         snap.Clear();remoteEdges=0;remoteSource=nullptr;
@@ -259,24 +231,17 @@ struct NativeWidgetWindow::State {
         if(!window||!canvas||stopping)return false;
         const auto w=Width(),h=Height();
         if(!canvas->Begin(w,h,dpi))return false;
-        // Where a layered window takes the mouse is decided here, by alpha:
-        // a widget catches clicks on its visible body and nowhere else.
-        // A tiny transparent hit surface permits dragging between foreground
-        // glyphs in a layered HWND; it is not a black/white fallback material.
-        // It covers the glass body only: a strip reserved below the glass is
-        // clear, so the desktop icons or Dock under it keep their clicks.
+        // Alpha-one coverage encodes blank parts of the logical hit mask.
+        // DesktopWidgetDisplay removes it from the submitted visual frame.
         const float radius=CornerRadius(w,h);
         const float body=ports.materialBottomInset?std::max(1.f,h-static_cast<float>(ports.materialBottomInset(w,h))):h;
         const auto reveal=ports.revealBounds?ports.revealBounds(w,h):std::nullopt;
         const auto pane=reveal.value_or(WidgetRect{0,0,w,body});
-        const bool showBareGuide=prefs.transparent&&!ports.bottom&&!display&&!prefs.locked&&(hover||edgeHover||pressed||interacting);
+        const bool showBareGuide=prefs.transparent&&!ports.bottom&&!ports.hitShape&&!prefs.locked&&(hover||edgeHover||pressed||interacting);
         if(!prefs.acrylic) ForgetAcrylicWindow(window);
         if(prefs.acrylic) PaintAcrylic(*canvas,window,ports.glassScope,pane,radius);
         else if(prefs.solid){canvas->Rounded(reveal.value_or(WidgetRect{0,0,w,h}),radius,static_cast<std::uint32_t>(prefs.panelColor),1);}
-        // A bottom widget (the spectrum) has no hit surface at all: only what it
-        // draws catches the mouse, and clicks elsewhere reach the Dock or icons.
-        // With a hitShape its frames go to the display window instead.
-        else if(!ports.bottom&&!display){
+        else if(!ports.bottom&&!ports.hitShape){
             const float paneAlpha=showBareGuide?.045f:(!prefs.transparent&&!ports.glass&&ports.hoverPane&&(hover||pressed)?.08f:1.f/255);
             canvas->Rounded(pane,radius,0xffffff,paneAlpha);
         }
@@ -302,33 +267,13 @@ struct NativeWidgetWindow::State {
         if(edges&widget_snap::Right)canvas->Line(w-1,inset,w-1,h-inset,0x0a84ff,.9f,2);
         if(edges&widget_snap::Top)canvas->Line(inset,1,w-inset,1,0x0a84ff,.9f,2);
         if(edges&widget_snap::Bottom)canvas->Line(inset,h-1,w-inset,h-1,0x0a84ff,.9f,2);
-        const unsigned pw=canvas->SurfaceWidth(),ph=canvas->SurfaceHeight();
-        if(display){
-            void* target=displaySurface.LockTarget(pw,ph);
-            if(!target||!canvas->FinishTo(target,pw,ph))return false;
-            return PaintSplit(w,h);
-        }
-        void* target=surface.LockTarget(pw,ph);
-        if(!target||!canvas->FinishTo(target,pw,ph))return false;
-        const bool ok=surface.PresentLocked(window);
-        if(ok)UpdateMaterial();
-        return ok;
-    }
-    // A hitShape widget: the frame shows through the click-through display
-    // window; the widget window itself carries only the fixed hit region,
-    // redrawn when the layout changes rather than with every frame.
-    bool PaintSplit(float w,float h){
-        RECT r{};GetWindowRect(window,&r);const POINT at{r.left,r.top};
-        if(!displaySurface.PresentLocked(display,&at))return false;
-        if(hitDirty){
-            if(!canvas->Begin(w,h,dpi))return false;
-            for(const auto& rect:ports.hitShape(w,h))canvas->Rounded(rect,0,0xffffff,1.f/255);
-            const unsigned hpw=canvas->SurfaceWidth(),hph=canvas->SurfaceHeight();
-            void* hitTarget=surface.LockTarget(hpw,hph);
-            if(!hitTarget||!canvas->FinishTo(hitTarget,hpw,hph)||!surface.PresentLocked(window))return false;
+        if(!canvas->Finish(bitmap))return false;
+        if(ports.hitShape&&hitDirty){
+            if(!display.SetShape(window,ports.hitShape(w,h),dpi))return false;
             hitDirty=false;
         }
-        SyncDisplay();
+        if(!display.Present(window,bitmap.width,bitmap.height,bitmap.pixels,nullptr,static_cast<bool>(ports.hitShape)))return false;
+        UpdateMaterial();
         return true;
     }
     void UpdateMaterial(){
@@ -437,9 +382,9 @@ struct NativeWidgetWindow::State {
         if((message==WM_WINDOWPOSCHANGED||message==WM_ACTIVATE||message==WM_EXITSIZEMOVE)&&s->ports.bottom&&!s->stopping&&desktop_level::placingWindow!=hwnd&&
            IsWindowVisible(hwnd))
             PostMessageW(hwnd,desktop_level::Message(),0,0);
-        if(message==WM_WINDOWPOSCHANGED&&!s->stopping){s->SyncDisplay();if(!s->configuring)s->PublishVisibility();}
+        if(message==WM_WINDOWPOSCHANGED&&!s->stopping&&!s->configuring)s->PublishVisibility();
         if(message==window_layer::ContentVisibilityMessage()) {s->PublishVisibility();return 0;}
-        if(message==WM_NCDESTROY){ForgetAcrylicWindow(hwnd);desktop_level::Forget(hwnd);}
+        if(message==WM_NCDESTROY){s->display.Stop();ForgetAcrylicWindow(hwnd);desktop_level::Forget(hwnd);}
         if(message==LumeAcrylicChangedMessage){
             if(!s->stopping&&s->prefs.acrylic&&IsWindowVisible(hwnd))s->Paint();
             return 0;
@@ -472,12 +417,12 @@ struct NativeWidgetWindow::State {
             case WM_ERASEBKGND:return 1;
             case WM_PAINT:{PAINTSTRUCT paint{};BeginPaint(hwnd,&paint);EndPaint(hwnd,&paint);return 0;}
             case WM_PRINTCLIENT:{
-                const auto& src=s->display?s->displaySurface:s->surface;
-                if(src.Pixels()&&src.Width()&&src.Height()){
+                const auto& src=s->bitmap;
+                if(!src.pixels.empty()){
                     BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
-                    info.bmiHeader.biWidth=static_cast<LONG>(src.Width());info.bmiHeader.biHeight=-static_cast<LONG>(src.Height());
+                    info.bmiHeader.biWidth=static_cast<LONG>(src.width);info.bmiHeader.biHeight=-static_cast<LONG>(src.height);
                     info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;
-                    SetDIBitsToDevice(reinterpret_cast<HDC>(w),0,0,src.Width(),src.Height(),0,0,0,src.Height(),src.Pixels(),&info,DIB_RGB_COLORS);
+                    SetDIBitsToDevice(reinterpret_cast<HDC>(w),0,0,src.width,src.height,0,0,0,src.height,src.pixels.data(),&info,DIB_RGB_COLORS);
                 }return 0;
             }
             case WM_NCHITTEST:return s->Hit(l);
@@ -648,9 +593,9 @@ struct NativeWidgetWindow::State {
     enum class MoveStart { Cursor, Caption, Keyboard };
     MoveStart moveStart=MoveStart::Cursor;
     RECT moveOrigin{};POINT moveCursor{};bool moveAnchored=false,interacting=false;
-    LayeredSurface surface;
-    // hitShape widgets only: the display window, its surface and the hit mask.
-    HWND display=nullptr;LayeredSurface displaySurface;bool hitDirty=true;
+    DesktopWidgetDisplay display;
+    WidgetBitmap bitmap;
+    bool hitDirty=true;
     bool configuring=false,stopping=false,hover=false,edgeHover=false,closeHover=false,pressed=false,menu=false,resizing=false,restoringTopology=false;
     bool placementFailed=false;
     bool visibilityKnown=false,contentVisible=false;

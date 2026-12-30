@@ -181,6 +181,7 @@ public:
     }
 };
 struct Shared {
+    std::atomic_bool discovering{false};
     std::atomic_int acquired{0}, applied{0}, released{0}, active{0}, starts{0}, stops{0}, resets{0};
     std::atomic_bool autoHide{false}, blockStart{false}, failAutoHide{false}, proofApplied{false}, reloadReady{false};
     std::atomic<Error> startError{Error::None};
@@ -194,7 +195,11 @@ public:
     Error blocked = Error::None;
     Error Acquire(bool, Mode& mode) override { ++shared.acquired; mode = Mode::Windows11X64; return Error::None; }
     void Release() override { ++shared.released; }
-    Error ReadAutoHide(bool& value) override { ++shared.applied; value = shared.autoHide; return Error::None; }
+    Error ReadAutoHide(bool& value) override {
+        ++shared.applied;
+        if (shared.discovering) return Error::Discover;
+        value = shared.autoHide; return Error::None;
+    }
     Error SetAutoHide(bool value) override {
         ++shared.applied;
         if (shared.failAutoHide) return Error::ApplyAutoHide;
@@ -992,7 +997,12 @@ int main(int count, char** args) {
             [&](const auto&, const auto& cancel) { return std::make_unique<Port>(gateState, cancel); });
         Preferences fullHidden; fullHidden.enabled = true; fullHidden.transparentTaskbar = true;
         fullHidden.autoHideTaskbar = true; fullHidden.hideBehavior = HideBehavior::FullyHidden;
-        Check(gated.Apply(fullHidden) && Wait([&] {
+        gateState.discovering = true;
+        Check(gated.Apply(fullHidden) && Wait([&] { return gateState.applied >= 3; }, 2200) &&
+              !gateState.autoHide && !gated.Snapshot().state.hideApplied && gateState.starts == 0,
+              "discovery stays retryable and leaves both the taskbar and core untouched");
+        gateState.discovering = false;
+        Check(Wait([&] {
             const auto s = gated.Snapshot();
             return s.state.running && s.state.fullyHidden && !s.applying;
         }), "runtime applies FullyHidden without launching transparency core");

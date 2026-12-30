@@ -159,10 +159,13 @@ void Prepare(Inventory& current, const Inventory& previous) {
         item.label = std::wstring(trimmed);
         const auto old = std::find_if(previous.begin(), previous.end(),
             [&](const auto& row) { return entry.SameTarget(row); });
+        const auto base = StatusBase(item.label);
         const bool same = old != previous.end() && (
             (!old->source.empty() && !entry.source.empty()) ? old->source == entry.source :
-            Title(item.label) == Title(old->item.label));
+            Title(item.label) == Title(old->item.label) ||
+            (!base.empty() && base == StatusBase(old->item.label)));
         if (same) {
+            if (entry.source.empty()) entry.source = old->source;
             entry.directImage = old->directImage;
             entry.directToken = old->directToken;
             if (item.program.empty()) item.program = old->item.program;
@@ -172,7 +175,7 @@ void Prepare(Inventory& current, const Inventory& previous) {
                 item.image = old->item.image;
         }
         item.registration = same ? old->item.registration : TokenFlag | next.fetch_add(1);
-        const auto key = entry.source.empty() ? L"explorer|" + Title(item.label) : entry.source;
+        const auto key = entry.source.empty() ? L"explorer|" + (base.empty() ? Title(item.label) : base) : entry.source;
         item.orderKey = OrderKey(key);
         const auto ordinal = occurrences[item.orderKey]++;
         if (ordinal) item.orderKey = OrderKey(key + L"|" + std::to_wstring(ordinal));
@@ -220,17 +223,45 @@ void Merge(std::vector<TrayItem>& registrations, Inventory& inventory) {
     match([](const auto& row) { return row.orderKey; });
     match([](const auto& row) { return OrderKey(LowerText(TrimLabel(row.label))); });
     match([](const auto& row) { return OrderKey(Title(row.label)); });
+    // When two refreshes straddle an unread count/status change, match
+    // only if the base identifies exactly one row on each side.
+    const auto uniqueBases = [](const auto& rows, auto label) {
+        std::unordered_map<std::wstring, std::size_t> unique;
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            auto base = StatusBase(label(rows[i]));
+            if (base.empty()) continue;
+            auto [at, inserted] = unique.emplace(std::move(base), i);
+            if (!inserted) at->second = SIZE_MAX;
+        }
+        return unique;
+    };
+    const auto direct = uniqueBases(registrations, [](const auto& row) -> const auto& { return row.label; });
+    const auto native = uniqueBases(inventory, [](const auto& row) -> const auto& { return row.item.label; });
+    for (const auto& [base, i] : native) {
+        if (i == SIZE_MAX || present[i] || !inventory[i].source.empty()) continue;
+        const auto it = direct.find(base);
+        if (it != direct.end() && it->second != SIZE_MAX && !matched[it->second]) bind(i, it->second);
+    }
     // Explorer can synthesize a friendly name while the original message
     // only supplied an executable. A text-only node then cannot prove that
     // another icon exists. Keep the actionable original and wait for evidence.
-    const bool ambiguous = std::find(matched.begin(), matched.end(), false) != matched.end();
+    std::size_t aliases = 0;
+    for (std::size_t i = 0; i < registrations.size(); ++i) {
+        if (matched[i]) continue;
+        const auto title = Title(registrations[i].label);
+        if (title.size() > 4 && title.compare(title.size() - 4, 4, L".exe") == 0) ++aliases;
+    }
 
     for (std::size_t i = 0; i < inventory.size(); ++i) {
         if (present[i]) continue;
         const auto& entry = inventory[i];
         auto item = entry.item;
         if (entry.directImage) item.image = entry.directImage;
-        if (!item.image && (item.label.empty() || (ambiguous && entry.inferredName && entry.source.empty()))) continue;
+        if (!item.image && item.label.empty()) continue;
+        if (!item.image && aliases && entry.inferredName && entry.source.empty()) {
+            --aliases;
+            continue;
+        }
         registrations.push_back(std::move(item));
     }
 }
@@ -257,7 +288,7 @@ void Refresh(const std::shared_ptr<InventoryState>& state) {
     {
         std::lock_guard lock(state->mutex);
         if (!state->target || state->reading ||
-            (state->checked && GetTickCount64() - state->checked < 750)) return;
+            (state->checked && GetTickCount64() - state->checked < 250)) return;
         state->reading = true;
     }
     try {

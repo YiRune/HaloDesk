@@ -22,6 +22,7 @@ struct Entry {
 using Inventory = std::vector<Entry>;
 constexpr std::uint64_t TokenFlag = 1ull << 63;
 std::wstring_view TrimLabel(std::wstring_view text);
+std::wstring StatusBase(std::wstring_view text);
 bool MatchArtwork(Entry& entry, std::shared_ptr<const WidgetBitmap> image, std::wstring source);
 bool Read(Inventory& out);
 bool Invoke(const Entry& entry, bool contextMenu);

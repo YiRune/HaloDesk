@@ -5,8 +5,8 @@
 IDI_LUME_APP ICON "../../packaging/halodesk.ico"
 
 1 VERSIONINFO
- FILEVERSION 2,5,0,0
- PRODUCTVERSION 2,5,0,0
+ FILEVERSION 2,5,1,0
+ PRODUCTVERSION 2,5,1,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -22,7 +22,7 @@ BEGIN
 #ifdef LUME_TEST_BUILD
    VALUE "FileVersion", LUME_TEST_ID
 #else
-   VALUE "FileVersion", "2.5.0.0"
+   VALUE "FileVersion", "2.5.1.0"
 #endif
    VALUE "InternalName", "HaloDesk"
    VALUE "OriginalFilename", "HaloDesk.exe"
@@ -30,7 +30,7 @@ BEGIN
 #ifdef LUME_TEST_BUILD
    VALUE "ProductVersion", LUME_TEST_ID
 #else
-   VALUE "ProductVersion", "2.5.0.0"
+   VALUE "ProductVersion", "2.5.1.0"
 #endif
   END
  END

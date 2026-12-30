@@ -717,24 +717,31 @@ int SplitHitRegression(){
     auto preferences=lume::widget::Defaults(limits);preferences.placed=true;preferences.x=160;preferences.y=180;
     Expect(widget.Configure(preferences)&&widget.Start(),"split widget starts");
     Expect(!visibility.empty()&&visibility.back()&&widget.ContentVisible(),"initial visible content starts its sampler");
-    MSG message{};while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE))DispatchMessageW(&message);
+    const auto awaitDisplay=[](auto ready){
+        const auto end=GetTickCount64()+1500;
+        do {
+            MSG message{};while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE))DispatchMessageW(&message);
+            if(ready())return true;
+            MsgWaitForMultipleObjectsEx(0,nullptr,5,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+        }while(GetTickCount64()<end);
+        return false;
+    };
     HWND display=nullptr;
-    for(HWND w=FindWindowExW(nullptr,nullptr,L"LumeWidgetDisplaySurface",nullptr);w;w=FindWindowExW(nullptr,w,L"LumeWidgetDisplaySurface",nullptr))
-        if(GetPropW(w,lume::window_ids::DesktopCompanionOwnerProp)==widget.Handle())display=w;
-    Expect(display!=nullptr,"split widget creates its display window");
+    Expect(awaitDisplay([&]{display=lume::window_ids::DisplayForInput(widget.Handle());return IsWindowVisible(display);}),
+        "split widget creates its display window");
     const auto matches=[&]{RECT a{},b{};GetWindowRect(widget.Handle(),&a);GetWindowRect(display,&b);return EqualRect(&a,&b)!=FALSE;};
     RECT r{};GetWindowRect(widget.Handle(),&r);
     const int scale=static_cast<int>(GetDpiForWindow(widget.Handle()));
     const POINT drawnOnly{(r.left+r.right)/2,r.top+MulDiv(40,scale,96)};
     const POINT grip{(r.left+r.right)/2,r.bottom-MulDiv(20,scale,96)};
-    const bool shown=IsWindowVisible(display)&&GetWindow(widget.Handle(),GW_HWNDNEXT)==display&&matches();
+    const bool shown=awaitDisplay([&]{return IsWindowVisible(display)&&GetWindow(widget.Handle(),GW_HWNDNEXT)==display&&matches();});
     const HWND overDrawing=WindowFromPoint(drawnOnly);
     const bool through=overDrawing!=widget.Handle()&&overDrawing!=display;
     const bool grabbed=WindowFromPoint(grip)==widget.Handle();
     SetWindowPos(widget.Handle(),nullptr,r.left+60,r.top+40,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
-    const bool followed=matches();
+    const bool followed=awaitDisplay(matches);
     desktop_level::Place(widget.Handle(),false);
-    const bool paired=GetWindow(widget.Handle(),GW_HWNDNEXT)==display;
+    const bool paired=awaitDisplay([&]{return GetWindow(widget.Handle(),GW_HWNDNEXT)==display;});
     window_layer::Context policy;policy.foreignForeground=true;GetWindowRect(widget.Handle(),&policy.foregroundBounds);
     const auto pumpVisibility=[] {MSG message{};const auto id=window_layer::ContentVisibilityMessage();while(PeekMessageW(&message,nullptr,id,id,PM_REMOVE))DispatchMessageW(&message);};
     window_layer::contextReader=[&]{return policy;};window_layer::Start();pumpVisibility();
@@ -746,8 +753,8 @@ int SplitHitRegression(){
     Expect(widget.ContentVisible()&&visibility.back(),"partial uncover resumes without a sampler update message");
     policy.foregroundBounds={};window_layer::Stop();window_layer::contextReader={};pumpVisibility();
     ShowWindow(widget.Handle(),SW_HIDE);
-    const bool hidden=!IsWindowVisible(display);
     Expect(!widget.ContentVisible()&&!visibility.back(),"explicit hide suspends content synchronously");
+    const bool hidden=awaitDisplay([&]{return !IsWindowVisible(display);});
     widget.Stop();DestroyWindow(host);
     if(!shown)std::cerr<<"FAIL: the display window shows directly below its widget\n";
     if(!through)std::cerr<<"FAIL: drawn content outside the hit shape lets clicks through\n";

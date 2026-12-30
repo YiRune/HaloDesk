@@ -77,30 +77,37 @@ class GlassScene {
   std::vector<Source> SourcesBelow(HWND owner, HWND surface, const RECT& lens,
       std::vector<std::shared_ptr<GlassCaptureRegistry::SurfaceFeed>>& pendingFeeds) {
     std::vector<Source> sources;
-    std::vector<HWND> lowerGlassOwners;
+    std::unordered_map<HWND, HWND> lowerGlassOwners; // logical input -> visible bounds provider
+    const HWND visual = ResolveDisplaySurface(owner);
+    const HWND boundHost = DesktopOwner(visual);
+    const HWND input = static_cast<HWND>(GetPropW(surface, lume::window_ids::GlassSurfaceOwnerProp));
     const HWND desktopHost = FindDesktopHost();
     const HWND desktopIconView = FindDesktopIconView(desktopHost);
     // Opening a nearby stream allocates full-window WGC buffers, even if none
     // of its pixels are sampled. Only capture the lens and its optical margin.
     std::vector<RECT> uncovered = {lens};
-    for (HWND hwnd = GetWindow(owner, GW_HWNDNEXT); hwnd; hwnd = GetWindow(hwnd, GW_HWNDNEXT)) {
-      const bool isDesktopHost = hwnd == desktopHost;
+    for (HWND hwnd = GetWindow(visual, GW_HWNDNEXT); hwnd; hwnd = GetWindow(hwnd, GW_HWNDNEXT)) {
       // Add Explorer's desktop layers explicitly below. Their child view is
       // not part of the top-level Z-order walk, and treating the parent as a
       // normal opaque window can hide the icon layer from the lens.
       // Stop walking once Explorer's desktop host is reached so windows stacked
       // behind Show Desktop (e.g., borderless games) are never captured into glass.
-      if (isDesktopHost) break;
-      if (hwnd == surface || !IsWindow(hwnd) || IsIconic(hwnd) ||
-          (!IsWindowVisible(hwnd) && !isDesktopHost)) continue;
-      const bool glassOwner = GetPropW(hwnd, lume::window_ids::GlassOwnerProp) != nullptr;
+      if (hwnd == desktopHost || hwnd == boundHost) break;
+      if (hwnd == surface || hwnd == owner || hwnd == input || !VisibleLayer(hwnd)) continue;
+      // Inputs have no pixels and may lag their displays by many Z-order
+      // slots. They must neither open WGC streams nor occlude the desktop.
+      if (ResolveDisplaySurface(hwnd) != hwnd) continue;
+      const auto companion = static_cast<HWND>(GetPropW(hwnd, lume::window_ids::DesktopCompanionOwnerProp));
+      if (companion && (companion == owner || companion == input ||
+          ResolveDisplaySurface(companion) != hwnd || !VisibleLayer(companion))) continue;
+      const HWND logical = companion ? companion : hwnd;
+      const bool glassOwner = GetPropW(logical, lume::window_ids::GlassOwnerProp) != nullptr;
       const HWND surfaceOwner = reinterpret_cast<HWND>(GetPropW(hwnd, lume::window_ids::GlassSurfaceOwnerProp));
       // A surface is eligible only after its owner was seen below this lens.
       // This excludes our own surface and stale surfaces during Z-order changes.
-      if (surfaceOwner && std::find(lowerGlassOwners.begin(), lowerGlassOwners.end(), surfaceOwner) == lowerGlassOwners.end()) continue;
-      if (glassOwner) lowerGlassOwners.push_back(hwnd);
+      if (glassOwner && !surfaceOwner) lowerGlassOwners[logical] = hwnd;
       const LONG extended = GetWindowLongW(hwnd, GWL_EXSTYLE);
-      if (!isDesktopHost && !surfaceOwner && !glassOwner &&
+      if (!companion && !surfaceOwner && !glassOwner &&
           (extended & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)) == (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)) continue;
       if (extended & WS_EX_LAYERED) {
         COLORREF key = 0; BYTE alpha = 255; DWORD flags = 0;
@@ -112,14 +119,17 @@ class GlassScene {
       GetClassNameW(hwnd, name, ARRAYSIZE(name));
       if (wcscmp(name, L"LumeNativeGlassSurfaceV3") == 0 && !surfaceOwner) continue;
       const bool nativeSurface = surfaceOwner != nullptr;
-      const auto surfaceFeed = nativeSurface ? g_glassCaptureRegistry.Surface(hwnd) : nullptr;
-      if (nativeSurface && !surfaceFeed) continue;
       RECT bounds{}, overlap{};
       if (nativeSurface) {
+        const auto lower = lowerGlassOwners.find(surfaceOwner);
+        if (lower == lowerGlassOwners.end() || GetPropW(surfaceOwner, kOwnerGlassSurfaceProp) != hwnd ||
+            ResolveDisplaySurface(surfaceOwner) != lower->second) continue;
+        const auto surfaceFeed = g_glassCaptureRegistry.Surface(hwnd);
+        if (!surfaceFeed || surfaceFeed->owner != surfaceOwner) continue;
         // Check owner coverage before requiring a published feed so a lower
         // glass allocates/copies its feedTexture lazily only on real overlap.
         RECT coverage{};
-        if (!Bounds(surfaceOwner, &coverage) || IsRectEmpty(&coverage)) continue;
+        if (!Bounds(lower->second, &coverage) || IsRectEmpty(&coverage)) continue;
         InflateRect(&coverage, 34, 34);
         bool visible = false;
         for (const auto& region : uncovered) {
@@ -147,7 +157,7 @@ class GlassScene {
       sources.push_back({hwnd, bounds, IntersectRect(&overlap, &coverage, &lens) != FALSE,
           false, false, false, nullptr, 0});
       // Preserve a border for rounded corners and shadows over lower windows.
-      if (!glassOwner && !surfaceOwner && !(extended & WS_EX_LAYERED)) {
+      if (!companion && !glassOwner && !surfaceOwner && !(extended & WS_EX_LAYERED)) {
         RECT interior = bounds;
         InflateRect(&interior, -16, -16);
         if (!IsRectEmpty(&interior)) {

@@ -591,7 +591,15 @@ int RunTests(int argc,char** argv) {
     Check(!window.Configure(clock::Style::Mond,invalid), "reject invalid appearance");
     Check(window.Start() && window.Handle() && window.IsRunning(), "starts native layered window");
     const auto ex=GetWindowLongPtrW(window.Handle(),GWL_EXSTYLE);
-    Check((ex & WS_EX_LAYERED) && (ex & WS_EX_TOOLWINDOW) && (ex & WS_EX_NOACTIVATE), "desktop window styles");
+    HWND visual=nullptr;
+    const auto readyBy=GetTickCount64()+1500;
+    do {
+        PumpClockTicks(window.Handle(),5);
+        visual=window_ids::DisplayForInput(window.Handle());
+    } while(!IsWindowVisible(visual)&&GetTickCount64()<readyBy);
+    Check((ex & WS_EX_NOREDIRECTIONBITMAP) && !(ex & WS_EX_LAYERED) && (ex & WS_EX_TOOLWINDOW) &&
+          (ex & WS_EX_NOACTIVATE) && !GetWindow(window.Handle(),GW_OWNER) && IsWindowVisible(visual) &&
+          (GetWindowLongPtrW(visual,GWL_EXSTYLE)&WS_EX_LAYERED), "unowned clock input and layered visual");
     Check(!(ex & WS_EX_TOPMOST), "clock is not always on top");
     Check(widget_snap::Compatible(window.Handle()),"clock advertises generic snap protocol");
     calendar::Preferences calendarPrefs;calendarPrefs.enabled=true;calendarPrefs.ActiveAppearance().material=calendar::Material::FrostedGlass;

@@ -44,6 +44,28 @@ bool StartPage::CommitText(PanelView& view, std::wstring_view text) {
     return true;
 }
 
+bool SameStartCatalog(const StartCatalog& a, const StartCatalog& b) {
+    if (a.synced != b.synced || a.apps.size() != b.apps.size()) return false;
+    for (std::size_t i = 0; i < a.apps.size(); ++i) {
+        const auto& x = a.apps[i];
+        const auto& y = b.apps[i];
+        if (x.id != y.id || x.name != y.name || x.group != y.group || x.pin != y.pin ||
+            x.filePath != y.filePath || x.shellPath != y.shellPath ||
+            x.canRunAsAdmin != y.canRunAsAdmin || x.canOpenLocation != y.canOpenLocation) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void StartPage::ReplaceCatalog(StartCatalog next) {
+    catalog = std::move(next);
+    cache_.clear();
+    overviewIcons_.clear();
+    fetching = false;
+    ++catalogGeneration_;
+}
+
 void StartPage::Project(const PanelAnchor& anchor, PanelView& view) const {
     // A pending frame must never dispatch old hit indices against a new catalog or query.
     view.spots.clear();
@@ -77,8 +99,14 @@ void StartPage::Project(const PanelAnchor& anchor, PanelView& view) const {
         view.start.push_back({name, {}, true, false, 0});
     };
     auto add = [&](std::size_t i) {
-        const auto it = cache_.find(i);
-        view.start.push_back({apps[i].name, it == cache_.end() ? Image{} : it->second, false, pinned[i], i,
+        Image image;
+        if (const auto it = cache_.find(i); it != cache_.end()) {
+            image = it->second;
+        } else if (auto cached = CachedStartIcon(apps[i].id)) {
+            image = cached;
+            if (cache_.size() < 108) cache_.emplace(i, cached);
+        }
+        view.start.push_back({apps[i].name, std::move(image), false, pinned[i], i,
                               ComputeMenuFlags(anchor, apps[i])});
     };
     if (!view.search.empty()) {
@@ -222,10 +250,22 @@ bool StartPage::OpenCategory(PanelView& view, std::uint32_t header) {
 StartPage::Request StartPage::MissingIcons(PanelView& view) {
     Request request;
     if (fetching) return request;
-    VisibleStartApps(view, [&](std::size_t index) {
-        if (index < catalog.apps.size() && request.size() < 12 && cache_.try_emplace(index, nullptr).second)
-            request.emplace_back(index, catalog.apps[index].id);
-    });
+    auto consider = [&](std::size_t slot) {
+        if (slot >= view.start.size()) return;
+        const auto& tile = view.start[slot];
+        if (tile.header || tile.isFile || tile.image || tile.app >= catalog.apps.size()) return;
+        if (request.size() < 12 && cache_.try_emplace(tile.app, nullptr).second)
+            request.emplace_back(tile.app, catalog.apps[tile.app].id);
+    };
+    for (const auto& spot : view.spots) {
+        const auto i = static_cast<std::size_t>(spot.target.index);
+        if (i >= view.start.size()) continue;
+        if (spot.target.command == Command::LaunchApp) consider(i);
+        if (spot.target.command != Command::OpenCategory || !view.start[i].header) continue;
+        auto end = i + 1;
+        while (end < view.start.size() && end < i + 8 && !view.start[end].header) ++end;
+        for (auto j = i + 4; j < end; ++j) consider(j);
+    }
     fetching = !request.empty();
     return request;
 }

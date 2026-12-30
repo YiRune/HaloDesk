@@ -12,12 +12,14 @@
 #include <cwchar>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace lume::platform::windows::direct_write_edit {
 namespace {
 constexpr wchar_t kProperty[] = L"Lume.DirectWriteEdit.State";
 enum class Kind { Edit, Label, Button };
+void ReadComposition(HWND,LPARAM,std::wstring&,std::wstring&,LONG&);
 template<class T> struct Com {
     T* value=nullptr;
     ~Com(){if(value)value->Release();}
@@ -36,7 +38,8 @@ struct State {
     bool syncing=false,alive=true;
     unsigned references=1;
     UINT32 anchor=0,active=0,previousStart=0,previousEnd=0;
-    UINT32 compositionStart=0,compositionCursor=0;
+    decltype(&ReadComposition) readComposition=ReadComposition;
+    UINT32 compositionCursor=0;
     std::wstring composition;
     std::wstring cue;
     bool cueWhenFocused=false;
@@ -66,7 +69,7 @@ struct Frame {
     Com<IDWriteTextLayout> layout;
     std::wstring text;
     RECT rect{};
-    UINT32 nativeLength=0,compositionLength=0;
+    UINT32 nativeLength=0,compositionStart=0,compositionEnd=0,compositionLength=0;
     float width=0,height=0;
     bool placeholder=false;
     bool Build(State& s){
@@ -95,12 +98,12 @@ struct Frame {
             }
         }
         if(s.kind==Kind::Edit&&s.composing&&!s.composition.empty()){
-            const auto start=std::min(s.compositionStart,nativeLength);
-            // Some Windows input services expose the in-progress text through
-            // EDIT, while others keep it only in the HIMC until commit.
-            if(text.compare(start,s.composition.size(),s.composition)!=0){
-                text.insert(start,s.composition);compositionLength=static_cast<UINT32>(s.composition.size());
-            }
+            // EDIT owns only committed text. Preview replacement of the selection
+            // without deleting it on cancel or mistaking an identical suffix for preedit.
+            compositionStart=std::min({s.anchor,s.active,nativeLength});
+            compositionEnd=std::min(std::max(s.anchor,s.active),nativeLength);
+            compositionLength=static_cast<UINT32>(s.composition.size());
+            text.replace(compositionStart,compositionEnd-compositionStart,s.composition);
         }
         if(s.kind==Kind::Edit&&(style&ES_PASSWORD)){
             const auto mask=static_cast<wchar_t>(s.Native(EM_GETPASSWORDCHAR));
@@ -135,20 +138,21 @@ struct Frame {
         height=static_cast<float>(std::max<LONG>(1,rect.bottom-rect.top));
         if(FAILED(s.write->CreateTextLayout(text.data(),static_cast<UINT32>(text.size()),format.value,
             width,s.multiline?10000000.f:height,layout.Out())))return false;
-        if(s.composing&&!s.composition.empty())layout->SetUnderline(TRUE,
-            {std::min(s.compositionStart,static_cast<UINT32>(text.size())),static_cast<UINT32>(s.composition.size())});
+        if(compositionLength)layout->SetUnderline(TRUE,{compositionStart,compositionLength});
         return true;
     }
     UINT32 DisplayPosition(const State& s,UINT32 position) const {
-        if(s.composing&&position>=s.compositionStart){
-            if(position==s.compositionStart)return position+std::min(s.compositionCursor,static_cast<UINT32>(s.composition.size()));
-            return position+compositionLength;
+        if(compositionLength&&position>=compositionStart){
+            if(position<=compositionEnd)return compositionStart+std::min(s.compositionCursor,compositionLength);
+            return position-(compositionEnd-compositionStart)+compositionLength;
         }
         return position;
     }
-    UINT32 NativePosition(const State& s,UINT32 position) const {
-        if(compositionLength&&position>s.compositionStart)
-            position-=std::min(position-s.compositionStart,compositionLength);
+    UINT32 NativePosition(UINT32 position) const {
+        if(compositionLength&&position>compositionStart){
+            if(position<compositionStart+compositionLength)return compositionStart;
+            position=position-compositionLength+(compositionEnd-compositionStart);
+        }
         return std::min(position,nativeLength);
     }
     bool Point(UINT32 position,float& x,float& y,DWRITE_HIT_TEST_METRICS& metrics) const {
@@ -157,7 +161,7 @@ struct Frame {
     UINT32 Hit(const State& s,float x,float y) const {
         BOOL trailing=FALSE,inside=FALSE;DWRITE_HIT_TEST_METRICS metrics{};
         if(FAILED(layout->HitTestPoint(x-rect.left+s.scrollX,y-rect.top+s.scrollY,&trailing,&inside,&metrics)))return 0;
-        return NativePosition(s,metrics.textPosition+(trailing?metrics.length:0));
+        return NativePosition(metrics.textPosition+(trailing?metrics.length:0));
     }
 };
 void Selection(State& s){
@@ -212,8 +216,6 @@ void Sync(State& s,bool reveal){
                     static_cast<LONG>(std::lround(frame.rect.top+y-s.scrollY))};
                 SetCaretPos(caret.x,caret.y);
                 if(const auto context=ImmGetContext(s.hwnd)){
-                    COMPOSITIONFORM composition{};composition.dwStyle=CFS_POINT;composition.ptCurrentPos=caret;
-                    ImmSetCompositionWindow(context,&composition);
                     CANDIDATEFORM candidate{};candidate.dwStyle=CFS_EXCLUDE;candidate.ptCurrentPos=caret;
                     candidate.rcArea={caret.x,caret.y,caret.x+1,caret.y+height};ImmSetCandidateWindow(context,&candidate);
                     ImmReleaseContext(s.hwnd,context);
@@ -267,7 +269,7 @@ bool Render(State& s,HDC dc){
     const float x=frame.rect.left-s.scrollX,y=frame.rect.top-s.scrollY;
     DWORD start=0,end=0;
     if(s.kind==Kind::Edit)s.Native(EM_GETSEL,reinterpret_cast<WPARAM>(&start),reinterpret_cast<LPARAM>(&end));
-    if(start!=end&&(GetFocus()==s.hwnd||(GetWindowLongPtrW(s.hwnd,GWL_STYLE)&ES_NOHIDESEL))){
+    if(!frame.compositionLength&&start!=end&&(GetFocus()==s.hwnd||(GetWindowLongPtrW(s.hwnd,GWL_STYLE)&ES_NOHIDESEL))){
         s.target->CreateSolidColorBrush(Color(GetSysColor(COLOR_HIGHLIGHT)),selection.Out());
         s.target->CreateSolidColorBrush(Color(GetSysColor(COLOR_HIGHLIGHTTEXT)),selectedInk.Out());
         if(selection.value&&selectedInk.value){
@@ -286,14 +288,34 @@ bool Render(State& s,HDC dc){
     }
     RestoreDC(dc,saved);return result;
 }
-void ReadComposition(State& s){
-    const auto context=ImmGetContext(s.hwnd);if(!context)return;
-    const LONG bytes=ImmGetCompositionStringW(context,GCS_COMPSTR,nullptr,0);
-    if(bytes>=0){s.composition.resize(static_cast<size_t>(bytes)/sizeof(wchar_t));
-        if(bytes)ImmGetCompositionStringW(context,GCS_COMPSTR,s.composition.data(),static_cast<DWORD>(bytes));}
-    const LONG cursor=ImmGetCompositionStringW(context,GCS_CURSORPOS,nullptr,0);
-    s.compositionCursor=cursor>=0?static_cast<UINT32>(cursor):static_cast<UINT32>(s.composition.size());
-    ImmReleaseContext(s.hwnd,context);
+void ReadComposition(HWND hwnd,LPARAM flags,std::wstring& result,std::wstring& preedit,LONG& cursor){
+    const auto context=ImmGetContext(hwnd);if(!context)return;
+    const auto read=[context](DWORD field,std::wstring& text){
+        const LONG bytes=ImmGetCompositionStringW(context,field,nullptr,0);
+        if(bytes<=0||bytes%sizeof(wchar_t))return;
+        text.resize(static_cast<size_t>(bytes)/sizeof(wchar_t));
+        if(ImmGetCompositionStringW(context,field,text.data(),static_cast<DWORD>(bytes))!=bytes)text.clear();
+    };
+    if(flags&GCS_RESULTSTR)read(GCS_RESULTSTR,result);
+    if(flags&GCS_COMPSTR)read(GCS_COMPSTR,preedit);
+    cursor=ImmGetCompositionStringW(context,GCS_CURSORPOS,nullptr,0);
+    ImmReleaseContext(hwnd,context);
+}
+void Compose(State& s,LPARAM flags){
+    std::wstring result,preedit;
+    LONG cursor=-1;
+    if(flags)s.readComposition(s.hwnd,flags,result,preedit,cursor);
+    if(!flags||(flags&GCS_RESULTSTR))s.composition.clear();
+    if((flags&GCS_RESULTSTR)&&!result.empty()){
+        const auto style=GetWindowLongPtrW(s.hwnd,GWL_STYLE);
+        if(!(style&ES_READONLY)&&(!(style&ES_NUMBER)||result.find_first_not_of(L"0123456789")==std::wstring::npos))
+            s.Native(EM_REPLACESEL,TRUE,reinterpret_cast<LPARAM>(result.c_str()));
+        if(!s.alive)return;
+    }
+    // A result and the next syllable can arrive in the same message.
+    if(flags&GCS_COMPSTR){s.composing=true;s.composition=std::move(preedit);}
+    if(flags&(GCS_COMPSTR|GCS_CURSORPOS))
+        s.compositionCursor=cursor>=0?static_cast<UINT32>(cursor):static_cast<UINT32>(s.composition.size());
 }
 void Invalidate(State& s){if(s.alive&&s.redraw)InvalidateRect(s.hwnd,nullptr,FALSE);}
 bool ChangesDisplay(UINT message){
@@ -302,7 +324,6 @@ bool ChangesDisplay(UINT message){
     case WM_CHAR:case WM_KEYDOWN:case WM_KEYUP:case WM_CUT:case WM_PASTE:case WM_CLEAR:
     case WM_UNDO:case EM_UNDO:case EM_REPLACESEL:case EM_SETSEL:case EM_SETPASSWORDCHAR:
     case EM_SETRECT:case EM_SETRECTNP:case EM_SETMARGINS:case WM_IME_CHAR:
-    case WM_IME_STARTCOMPOSITION:case WM_IME_COMPOSITION:case WM_IME_ENDCOMPOSITION:
     case WM_SETFOCUS:case WM_KILLFOCUS:case WM_LBUTTONDOWN:case WM_LBUTTONUP:
     case WM_MOUSEMOVE:case WM_MOUSELEAVE:case BM_SETSTATE:case BM_SETSTYLE:case BM_SETCHECK:return true;
     default:return false;
@@ -449,7 +470,7 @@ LRESULT CALLBACK Procedure(HWND hwnd,UINT message,WPARAM w,LPARAM l){
                         b=std::min(next,length);
                     }
                 }
-                SetSelection(s,frame.NativePosition(s,a),frame.NativePosition(s,b));
+                SetSelection(s,frame.NativePosition(a),frame.NativePosition(b));
             }else{
                 const UINT32 anchor=message==WM_MOUSEMOVE||(GetKeyState(VK_SHIFT)&0x8000)?s.anchor:index;
                 SetSelection(s,anchor,index);
@@ -474,12 +495,16 @@ LRESULT CALLBACK Procedure(HWND hwnd,UINT message,WPARAM w,LPARAM l){
             }
             return 0;
         }
-        if(message==WM_IME_STARTCOMPOSITION){Selection(s);s.composing=true;s.compositionStart=std::min(s.anchor,s.active);}
-        if(message==WM_IME_COMPOSITION){
-            if(l&GCS_RESULTSTR){s.composition.clear();s.compositionCursor=0;}
-            else if(l&GCS_COMPSTR)ReadComposition(s);
+        if(message==WM_IME_SETCONTEXT&&w)l&=~static_cast<LPARAM>(ISC_SHOWUICOMPOSITIONWINDOW);
+        if(message==WM_IME_STARTCOMPOSITION||message==WM_IME_COMPOSITION||message==WM_IME_ENDCOMPOSITION){
+            // Forwarding to EDIT here would let it start a second composition
+            // and synthesize characters for a result we already inserted.
+            if(message==WM_IME_COMPOSITION)Compose(s,l);
+            else{s.composing=message==WM_IME_STARTCOMPOSITION;s.composition.clear();s.compositionCursor=0;}
+            if(s.alive){Selection(s);Sync(s,true);Invalidate(s);}
+            return 0;
         }
-        if(message==WM_IME_ENDCOMPOSITION){s.composing=false;s.composition.clear();}
+        if(message==WM_KILLFOCUS||message==WM_SETTEXT){s.composing=false;s.composition.clear();}
     }
     const auto result=s.Native(message,w,l);
     if(!s.alive)return result;
@@ -491,10 +516,6 @@ LRESULT CALLBACK Procedure(HWND hwnd,UINT message,WPARAM w,LPARAM l){
             if(message==WM_SETFOCUS)s.caretHeight=0;
             if(message==WM_KILLFOCUS)s.caretHeight=0;
             Selection(s);
-            if(message==WM_IME_COMPOSITION&&(l&GCS_RESULTSTR)){
-                s.compositionStart=s.active;
-                if(l&GCS_COMPSTR)ReadComposition(s);
-            }
             if(message==EM_SETSEL&&static_cast<int>(w)>=0){
                 const auto length=static_cast<UINT32>(s.Native(WM_GETTEXTLENGTH));
                 s.anchor=std::min(static_cast<UINT32>(w),length);
@@ -507,7 +528,8 @@ LRESULT CALLBACK Procedure(HWND hwnd,UINT message,WPARAM w,LPARAM l){
     return result;
 }
 }
-bool Attach(HWND control){
+namespace internal {
+bool Attach(HWND control,decltype(&ReadComposition) read){
     if(!IsWindow(control))return false;
     if(GetPropW(control,kProperty))return true;
     wchar_t name[32]{};GetClassNameW(control,name,32);
@@ -520,6 +542,7 @@ bool Attach(HWND control){
     else return false;
     auto state=std::make_unique<State>();auto& s=*state;
     s.hwnd=control;s.kind=kind;s.multiline=kind==Kind::Edit&&(style&ES_MULTILINE);
+    s.readComposition=read;
     if(FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),reinterpret_cast<IUnknown**>(s.write.Out()))))return false;
     if(FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,s.draw.Out())))return false;
     // Font handles and HWND client rectangles are already in device pixels.
@@ -534,14 +557,24 @@ bool Attach(HWND control){
     if(!SetWindowLongPtrW(control,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(Procedure))&&GetLastError()){
         RemovePropW(control,kProperty);return false;
     }
+    state.release();
+    Reference reference(&s);
     // EDIT also draws directly during WM_CHAR/selection/IME handling. Disable
     // its internal renderer permanently, rather than painting over GDI glyphs.
     // DefWindowProc may remove WS_VISIBLE for WM_SETREDRAW; restore the style
     // without re-enabling the original EDIT's redraw flag. Our procedure owns
     // WM_PAINT and WM_PRINTCLIENT independently of that flag.
     s.Native(WM_SETREDRAW,FALSE);
+    if(!s.alive)return false;
     if(style&WS_VISIBLE)SetWindowLongPtrW(control,GWL_STYLE,GetWindowLongPtrW(control,GWL_STYLE)|WS_VISIBLE);
-    if(kind==Kind::Edit){Selection(s);Sync(s,true);}
-    state.release();InvalidateRect(control,nullptr,FALSE);return true;
+    // A late subclass missed the activation sent when EDIT gained focus.
+    if(s.alive&&kind==Kind::Edit&&GetFocus()==control)SendMessageW(control,WM_IME_SETCONTEXT,TRUE,ISC_SHOWUIALL);
+    if(kind==Kind::Edit&&s.alive){Selection(s);Sync(s,true);}
+    if(!s.alive)return false;
+    InvalidateRect(control,nullptr,FALSE);return true;
+}
+}
+bool Attach(HWND control){
+    return internal::Attach(control,ReadComposition);
 }
 }

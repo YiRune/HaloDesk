@@ -187,6 +187,7 @@ inline thread_local std::uint64_t updateCount = 0;
 inline thread_local std::function<void(HWND, Kind, bool)> observer;
 inline thread_local std::function<HWND()> applicationCeiling;
 inline thread_local std::function<bool()> desktopForeground;
+inline thread_local void (*showInDesktopLayer)(HWND) = nullptr;
 // Injection seam for isolated tests; production always reads the actual desktop.
 inline thread_local std::function<Context()> contextReader;
 inline Context ReadContext() { return contextReader ? contextReader() : Capture(); }
@@ -214,13 +215,20 @@ struct CompanionEntry {
     bool scanned = false;
 };
 inline thread_local std::unordered_map<HWND, CompanionEntry> companions;
+// Some users of the header-only policy have no display worker. Installed by
+// DesktopDisplayHost on the thread that owns the registered input windows.
+inline thread_local void (*displayPolicyChanged)(HWND) = nullptr;
 inline void RegisterDisplayCompanion(HWND owner, HWND display) {
-    if (!owner || !display) return;
+    if (!lume::window_ids::LocalWindow(owner) || !lume::window_ids::LocalWindow(display) ||
+        GetPropW(display, lume::window_ids::DesktopCompanionOwnerProp) != owner ||
+        !SetPropW(owner, lume::window_ids::OwnerDisplaySurfaceProp, display)) return;
     companions[owner].display = display;
 }
 inline void UnregisterDisplayCompanion(HWND owner, HWND display) {
+    if (display && GetPropW(owner, lume::window_ids::OwnerDisplaySurfaceProp) == display)
+        RemovePropW(owner, lume::window_ids::OwnerDisplaySurfaceProp);
     const auto it = companions.find(owner);
-    if (it != companions.end() && it->second.display == display) it->second.display = nullptr;
+    if (it != companions.end() && (!display || it->second.display == display)) it->second.display = nullptr;
 }
 inline void ForgetCompanions(HWND window) {
     if (!window) return;
@@ -231,43 +239,37 @@ inline void ForgetCompanions(HWND window) {
     }
 }
 inline std::pair<HWND, HWND> ResolveCompanions(HWND owner) {
-    if (!owner || !IsWindow(owner)) return {nullptr, nullptr};
+    if (!lume::window_ids::LocalWindow(owner)) return {nullptr, nullptr};
     HWND propGlass = reinterpret_cast<HWND>(GetPropW(owner, OwnerGlassSurfaceProp));
-    if (propGlass && (!IsWindow(propGlass) ||
+    if (propGlass && (!lume::window_ids::LocalWindow(propGlass) ||
         GetPropW(propGlass, lume::window_ids::GlassSurfaceOwnerProp) != owner)) {
         propGlass = nullptr;
     }
     auto& entry = companions[owner];
     if (propGlass) {
         entry.glass = propGlass;
-    } else if (entry.glass && (!IsWindow(entry.glass) ||
+    } else if (entry.glass && (!lume::window_ids::LocalWindow(entry.glass) ||
                GetPropW(entry.glass, lume::window_ids::GlassSurfaceOwnerProp) != owner)) {
         entry.glass = nullptr;
         entry.scanned = false;
     }
-    if (entry.display && (!IsWindow(entry.display) ||
-        GetPropW(entry.display, lume::window_ids::DesktopCompanionOwnerProp) != owner)) {
-        entry.display = nullptr;
-        entry.scanned = false;
-    }
+    entry.display = lume::window_ids::DisplayForInput(owner);
     const bool registeredOwner = windows.find(owner) != windows.end();
     const bool hasLiveGlassOwner = GetPropW(owner, lume::window_ids::GlassOwnerProp) != nullptr;
     // Registered production owners track display companions directly and glass
     // surfaces via OwnerGlassSurfaceProp, avoiding EnumWindows entirely.
     // Unregistered fixtures fall back to a single cached EnumWindows scan.
-    if (!entry.scanned && (!registeredOwner || (hasLiveGlassOwner && !entry.glass))) {
-        struct Search { HWND owner, glass, display; } search{owner, entry.glass, entry.display};
+    if (!entry.scanned && !entry.glass && (!registeredOwner || hasLiveGlassOwner)) {
+        struct Search { HWND owner, glass; } search{owner, entry.glass};
         EnumWindows([](HWND window, LPARAM data) -> BOOL {
             auto& s = *reinterpret_cast<Search*>(data);
             DWORD pid = 0;
             GetWindowThreadProcessId(window, &pid);
             if (pid != GetCurrentProcessId()) return TRUE;
             if (!s.glass && GetPropW(window, lume::window_ids::GlassSurfaceOwnerProp) == s.owner) s.glass = window;
-            if (!s.display && GetPropW(window, lume::window_ids::DesktopCompanionOwnerProp) == s.owner) s.display = window;
-            return !(s.glass && s.display);
+            return !s.glass;
         }, reinterpret_cast<LPARAM>(&search));
         entry.glass = search.glass;
-        entry.display = search.display;
         entry.scanned = true;
     }
     return {entry.glass, entry.display};
@@ -317,10 +319,15 @@ inline void RestoreDesktop(HWND window) {
     if (found == windows.end() || !ResidentDesktop(found->second) || !found->second.wanted ||
         found->second.suppressed || Suppressed(window) || !desktopForeground || !desktopForeground() ||
         (!IsIconic(window) && IsWindowVisible(window))) return;
+    // DockDesktopLayer::Place decides visibility for the pair after checking
+    // SmartHide. Showing its icon root here would immediately hide it again
+    // on every desktop refresh while an overlapping app remains above it.
+    if (!IsIconic(window) && lume::window_ids::IsClass(window, lume::window_ids::DockIconsClass)) return;
     // Restore without activation. The module's restack handler immediately
     // places it inside its desktop band, under the same application ceiling.
     // No topmost transition is needed to undo Show Desktop minimization.
-    ShowWindow(window, SW_SHOWNOACTIVATE);
+    if (showInDesktopLayer && !IsIconic(window)) showInDesktopLayer(window);
+    else ShowWindow(window, SW_SHOWNOACTIVATE);
 }
 inline bool DesktopFamily(HWND window) {
     const auto role=reinterpret_cast<ULONG_PTR>(GetPropW(window,lume::window_ids::LayerRoleProp));
@@ -360,7 +367,8 @@ inline void HideCompanions(HWND owner) {
         PostMessageW(glass, lume::window_ids::GlassRestackMessage, 0, 0);
         ShowWindowAsync(glass, SW_HIDE);
     }
-    if (display) {
+    if (displayPolicyChanged) displayPolicyChanged(owner);
+    if (display && !GetPropW(display, lume::window_ids::DisplayHostThreadProp)) {
         ShowWindowAsync(display, SW_HIDE);
     }
 }
@@ -405,6 +413,7 @@ inline void Apply(HWND window) {
     const bool wasApplying = applying; applying = true;
     if (blocked) {
         SetPropW(window, lume::window_ids::LayerSuppressedProp, reinterpret_cast<HANDLE>(1));
+        HideCompanions(window);
         if (previous.kind == Kind::Popup) {
             found->second.wanted = false;
         }
@@ -412,18 +421,22 @@ inline void Apply(HWND window) {
             SendMessageW(window, WM_CANCELMODE, 0, 0);
         if (GetCapture() == window) ReleaseCapture();
         if (IsWindow(window)) ShowWindow(window, SW_HIDE);
-        HideCompanions(window);
     } else {
         RemovePropW(window, lume::window_ids::LayerSuppressedProp);
         if (previous.wanted) {
-            // Reappear at the bottom first. The module's normal placement code
-            // repairs its band, without a one-frame jump over an application.
-            const HWND ceiling = applicationCeiling ? applicationCeiling() : nullptr;
-            SetWindowPos(window, Overlay(previous)?HWND_TOPMOST:
-                previous.kind == Kind::Editor && ceiling ? ceiling : HWND_BOTTOM, 0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+            if (showInDesktopLayer && !Overlay(previous) && !IsIconic(window) &&
+                (previous.kind == Kind::Desktop || ResidentDesktop(previous))) {
+                // Show in the resolved slot, without a visible trip to HWND_BOTTOM.
+                showInDesktopLayer(window);
+            } else {
+                const HWND ceiling = applicationCeiling ? applicationCeiling() : nullptr;
+                SetWindowPos(window, Overlay(previous)?HWND_TOPMOST:
+                    previous.kind == Kind::Editor && ceiling ? ceiling : HWND_BOTTOM, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+            }
             PostMessageW(window, RestackMessage(), 0, 0);
         }
+        if (displayPolicyChanged) displayPolicyChanged(window);
     }
     applying = wasApplying;
     if (observer) observer(window, previous.kind, blocked);
@@ -494,9 +507,13 @@ inline void Stop() {
     Update({});
     contextInitialized = false;
     companions.clear();
-    observer = {}; desktopForeground = {};
+    observer = {}; desktopForeground = {}; showInDesktopLayer = nullptr;
 }
 inline LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR) {
+    if (message == WM_SYSCOMMAND && (w & 0xfff0) == SC_MINIMIZE) {
+        const auto i = windows.find(window);
+        if (i != windows.end() && i->second.kind == Kind::Desktop) return 0;
+    }
     if (message == RestackMessage()) RestoreDesktop(window);
     if(message==PolicyMessage()) {
         const auto i=windows.find(window);if(i!=windows.end())i->second.pending=false;
@@ -529,6 +546,7 @@ inline LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM w, LPARAM l,
             if (Blocked(window, found->second, context,&proposed)) {
                 if(found->second.kind==Kind::Popup)found->second.wanted=false;
                 SetPropW(window, lume::window_ids::LayerSuppressedProp, reinterpret_cast<HANDLE>(1));
+                if (displayPolicyChanged) displayPolicyChanged(window);
                 position->flags = (position->flags & ~SWP_SHOWWINDOW) | SWP_HIDEWINDOW | SWP_NOACTIVATE;
                 if(!found->second.pending)found->second.pending=PostMessageW(window,PolicyMessage(),0,0)!=FALSE;
             } else if((position->flags&SWP_SHOWWINDOW) && (found->second.suppressed || Suppressed(window))) {

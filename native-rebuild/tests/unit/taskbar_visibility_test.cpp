@@ -1,5 +1,6 @@
 #include "platform/windows/taskbar/taskbar_visibility.h"
 #include "platform/windows/taskbar/taskbar_desktop_recovery.h"
+#include "platform/windows/taskbar/explorer_taskbar.h"
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
@@ -29,6 +30,22 @@ int main() {
     const auto desktop = CreateDesktopW(name.c_str(), nullptr, nullptr, 0, access, nullptr);
     Check(previous && desktop && SetThreadDesktop(desktop), "use an isolated inactive desktop");
     Check(FindWindowW(L"Shell_TrayWnd", nullptr) == nullptr, "fixture desktop has no Explorer taskbar");
+    {
+        explorer_taskbar::Readiness ready;
+        const auto a = reinterpret_cast<HWND>(UINT_PTR{10});
+        const auto b = reinterpret_cast<HWND>(UINT_PTR{20});
+        Check(!ready.Ready(nullptr, true), "a missing primary blocks full hiding");
+        Check(ready.Observe(a, 1, false, false, false, 0), "Win10 needs no XAML bridge");
+        Check(!ready.Observe(a, 1, true, false, false, 1), "Win11 waits for the tray");
+        Check(!ready.Observe(a, 1, true, false, true, 100), "classic fallback starts at TrayNotifyWnd");
+        Check(!ready.Observe(a, 1, true, false, true, 15099), "classic fallback waits fifteen seconds");
+        Check(ready.Observe(a, 1, true, false, true, 15100), "classic shell eventually proceeds");
+        Check(!ready.Observe(b, 1, true, false, true, 15101), "a replaced primary starts its own wait");
+        Check(!ready.Observe(b, 2, true, false, true, 30101), "a replaced process starts its own wait");
+        Check(!ready.Observe(b, 2, true, false, false, 45101), "loss of TrayNotifyWnd cancels fallback");
+        Check(!ready.Observe(b, 2, true, false, true, 45102), "the wait does not survive a gap");
+        Check(ready.Observe(b, 2, true, true, false, 45103), "XAML permits immediate hiding");
+    }
     {
         using namespace taskbar_desktop_recovery;
         const Candidate covered{true, true, true, false, false, false, true, true, false};

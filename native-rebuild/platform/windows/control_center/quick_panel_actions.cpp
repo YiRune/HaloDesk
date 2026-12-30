@@ -6,6 +6,10 @@
 namespace lume::platform::windows::control_center {
 using namespace quick_panel_internal;
 
+namespace quick_panel_internal {
+HIMC SelectInputPage(PanelView&, Page, HIMC);
+}
+
 namespace {
 void OpenPage(const wchar_t* uri) { ShellExecuteW(nullptr, L"open", uri, nullptr, nullptr, SW_SHOWNORMAL); }
 }  // namespace
@@ -207,16 +211,19 @@ void QuickPanel::Impl::Navigate(Page page) {
     ResetInteraction();
     view.message.clear();
     view.reading = false;
-    view.page = page;
-    view.backgroundFromMain = page == Page::Background && anchor.entry == Page::Main;
+    const bool leavingStart = view.page == Page::Start;
     view.menu = {};
+    view.category.clear();
+    const auto inputContext = SelectInputPage(view, page, defaultIme);
+    if (leavingStart && page != Page::Start) CancelComposition();
+    if (leavingStart || page == Page::Start) ImmAssociateContext(hwnd, open ? inputContext : nullptr);
+    view.backgroundFromMain = page == Page::Background && anchor.entry == Page::Main;
     view.sliderWheel = {};
     view.adjusting = Cmd::Empty;
     if (page == Page::Main) {
         view.RestoreTiles(anchor.quickTileOrder);
         ReadBrightness();
     }
-    view.category.clear();
     EnterTray();
     view.scroll = 0;
     entering = !reduced;
@@ -486,7 +493,7 @@ void QuickPanel::Impl::RefreshPopup(Target focus) {
     ResumeResults();
     if (view.HasPopup()) CancelComposition();
     ResetInteraction();
-    if (view.page == Page::Start) ImmAssociateContext(hwnd, view.HasPopup() ? nullptr : defaultIme);
+    if (view.page == Page::Start) ImmAssociateContext(hwnd, SearchActive() ? defaultIme : nullptr);
     // Commit the new top layer and its hit map before another pointer or key can arrive.
     if (!Paint(true)) { Hide(); return; }
     if (focus.command != Cmd::Empty && view.Find(focus)) FocusTarget(focus);
@@ -663,10 +670,25 @@ void QuickPanel::Impl::ChooseMenu(Target choice) {
 void QuickPanel::Impl::LoadStart() {
     backend->Async(hwnd, [this] {
         StartCatalog catalog;
-        try { catalog = ReadStartApps(); } catch (...) {}
-        return [this, data = std::move(catalog)]() mutable {
+        bool ok = false;
+        try { catalog = ReadStartApps(); ok = true; } catch (...) {}
+        return [this, ok, data = std::move(catalog)]() mutable {
             if (!open || view.page != Page::Start) return;
-            start.catalog = std::move(data);
+            if (!ok) {
+                if (start.catalog.apps.empty()) {
+                    view.message = L"暂时无法读取应用列表";
+                    Invalidate();
+                }
+                return;
+            }
+            if (!start.catalog.apps.empty() && SameStartCatalog(start.catalog, data)) {
+                if (view.message == L"正在读取应用…") {
+                    view.message.clear();
+                    Invalidate();
+                }
+                return;
+            }
+            start.ReplaceCatalog(std::move(data));
             view.message = start.catalog.apps.empty() ? L"暂时无法读取应用列表" : L"";
             ProjectStart();
         };
@@ -676,15 +698,16 @@ void QuickPanel::Impl::LoadStart() {
 void QuickPanel::Impl::LoadIcons() {
     if (!open || view.page != Page::Start) return;
     if (!start.fetching) {
+        const auto generation = start.CatalogGeneration();
         auto request = start.MissingIcons(view);
         if (!request.empty()) {
-            backend->Async(hwnd, [this, batch = std::move(request)] {
+            backend->Async(hwnd, [this, generation, batch = std::move(request)] {
                 StartPage::Icons icons;
                 for (const auto& item : batch) {
                     try { icons.emplace_back(item.first, ReadStartIcon(item.second)); } catch (...) {}
                 }
-                return [this, data = std::move(icons)]() mutable {
-                    if (!open || view.page != Page::Start) return;
+                return [this, generation, data = std::move(icons)]() mutable {
+                    if (!open || view.page != Page::Start || start.CatalogGeneration() != generation) return;
                     start.Supply(view, std::move(data));
                     // The hit map did not change. Keep filling it in the background,
                     // but never re-rasterize the entire opening grid for every batch.
@@ -787,6 +810,18 @@ void QuickPanel::Impl::PositionCandidates() {
     }
 }
 
+namespace quick_panel_internal {
+bool ApplySearchComposition(PanelView& view, LPARAM flags, const std::wstring& result,
+                            std::wstring pending, LONG cursor) {
+    if (view.page != Page::Start || view.HasPopup()) return false;
+    if (flags & GCS_COMPSTR) view.preedit = std::move(pending);
+    else if ((flags & GCS_RESULTSTR) || !flags) view.preedit.clear();
+    const auto length = static_cast<unsigned>(view.preedit.size());
+    view.preeditCursor = cursor < 0 ? length : std::min(length, static_cast<unsigned>(cursor));
+    return (flags & GCS_RESULTSTR) && StartPage::CommitText(view, result);
+}
+}  // namespace quick_panel_internal
+
 bool QuickPanel::Impl::Compose(LPARAM flags) {
     const auto imc = ImmGetContext(hwnd);
     if (!imc) return false;
@@ -796,16 +831,15 @@ bool QuickPanel::Impl::Compose(LPARAM flags) {
         return bytes <= 0 ? std::wstring{} :
             std::wstring(buffer, std::min<std::size_t>(bytes / sizeof(wchar_t), std::size(buffer)));
     };
-    std::wstring result;
+    std::wstring result, pending;
     if (flags & GCS_RESULTSTR) result = read(GCS_RESULTSTR);
-    if (flags & GCS_COMPSTR) view.preedit = read(GCS_COMPSTR);
-    else if ((flags & GCS_RESULTSTR) || !flags) view.preedit.clear();
+    if (flags & GCS_COMPSTR) pending = read(GCS_COMPSTR);
     const LONG at = ImmGetCompositionStringW(imc, GCS_CURSORPOS, nullptr, 0);
     ImmReleaseContext(hwnd, imc);
-    composing = !view.preedit.empty();
-    view.preeditCursor = at < 0 ? static_cast<unsigned>(view.preedit.size()) : static_cast<unsigned>(at);
     // Consume the result once; DefWindowProc would otherwise synthesize WM_IME_CHAR as well.
-    if (StartPage::CommitText(view, result)) ProjectStart();
+    const bool committed = ApplySearchComposition(view, flags, result, std::move(pending), at);
+    composing = !view.preedit.empty();
+    if (committed) ProjectStart();
     else Invalidate();
     return true;
 }

@@ -5,7 +5,7 @@
 #include "platform/windows/calendar/todo_sheet_window.h"
 #include "platform/windows/calendar/calendar_day_tooltip.h"
 #include "platform/windows/material/widget_material_runtime.h"
-#include "platform/windows/widget_ui/layered_surface.h"
+#include "platform/windows/widget_ui/desktop_display_host.h"
 #include "platform/windows/widget_ui/widget_canvas.h"
 #include <windows.h>
 #include <functional>
@@ -75,7 +75,7 @@ private:
     std::optional<calendar::Profile> confirmedBounds_;
     std::optional<calendar::Profile> interactionBounds_;
     std::unique_ptr<CalendarRenderer> renderer_; CalendarBitmap bitmap_;CalendarLayout layout_;
-    LayeredSurface surface_;
+    DesktopWidgetDisplay display_;
     struct DragNeighbors {
         HMONITOR monitor=nullptr;
         std::vector<CalendarRect> values;

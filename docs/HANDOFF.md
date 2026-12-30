@@ -1,5 +1,102 @@
 # HaloDesk 新功能开发交接
 
+## 2026-12-30 HaloDesk v2.5.1 版本构建、全量静默回归与安装包打包完成（待协调者推送与发布 Release）
+
+本轮按用户明确发布指令在 `halodesk-recovery`（`YiRune/halodesk-recovery`，基于 `3b82985`）完成 **v2.5.1** 全部 15 个版本文件与 `native-rebuild/ui/whats-new.js` 更新（提交 `728d5d3`），清理 24 个受影响 `.obj`/`.res` 文件（保留 `smooth-cargo` 与 `LumeGlass.dll`），重编全部 Release 目标、完成 `test-quiet.ps1 -Suite All` 全绿回归、生成并校验 `HaloDesk-Setup-2.5.1.exe`，并更新 `RELEASE-NOTES-v2.5.1.md`、`CHANGELOG.md`、`README.md`、`AGENTS.md` 与本交接记录。**未执行 `git push`、`git tag`、`gh release`，未触碰 `D:\Program Files\HaloDesk\`（交由协调者统一推送与发布 Release）。**
+
+- **版本与产物校验**（`HaloDesk.exe` FileVersion/ProductVersion **`2.5.1.0`**；构建耗时 **`20.93 s`**，exit `0`；安装器 `build-installer.ps1 -Version 2.5.1` 编译耗时 **`5.906 s`**，已验证 268 个 UI 文件双份 `ui`/`ui-recovery`）：
+  - `release\HaloDesk-Setup-2.5.1.exe`：**`30456559`** 字节（**`29.05 MiB`**），FileVersion/ProductVersion **`2.5.1.0`**，SHA-256：**`C6199CB3173581D906C830F30A466A52982FD22EB56AD1174AE57F255C8717B0`**（与 `.exe.sha256` 一致）。
+  - `HaloDesk.exe`：`12292608` 字节（`11.72 MiB`），SHA-256：`61dd5c313e3218f3369ed127ee2ba67db17c5be8bd50f6ef8e3c00f2f5797fd4`
+  - `HaloDeskIconHost.exe`：SHA-256：`05c7bab41d6af315e1f0e4ff959b72b45dd7614969e6e33fd779f834e3d0de38`
+  - `LumeGlass.dll`：SHA-256：`23d9bbdf71d2fca527de66b776b9431a893de98b8977838ba22efc16174a71aa`
+- **验证结果**（无 Pointer/可见桌面测试，仓库内无 `rust/target/`）：
+  - `source-boundaries-test.mjs`：**通过**（`621` 文件，`1314` include，`0` 违规，`0` 环，`0` 未解析内部头）。
+  - `git diff --check 3b82985..HEAD`：exit `0`。
+  - JS 测试：`release-version.test.js` / `localization.test.js` / `application-settings.test.js`（`15 pass / 0 fail / 4 skipped`）。
+  - 定向版本 CTest（`-j 1`）：**`3/3` 通过**（`0.67 s`）——`lume-application-settings-update-test`（`0.04 s`）、`lume-weather-provider-test`（`0.42 s`）、`lume-ui-integrity-test`（`0.20 s`）。
+  - `test-quiet.ps1 -Suite All`（报告：`build-artifacts/quiet-tests/20261230-115355-35672`）：**`374/374` 通过，0 失败，0 跳过**——`native` **`69/69`**（`119.26 s`）、`receiver`（3x）**`3/3`**（`11.36 s`）、`ui` **`292/292`**（`11.75 s`）、`browser` **`5/5`**（`7.16 s`）、`motion` **`5/5`**（`19.77 s`）。
+- **已清理**：已删除 `build-artifacts\native-rebuild\installer-stage`（保留 `release\HaloDesk-Setup-2.5.1.exe` 与 `.exe.sha256`）。
+- **待协调者执行**：`git push`、`git tag`、创建 GitHub Release `v2.5.1` 并上传安装包及 `.sha256`。
+
+## 2026-12-30 W2 分离式 DesktopDisplayHost、LumeGlass Progman 绑定与 Dock 分隔线对比度收口（未部署、未发版）
+
+本轮在 `halodesk-recovery`（`YiRune/halodesk-recovery`，基于 `b929b58`）按 Wave W2-Pre-A1B -> Common-Controls v6 manifest 修复 -> Wave W2-Final 顺序合入 W2-B、W2-A1 与 W2-A2，清理受变更头文件波及的 C++ `.obj` 文件（保留 `smooth-cargo`），完成 `LumeGlass.dll` 与全量 Release 目标重编、边界检查、`test-quiet.ps1 -Suite All` 全绿静默回归及不在套内的 5 项关键桌面/材质串行单测核验。**未部署至 `D:\Program Files\HaloDesk\`，未改动 `native-rebuild/ui/whats-new.js`，未打包安装包，未 `git push`，未创建或更新 GitHub Release。**
+
+- **合入提交**（基线 `b929b58`）：
+  - **W2-B** `c7e103c`：`fix(material): follow split desktop displays and keep glass click-through across threads`
+  - **W2-B DPI** `a196763`（cherry-pick 自 `c637b9e`）：`fix(material): scale drag headroom and lens geometry to the render monitor DPI`
+  - **W2-A1** `5a663ef`（cherry-pick 自 `f7f9f65`）：`feat(desktop): present widget visuals on a shared asynchronous display host`
+  - **Manifest 修复** `9d7bdf6`：`build: add Common-Controls v6 manifest dependency for DesktopDisplayHost consumers`（在 `native-rebuild/cmake/LayerPlatform.cmake` 为 `lume-widget-ui` 增加 `MSVC` `INTERFACE` `/MANIFESTDEPENDENCY` `Microsoft.Windows.Common-Controls` `6.0.0.0`，解决传递引入 `windowsapp.lib` 时 `GetWindowSubclass` 按名导入导致 `comctl32.dll` v5.82 `0xc0000139` 加载失败的问题；覆盖 `lume-window-layer-policy-test`、`lume-native-calendar-window-test`、`lume-native-clock-window-test`、`lume-desktop-icons-manager-test` 与 2 个音乐探针）
+  - **W2-A2** `42cf8cc`（cherry-pick 自 `5808e07`）：`feat(dock): group desktop visuals and improve divider contrast`
+- **构建与产物校验**（VS 2022 BuildTools `vcvars64.bat`，`chcp 65001`，保留 `smooth-cargo`；W2-Pre-A1B 清理 `449` 个 `.obj` 重建 `lume-material-dll` 与主目标耗时 `69.47 s`；W2-Final 保留 `LumeGlass.dll` 清理受 `dock_desktop_layer.h`/`desktop_display_host.h` 影响的 `24` 个 `.obj` 后执行 `cmake --build build-artifacts/native-rebuild/release`，全目标完成，exit `0`，耗时 **`63.73 s`**）：
+  - `HaloDesk.exe` SHA-256：`e39cd62b5434b31b5eb91e4bfa8ac2e4db4684df3cae7c6af04e0fff1b2ce2cd`
+  - `HaloDeskIconHost.exe` SHA-256：`05c7bab41d6af315e1f0e4ff959b72b45dd7614969e6e33fd779f834e3d0de38`
+  - `LumeGlass.dll` SHA-256：`23d9bbdf71d2fca527de66b776b9431a893de98b8977838ba22efc16174a71aa`
+- **验证结果**（无 Pointer/可见桌面测试，仓库内无 `rust/target/`）：
+  - `source-boundaries-test.mjs`：**通过**（`621` 文件，`1314` include，`0` 违规，`0` 环，`0` 未解析内部头）。
+  - `git diff --check b929b58..HEAD`：exit `0`。
+  - `test-quiet.ps1 -Suite All`（报告：`build-artifacts/quiet-tests/20261230-112456-14584`）：**`374/374` 通过，0 失败，0 跳过**——`native` **`69/69`**（`121.81 s`，含 `lume-dock-interaction-test` `32.01 s`、`lume-dock-application-layer-test` `3.33 s`、`lume-dock-context-menu-test` `24.50 s`）、`receiver`（3x）**`3/3`**（`11.39 s`）、`ui` **`292/292`**（`15.83 s`）、`browser` **`5/5`**（`8.41 s`）、`motion` **`5/5`**（`21.89 s`）。
+  - 串行定向核验（`-j 1`，不在 `-Suite All` 内，耗时 `34.48 s`）：**`3/5` 通过，`2` 项未通过**——`lume-window-layer-policy-test` **`通过`**（`4.55 s`）、`lume-native-material-test` **`通过`**（`14.03 s`）、`lume-native-clock-window-test` **`通过`**（`8.81 s`）；`lume-native-calendar-window-test` 失败（`0.49 s`，`unowned calendar input and layered visual` 已通过，失败于第 652 行 `default DIP size` 断言）；`lume-native-widget-window-test` 失败（`6.59 s`，`0xc0000409`，`SplitHitRegression()` 已通过，失败于第 970 行 `shared widgets actively snap to neighbors using the original eight pixel gap` 硬编码 8px 断言；本机真实屏幕 DPI 为 `144` / 150%，`SnapSpacing(144)` = `12` px）。
+- **待跟进与未执行项**：
+  - 需后续另开小修处理 150% DPI（`144`）下的 `lume-native-widget-window-test` 硬编码 `-7`/`-8` 吸附间距断言与 `lume-native-calendar-window-test` `default DIP size` 断言。
+  - 未部署至本机安装目录，未改动 `whats-new.js`，未打包安装包，未 `git push`，未创建或更新 GitHub Release。
+
+## 2026-12-30 W1 Win+D 桌面层闪烁修复集成与静默回归（未部署、未发版）
+
+本轮在 `halodesk-recovery`（`YiRune/halodesk-recovery`，基于 `86077eb`）合入 W1 Win+D 桌面层闪烁修复，清理受宽影响头文件波及的 C++ `.obj` 文件（保留 `smooth-cargo` 与 `LumeGlass.dll`），完成全目标 Release 重编、边界检查、定向 CTest 与 `test-quiet.ps1 -Suite All` 静默回归。**未部署至 `D:\Program Files\HaloDesk\`，未改动 `native-rebuild/ui/whats-new.js`，未打包安装包，未 `git push`，未创建或更新 GitHub Release。**
+
+- **合入提交**（基线 `86077eb`）：
+  - **W1** `f0d585f`（cherry-pick 自 `407d0ac`）：`fix(desktop): repair raised Explorer hosts on parent reorder in a single UI batch`（改动 `dock_desktop_layer.cpp`、`desktop_level.h`、`window_layer_policy.h`、`window_layer_policy_test.cpp`；针对 Build 26300 `#32769` `EVENT_OBJECT_REORDER / OBJID_CLIENT`，在单次 UI 批次内用 `DeferWindowPos` 批量重排被抬升的 Explorer 宿主并消除 Dock 闪现再隐藏）。
+- **构建与产物校验**（VS 2022 BuildTools `vcvars64.bat`，`chcp 65001`，清理 `CMakeFiles` 与 `tests` 下全部 **`449`** 个 C++ `.obj` 文件，保留 `smooth-cargo` 与 `LumeGlass.dll`；`cmake --build build-artifacts/native-rebuild/release` **`705`** 步，exit `0`，耗时 **`104.05 s`**）：
+  - `HaloDesk.exe` SHA-256：`9363f1e7946136c9919a3cce97207af67ab78b341ba9ba50313c6bf2351342ff`
+  - `HaloDeskIconHost.exe` SHA-256：`e57b93a09c47d65fe1dbe26bc62b7801491eb466264b342a45afe83921ca03d1`
+  - `LumeGlass.dll` SHA-256：`af3bd49268f399c31cfba430f8da4e3c77be264c28bc1667b903370a914ab8c3`
+- **验证结果**（无 Pointer/可见桌面测试，**0 跳过**，仓库内无 `rust/target/`）：
+  - `source-boundaries-test.mjs`：**通过**（`619` 文件，`1309` include，`0` 违规，`0` 环，`0` 未解析内部头）。
+  - `git diff --check 86077eb..HEAD`：exit `0`。
+  - `test-quiet.ps1 -Suite All`（真实 `D:` 路径，耗时 **`137.69 s`**；报告：`build-artifacts/quiet-tests/20261230-101805-30436`）：`browser` **`5/5`**（`7.55 s`）、`ui` **`292/292`**（`12.59 s`）、`motion` **`5/5`**（`20.30 s`）、`receiver`（3x）**`3/3`**（`11.61 s`）、`native` **`68/69`**（`125.19 s`；唯一超时项为 `lume-island-notification-preferences-test`，日志已输出 `ISLAND_NOTIFICATION_PREFERENCES_PASS` 但在高并发下触发 `7.80 s` CTest 超时；`lume-dock-interaction-test` 在套内已通过 `29.54 s`）。
+  - 单独补测（`-j 1`）：`lume-island-notification-preferences-test` **`1/1` 通过**（`0.03 s`）、`lume-dock-interaction-test` **`1/1` 通过**（`29.47 s`）、`lume-window-layer-policy-test` **`1/1` 通过**（`4.54 s`）。
+- **未执行项**：未部署至本机安装目录，未改动 `whats-new.js`，未打包安装包，未 `git push`，未创建或更新 GitHub Release。
+
+## 2026-12-30 M1+M2 Smooth 磨砂玻璃与亚克力材质升级收口（未部署、未发版）
+
+本轮在 `halodesk-recovery`（`YiRune/halodesk-recovery`，基于 `04cbe00`）按 Wave M-Pre -> Wave M-Final 顺序合入 M2 亚克力背景升级与 M1 Smooth 磨砂玻璃升级，对齐 `FrostedTint()` 旧断言，重编 `LumeGlass.dll` 与全部 Release 目标，并完成定向材质单测与 `test-quiet.ps1 -Suite All` 全绿静默回归。**未部署至 `D:\Program Files\HaloDesk\`，未改动 `native-rebuild/ui/whats-new.js`，未打包安装包，未 `git push`，未创建或更新 GitHub Release。**
+
+- **合入提交**（基线 `04cbe00`）：
+  - **M2** `64df037`（cherry-pick 自 `60ebfe1`）：`feat(acrylic): lift wallpaper color and guard dark panes with a graded tint and DPI-aware rim`（改动 `acrylic_background.cpp`、`acrylic_background_test.cpp`，无头文件变更）。
+  - **M1** `80ed261`（cherry-pick 自 `c1f5580`）：`feat(material): render readable frosted panes with a 16-tap mip blur`（磨砂玻璃改为共享 mip 链上的 `4x4` 可分离二项核 16-tap 模糊、传递 `lightForeground` 可读性保护、单调下沉渐变幕与 DPI 感知高光边缘；单测校验面板内部文字对比度 `minimum >= 4.5`）。
+  - **测试对齐** `0883917`：`test: align FrostedTint expectations with Smooth smoked frosted glass`（更新 `material_studio_shader_test.cpp` `FrostedTint()` 中 2 项旧断言以匹配 Smooth 烟熏磨砂玻璃行为与同模糊下色彩拾取分离）。
+- **构建与产物校验**（VS 2022 BuildTools `vcvars64.bat`，`chcp 65001`，保留 `smooth-cargo`，精准清理 `island_preview.cpp.obj`、`material_shader_test.cpp.obj`、`material_studio_shader_test.cpp.obj`；先构建 `lume-material-dll` 重生 `material-shader-bytecode.h` 与 `LumeGlass.dll`，再构建全部 Release 目标，exit `0`，总耗时 **`42.30 s`**）：
+  - `HaloDesk.exe` SHA-256：`4d726a33a89a135debb77cfe934ce339052e2929afb7a714e978e2581f669ed0`
+  - `HaloDeskIconHost.exe` SHA-256：`b8551ad996069887d91c6a14d5baa52171a8ee43fa738c2f9ad75d5a7e17e234`
+  - `LumeGlass.dll` SHA-256：`af3bd49268f399c31cfba430f8da4e3c77be264c28bc1667b903370a914ab8c3`（较 `acc1c739...` 已更新）
+- **验证结果**（无 Pointer/可见桌面测试，**0 失败、0 跳过**，仓库内无 `rust/target/`）：
+  - `source-boundaries-test.mjs`：**通过**（`619` 文件，`1309` include，`0` 违规，`0` 环，`0` 未解析内部头）。
+  - `git diff --check 04cbe00..HEAD`：exit `0`。
+  - 材质/着色器定向 CTest（`-j 1`，不在 `-Suite All` 内）：**`4/4` 通过**（`28.80 s`）——`lume-dynamic-island-glass-test`（`14.05 s`）、`lume-material-shader-test`（`10.66 s`）、`lume-material-studio-shader-test`（`3.98 s`）、`lume-acrylic-background-test`（Wave M-Pre 实测 `0.05 s`）。
+  - `test-quiet.ps1 -Suite All`（真实 `D:` 路径，总耗时 **`125.20 s`**，exit `0`；报告：`build-artifacts/quiet-tests/20261230-095035-32940`）：`native` **`69/69`**（`112.82 s`）、`receiver`（3x）**`3/3`**（`11.42 s`）、`ui` **`292/292`**（`15.67 s`）、`browser` **`5/5`**（`7.54 s`）、`motion` **`5/5`**（`22.47 s`）；合计 **`374/374`**。
+- **未执行项**：未部署至本机安装目录，未改动 `whats-new.js`，未打包安装包，未 `git push`，未创建或更新 GitHub Release。
+
+## 2026-12-30 v2.5.0 热修批次 B1–B4 集成收口与全量静默回归（未部署、未发版）
+
+本轮在 `halodesk-recovery`（`YiRune/halodesk-recovery`，基于 `36b922a`）按 Wave 1 -> Wave 2A -> Wave 2B 顺序合入 B2/B3/B1/B4 四个修复与性能优化提交，完成受影响 `.obj` 精准清理、Release 全目标重编、离线 Rust 单测与 `test-quiet.ps1 -Suite All` 并行静默回归。**未部署至 `D:\Program Files\HaloDesk\`，未改动 `native-rebuild/ui/whats-new.js`（纯 bug 修复与性能优化），未打包安装包，未 `git push`，未创建或更新 GitHub Release。**
+
+- **合入提交**（基线 `36b922a`）：
+  - **B2** `48b3a25`（cherry-pick 自 `2d508a3`）：`fix(ime): render Chinese preedit once and isolate Start search input`
+  - **B3** `56ca530`（cherry-pick 自 `d716347`）：`fix(tray): reconcile missing message-only and GUID icons and retain valid Explorer hosts`
+  - **B1** `654764d`（cherry-pick 自 `85ae8b4`）：`fix(shell): wait for Explorer before hosting or hiding the taskbar`
+  - **B4** `39044fc`（cherry-pick 自 `ceeece6`）：`perf(start): cache warm catalog and bounded LRU app icons`
+- **构建与产物校验**（VS 2022 BuildTools `vcvars64.bat`，`chcp 65001`，保留 `smooth-cargo`，精准清理受影响 `.obj`：Wave 1 `5` 个、Wave 2A `26` 个、Wave 2B `7` 个；最终 `cmake --build build-artifacts/native-rebuild/release` 全目标 **`182`** 步，exit `0`，耗时 **`17.77 s`**）：
+  - `HaloDesk.exe` SHA-256：`216ba9d1eeea74a8cc8cfaafaedd1fdbce86d7c77e0224c0ed8bc22898e0651d`
+  - `HaloDeskIconHost.exe` SHA-256：`b8551ad996069887d91c6a14d5baa52171a8ee43fa738c2f9ad75d5a7e17e234`
+  - `LumeGlass.dll` SHA-256：`acc1c739411047f2ef4563489fc9d9031678ab732dc5fe9694f717d218581e59`
+- **验证结果**（无 Pointer/可见桌面测试，**0 失败、0 跳过**，仓库内无 `rust/target/`）：
+  - `source-boundaries-test.mjs`：**通过**（`619` 文件，`1309` include，`0` 违规，`0` 环，`0` 未解析内部头）。
+  - `git diff --check 36b922a..HEAD`：exit `0`。
+  - 离线 Rust 单测（Wave 2A，B1 + B3 合并，便携 `rust-1.90.0`，外部临时 `CARGO_TARGET_DIR` 已清理）：**`101/101`** 通过（`0.12 s`，编译 `21.45 s`）。
+  - `test-quiet.ps1 -Suite All`（真实 `D:` 路径，总耗时 **`127.25 s`**，exit `0`；报告：`build-artifacts/quiet-tests/20261230-093131-31008`）：`native` **`69/69`**（`114.46 s`，含 `lume-panel-start-test` `0.65 s`）、`receiver`（3x）**`3/3`**（`11.55 s`）、`ui` **`292/292`**（`14.16 s`）、`browser` **`5/5`**（`8.73 s`）、`motion` **`5/5`**（`22.47 s`）。
+- **未执行项**：未部署至本机安装目录，未改动 `whats-new.js`，未打包安装包，未 `git push`，未创建或更新 GitHub Release。
+
 ## 2026-12-29 灵动岛统一深黑半透明卡片、全外壳扫光与收起边缘纯黑修复（未部署、未发版）
 
 本轮在 `halodesk-recovery`（`YiRune/halodesk-recovery`）完成 `08b8920` 的 `--clean-first` Release 全量重编，定位并修复 `SolidShell()` 在自动收起边缘仍绘制 `0x06070a` 非纯黑 RGB 的回归（`02310f0`），随后完成增量重编、6 项定向 CTest 与 `test-quiet.ps1 -Suite All` 全绿静默回归。**未部署至 `D:\Program Files\HaloDesk\`，未改动 `whats-new.js`，未打包安装包，未 `git push`，未创建或更新 GitHub Release。**
@@ -799,3 +896,19 @@ Inno Setup 提醒管理员安装时会写入 HKCU，跨账号提权时需实机�
 | LumeGlass.dll | `ACC1C739411047F2EF4563489FC9D9031678AB732DC5FE9694F717D218581E59` |
 
 未运行安装包、部署、推送或发布。未重跑完整 All。实机待核对首次启动、升级保留显式关闭、提示音恢复、原生托盘切换和管理员跨账号安装时 HKCU 归属。安装包未签名。
+
+## 2026-12-29 F8 静默回归并行计时
+
+`2fd3a7b` 合入 `56537fa` 后为 `107e0b8`。PowerShell AST 零错误，`git diff --check` 和 `-Suite All -List` 通过。先增量刷新静默测试程序，再从 D 盘工作树用 Stopwatch 计时执行 `pwsh -NoProfile -File .\native-rebuild\tools\test-quiet.ps1 -Suite All`，不含构建耗时。
+
+首轮退出码 0，374/374 通过，零失败、零跳过。墙钟耗时 **125.2492986 秒**，较此前 `dc83a0f` 串行记录 323.15 秒缩短 197.90 秒（约 61.24%）。这是历史基线对比，本轮未另跑 `-Serial`。报告位于 `build-artifacts/quiet-tests/20261229-232751-42476/summary.json`。
+
+| 组 | 通过 | 耗时（秒） |
+| --- | ---: | ---: |
+| native | 69/69 | 112.80 |
+| ui | 292/292 | 14.54 |
+| browser | 5/5 | 8.64 |
+| motion | 5/5 | 22.07 |
+| receiver | 3/3 | 11.58 |
+
+前四组并发，耗时不可直接相加。通知接收最后独立连跑三次（3.86、3.75、3.78 秒）。未运行 Pointer，未部署或发布。

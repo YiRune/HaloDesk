@@ -25,6 +25,17 @@ inline constexpr wchar_t FileDropProp[] = L"LumeFileDrop";
 // On a click-through display window: the desktop widget it draws for. It
 // shares that widget's place in the desktop layer, directly below it.
 inline constexpr wchar_t DesktopCompanionOwnerProp[] = L"LumeDesktopCompanionOwner";
+inline constexpr wchar_t OwnerDisplaySurfaceProp[] = L"LumeOwnerDisplaySurface";
+inline constexpr wchar_t DisplayHostThreadProp[] = L"LumeDisplayHostActive";
+inline bool LocalWindow(HWND window) {
+    DWORD pid = 0;
+    return window && IsWindow(window) && GetWindowThreadProcessId(window, &pid) && pid == GetCurrentProcessId();
+}
+inline HWND DisplayForInput(HWND input) {
+    if (!LocalWindow(input)) return nullptr;
+    const auto display = static_cast<HWND>(GetPropW(input, OwnerDisplaySurfaceProp));
+    return LocalWindow(display) && GetPropW(display, DesktopCompanionOwnerProp) == input ? display : nullptr;
+}
 // A window that owns a glass material instance.
 inline constexpr wchar_t GlassOwnerProp[] = L"LumeGlassOwner";
 // On a glass surface window: the HWND it renders glass for.

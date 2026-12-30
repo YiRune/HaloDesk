@@ -61,6 +61,10 @@ Constants Parameters(unsigned profile,float dpi=1.0f,float radius=0.0f){
     c.optical[3]=radius*dpi;
     return c;
 }
+void FrostPane(Constants& c,float radius){
+    c.effect[0]=-1;c.effect[2]=-radius;
+    c.motion[0]=.7f;c.motion[1]=.6f;c.motion[2]=.5f;c.motion[3]=1;
+}
 
 // No HWND, capture, DLL, or compositor is involved. The production HLSL runs
 // on a real D3D11 device; staging readback observes its BGRA8 output.
@@ -122,14 +126,19 @@ public:
     }
     Image Render(const Image& input,const Constants& constants,bool frosted=false){
         D3D11_TEXTURE2D_DESC texture{};
-        texture.Width=texture.Height=kSize;texture.MipLevels=texture.ArraySize=1;
+        texture.Width=texture.Height=kSize;texture.MipLevels=frosted?0:1;texture.ArraySize=1;
         texture.Format=DXGI_FORMAT_B8G8R8A8_UNORM;texture.SampleDesc.Count=1;
-        texture.Usage=D3D11_USAGE_IMMUTABLE;texture.BindFlags=D3D11_BIND_SHADER_RESOURCE;
-        D3D11_SUBRESOURCE_DATA data{input.data(),kSize*sizeof(Pixel),0};
+        texture.Usage=D3D11_USAGE_DEFAULT;texture.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        if(frosted){
+            texture.BindFlags|=D3D11_BIND_RENDER_TARGET;
+            texture.MiscFlags=D3D11_RESOURCE_MISC_GENERATE_MIPS;
+        }
         Com<ID3D11Texture2D> source;
         Com<ID3D11ShaderResourceView> sourceView;
-        Check(device_->CreateTexture2D(&texture,&data,source.Out()),"create input texture");
+        Check(device_->CreateTexture2D(&texture,nullptr,source.Out()),"create input texture");
         Check(device_->CreateShaderResourceView(source.value,nullptr,sourceView.Out()),"create input view");
+        context_->UpdateSubresource(source.value,0,nullptr,input.data(),kSize*sizeof(Pixel),0);
+        if(frosted)context_->GenerateMips(sourceView.value);
         context_->UpdateSubresource(constants_.value,0,nullptr,&constants,0,0);
         context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         context_->VSSetShader(vertex_.value,nullptr,0);
@@ -204,7 +213,7 @@ void PixelAreaCoverage(Renderer& renderer){
     for(const bool frosted:{false,true})for(const float dpi:{1.f,1.25f,1.5f,2.f}) {
         const float radius=22.f*dpi;
         auto parameters=Parameters(1,dpi,22);
-        if(frosted){parameters.effect[0]=-1.f;parameters.effect[2]=-radius;}
+        if(frosted)FrostPane(parameters,radius);
         const auto image=renderer.Render(Solid(128),parameters,frosted);
         unsigned sampled=0;
         int worst=0;
@@ -264,23 +273,145 @@ void OpticalDetail(Renderer& renderer){
     Expect(At(widget,152,152).red<70&&At(widget,168,152).red>150,
         "widget transmission keeps scene detail readable");
 }
+
+double Luminance(Pixel pixel){
+    const auto linear=[](double byte){
+        const double s=byte/255.;
+        return s<=.04045?s/12.92:std::pow((s+.055)/1.055,2.4);
+    };
+    return .2126*linear(pixel.red)+.7152*linear(pixel.green)+.0722*linear(pixel.blue);
+}
+void FrostRim(const Image& image,int x,int top,int bottom,const std::string& label){
+    const int upper=At(image,x,top).green-At(image,x,top+1).green;
+    const int lower=At(image,x,bottom).green-At(image,x,bottom-1).green;
+    Expect(upper>=12&&upper<=40&&lower>=3&&upper>2*lower,label+" has a stronger upper rim");
+    Expect(std::abs(At(image,x,top+1).green-At(image,x,top+2).green)<=2&&
+           std::abs(At(image,x,bottom-1).green-At(image,x,bottom-2).green)<=2,
+           label+" rim stays within one pixel at 96 DPI");
+}
+void FrostReadability(Renderer& renderer){
+    const auto white=Solid(255),black=Solid(0);
+    auto c=Parameters(1);
+    FrostPane(c,22);
+    const auto smoked=renderer.Render(white,c,true);
+    const auto center=At(smoked,160,160);
+    const auto deep=At(renderer.Render(black,c,true),160,160);
+    Expect(center.alpha==255&&center.green>=75&&center.green<=110&&center.green>deep.green+60,
+           "smoked pane responds to the scene while limiting white backdrops");
+    Expect(At(smoked,160,36).green>At(smoked,160,283).green+3,"smoked veil deepens downward");
+    FrostRim(smoked,160,32,287,"smoked pane");
+    const auto red=At(renderer.Render(Image(kSize*kSize,Pixel{0,0,255,255}),c,true),160,160);
+    const auto blue=At(renderer.Render(Image(kSize*kSize,Pixel{255,0,0,255}),c,true),160,160);
+    Expect(red.red>red.blue+70&&blue.blue>blue.red+70,"red and blue backdrops retain distinct hues");
+    c.readability[1]=0;
+    const auto light=renderer.Render(black,c,true);
+    const auto paper=At(light,160,160);
+    Expect(paper.alpha==255&&paper.green>=155&&paper.green<200&&
+           At(light,160,36).green>At(light,160,283).green+5,
+           "light veil lifts black, with a brighter top and visible transmission");
+    FrostRim(light,160,32,287,"light pane");
+    std::cout<<"frost center green: white behind light text="<<int(center.green)
+             <<", black behind dark text="<<int(paper.green)<<'\n';
+    for(const bool lightText:{false,true}){
+        c.readability[1]=lightText?1.f:0.f;
+        int previous=-1;
+        for(const float brightness:{0.f,.5f,1.f}){
+            c.motion[2]=brightness;
+            const auto image=renderer.Render(lightText?white:black,c,true);
+            const int current=At(image,160,160).green;
+            Expect(current>previous+5,"brightness increases through both ends of the slider");
+            previous=current;
+            double minimum=21;
+            for(int y=33;y<287;++y){
+                const double yPlus=Luminance(At(image,160,y))+.05;
+                minimum=std::min(minimum,lightText?1.05/yPlus:yPlus/.05);
+            }
+            Expect(minimum>=4.5,"text contrast across pane interior: "+std::to_string(minimum));
+            std::cout<<(lightText?"white":"black")<<" text, brightness "<<brightness
+                     <<": center="<<current<<" minimum contrast="<<minimum<<'\n';
+        }
+    }
+}
+void FrostControls(Renderer& renderer){
+    const Image warm(kSize*kSize,Pixel{75,105,185,255});
+    auto split=Solid(0);
+    for(UINT y=0;y<kSize;++y)for(UINT x=160;x<kSize;++x)split[y*kSize+x]={255,255,255,255};
+    auto c=Parameters(1);
+    FrostPane(c,22);
+    int lastChroma=0,lastDetail=255;
+    for(const float value:{0.f,.5f,1.f}){
+        auto tint=c;
+        tint.motion[0]=value;
+        const auto p=At(renderer.Render(warm,tint,true),160,160);
+        const int chroma=p.red-p.blue;
+        Expect(chroma>lastChroma+5,"tint strengthens local colour pickup");
+        lastChroma=chroma;
+        auto blur=c;
+        blur.motion[1]=value;
+        const auto image=renderer.Render(split,blur,true);
+        const int detail=At(image,168,160).green-At(image,151,160).green;
+        Expect(detail>0&&detail<lastDetail-5,"blur progressively softens a step edge");
+        lastDetail=detail;
+        std::cout<<"frost slider "<<value<<" chroma="<<chroma<<" step contrast="<<detail<<'\n';
+    }
+    // An integer 4 px stride on mip 0 would alias this pattern completely.
+    auto stripes=Solid(0);
+    for(UINT i=0;i<stripes.size();++i)if(i%4<2)stripes[i]={255,255,255,255};
+    c.motion[1]=0;
+    const auto filtered=renderer.Render(stripes,c,true);
+    Expect(std::abs(At(filtered,160,160).green-At(filtered,162,160).green)<=1,
+           "coarse mip removes fine stripes even at minimum blur");
+    c.motion[1]=.2f;
+    const auto ordinary=renderer.Render(split,c,true);
+    for(const float profile:{3.f,-1.f,-2.f}){
+        c.optical[1]=profile;c.lensSize[1]=64;c.effect[2]=-32;
+        const auto image=renderer.Render(split,c,true);
+        Expect(At(image,151,64).green>At(ordinary,151,160).green+3&&At(image,160,64).alpha==255,
+               "Dock and island retain a soft blur at low settings");
+        Expect(At(image,225,64).green<=(profile<0?90:105),"bright area keeps light text legible");
+        if(profile==3.f){
+            FrostRim(image,225,32,95,"Dock");
+            Expect(At(image,32,32).alpha==0&&At(image,160,96).alpha>0,"Dock corner and lower shadow");
+        }
+    }
+}
+void LegacyFrost(Renderer& renderer){
+    auto c=Parameters(1);
+    c.effect[2]=-22;
+    const auto gray=Solid(128);
+    const auto overlay=At(renderer.Render(gray,c,true),160,160);
+    Expect(overlay.alpha==255&&std::abs(overlay.green-138)<=1,"untinted panel retains its white mix");
+    c.effect[0]=-1;
+    const auto pane=At(renderer.Render(gray,c,true),160,160);
+    Expect(pane.alpha==255&&std::abs(pane.green-74)<=1,"untinted pane retains legacy scaling");
+    c.optical[1]=7;
+    c.interaction[3]=.62f;c.motion[3]=.70f;c.readability[3]=.16f;
+    const auto launchpad=renderer.Render(gray,c,true);
+    Expect(std::abs(At(launchpad,160,160).green-44)<=1&&At(launchpad,160,300).alpha>0,
+           "Launchpad keeps its supplied gradient stops and wide shadow");
+}
 }
 void AnnulusCoverage(Renderer& renderer){
     for(const bool frosted:{false,true}){
         auto c=Parameters(1,1.0f,128.0f);
         c.optical[0]=64.0f;
-        if(frosted){c.effect[0]=-1;c.effect[2]=-128;}
+        if(frosted)FrostPane(c,128);
         const auto image=renderer.Render(Solid(128),c,frosted);
         Expect(At(image,160,160).alpha==0,"radial glass center is genuinely transparent");
         Expect(At(image,160,80).alpha>200,"radial ring presents captured glass");
         Expect(At(image,40,40).alpha<8,"radial outer corners remain transparent");
+        if(frosted){
+            Expect(At(image,160,280).alpha==0&&At(image,160,223).alpha==0,
+                   "frosted annulus has no shadow inside or outside");
+            FrostRim(image,160,40,279,"annulus");
+        }
     }
 }
 void AnnulusPixelAreaCoverage(Renderer& renderer){
     for(const bool frosted:{false,true})for(const float dpi:{1.f,1.25f,1.5f,2.f}){
         auto c=Parameters(1,dpi,160);
         c.lensSize[0]=c.lensSize[1]=320*dpi;c.optical[0]=76*dpi;
-        if(frosted){c.effect[0]=-1;c.effect[2]=-160*dpi;}
+        if(frosted)FrostPane(c,160*dpi);
         const auto image=renderer.Render(Solid(128),c,frosted);
         const float center=kOrigin+160*dpi,inner=76*dpi,outer=152*dpi;
         Expect(center-outer>=1&&center+outer+1<kSize,
@@ -321,7 +452,7 @@ int main(){
         for(const bool frosted:{false,true})for(const float dpi:{1.f,1.25f,1.5f,2.f})for(const float height:{34.f,156.f})for(const float mix:{0.f,.5f,1.f}) {
             auto c=Parameters(1,dpi,30);c.optical[1]=-(1+mix);c.lensSize[0]=300*dpi;c.lensSize[1]=height*dpi;
             c.interaction[0]=0;
-            if(frosted){c.effect[0]=-1;c.effect[2]=-30*dpi;}
+            if(frosted)FrostPane(c,30*dpi);
             const auto image=renderer.Render(Solid(128),c,frosted);
             const float w=c.lensSize[0],h=c.lensSize[1],radius=std::min(30*dpi,h/2);
             unsigned opaque=0,clear=0;int errors=0;
@@ -332,7 +463,18 @@ int main(){
                 else if(d<-1){++opaque;if(a<250)++errors;}
             }
             Expect(opaque>100&&clear>10&&errors==0,"attached island glass mask follows native geometry at "+std::to_string(static_cast<int>(dpi*96))+" DPI");
+            if(frosted){
+                const int x=kOrigin+static_cast<int>(w/2),bottom=kOrigin+static_cast<int>(std::ceil(h))-1;
+                // The 34 DIP capsule is 42.5 pixels tall at 120 DPI.
+                if(h!=std::floor(h))Expect(std::abs(At(image,x,bottom).alpha-128)<=1,
+                                           "island preserves half-pixel bottom coverage");
+                Expect(At(image,x,bottom+1).alpha==0,"frosted island has no shadow below its edge");
+                if(dpi==1)FrostRim(image,x,kOrigin,bottom,"island morph "+std::to_string(mix));
+            }
         }
+        FrostReadability(renderer);
+        FrostControls(renderer);
+        LegacyFrost(renderer);
         AnnulusCoverage(renderer);
         AnnulusPixelAreaCoverage(renderer);
         NeutralTransmission(renderer);
@@ -343,5 +485,5 @@ int main(){
         std::cerr<<"ERROR: "<<error.what()<<'\n';return 2;
     }
     if(failures){std::cerr<<"FAIL: "<<failures<<" shader regression assertions\n";return 1;}
-    std::cout<<"PASS: production liquid-glass D3D11 shader transmission, corner coverage, and optical detail\n";
+    std::cout<<"PASS: production liquid and frosted D3D11 shaders, readability, controls and coverage\n";
 }

@@ -13,7 +13,7 @@ void Check(bool ok, const char* reason) {
 }
 }
 int main(int argc, char** argv) {
-    Check(std::string(CurrentVersion) == "2.5.0", "workspace identifies the 2.5.0 release");
+    Check(std::string(CurrentVersion) == "2.5.1", "workspace identifies the 2.5.1 release");
     Check(CompareVersions(CurrentVersion, "2.1.1") == 1, "current release supersedes earlier versions");
     Check(CompareVersions("1.0.3.2", "1.0.2.1") == 1, "release is newer than the accepted baseline");
     Check(CompareVersions("1.0.3.2", "1.0.3") == 1, "fourth version segment identifies the patch release");
@@ -25,10 +25,10 @@ int main(int argc, char** argv) {
         Check(!CompareVersions(bad, CurrentVersion), "reject malformed or overflowing versions");
 
     // GitHub Releases API format (current & newer with native sha256 digest)
-    const std::string ghCurrent = R"({"tag_name":"v2.5.0","assets":[]})";
-    Check(EvaluateManifest(ghCurrent, "2.5.0").update.status == "current", "GitHub release matching current version is current");
-    const std::string ghNew = R"({"tag_name":"v2.5.0","assets":[{"name":"HaloDesk-Setup-2.5.0.exe","size":30000000,"digest":"sha256:)" +
-        std::string(64, 'b') + R"(","browser_download_url":"https://github.com/YiRune/HaloDesk/releases/download/v2.5.0/HaloDesk-Setup-2.5.0.exe"}]})";
+    const std::string ghCurrent = R"({"tag_name":"v2.5.1","assets":[]})";
+    Check(EvaluateManifest(ghCurrent, "2.5.1").update.status == "current", "GitHub release matching current version is current");
+    const std::string ghNew = R"({"tag_name":"v2.5.1","assets":[{"name":"HaloDesk-Setup-2.5.1.exe","size":30000000,"digest":"sha256:)" +
+        std::string(64, 'b') + R"(","browser_download_url":"https://github.com/YiRune/HaloDesk/releases/download/v2.5.1/HaloDesk-Setup-2.5.1.exe"}]})";
     const auto ghRelease = EvaluateManifest(ghNew, "2.1.1");
     Check(ghRelease.update.status == "available" && ghRelease.update.version == CurrentVersion &&
           ghRelease.error.empty() && ghRelease.installer.size == 30000000 &&
@@ -36,8 +36,8 @@ int main(int argc, char** argv) {
           "GitHub release with native digest produces a verified update descriptor");
 
     // Static manifest format
-    Check(EvaluateManifest(R"({"version":"2.5.0"})").update.status == "current", "current native version does not require an installer");
-    Check(EvaluateManifest(R"({"version":"2.5.0","downloadUrl":"https://github.com/YiRune/HaloDesk/releases/download/v2.5.0/HaloDesk-Setup-2.5.0.exe"})", "2.1.1").update.status == "incompatible",
+    Check(EvaluateManifest(R"({"version":"2.5.1"})").update.status == "current", "current native version does not require an installer");
+    Check(EvaluateManifest(R"({"version":"2.5.1","downloadUrl":"https://github.com/YiRune/HaloDesk/releases/download/v2.5.1/HaloDesk-Setup-2.5.1.exe"})", "2.1.1").update.status == "incompatible",
           "static manifest without explicit native identity is blocked");
     const std::string valid = R"({"version":"1.0.4","runtime":"native-win32","channel":"standalone","downloadUrl":"https://github.com/YiRune/HaloDesk/releases/download/v1.0.4/HaloDesk-Setup-1.0.4.exe","sha256":")" +
         std::string(64, 'a') + R"(","size":1024})";

@@ -91,6 +91,31 @@ Image DecodeIcon(HKEY key, IWICImagingFactory* factory) {
     return image;
 }
 
+}  // namespace
+
+// Keep product names intact. Only strip delimited status text or a numeric
+// unread count, never an arbitrary common prefix such as "Mail" in "Mailer".
+std::wstring StatusBase(std::wstring_view text) {
+    text = TrimLabel(text);
+    text = TrimLabel(text.substr(0, text.find_first_of(L"\r\n")));
+    if (!text.empty() && (text.front() == L'(' || text.front() == L'[')) {
+        const auto end = text.find(text.front() == L'(' ? L')' : L']');
+        if (end > 1 && end <= 8 && text.find_first_not_of(L"0123456789", 1) == end)
+            text = TrimLabel(text.substr(end + 1));
+    }
+    for (const auto separator : {L" - ", L" – ", L" — ", L" | ", L" · ", L": ", L"："}) {
+        const auto pos = text.find(separator);
+        if (pos != std::wstring_view::npos) text = TrimLabel(text.substr(0, pos));
+    }
+    const auto bracket = text.find_last_of(L"([（");
+    if (bracket != std::wstring_view::npos && bracket + 1 < text.size() &&
+        text[bracket + 1] >= L'0' && text[bracket + 1] <= L'9' &&
+        (text.back() == L')' || text.back() == L']' || text.back() == L'）'))
+        text = TrimLabel(text.substr(0, bracket));
+    return text.size() >= 2 ? LowerText(text) : std::wstring{};
+}
+
+namespace {
 // The current label can contain dynamic status lines. Only use unambiguous
 // artwork for its first line. A registry-supplied path is never opened.
 void Artwork(Inventory& live) {
@@ -100,9 +125,13 @@ void Artwork(Inventory& live) {
     ComPtr<IWICImagingFactory> factory;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_PPV_ARGS(&factory)))) return;
-    std::vector<std::wstring> titles;
-    for (const auto& entry : live) titles.push_back(Line(entry.item.label));
+    std::vector<std::wstring> titles, bases;
+    for (const auto& entry : live) {
+        titles.push_back(Line(entry.item.label));
+        bases.push_back(StatusBase(entry.item.label));
+    }
     std::vector<bool> conflict(live.size());
+    std::vector<int> confidence(live.size());
     for (DWORD index = 0; index < 2048; ++index) {
         wchar_t name[128]{};
         DWORD length = ARRAYSIZE(name);
@@ -110,21 +139,34 @@ void Artwork(Inventory& live) {
         Key key;
         if (RegOpenKeyExW(root.value, name, 0, KEY_QUERY_VALUE, &key.value) != ERROR_SUCCESS) continue;
         const auto tip = Line(ReadString(key.value, nullptr, L"InitialTooltip"));
-        if (tip.empty()) continue;
-        const auto same = [&](const auto& t) { return Same(t, tip); };
-        const auto found = std::find_if(titles.begin(), titles.end(), same);
-        if (found == titles.end() || std::find_if(found + 1, titles.end(), same) != titles.end()) continue;
-        const auto pos = static_cast<std::size_t>(found - titles.begin());
-        if (conflict[pos]) continue;
-        auto& entry = live[pos];
-        auto image = DecodeIcon(key.value, factory.Get());
-        if (!image) continue;
         auto path = ReadString(key.value, nullptr, L"ExecutablePath");
         auto stem = path.substr(path.find_last_of(L"\\/") + 1);
         stem = LowerText(stem.substr(0, stem.find_last_of(L'.')));
+        const auto base = StatusBase(tip);
+        int best = 0;
+        std::size_t pos = live.size();
+        for (std::size_t i = 0; i < live.size(); ++i) {
+            const int score = Same(titles[i], tip) ? 3 :
+                !bases[i].empty() && bases[i] == base ? 2 :
+                !bases[i].empty() && bases[i] == stem ? 1 : 0;
+            if (score > best) { best = score; pos = i; }
+            else if (score == best) pos = live.size();
+        }
+        if (!best || pos == live.size() || best < confidence[pos] ||
+            (best == confidence[pos] && conflict[pos])) continue;
+        auto image = DecodeIcon(key.value, factory.Get());
+        if (!image) continue;
+        auto& entry = live[pos];
+        if (best > confidence[pos]) {
+            entry.item.image.reset();
+            entry.source.clear();
+            confidence[pos] = best;
+        }
         DWORD uid = 0, size = sizeof(uid);
         std::wstring source;
-        if (!stem.empty() && RegGetValueW(key.value, nullptr, L"UID", RRF_RT_REG_DWORD,
+        // Only exact matches convey a registration key. A status or stem
+        // match may supply pixels but must not redirect a live callback.
+        if (best == 3 && !stem.empty() && RegGetValueW(key.value, nullptr, L"UID", RRF_RT_REG_DWORD,
                                           nullptr, &uid, &size) == ERROR_SUCCESS) {
             source = L"app:" + stem + L":" + std::to_wstring(uid);
         }
@@ -180,13 +222,25 @@ struct ExplorerIcons {
             timeout->put_ConnectionTimeout(250);
             timeout->put_TransactionTimeout(250);
         }
-        VARIANT id{};
-        id.vt = VT_BSTR;
-        id.bstrVal = SysAllocString(L"NotifyItemIcon");
-        if (!id.bstrVal) return false;
-        const HRESULT hr = automation->CreatePropertyCondition(UIA_AutomationIdPropertyId, id, &icons);
-        VariantClear(&id);
-        if (FAILED(hr) || !icons || FAILED(automation->CreateCacheRequest(&cache)) || !cache ||
+        const auto condition = [&](PROPERTYID property, const wchar_t* value) {
+            ComPtr<IUIAutomationCondition> result;
+            VARIANT v{};
+            v.vt = VT_BSTR;
+            v.bstrVal = SysAllocString(value);
+            if (v.bstrVal) automation->CreatePropertyCondition(property, v, &result);
+            VariantClear(&v);
+            return result;
+        };
+        // Promoted and overflow items share the notification item template.
+        // Accept an ID-less NotifyIconView too, never a generic system button.
+        const auto byId = condition(UIA_AutomationIdPropertyId, tray_chevron::kNotifyItemAutomationId);
+        const auto byClass = condition(UIA_ClassNamePropertyId, L"SystemTray.NotifyIconView");
+        const auto noId = condition(UIA_AutomationIdPropertyId, L"");
+        ComPtr<IUIAutomationCondition> unnamed;
+        if (byClass && noId) automation->CreateAndCondition(byClass.Get(), noId.Get(), &unnamed);
+        if (byId && unnamed) automation->CreateOrCondition(byId.Get(), unnamed.Get(), &icons);
+        if (!icons) icons = byId;
+        if (!icons || FAILED(automation->CreateCacheRequest(&cache)) || !cache ||
             FAILED(cache->AddProperty(UIA_ProcessIdPropertyId))) return false;
         if (readLabels) {
             if (FAILED(cache->AddProperty(UIA_NamePropertyId))) return false;
@@ -266,17 +320,27 @@ bool Read(Inventory& out) {
         live.push_back(std::move(entry));
         return true;
     };
-    bool complete = true;
+    bool anyHost = false;
+    const auto scanHost = [&](HWND host) {
+        const auto before = live.size();
+        if (scan.Scan(host, pid, collect)) {
+            anyHost = true;
+            return true;
+        }
+        // A provider can fail after returning some children. Discard only
+        // its unfinished result and leave other validated hosts intact.
+        live.resize(before);
+        return false;
+    };
     const auto read = [&](HWND root) {
         const auto before = live.size();
-        bool ok = false;
+        bool incomplete = false;
         // Enumerate descendant bridges so nested XAML tray hosts are not missed.
         for (HWND child : tray_chevron::FindChildBridges(root, pid)) {
-            if (scan.Scan(child, pid, collect)) ok = true;
+            if (!scanHost(child)) incomplete = true;
         }
         // When the tray is hidden, only the XAML child may expose its icons.
-        if (before == live.size() && scan.Scan(root, pid, collect)) ok = true;
-        if (!ok) complete = false;
+        if (incomplete || before == live.size()) scanHost(root);
     };
     for (const auto* name : {L"TopLevelWindowForOverflowXamlIsland", L"NotifyIconOverflowWindow"}) {
         for (HWND root = FindWindowExW(nullptr, nullptr, name, nullptr); root;
@@ -285,8 +349,9 @@ bool Read(Inventory& out) {
         }
     }
     read(taskbar);
-    if (!complete || Owner(GetShellWindow()) != pid || taskbar != FindExplorerTaskbar()) return false;
+    if (!anyHost) return false;
     Artwork(live);
+    if (Owner(GetShellWindow()) != pid || Owner(taskbar) != pid || taskbar != FindExplorerTaskbar()) return false;
     out = std::move(live);
     return true;
 }

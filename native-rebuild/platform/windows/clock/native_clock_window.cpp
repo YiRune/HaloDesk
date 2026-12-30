@@ -72,10 +72,10 @@ bool NativeClockWindow::Start() {
     cls.hCursor=LoadCursorW(nullptr,IDC_ARROW); cls.lpszClassName=kClass;
     if(!RegisterClassExW(&cls) && GetLastError()!=ERROR_CLASS_ALREADY_EXISTS) { renderer_.reset(); return false; }
     suspended_=false;
-    window_=CreateWindowExW(WS_EX_LAYERED|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,kClass,L"HaloDesk Clock",WS_POPUP,
+    window_=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,kClass,L"HaloDesk Clock",WS_POPUP,
         appearance_.x,appearance_.y,1,1,nullptr,nullptr,instance_,this);
     if(!window_) { renderer_.reset(); return false; }
-    if(!window_layer::Register(window_,window_layer::Kind::Desktop)){Stop();return false;}
+    if(!window_layer::Register(window_,window_layer::Kind::Desktop)||!display_.Start(window_)){Stop();return false;}
     SetPropW(window_,widget_snap::Capability,reinterpret_cast<HANDLE>(1));
     dragSnap_.Bind(window_);
     const bool restored = RestoreTopologyLayout(false);
@@ -111,11 +111,11 @@ void NativeClockWindow::Stop() {
         dragging_=false;resize_.reset();
         if(GetCapture()==closing) ReleaseCapture();
         material_.Detach();
+        display_.Stop();
         DestroyWindow(closing);
         window_=nullptr;
     }
     renderer_.reset();
-    surface_.Release();
     bitmap_ = {};
     acrylicCanvas_.reset();
     acrylicBackground_ = {};
@@ -140,7 +140,7 @@ void NativeClockWindow::Suspend() {
     ShowWindow(window_,SW_HIDE);
     material_.Detach();
     renderer_.reset();
-    surface_.Release();
+    display_.Stop();
     bitmap_ = {};
 }
 void NativeClockWindow::Resume() {
@@ -148,7 +148,7 @@ void NativeClockWindow::Resume() {
     renderer_=std::make_unique<ClockRenderer>();
     if(!renderer_->Initialize()) { renderer_.reset(); return; }
     suspended_=false;
-    if(!Paint()) { suspended_=true; renderer_.reset(); return; }
+    if(!display_.Start(window_)||!Paint()) { display_.Stop(); suspended_=true; renderer_.reset(); return; }
     ShowAtDesktopLevel(window_);
     ArmRefreshTimer();
 }
@@ -201,6 +201,7 @@ bool NativeClockWindow::Paint() {
                             resize_->edges&widget_snap::Top ? start.bottom-size.cy : start.top},size);
     } else if(dragging_) { RECT bounds{}; GetWindowRect(window_,&bounds); position={bounds.left,bounds.top}; }
     if(acrylic) {
+        if(!display_.PrepareAcrylic(window_,bitmap.width,bitmap.height,bitmap.pixels))return false;
         if(!acrylicCanvas_) acrylicCanvas_=std::make_unique<WidgetCanvas>();
         BlendAcrylicBehind(*acrylicCanvas_,acrylicBackground_,bitmap.pixels,bitmap.width,bitmap.height,
             dpi_,window_,glassScope_,bitmap.cornerRadius,&position);
@@ -209,11 +210,7 @@ bool NativeClockWindow::Paint() {
         acrylicCanvas_.reset();
         acrylicBackground_ = {};
     }
-    bool success=false;
-    if(void* pixels=surface_.LockTarget(bitmap.width,bitmap.height)) {
-        std::memcpy(pixels,bitmap.pixels.data(),bitmap.pixels.size()*4);
-        success=surface_.PresentLocked(window_,&position);
-    }
+    const bool success=display_.Present(window_,bitmap.width,bitmap.height,bitmap.pixels,&position,acrylic);
     if(success) {
         size_=size;
         contentOffset_={bitmap.originX,bitmap.originY};
@@ -227,7 +224,7 @@ unsigned NativeClockWindow::ResizeEdges(POINT client) const {
     using namespace widget_snap;
     if(appearance_.locked||suspended_||menuOpen_||client.x<0||client.y<0||
        client.x>=size_.cx||client.y>=size_.cy) return 0;
-    // Rounded corners must include an opaque part of the layered window.
+    // Rounded corners must include part of the input region.
     const LONG corner=static_cast<LONG>(std::ceil((12.f+cornerRadius_*.3f)*dpi_/96.f));
     const unsigned horizontal=client.x<corner ? Left : client.x>=size_.cx-corner ? Right : 0u;
     const unsigned vertical=client.y<corner ? Top : client.y>=size_.cy-corner ? Bottom : 0u;
@@ -648,6 +645,7 @@ LRESULT CALLBACK NativeClockWindow::WindowProc(HWND window,UINT message,WPARAM w
         break;
     case WM_CLOSE: return 0;
     case WM_NCDESTROY:
+        self->display_.Stop();
         ForgetAcrylicWindow(window);
         self->resize_.reset();
         desktop_level::Forget(window);

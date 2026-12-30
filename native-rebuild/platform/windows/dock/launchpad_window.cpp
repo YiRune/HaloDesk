@@ -557,6 +557,7 @@ struct LaunchpadWindow::Impl {
     int searchWidth = 0, searchHeight = 0;
     std::wstring lastPresentedKey;
     bool lastPresentedFocused = false, lastPresentedCaret = false, lastPresentedComposing = false, lastPresentedRenaming = false;
+    bool preeditChanged = false;
     DWORD lastPresentedSelStart = 0, lastPresentedSelEnd = 0;
     LayeredSurface surface;
     // While the glass presents the panel the window shows this instead: every
@@ -2484,7 +2485,8 @@ struct LaunchpadWindow::Impl {
         const std::wstring currentText = SearchText();
         DWORD selStart = 0, selEnd = 0;
         SendMessageW(search, EM_GETSEL, reinterpret_cast<WPARAM>(&selStart), reinterpret_cast<LPARAM>(&selEnd));
-        if (searchFrame && searchWidth == w && searchHeight == h &&
+        // Preedit and its cursor can change without touching the native text or selection.
+        if (!preeditChanged && searchFrame && searchWidth == w && searchHeight == h &&
             currentText == lastPresentedKey &&
             focused == lastPresentedFocused &&
             caretVisible == lastPresentedCaret &&
@@ -2494,6 +2496,7 @@ struct LaunchpadWindow::Impl {
             selEnd == lastPresentedSelEnd) {
             return true;
         }
+        preeditChanged = false;
         searchPainting = true;
         // Foreground alpha is derived from black and white WM_PRINTCLIENT passes.
         for (int pass = 0; pass < 2; ++pass) {
@@ -2699,7 +2702,9 @@ struct LaunchpadWindow::Impl {
             self->searchPaintPending = false;
             // Still blank under the opening glide: focus and caret changes wait for
             // the hand-off, which presents anyway; only typed text redraws now.
-            if (self->searchMasked && self->presenceMoving && self->SearchText() == self->presentedText) return 0;
+            if (self->searchMasked && self->presenceMoving && !self->preeditChanged &&
+                self->composing == self->lastPresentedComposing &&
+                self->SearchText() == self->presentedText) return 0;
             if (self->searchShown || self->searchMasked) self->PresentSearch();
             return 0;
         }
@@ -2712,6 +2717,7 @@ struct LaunchpadWindow::Impl {
         if (message == WM_MOUSEWHEEL) { self->HandleWheel(GET_WHEEL_DELTA_WPARAM(w), false); return 0; }
         if (message == WM_MOUSEHWHEEL) { self->HandleWheel(GET_WHEEL_DELTA_WPARAM(w), true); return 0; }
         if (message == WM_IME_STARTCOMPOSITION) self->composing = true;
+        if (message == WM_IME_COMPOSITION) self->preeditChanged = true;
         if (message == WM_IME_ENDCOMPOSITION) self->composing = false;
         if (message == WM_KEYDOWN && !self->composing) {
             if (self->renaming) {

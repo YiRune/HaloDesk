@@ -39,6 +39,7 @@ inline bool HostsDesktopIcons(HWND window) {
         (!wcscmp(name, L"Progman") || !wcscmp(name, L"WorkerW"));
 }
 inline thread_local HWND cachedHost = nullptr;
+inline thread_local void (*notifyDisplayHost)() = nullptr;
 inline void InvalidateHostCache() { cachedHost = nullptr; }
 inline HWND Host() {
     if (cachedHost && IsWindow(cachedHost) && HostsDesktopIcons(cachedHost)) return cachedHost;
@@ -65,7 +66,8 @@ inline bool IsDesktopWidget(HWND window) {
 // The widget a glass surface or click-through display window draws for.
 inline HWND SurfaceOwner(HWND window) {
     if (const auto owner = GetPropW(window, lume::window_ids::GlassSurfaceOwnerProp)) return reinterpret_cast<HWND>(owner);
-    return reinterpret_cast<HWND>(GetPropW(window, lume::window_ids::DesktopCompanionOwnerProp));
+    const auto input = static_cast<HWND>(GetPropW(window, lume::window_ids::DesktopCompanionOwnerProp));
+    return input && lume::window_ids::DisplayForInput(input) == window ? input : nullptr;
 }
 // Lume's desktop layer: its widgets, their glass surfaces and display
 // windows, which sit right below each owner. Hidden windows do not separate the layer.
@@ -199,8 +201,8 @@ inline HWND ManagerCeiling() {
 // Every normal application is a ceiling, including one Explorer temporarily
 // moved below the desktop host. Never exempt an entire process: manager windows
 // in this process must still cover its desktop widgets.
-inline HWND ApplicationCeiling(HWND host) {
-    struct Scan { HWND host, last; bool desktop; } scan{host, nullptr, DesktopForeground(host)};
+inline HWND ApplicationCeiling(HWND host, bool desktop) {
+    struct Scan { HWND host, last; bool desktop; } scan{host, nullptr, desktop};
     EnumWindows([](HWND window, LPARAM data) -> BOOL {
         auto& s = *reinterpret_cast<Scan*>(data);
         if (s.desktop && window == s.host) return FALSE;
@@ -214,11 +216,15 @@ inline HWND ApplicationCeiling(HWND host) {
     }, reinterpret_cast<LPARAM>(&scan));
     return scan.last;
 }
+inline HWND ApplicationCeiling(HWND host) { return ApplicationCeiling(host, DesktopForeground(host)); }
 // Directly below a widget: its display window, then its glass.
 inline void KeepOwnedGlassBelow(HWND owner) {
     const auto [glass, display] = window_layer::ResolveCompanions(owner);
-    HWND above = owner;
-    for (const HWND surface : {display, glass}) {
+    // During Win+D the visual travels with Progman while the unowned input can
+    // still be behind it. Never pull either visual back to that stale position.
+    const bool hosted = display && GetPropW(display, lume::window_ids::DisplayHostThreadProp);
+    HWND above = hosted ? display : owner;
+    for (const HWND surface : {hosted ? nullptr : display, glass}) {
         if (!surface || !IsWindowVisible(surface)) continue;
         if (GetWindow(above, GW_HWNDNEXT) != surface) {
             const bool otherThread = GetWindowThreadProcessId(surface, nullptr) != GetCurrentThreadId();
@@ -263,6 +269,10 @@ struct BatchScope {
 inline thread_local bool (*coalesceRequestAll)() = nullptr;
 // Set while Place() restacks, so Changing() lets that move through.
 inline thread_local HWND placingWindow = nullptr;
+// EndDeferWindowPos dispatches WINDOWPOSCHANGING for every member. Permit
+// only the requested insertions, never unrelated moves during a callback.
+struct Insertion { HWND window, after; };
+inline thread_local const std::vector<Insertion>* placingBatch = nullptr;
 // Retained for existing callers; selection never grants cross-application order.
 inline thread_local HWND selectedWidget = nullptr;
 inline void RequestAll(bool immediate = false);
@@ -270,8 +280,10 @@ inline void RequestAll(bool immediate = false);
 // Select() authorize only their own HWND, including during nested messages.
 inline void Changing(LPARAM l) {
     auto* position = reinterpret_cast<WINDOWPOS*>(l);
-    if (position && position->hwnd != placingWindow && !(position->flags & SWP_NOZORDER))
-        position->flags |= SWP_NOZORDER;
+    if (!position || position->hwnd == placingWindow || (position->flags & SWP_NOZORDER)) return;
+    if (placingBatch) for (const auto& move : *placingBatch)
+        if (move.window == position->hwnd && move.after == position->hwndInsertAfter) return;
+    position->flags |= SWP_NOZORDER;
 }
 // An owned popup (search box, title editor) sits directly above its owner,
 // not at the top of the Z-order where it would float over other programs.
@@ -394,6 +406,7 @@ inline void Place(HWND window, bool show, bool raise) {
     PlacementScope scope(window);
     if(show&&window_layer::Suppressed(window))window_layer::WantVisible(window);
     if (window_layer::Suppressed(window)) return;
+    show = show && !IsWindowVisible(window);
     // Calendar/weather own even-hidden topmost tooltip windows. Windows must
     // not reorder that owner group as a side effect of moving a glass/widget.
     const UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
@@ -434,6 +447,11 @@ inline void Place(HWND window, bool show, bool raise) {
         // Already directly below the anchor: leave the order alone.
         HWND below = anchor ? GetWindow(anchor, GW_HWNDNEXT) : nullptr;
         while (below && below != window && !IsWindowVisible(below)) below = GetWindow(below, GW_HWNDNEXT);
+        if (!anchor && Above(host, window)) {
+            RequestPlacement(window, HWND_TOP, flags, host);
+            KeepOwnedGlassBelow(window);
+            return;
+        }
         if (!anchor || below == window) {
             if (show) RequestPlacement(window, nullptr, flags | SWP_NOZORDER, host);
             KeepOwnedGlassBelow(window);
@@ -452,16 +470,10 @@ inline void Place(HWND window, bool show, bool raise) {
     HWND after = GetWindow(host, GW_HWNDPREV);
     for (; after && InDesktopLayer(after); after = GetWindow(after, GW_HWNDPREV)) {
         if (after != window || Above(window, ceiling) || reorder) continue;
-        if (show && !IsWindowVisible(window)) {
-            // ShowWindow(SW_SHOWNA) raises a hidden top-level window to the
-            // top of the normal band. That would put a recovered Dock above
-            // the manager even though its layer slot was below it. Show it
-            // explicitly below the ceiling (or its previous upper neighbor)
-            // instead, so a recovery never changes the layer.
-            const HWND anchor = ceiling ? ceiling : GetWindow(window, GW_HWNDPREV);
-            RequestPlacement(window, anchor, flags | SWP_SHOWWINDOW, host);
-        } else if (show) {
-            RequestPlacement(window, nullptr, flags | SWP_NOZORDER, host);
+        if (show) {
+            // Keep this slot, including higher desktop bands between the
+            // window and the application ceiling. ShowWindow can raise it.
+            RequestPlacement(window, GetWindow(window, GW_HWNDPREV), flags, host);
         }
         KeepOwnedGlassBelow(window);
         return;
@@ -487,6 +499,77 @@ inline void Place(HWND window, bool show, bool raise) {
 }
 inline thread_local bool restackingDesktop = false;
 namespace detail {
+inline bool DesktopReorder(DWORD event, HWND window, LONG object, LONG child) {
+    // Top-level z-order changes on Windows 11 report the parent's client
+    // object (#32769), not the WorkerW that moved, nor the covered HWNDs.
+    return event == EVENT_OBJECT_REORDER && child == CHILDID_SELF &&
+        (object == OBJID_CLIENT || object == OBJID_WINDOW) && window == GetDesktopWindow();
+}
+
+// Explorer can raise the host without a foreground change, or before the
+// foreground event. Repair only the visible suffix it covered. This is a
+// z-order operation: leave visibility, animations and SmartHide to their
+// normal policy handlers. A raised host alone grants no desktop exemption.
+inline bool RepairRaisedHost(HWND host, HWND foreground = GetForegroundWindow()) {
+    if (!host || !IsWindowVisible(host) || restackingDesktop) return false;
+    std::vector<Insertion> moves;
+    bool coveredDisplay = false;
+    for (HWND w = GetWindow(host, GW_HWNDNEXT); w; w = GetWindow(w, GW_HWNDNEXT)) {
+        if (notifyDisplayHost && !coveredDisplay && GetPropW(w, lume::window_ids::DisplayHostThreadProp) &&
+            IsWindowVisible(w) && SurfaceOwner(w)) coveredDisplay = true;
+        const auto it = window_layer::windows.find(w);
+        if (it == window_layer::windows.end()) continue;
+        const auto& entry = it->second;
+        if ((entry.kind != window_layer::Kind::Desktop && entry.kind != window_layer::Kind::Island) ||
+            window_layer::Overlay(entry) || entry.suppressed || window_layer::Suppressed(w) ||
+            !IsWindowVisible(w) || IsIconic(w) || (GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TOPMOST) ||
+            (!IsDesktopWidget(w) && !SurfaceOwner(w))) continue;
+        moves.push_back({w, nullptr});
+    }
+    // SWP_NOOWNERZORDER can leave even a bound surface behind the host.
+    // Only its worker may repair it. Keep the UI batch local to this thread.
+    if (coveredDisplay) notifyDisplayHost();
+    if (moves.empty()) return false;
+    struct Guard {
+        Guard() { restackingDesktop = true; }
+        ~Guard() { restackingDesktop = false; }
+    } guard;
+    // An app may already have taken focus while its foreground event is
+    // queued. Do not reuse a stale Show Desktop exemption in that interval.
+    if (Above(host, ApplicationCeiling(host, IsDesktopInteractionForeground(foreground, host)))) return false;
+    const auto retry = [] { RequestAll(); return false; };
+    HWND after = GetWindow(host, GW_HWNDPREV);
+    if (!after || (GetWindowLongPtrW(after, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
+        if (!desktopPlacementAnchor.AboveHost(host)) return retry();
+        // Creating the hidden sibling can dispatch messages.
+        const HWND current = GetForegroundWindow();
+        if (Above(host, ApplicationCeiling(host, IsDesktopInteractionForeground(current ? current : foreground, host))))
+            return false;
+        after = GetWindow(host, GW_HWNDPREV);
+    }
+    if (!after || (GetWindowLongPtrW(after, GWL_EXSTYLE) & WS_EX_TOPMOST)) return retry();
+    for (const auto& move : moves)
+        if (GetWindowThreadProcessId(move.window, nullptr) != GetCurrentThreadId() ||
+            !IsWindowVisible(move.window) || window_layer::Suppressed(move.window)) return retry();
+    std::stable_sort(moves.begin(), moves.end(), [](const Insertion& a, const Insertion& b) {
+        return BandOf(a.window) > BandOf(b.window);
+    });
+    HDWP batch = BeginDeferWindowPos(static_cast<int>(moves.size()));
+    constexpr UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    for (auto& move : moves) {
+        move.after = after;
+        if (!batch || !(batch = DeferWindowPos(batch, move.window, after, 0, 0, 0, 0, flags))) return retry();
+        after = move.window;
+    }
+    placingBatch = &moves;
+    const BOOL applied = EndDeferWindowPos(batch);
+    placingBatch = nullptr;
+    if (!applied) return retry();
+    for (const auto& move : moves)
+        if (!SurfaceOwner(move.window)) KeepOwnedGlassBelow(move.window);
+    return true;
+}
+
 inline void RequestAllImpl(bool immediate, HWND (WINAPI* foreground)()) {
     if (!immediate && coalesceRequestAll && coalesceRequestAll()) return;
     // Explorer may raise the desktop during Win+D before queued widget
@@ -582,6 +665,15 @@ public:
             if (batchContext.active) return batchContext.desktopFg;
             return DesktopForeground(Host());
         };
+        window_layer::showInDesktopLayer=[](HWND window) {
+            const auto it = window_layer::windows.find(window);
+            if (it == window_layer::windows.end()) return;
+            if (const HWND owner = it->second.owner) {
+                PlacementScope placement(window);
+                SetWindowPos(window, owner, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+            } else Place(window, true);
+        };
         window_layer::Start(protectFullscreen);
         SetTimer(window_, PolicyTimer, 1000, nullptr);
         Hook();
@@ -604,6 +696,7 @@ public:
         requestAllPending_ = false;
         foregroundDesktop = nullptr;
         if (hook_) { UnhookWinEvent(hook_); hook_ = nullptr; }
+        if (reorderHook_) { UnhookWinEvent(reorderHook_); reorderHook_ = nullptr; }
         if (foregroundHook_) { UnhookWinEvent(foregroundHook_); foregroundHook_ = nullptr; }
         if (locationHook_) { UnhookWinEvent(locationHook_); locationHook_ = nullptr; }
         locationPid_ = locationTid_ = 0;
@@ -657,21 +750,38 @@ private:
         hookProcess_ = ShellProcess();
         hook_ = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_REORDER, nullptr, Event, hookProcess_, 0,
                                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        // A desktop reorder is attributed to the thread that changed the
+        // order, which need not be Explorer's. Never feed our own moves back.
+        if (!reorderHook_) reorderHook_ = SetWinEventHook(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER,
+            nullptr, Event, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     }
     // Startup and Explorer restarts: restack periodically for one minute in
     // case the desktop host appears without a visible top-level show event.
     void Sweep() {
+        if (notifyDisplayHost) notifyDisplayHost();
         sweeps_ = 0;
         SetTimer(window_, SweepTimer, SweepMs, nullptr);
         RequestAll();
     }
-    static void CALLBACK Event(HWINEVENTHOOK, DWORD, HWND window, LONG object, LONG child, DWORD, DWORD) {
-        if (!current_ || object != OBJID_WINDOW || child != CHILDID_SELF || !window) return;
+    static void CALLBACK Event(HWINEVENTHOOK hook, DWORD event, HWND window, LONG object, LONG child, DWORD, DWORD) {
+        if (!current_ || child != CHILDID_SELF || !window) return;
+        if (hook == current_->reorderHook_ || !current_->reorderHook_) {
+            if (detail::DesktopReorder(event, window, object, child)) {
+                if (detail::RepairRaisedHost(Host()))
+                    SetTimer(current_->window_, SettleTimer, SettleMs, nullptr);
+                return;
+            }
+            if (hook == current_->reorderHook_) return;
+        }
+        if (object != OBJID_WINDOW) return;
         if (GetAncestor(window, GA_PARENT) != GetDesktopWindow()) return;
         wchar_t name[16]{};
         if (!GetClassNameW(window, name, 16) || (wcscmp(name, L"WorkerW") && wcscmp(name, L"Progman"))) return;
         InvalidateHostCache();
-        if (IsDesktopInteractionForeground(GetForegroundWindow(), Host())) {
+        if (notifyDisplayHost) notifyDisplayHost();
+        const HWND host = Host();
+        detail::RepairRaisedHost(host);
+        if (IsDesktopInteractionForeground(GetForegroundWindow(), host)) {
             window_layer::Refresh();
             RequestAll(true);
         }
@@ -681,15 +791,19 @@ private:
         if (current_) ForegroundChanged(window);
     }
 public:
+    static bool WatchesReorders() { return current_ && current_->reorderHook_; }
     // Called for every foreground change; public for tests.
     static void ForegroundChanged(HWND window) {
         if (current_) current_->UpdateLocationHook(window);
-        window_layer::Refresh();
         const bool wasDesktop = foregroundDesktop != nullptr;
         const HWND host = Host();
         foregroundDesktop = IsDesktopInteractionForeground(window, host) ? host : nullptr;
+        // A fullscreen exit can show residents synchronously inside Refresh.
+        // Resolve their ceiling against the new foreground on that first show.
+        window_layer::Refresh();
         if (foregroundDesktop) {
             if(IsDesktopForegroundWindow(window,host))selectedWidget = nullptr;
+            detail::RepairRaisedHost(host, window);
             RequestAll(true);
             if (current_) {
                 SetTimer(current_->window_, SettleTimer, SettleMs, nullptr);
@@ -724,6 +838,14 @@ private:
         }
         if (message == PolicyMessage || (message == WM_TIMER && w == PolicyTimer)) {
             self->policyPending_=false;
+            if (message == WM_TIMER && notifyDisplayHost) {
+                const HWND host = Host();
+                const HWND healthy = host && !IsHungAppWindow(host) ? host : nullptr;
+                if (self->lastHost_ != healthy) {
+                    self->lastHost_ = healthy;
+                    notifyDisplayHost();
+                }
+            }
             window_layer::Refresh();
             if(self->slowPolicy_!=window_layer::balancedPolicyIdle) {
                 self->slowPolicy_=window_layer::balancedPolicyIdle;
@@ -754,7 +876,8 @@ private:
     }
     static inline Watcher* current_ = nullptr;
     HWND window_ = nullptr;
-    HWINEVENTHOOK hook_ = nullptr, foregroundHook_ = nullptr, locationHook_ = nullptr;
+    HWND lastHost_ = nullptr;
+    HWINEVENTHOOK hook_ = nullptr, reorderHook_ = nullptr, foregroundHook_ = nullptr, locationHook_ = nullptr;
     DWORD hookProcess_ = 0, locationPid_ = 0, locationTid_ = 0;
     UINT taskbarCreated_ = 0;
     unsigned sweeps_ = 0;

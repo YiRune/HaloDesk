@@ -9,6 +9,7 @@
 #include "capture_retirement.h"
 #include "presentation_recovery.h"
 #include <windows.h>
+#include <shellscalingapi.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <dxgi1_3.h>
@@ -46,6 +47,7 @@
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "dcomp.lib")
+#pragma comment(lib, "shcore.lib")
 
 using Microsoft::WRL::ComPtr;
 
@@ -64,6 +66,8 @@ struct GlassOverlay { float x, y, width, height, radius; };
 struct GlassInstance {
   std::shared_ptr<lume_glass::WakeSignal> wake = std::make_shared<lume_glass::WakeSignal>();
   HWND owner = nullptr;
+  HWND presentedVisual = nullptr;  // Worker only. Never restack a frame for a retired display.
+  UINT renderDpi = USER_DEFAULT_SCREEN_DPI; // Physical scale of the current lens snapshot.
   bool neutralOuterShadow = false;
   std::atomic<HWND> sceneAnchor{nullptr};
   std::atomic<HWND> surface{nullptr};
@@ -208,10 +212,10 @@ LumeStudioSettings StudioSettings(const GlassInstance* glass) {
 // window region, swap chain, scissor and capture all follow it.
 int SurfaceExtent(const GlassInstance* glass) {
   if (glass->opticalProfile == lume::smooth_launchpad::Profile)
-    return lume::smooth_launchpad::Margin(GetDpiForWindow(glass->owner) / 96.f);
+    return lume::smooth_launchpad::Margin(glass->renderDpi / 96.f);
   if (!HasWideSurface(glass)) return 24;
   const float reach = lume_studio_shape::ShadowReach(StudioSettings(glass));
-  return (std::max)(24, static_cast<int>(std::ceil(reach * GetDpiForWindow(glass->owner) / 96.0f)) + 2);
+  return (std::max)(24, static_cast<int>(std::ceil(reach * glass->renderDpi / 96.0f)) + 2);
 }
 
 std::mutex g_mutex;
@@ -238,7 +242,54 @@ void LogNative(const char* stage, HRESULT result = S_OK) {
 }
 
 
-HWND SurfaceInsertAfter(HWND owner, HWND surface) {
+constexpr wchar_t kOwnerDisplaySurfaceProp[] = L"LumeOwnerDisplaySurface";
+constexpr wchar_t kOwnerGlassSurfaceProp[] = L"Lume.OwnerGlassSurface.v1";
+constexpr DWORD kSurfaceStyles = WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE |
+    WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+constexpr UINT kRestackFlags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
+
+HWND ResolveDisplaySurface(HWND input) {
+  const auto display = static_cast<HWND>(GetPropW(input, kOwnerDisplaySurfaceProp));
+  DWORD process = 0;
+  if (display && IsWindow(display) && GetWindowThreadProcessId(display, &process) &&
+      process == GetCurrentProcessId() &&
+      GetPropW(display, lume::window_ids::DesktopCompanionOwnerProp) == input) return display;
+  return input;
+}
+
+bool CurrentOwner(const GlassInstance* glass) {
+  // Detach is asynchronous. A fresh lease on the same input must not inherit
+  // the previous worker's canvas while that worker drains its message queue.
+  return !glass->stop && IsWindow(glass->owner) &&
+      GetPropW(glass->owner, lume::window_ids::GlassOwnerProp) == glass;
+}
+
+bool VisibleLayer(HWND window) {
+  return IsWindowVisible(window) && !IsIconic(window) &&
+      !GetPropW(window, lume::window_ids::LayerSuppressedProp);
+}
+
+bool OwnerVisible(const GlassInstance* glass, HWND visual) {
+  return CurrentOwner(glass) && VisibleLayer(glass->owner) &&
+      (visual == glass->owner || VisibleLayer(visual));
+}
+
+HWND DesktopOwner(HWND visual) {
+  if (GetWindowLongPtrW(visual, GWL_EXSTYLE) & WS_EX_TOPMOST) return nullptr;
+  const HWND host = GetWindow(visual, GW_OWNER);
+  return host && IsWindow(host) && lume::IsDesktopHost(host) ? host : nullptr;
+}
+
+bool BindSurface(HWND surface, HWND host) {
+  if (!IsWindow(surface)) return false;
+  if (GetWindow(surface, GW_OWNER) == host) return true;
+  SetWindowLongPtrW(surface, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(host));
+  return GetWindow(surface, GW_OWNER) == host;
+}
+
+HWND SurfaceInsertAfter(HWND owner, HWND visual, HWND surface) {
+  if (visual != owner) return visual;
+  if (GetPropW(owner, kOwnerDisplaySurfaceProp)) return owner; // Invalid pair, not a legacy companion.
   // A click-through foreground companion belongs between its owner and glass.
   // Normally it is adjacent; also handle the old owner/glass/display ordering
   // without scanning unrelated application windows on each rendered frame.
@@ -249,6 +300,44 @@ HWND SurfaceInsertAfter(HWND owner, HWND surface) {
     break;
   }
   return owner;
+}
+
+bool CanShow(const GlassInstance* glass, HWND surface) {
+  const HWND visual = glass->presentedVisual;
+  return glass->frameReady && visual && OwnerVisible(glass, visual) &&
+      ResolveDisplaySurface(glass->owner) == visual &&
+      GetPropW(glass->owner, kOwnerGlassSurfaceProp) == surface &&
+      GetPropW(surface, lume::window_ids::GlassSurfaceOwnerProp) == glass->owner &&
+      GetWindow(surface, GW_OWNER) == DesktopOwner(visual) &&
+      (GetWindowLongW(surface, GWL_EXSTYLE) & kSurfaceStyles) == kSurfaceStyles;
+}
+
+void HideSurface(GlassInstance* glass, HWND surface) {
+  if (IsWindowVisible(surface)) {
+    ++glass->surfaceHides;
+    ShowWindow(surface, SW_HIDE);
+  }
+  BindSurface(surface, nullptr);
+}
+
+HWND PrepareSurface(GlassInstance* glass, HWND surface) {
+  const HWND visual = glass->presentedVisual;
+  if (!visual || !glass->frameReady || !OwnerVisible(glass, visual) ||
+      ResolveDisplaySurface(glass->owner) != visual ||
+      !BindSurface(surface, DesktopOwner(visual))) return nullptr;
+  lume::platform::windows::desktop_peek::SyncFromOwner(surface, glass->owner);
+  return SurfaceInsertAfter(glass->owner, visual, surface);
+}
+
+void RestackSurface(GlassInstance* glass) {
+  const HWND surface = glass->surface.load();
+  if (!surface || !IsWindow(surface)) return;
+  const HWND after = PrepareSurface(glass, surface);
+  if (after && CanShow(glass, surface)) {
+    if (IsWindowVisible(surface) && GetWindow(after, GW_HWNDNEXT) == surface) return;
+    if (SetWindowPos(surface, after, 0, 0, 0, 0, kRestackFlags | SWP_SHOWWINDOW)) return;
+  }
+  HideSurface(glass, surface);
 }
 
 LRESULT CALLBACK SurfaceWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -264,14 +353,15 @@ LRESULT CALLBACK SurfaceWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
     RemovePropW(hwnd, lume::window_ids::GlassRestackPendingProp);
     auto* glass = reinterpret_cast<GlassInstance*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     // A request can still reach the canvas that was just replaced; it is meant for the glass.
-    if (glass && glass->surface != hwnd) hwnd = glass->surface;
-    if (glass && !glass->stop && glass->frameReady && IsWindowVisible(glass->owner) && !IsIconic(glass->owner) &&
-        !GetPropW(glass->owner,lume::window_ids::LayerSuppressedProp)) {
-      lume::platform::windows::desktop_peek::SyncFromOwner(hwnd, glass->owner);
-      SetWindowPos(hwnd, SurfaceInsertAfter(glass->owner, hwnd), 0, 0, 0, 0,
-                   SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
-    } else ShowWindow(hwnd, SW_HIDE);
+    if (glass) RestackSurface(glass);
     return 0;
+  }
+  if (message == WM_WINDOWPOSCHANGING) {
+    // Includes owner-driven shows and the actual execution of deferred swaps.
+    auto* pos = reinterpret_cast<WINDOWPOS*>(lParam);
+    auto* glass = reinterpret_cast<GlassInstance*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if ((pos->flags & SWP_SHOWWINDOW) && (!glass || !CanShow(glass, hwnd)))
+      pos->flags = (pos->flags & ~SWP_SHOWWINDOW) | SWP_HIDEWINDOW | SWP_NOACTIVATE;
   }
   if (message == WM_NCHITTEST) return HTTRANSPARENT;
   if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
@@ -352,17 +442,30 @@ RECT OwnerMonitorBounds(HWND owner, const RECT& fallback) {
   return fallback;
 }
 
+// The composition worker uses physical pixels. GetDpiForWindow reports the
+// caller HWND's virtual scale for unaware and system-aware material clients.
+UINT RenderDpi(HWND owner) {
+  if (GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(owner)) != DPI_AWARENESS_PER_MONITOR_AWARE) {
+    UINT x = 0, y = 0;
+    const HMONITOR monitor = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+    if (monitor && SUCCEEDED(GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &x, &y)) && x) return x;
+  }
+  const UINT dpi = GetDpiForWindow(owner);
+  return dpi ? dpi : USER_DEFAULT_SCREEN_DPI;
+}
+
 void RefreshLiveLens(GlassInstance* glass) {
   if (!glass->owner || !IsWindow(glass->owner)) return;
   RECT client = {};
   POINT origin = {0, 0};
   if (!GetClientRect(glass->owner, &client) || !ClientToScreen(glass->owner, &origin)) return;
+  glass->renderDpi = RenderDpi(glass->owner);
   glass->lensPrecise.store(false, std::memory_order_relaxed);
   {
     std::lock_guard<std::mutex> lock(glass->contentMutex);
     if (!glass->lensOverride) glass->stageWidth.store(0, std::memory_order_relaxed);
     if (glass->lensOverride) {
-      const float scale = GetDpiForWindow(glass->owner) / 96.0f;
+      const float scale = glass->renderDpi / 96.0f;
       if (glass->anchored) {
         // An anchored lens is placed from the owner's origin when its timeline
         // was handed over, so a window resized and moved per frame on its own
@@ -395,7 +498,7 @@ void RefreshLiveLens(GlassInstance* glass) {
   glass->lensX.store(origin.x, std::memory_order_relaxed);
   glass->lensY.store(origin.y, std::memory_order_relaxed);
   glass->lensWidth.store((std::max)(1, static_cast<int>(client.right - client.left)), std::memory_order_relaxed);
-  const int inset = MulDiv(glass->bottomInset.load(std::memory_order_relaxed), GetDpiForWindow(glass->owner), 96);
+  const int inset = MulDiv(glass->bottomInset.load(std::memory_order_relaxed), glass->renderDpi, 96);
   glass->lensHeight.store((std::max)(1, static_cast<int>(client.bottom - client.top) - inset), std::memory_order_relaxed);
 }
 
@@ -431,7 +534,7 @@ RECT SurfaceCanvasBounds(GlassInstance* glass, const RECT& desktop, const RECT& 
   include(dockStage);
   {
     std::lock_guard<std::mutex> lock(glass->contentMutex);
-    const float scale = GetDpiForWindow(glass->owner) / 96.f;
+    const float scale = glass->renderDpi / 96.f;
     POINT origin{};
     if (glass->anchored) origin = glass->anchor;
     else ClientToScreen(glass->owner, &origin);
@@ -458,7 +561,9 @@ RECT SurfaceCanvasBounds(GlassInstance* glass, const RECT& desktop, const RECT& 
   }
   const int extent = SurfaceExtent(glass);
   RECT envelope = body;
-  InflateRect(&envelope, extent + 40, extent + 40);
+  // Keep the same travel in DIP before a drag requires a canvas handoff.
+  const int padding = extent + MulDiv(40, glass->renderDpi, USER_DEFAULT_SCREEN_DPI);
+  InflateRect(&envelope, padding, padding);
   RECT clipped{};
   // A V7 foreground may extend beyond its owner and cross a monitor edge.
   // Capture sampling is monitor-local, but the composition canvas must retain
@@ -502,7 +607,7 @@ bool DrawLens(GlassInstance* glass, ID3D11DeviceContext* context, const OutputCa
               int surfaceWidth, int surfaceHeight, const RECT& sampleBounds,
               const GlassOverlay* disc = nullptr) {
   if (!output.desktopView) return true;
-  const float dpi = static_cast<float>(GetDpiForWindow(glass->owner)) / 96.0f;
+  const float dpi = glass->renderDpi / 96.0f;
   const bool precise = glass->lensPrecise.load(std::memory_order_relaxed);
   const float baseX = precise ? glass->lensXf.load(std::memory_order_relaxed) : static_cast<float>(glass->lensX.load(std::memory_order_relaxed));
   const float baseY = precise ? glass->lensYf.load(std::memory_order_relaxed) : static_cast<float>(glass->lensY.load(std::memory_order_relaxed));
@@ -558,7 +663,7 @@ bool DrawLens(GlassInstance* glass, ID3D11DeviceContext* context, const OutputCa
     values.motion[1] = state.motionY.value;
     values.motion[2] = state.lightX.value;
     values.motion[3] = state.lightY.value;
-  values.readability[0] = glass->readabilityEnabled ? 1.0f : 0.0f;
+    values.readability[0] = glass->readabilityEnabled ? 1.0f : 0.0f;
     values.readability[1] = glass->lightForeground ? 1.0f : 0.0f;
   }
   const auto requestedProfile=glass->opticalProfile.load(std::memory_order_relaxed);
@@ -584,6 +689,8 @@ bool DrawLens(GlassInstance* glass, ID3D11DeviceContext* context, const OutputCa
     values.motion[1] = frost.frostBlur / 100.0f;
     values.motion[2] = frost.frostBrightness / 100.0f;
     values.motion[3] = 1.0f;
+    values.readability[0] = glass->readabilityEnabled ? 1.0f : 0.0f;
+    values.readability[1] = glass->lightForeground ? 1.0f : 0.0f;
   }
   values.optical[0] = disc ? 0 : glass->innerRadius.load(std::memory_order_relaxed) * dpi;
   const bool standardOverlay = (requestedProfile==6 && (disc || glass->frosted)) ||
@@ -653,7 +760,6 @@ uint32_t SampleTexturePixel(ID3D11Device* device, ID3D11DeviceContext* context,
 }
 
 struct GlassCanvas {
-  static constexpr wchar_t OwnerGlassSurfaceProp[] = L"Lume.OwnerGlassSurface.v1";
   HWND window = nullptr;
   HWND registeredOwner = nullptr;
   ComPtr<IDXGISwapChain3> swapChain;
@@ -666,19 +772,6 @@ struct GlassCanvas {
   ComPtr<ID3D11RenderTargetView> renderTarget;
   ComPtr<ID3D11ShaderResourceView> feedView;
   bool fixedOrigin = false;
-  bool clickThrough = false;
-
-  // WS_EX_TRANSPARENT and HTTRANSPARENT only pass the mouse to windows of this
-  // thread: a click on the drawn margin never reaches the desktop below. A
-  // layered window is skipped by hit testing in every process, which the wide
-  // studio shadow needs. The composition content is unaffected.
-  void SetClickThrough(bool enabled) {
-    if (clickThrough == enabled) return;
-    const LONG_PTR style = GetWindowLongPtrW(window, GWL_EXSTYLE);
-    SetWindowLongPtrW(window, GWL_EXSTYLE, enabled ? style | WS_EX_LAYERED : style & ~static_cast<LONG_PTR>(WS_EX_LAYERED));
-    if (enabled) SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA);
-    clickThrough = enabled;
-  }
 
   ~GlassCanvas() {
     if (window) {
@@ -691,16 +784,17 @@ struct GlassCanvas {
     return SetWindowPos(window, nullptr, bounds.left, bounds.top, bounds.right - bounds.left,
         bounds.bottom - bounds.top, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER) != FALSE;
   }
-  void Register(HWND owner, const std::shared_ptr<lume_glass::WakeSignal>& wake = nullptr) {
-    registeredOwner = owner;
-    SetPropW(window, lume::window_ids::GlassSurfaceOwnerProp, owner);
-    if (owner && IsWindow(owner)) SetPropW(owner, OwnerGlassSurfaceProp, window);
-    g_glassCaptureRegistry.RegisterSurface(window, owner, wake);
+  bool Register(GlassInstance* glass) {
+    if (!CurrentOwner(glass) || !SetPropW(window, lume::window_ids::GlassSurfaceOwnerProp, glass->owner) ||
+        !SetPropW(glass->owner, kOwnerGlassSurfaceProp, window)) return false;
+    registeredOwner = glass->owner;
+    g_glassCaptureRegistry.RegisterSurface(window, registeredOwner, glass->wake);
+    return true;
   }
   void Unregister() {
     if (registeredOwner && IsWindow(registeredOwner) &&
-        GetPropW(registeredOwner, OwnerGlassSurfaceProp) == window) {
-      RemovePropW(registeredOwner, OwnerGlassSurfaceProp);
+        GetPropW(registeredOwner, kOwnerGlassSurfaceProp) == window) {
+      RemovePropW(registeredOwner, kOwnerGlassSurfaceProp);
     }
     registeredOwner = nullptr;
     RemovePropW(window, lume::window_ids::GlassSurfaceOwnerProp);
@@ -753,12 +847,18 @@ struct GlassCanvas {
 
   HRESULT Initialize(GlassInstance* glass, const RECT& bounds, IDXGIFactory2* factory,
                      ID3D11Device* device, IDCompositionDevice* composition, int w, int h) {
-    const bool topmost = (GetWindowLongPtrW(glass->owner, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-    window = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT |
-        WS_EX_TOOLWINDOW | (topmost ? WS_EX_TOPMOST : 0), lume::window_ids::GlassSurfaceClass,
+    if (!CurrentOwner(glass)) return E_ABORT;
+    const HWND visualOwner = ResolveDisplaySurface(glass->owner);
+    const bool topmost = (GetWindowLongPtrW(visualOwner, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    // HTTRANSPARENT alone only continues hit testing within this thread.
+    // Keep every DComp canvas layered and transparent, including narrow lenses
+    // and hidden replacements. Global alpha 255 preserves the visual's alpha.
+    window = CreateWindowExW(kSurfaceStyles | (topmost ? WS_EX_TOPMOST : 0), lume::window_ids::GlassSurfaceClass,
         L"Lume Liquid Glass", WS_POPUP, bounds.left, bounds.top, bounds.right - bounds.left,
         bounds.bottom - bounds.top, nullptr, nullptr, MaterialModule(), glass);
-    if (!window) return E_FAIL;
+    if (!window || !SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA)) return E_FAIL;
+    if (OwnerVisible(glass, visualOwner) && ResolveDisplaySurface(glass->owner) == visualOwner &&
+        !BindSurface(window, DesktopOwner(visualOwner))) return E_FAIL;
     if (!SetPropW(window, L"NonRudeHWND", reinterpret_cast<HANDLE>(TRUE)) ||
         !lume::platform::windows::PublishRegion(window, CreateRectRgn(0, 0, 0, 0))) return E_FAIL;
     lume::platform::windows::desktop_peek::SyncFromOwner(window, glass->owner);
@@ -899,7 +999,11 @@ bool InitializeAndRun(GlassInstance* glass) {
     LogNative("DCompInit", compositionResult);
     SignalInitialization(glass, false); return false;
   }
-  activeCanvas->Register(glass->owner, glass->wake);
+  glass->presentedVisual = nullptr;
+  if (!activeCanvas->Register(glass)) {
+    if (CurrentOwner(glass)) SignalInitialization(glass, false);
+    return false;
+  }
   glass->surface = activeCanvas->window;
   struct ResetCanvasHandle {
     GlassInstance* glass;
@@ -1005,11 +1109,21 @@ bool InitializeAndRun(GlassInstance* glass) {
     ++glass->sceneChecks;
     const HRESULT deviceState=device->GetDeviceRemovedReason();
     if (FAILED(deviceState)) {glass->lastError=deviceState;glass->failed=true;break;}
-    if (!IsWindow(glass->owner)) { glass->stop = true; break; }
-    const bool ownerVisible = IsWindowVisible(glass->owner) && !IsIconic(glass->owner) &&
-        !GetPropW(glass->owner,lume::window_ids::LayerSuppressedProp);
+    if (!CurrentOwner(glass)) { glass->stop = true; break; }
+    if (!IsWindow(activeCanvas->window)) break; // Explorer may have destroyed owned popups.
+    const HWND visual = ResolveDisplaySurface(glass->owner);
+    const bool ownerVisible = OwnerVisible(glass, visual);
     if (ownerVisible) wasVisible = true;
-    else if (wasVisible) break;
+    else if (wasVisible) { HideSurface(glass, activeCanvas->window); break; }
+    if (glass->presentedVisual && glass->presentedVisual != visual) {
+      HideSurface(glass, activeCanvas->window);
+      glass->presentedVisual = nullptr;
+      ++glass->revision;
+    }
+    if (standbyCanvas && !IsWindow(standbyCanvas->window)) standbyCanvas.reset();
+    if (ownerVisible && glass->frameReady && glass->presentedVisual &&
+        (GetWindow(activeCanvas->window, GW_OWNER) != DesktopOwner(visual) ||
+         !IsWindowVisible(activeCanvas->window))) RestackSurface(glass);
     if (GetSystemMetrics(SM_XVIRTUALSCREEN) != surfaceLeft || GetSystemMetrics(SM_YVIRTUALSCREEN) != surfaceTop ||
         GetSystemMetrics(SM_CXVIRTUALSCREEN) != surfaceWidth || GetSystemMetrics(SM_CYVIRTUALSCREEN) != surfaceHeight) break;
     MSG message{};
@@ -1184,7 +1298,6 @@ bool InitializeAndRun(GlassInstance* glass) {
       if (!activeCanvas->Place(nextCanvas)) { glass->lastError = E_FAIL; break; }
       surfaceCanvas = nextCanvas;
     }
-    frameCanvas->SetClickThrough(HasWideSurface(glass));
     const auto lensRead = std::chrono::steady_clock::now();
     const auto interactionNow = std::chrono::steady_clock::now();
     lume_glass::InteractionInput input;
@@ -1196,7 +1309,7 @@ bool InitializeAndRun(GlassInstance* glass) {
     const int nextInteractionX = glass->lensX, nextInteractionY = glass->lensY;
     interactionDirty |= glass->interaction.Step(input, std::chrono::duration<float>(interactionNow - interactionTime).count(),
         static_cast<float>(nextInteractionX - interactionX), static_cast<float>(nextInteractionY - interactionY),
-        GetDpiForWindow(glass->owner) / 96.f);
+        glass->renderDpi / 96.f);
     interactionTime = interactionNow; interactionX = nextInteractionX; interactionY = nextInteractionY;
     glass->interactionPressure = glass->interaction.pressure.value;
     glass->interactionMotion = std::hypot(glass->interaction.motionX.value, glass->interaction.motionY.value);
@@ -1233,7 +1346,7 @@ bool InitializeAndRun(GlassInstance* glass) {
       HRGN region = CreateRectRgn(regionTarget.left, regionTarget.top, regionTarget.right, regionTarget.bottom);
       if(!plain){
         DeleteObject(region);
-        const float ownerDpi=GetDpiForWindow(glass->owner)/96.0f;
+        const float ownerDpi=glass->renderDpi/96.0f;
         const int left=glass->lensX-surfaceCanvas.left,top=glass->lensY-surfaceCanvas.top;
         const int width=glass->lensWidth,height=glass->lensHeight;
         const int edge=static_cast<int>(std::lround(8*ownerDpi));
@@ -1314,7 +1427,7 @@ bool InitializeAndRun(GlassInstance* glass) {
       context->PSSetSamplers(0, 1, sampler.GetAddressOf());
     };
     bindPipeline();
-    const float dpi = GetDpiForWindow(glass->owner) / 96.0f;
+    const float dpi = glass->renderDpi / 96.0f;
     const float materialZoom = (std::max)(1.0f, (std::min)(glass->lensWidth / (340.0f * dpi), glass->lensHeight / (360.0f * dpi)));
     // The reflection reaches 24px beyond the rim with a 7.41px blur footprint.
     // The shadow of liquid glass is subtracted from the captured desktop as far as it is drawn.
@@ -1397,7 +1510,10 @@ bool InitializeAndRun(GlassInstance* glass) {
     }
     if (!replacingCanvas && GetTickCount64() >= motionUntil) standbyCanvas.reset();
     const unsigned revision = glass->revision.load();
-    if (presentedFrames >= 2 && GetTickCount64() >= motionUntil && !sceneChanged && !interactionDirty && revision == renderedRevision) {
+    // A newly overlapping widget can need our first feed even on a static
+    // desktop. Its wake must not immediately send this producer back to sleep.
+    if (presentedFrames >= 2 && GetTickCount64() >= motionUntil && !sceneChanged && !interactionDirty &&
+        revision == renderedRevision && (frameCanvas->feedView || !g_glassCaptureRegistry.SurfaceFeedNeeded(frameCanvas->window))) {
       // Capture frames and window events wake each consumer independently.
       // Keep a bounded fallback for missed shell events and capture retries.
       // Do not consume the swap-chain semaphore until a frame is needed.
@@ -1426,9 +1542,9 @@ bool InitializeAndRun(GlassInstance* glass) {
     }
     const DWORD waitError=wait==WAIT_FAILED?GetLastError():ERROR_SUCCESS;
     if (glass->stop.load(std::memory_order_relaxed)) break;
-    const bool activeOwner=IsWindowVisible(glass->owner) && !IsIconic(glass->owner) &&
-        !GetPropW(glass->owner,lume::window_ids::LayerSuppressedProp);
-    if(!IsWindow(glass->owner) || (wasVisible && !activeOwner))break;
+    const bool activeOwner = OwnerVisible(glass, visual);
+    if (!CurrentOwner(glass) || (wasVisible && !activeOwner) ||
+        ResolveDisplaySurface(glass->owner) != visual) break;
     if (wait == WAIT_TIMEOUT) {
       if (replacingCanvas) { glass->lastError = HRESULT_FROM_WIN32(ERROR_TIMEOUT); break; }
       ++glass->revision;
@@ -1515,7 +1631,7 @@ bool InitializeAndRun(GlassInstance* glass) {
             std::vector<uint32_t>().swap(glass->contentPixels);
           }
         }
-        const float contentScale = GetDpiForWindow(glass->owner) / 96.0f;
+        const float contentScale = glass->renderDpi / 96.0f;
         const bool precise = glass->lensPrecise.load();
         const float contentLeft = (precise ? glass->lensXf.load() : static_cast<float>(glass->lensX.load())) +
             glass->contentRect[0] * contentScale - renderLeft;
@@ -1611,6 +1727,7 @@ bool InitializeAndRun(GlassInstance* glass) {
     frameCanvas->fixedOrigin = keepCanvasOrigin;
     interactionDirty = false;
     renderedRevision = revision;
+    glass->presentedVisual = visual;
     glass->frameReady = scene.Presentable();
     context->ClearState();
     contextLock.unlock();
@@ -1620,25 +1737,21 @@ bool InitializeAndRun(GlassInstance* glass) {
       lume::material::DispatchQueued(lume::window_ids::GlassRestackMessage);  // The wait below can last a display frame.
       const HRESULT ready = compositionDevice->WaitForCommitCompletion();
       if (FAILED(ready)) { glass->lastError = ready; break; }
-      if (glass->stop || !IsWindowVisible(glass->owner) || IsIconic(glass->owner) ||
-          GetPropW(glass->owner, lume::window_ids::LayerSuppressedProp)) break;
-      const HWND anchor = SurfaceInsertAfter(glass->owner, activeCanvas->window);
-      lume::platform::windows::desktop_peek::SyncFromOwner(frameCanvas->window, glass->owner);
-      constexpr UINT flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
+      const HWND anchor = PrepareSurface(glass, frameCanvas->window);
+      if (!anchor) break;
+      constexpr UINT flags = kRestackFlags;
       // The standby window is still hidden wherever it was last used, which can be
       // above the owner. Order it first: once registered it counts as the owner's glass.
-      SetWindowPos(frameCanvas->window, anchor, 0, 0, 0, 0, flags);
+      if (!SetWindowPos(frameCanvas->window, anchor, 0, 0, 0, 0, flags) ||
+          !frameCanvas->Register(glass) || !CanShow(glass, frameCanvas->window)) break;
+      if (frameCanvas->feedView) g_glassCaptureRegistry.PublishSurface(frameCanvas->window, feedBounds, frameCanvas->feedView.Get());
       auto batch = BeginDeferWindowPos(2);
       if (batch) batch = DeferWindowPos(batch, activeCanvas->window, nullptr, 0, 0, 0, 0,
           flags | SWP_HIDEWINDOW | SWP_NOZORDER);
       if (batch) batch = DeferWindowPos(batch, frameCanvas->window, anchor, 0, 0, 0, 0, flags | SWP_SHOWWINDOW);
-      frameCanvas->Register(glass->owner, glass->wake);
-      if (frameCanvas->feedView) g_glassCaptureRegistry.PublishSurface(frameCanvas->window, feedBounds, frameCanvas->feedView.Get());
       if (!batch || !EndDeferWindowPos(batch)) { glass->lastError = E_FAIL; break; }
       activeCanvas->Unregister();
-      // Preserve OwnerGlassSurfaceProp pointing to the newly active canvas.
-      if (glass->owner && IsWindow(glass->owner))
-        SetPropW(glass->owner, GlassCanvas::OwnerGlassSurfaceProp, frameCanvas->window);
+      BindSurface(activeCanvas->window, nullptr);
       glass->surface = frameCanvas->window;
       activeCanvas.swap(standbyCanvas);
       surfaceCanvas = nextCanvas;
@@ -1673,21 +1786,11 @@ bool InitializeAndRun(GlassInstance* glass) {
           absolute(lensRead), glass->lensWidth.load(), glass->lensHeight.load(), glass->lensX.load(), glass->lensY.load(), content ? 1 : 0, contentRev, opacity);
       LogNative(line);
     }
-    if (!glass->stop && glass->frameReady && IsWindowVisible(glass->owner) && !IsIconic(glass->owner) &&
-        !GetPropW(glass->owner,lume::window_ids::LayerSuppressedProp)) {
-      lume::platform::windows::desktop_peek::SyncFromOwner(glass->surface, glass->owner);
-      const HWND anchor = SurfaceInsertAfter(glass->owner, glass->surface);
-      if (!IsWindowVisible(glass->surface) || GetWindow(anchor, GW_HWNDNEXT) != glass->surface)
-        SetWindowPos(glass->surface, anchor, 0, 0, 0, 0,
-                     SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
-    } else if (IsWindowVisible(glass->surface)) {
-      ++glass->surfaceHides;
-      ShowWindow(glass->surface, SW_HIDE);
-    }
+    RestackSurface(glass);
     if (++glass->frames == 120) {
       char stage[128]{};
-      std::snprintf(stage, sizeof(stage), "Frames=120 Sources=%u Ready=%u DesktopIcons=%u/%u",
-          scene.sourceCount, scene.readyCount, scene.desktopIconReady, scene.desktopIconSources);
+      std::snprintf(stage, sizeof(stage), "Frames=120 Sources=%u Ready=%u DesktopIcons=%u/%u CaptureFrames=%u",
+          scene.sourceCount, scene.readyCount, scene.desktopIconReady, scene.desktopIconSources, scene.captureFrames);
       LogNative(stage);
     }
     // Publish only after the frame counter and visible surface are committed;
@@ -1724,9 +1827,12 @@ bool Valid(const LumeMaterialParameters* p) {
 // lensOverride 2: fixes the owner origin the timeline is relative to, and its
 // whole extent in screen pixels as the stage (caller holds contentMutex).
 void AnchorStage(GlassInstance& g) {
+  // This snapshot runs on the client thread. Match the worker's screen space.
+  const auto previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   POINT origin{0, 0};
   ClientToScreen(g.owner, &origin);
-  const float scale = GetDpiForWindow(g.owner) / 96.0f;
+  const float scale = RenderDpi(g.owner) / 96.0f;
+  if (previous) SetThreadDpiAwarenessContext(previous);
   float left = 1e9f, top = 1e9f, right = -1e9f, bottom = -1e9f;
   for (const auto& k : g.timeline) {
     left = (std::min)(left, k.lensX); top = (std::min)(top, k.lensY);
@@ -1863,11 +1969,10 @@ void Run(GlassInstance* raw) {
           WaitForSingleObject(raw->wake->Handle(),100);
       }
       NotifyStatus(raw);
-      while(!raw->stop && IsWindow(raw->owner) && (!IsWindowVisible(raw->owner)||IsIconic(raw->owner)||
-          GetPropW(raw->owner,lume::window_ids::LayerSuppressedProp)||
+      while(CurrentOwner(raw) && (!OwnerVisible(raw, ResolveDisplaySurface(raw->owner)) ||
           GetPropW(raw->owner,lume::window_ids::ContentOccludedProp)))
         WaitForSingleObject(raw->wake->Handle(),kHiddenResumeWaitMs);
-      if(!IsWindow(raw->owner))raw->stop=true;
+      if (!CurrentOwner(raw)) raw->stop = true;
     }
   }catch(...){raw->lastError=E_FAIL;SignalInitialization(raw,false);}
   SetEvent(raw->workerExited.get());
@@ -1899,7 +2004,10 @@ extern "C" __declspec(dllexport) LumeMaterialHandle __cdecl LumeMaterialAttach(c
     const auto id=g_nextId++;
     // Allocate the map entry before starting a worker, so a failed allocation cannot destroy a joinable thread.
     auto inserted=g_glasses.emplace(id,std::move(g));auto* raw=inserted.first->second.get();
-    SetPropW(raw->owner,lume::window_ids::GlassOwnerProp,reinterpret_cast<HANDLE>(raw));
+    if (!SetPropW(raw->owner,lume::window_ids::GlassOwnerProp,reinterpret_cast<HANDLE>(raw))) {
+      g_glasses.erase(id);
+      return 0;
+    }
     try {raw->worker=std::thread(Run,raw);}catch(...){RemovePropW(raw->owner,lume::window_ids::GlassOwnerProp);g_glasses.erase(id);throw;}
     reservation.transferred=true;
     return id;

@@ -4,6 +4,15 @@
 
 ---
 
+## v2.5.1（2026-12-30）
+
+- 全部 14 个组件与灵动岛同步升级 Smooth 16-tap mip 磨砂玻璃与高饱和亚克力，白底文字清晰度与景深边缘质感显著提升。
+- 引入独立轻量 `DesktopDisplayHost` 呈现线程并协同绑定 `Progman`/`WorkerW` 与 `LumeGlass` 材质层，消除 `Win+D` 桌面层闪烁并保持主界面零阻塞；Dock 固定区与运行区升级双层高对比分隔线。
+- Smooth 开始菜单新增 96 项有界 LRU 图标缓存与首帧热目录直出；修复 Explorer 开机竞态、全仓中文 IME 预编辑重复渲染、托盘 `HWND_MESSAGE`/GUID 对齐与动态提示同步，以及高 DPI 短距拖拽材质余量问题。
+- 为 `lume-widget-ui` 补齐 `Common-Controls` `6.0.0.0` manifest 依赖，并行静默回归 `test-quiet.ps1 -Suite All` 374/374 通过。
+
+[查看 v2.5.1 完整发行说明](RELEASE-NOTES-v2.5.1.md)
+
 ## v2.5.0（2026-12-29）
 
 - 灵动岛新增自适应双栏堆叠、滚轮翻页、双样式音乐卡和封面极光，支持顶缘唤起与 75%–150% 无级缩放。

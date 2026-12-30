@@ -1,6 +1,8 @@
 // Regress the user-visible running Dock path, on a private desktop by default.
 #include "platform/windows/dock/dock_window.h"
+#include "platform/windows/lume_window_ids.h"
 #include "platform/windows/widget_ui/LumeWidgetMenu.h"
+#include "platform/windows/widget_ui/window_layer_policy.h"
 #include <windowsx.h>
 #include <objbase.h>
 #include <algorithm>
@@ -26,6 +28,11 @@ void Pump(DWORD ms) {
         }
         Sleep(2);
     } while (GetTickCount64() < end);
+}
+template<class Ready> bool Await(Ready ready) {
+    const auto end = GetTickCount64() + 1500;
+    while (!ready() && GetTickCount64() < end) Pump(5);
+    return ready();
 }
 HWND Find(const wchar_t* name) {
     struct Search { const wchar_t* name; HWND found = nullptr; } search{name};
@@ -169,6 +176,24 @@ void StatusIsland() {
         const bool vertical = lume::dock::Vertical(edge);
         const auto span = [vertical](RECT r) { return vertical ? r.bottom - r.top : r.right - r.left; };
         const auto app = dock.IconBounds(0);
+        const auto iconDisplay = lume::window_ids::DisplayForInput(dock.Handle());
+        const auto barDisplay = lume::window_ids::DisplayForInput(dock.BarHandle());
+        for (HWND input : {dock.Handle(), dock.BarHandle()}) {
+            const auto visual = lume::window_ids::DisplayForInput(input);
+            const auto ex = GetWindowLongPtrW(input, GWL_EXSTYLE);
+            const auto style = GetWindowLongPtrW(visual, GWL_EXSTYLE);
+            RECT a{}, b{};
+            Check(!GetWindow(input, GW_OWNER) && (ex & WS_EX_NOREDIRECTIONBITMAP) && !(ex & WS_EX_LAYERED) &&
+                  IsWindowVisible(visual) && (style & WS_EX_LAYERED) && (style & WS_EX_TRANSPARENT) &&
+                  GetWindowRect(input, &a) && GetWindowRect(visual, &b) && EqualRect(&a, &b),
+                  "unowned Dock inputs match their click-through visual surfaces on each edge");
+        }
+        Check(GetWindowThreadProcessId(iconDisplay, nullptr) != GetCurrentThreadId() &&
+              GetWindowThreadProcessId(iconDisplay, nullptr) == GetWindowThreadProcessId(barDisplay, nullptr) &&
+              GetWindow(iconDisplay, GW_HWNDNEXT) == barDisplay, "Dock icons and bar share an ordered worker group");
+        const auto inputAt = [](RECT r) { return WindowFromPoint({(r.left+r.right)/2, (r.top+r.bottom)/2}); };
+        Check(inputAt(app) == dock.Handle() && inputAt(zone) == dock.Handle(),
+              "the app area and status capsule route through the unowned icon input");
         Check(vertical ? zone.top > app.bottom : zone.left > app.right, "app glass and status capsule are separate");
         if (!vertical)
             Check(std::abs((zone.bottom - zone.top) - MulDiv(bar.bottom - bar.top, 40, 100)) <= 2,
@@ -181,12 +206,13 @@ void StatusIsland() {
         const auto transparent = [&] { return SendMessageW(dock.Handle(), WM_NCHITTEST, 0, center) == HTTRANSPARENT; };
         dock.SetStatusCapsuleSuppressed(true);
         const RECT heldZone = dock.StatusBounds();
-        Check(transparent() && EqualRect(&zone, &heldZone), "toast keeps its anchor and owns capsule input");
+        Check(transparent() && EqualRect(&zone, &heldZone) && inputAt(zone) != dock.Handle() &&
+              inputAt(zone) != dock.BarHandle(), "toast keeps its anchor and owns capsule input");
         dock.SetStatusExpanded(true);
         dock.SetStatusCapsuleSuppressed(false);
         Check(transparent(), "toast dismissal cannot release a panel-owned capsule");
         dock.SetStatusExpanded(false);
-        Check(!transparent(), "last owner restores capsule input");
+        Check(!transparent() && inputAt(zone) == dock.Handle(), "last owner restores capsule input");
         dock.SetStatusCapsuleSuppressed(true);
         dock.SetStatusCapsuleSuppressed(false);
         Check(!transparent(), "immediate toast dismissal restores capsule input");
@@ -209,6 +235,12 @@ void StatusIsland() {
         SendMessageW(dock.Handle(), WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), MAKELPARAM(pt.x, pt.y));
         Check(wheel == 4, "audio wheel remains specific to its portion of the quick group");
         if (edge == Edge::Bottom) {
+            Hover(dock, 0);
+            const auto lifted = dock.IconBounds(0);
+            const POINT tip{(lifted.left + lifted.right) / 2, lifted.top + 1};
+            Check((!animate || tip.y < bar.top) && WindowFromPoint(tip) == dock.Handle() &&
+                  GetPropW(dock.Handle(), lume::window_ids::FileDropProp),
+                  "a magnified icon remains a drop and hover target above the bar");
             SendMessageW(dock.Handle(), WM_MOUSEMOVE, 0, audio);
             Pump(700);
             const auto raised = dock.StatusBounds();
@@ -229,9 +261,83 @@ void StatusIsland() {
     const RECT gone = dock.StatusBounds();
     Check(IsRectEmpty(&gone), "stopping drops the status anchor");
 }
+void SummonedDivider() {
+    using lume::dock::Edge;
+    DockSystemTrayStatus state;
+    DockWindowPorts ports;
+    ports.verification = true;
+    ports.systemTray = [&] { return state; };
+    DockWindow dock(GetModuleHandleW(nullptr), ports);
+    DockAppearance look;
+    look.transparent = true;
+    const auto topmost = [](HWND w) { return (GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0; };
+    for (const auto edge : {Edge::Bottom, Edge::Left}) {
+        look.edge = edge;
+        state.lightTheme = edge == Edge::Left;
+        Check(dock.Show({{Kind::Pinned, "pin.exe"}, {Kind::Separator}, {Kind::Running, "run.exe", "Run", true}}, look),
+              "show a transparent Dock with a pinned-to-running separator");
+        SendMessageW(dock.Handle(), WM_MOUSELEAVE, 0, 0);
+        Pump(750);
+        Check(dock.SummonTemporarily(), "summon the split Dock group");
+        const auto icons = lume::window_ids::DisplayForInput(dock.Handle());
+        const auto bar = lume::window_ids::DisplayForInput(dock.BarHandle());
+        Check(Await([&] { return topmost(icons) && topmost(bar) && !GetWindow(icons, GW_OWNER) &&
+              !GetWindow(bar, GW_OWNER) && GetWindow(icons, GW_HWNDNEXT) == bar; }),
+              "summoned Dock visuals are detached and ordered topmost");
+
+        // Premultiplied channels directly measure contrast over black. Alpha
+        // minus the same channel measures contrast over a white foreground app.
+        const auto point = At(dock, 1);
+        const auto& bitmap = dock.IconLayerBitmap();
+        unsigned onBlack = 0, onWhite = 0;
+        for (int d = -3; d <= 3; ++d) {
+            const int x = GET_X_LPARAM(point) + (edge == Edge::Bottom ? d : 0);
+            const int y = GET_Y_LPARAM(point) + (edge == Edge::Bottom ? 0 : d);
+            Check(x >= 0 && y >= 0 && unsigned(x) < bitmap.width && unsigned(y) < bitmap.height, "divider inside overlay");
+            const auto pixel = bitmap.pixels[y * bitmap.width + x];
+            onBlack = std::max(onBlack, pixel & 255u);
+            onWhite = std::max(onWhite, (pixel >> 24) - (pixel & 255u));
+        }
+        Check(onBlack >= 30 && onWhite >= 25, "divider contrasts with white and black in both orientations");
+        const RECT body = dock.ScreenBounds();
+        POINT blank{(body.left + body.right) / 2, body.top + (body.bottom - body.top) / 10};
+        if (edge == Edge::Left) blank = {body.left + (body.right - body.left) / 10, (body.top + body.bottom) / 2};
+        Check(WindowFromPoint(blank) == dock.Handle() && ScreenToClient(dock.Handle(), &blank) &&
+              unsigned(blank.x) < bitmap.width && unsigned(blank.y) < bitmap.height &&
+              bitmap.pixels[blank.y * bitmap.width + blank.x] == 0, "blank input area adds no color or alpha");
+        const auto menu = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"STATIC", L"",
+            WS_POPUP | WS_VISIBLE, 0, 0, 16, 16, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        Check(menu && dock.SummonTemporarily(), "refresh summons under a newer topmost menu");
+        dock.RefreshDesktopLayer();
+        Pump(75);
+        bool above = false;
+        for (auto w = GetWindow(icons, GW_HWNDPREV); w; w = GetWindow(w, GW_HWNDPREV)) if (w == menu) above = true;
+        Check(above, "a newer menu stays above the summoned Dock");
+        DestroyWindow(menu);
+        dock.RestoreDesktopLayer();
+        Check(Await([&] { return IsWindowVisible(icons) && IsWindowVisible(bar) && !topmost(icons) && !topmost(bar); }),
+              "both visual members return to the desktop");
+        if (edge == Edge::Left) {
+            window_layer::Context policy;
+            window_layer::contextReader = [&] { return policy; };
+            window_layer::Start();
+            policy.allDisplays = true;
+            window_layer::Refresh();
+            Check(!IsWindowVisible(dock.Handle()) && !IsWindowVisible(dock.BarHandle()) &&
+                  Await([&] { return !IsWindowVisible(icons) && !IsWindowVisible(bar); }),
+                  "fullscreen protection hides the input pair and the entire display group");
+            policy.allDisplays = false;
+            window_layer::Refresh();
+            Check(Await([&] { return IsWindowVisible(icons) && IsWindowVisible(bar) &&
+                IsWindowVisible(dock.Handle()) && IsWindowVisible(dock.BarHandle()); }), "fullscreen exit restores both pairs");
+            window_layer::Stop();
+            window_layer::contextReader = {};
+        }
+    }
+}
 void Scenario(bool visual) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    if (!visual) StatusIsland();
+    if (!visual) { StatusIsland(); SummonedDivider(); }
     WNDCLASSW wc{}; wc.lpfnWndProc = FixtureProcedure; wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = L"LumeDockInteractionFixture"; wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
     RegisterClassW(&wc);

@@ -291,6 +291,14 @@ struct TaskbarRuntime::Impl {
                 // maintenance cadence, nor restart the known-failing core.
                 due = state.active || state.pendingRecovery ? GetTickCount64() + 1000 : 0;
                 settle = false;
+            } else if (!ok && (state.error == taskbar::Error::Discover ||
+                       (state.error == taskbar::Error::ReadAutoHide && !FindExplorerTaskbar()))) {
+                // TaskbarCreated can precede the XAML bridge and no further
+                // event is guaranteed. Don't exhaust the failure budget at
+                // sign-in or while Explorer is restarting.
+                failures = 0;
+                settle = false;
+                due = GetTickCount64() + 500;
             } else if (!ok) {
                 // Six bounded retries, then only a new request or shell event can retry.
                 ++failures;

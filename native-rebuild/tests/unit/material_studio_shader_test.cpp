@@ -420,8 +420,8 @@ void FrostedTint(Renderer& renderer){
     const auto old=At(renderer.Render(flat,FrostParameters(1.0f,{},0,0,0,false),true),kMiddleX,kMiddleY);
     Expect(old.alpha==255&&std::abs(old.red-225*.58)<2.5&&std::abs(old.blue-30*.58)<2.5,"frost without controls scales the backdrop: "+Text(old));
     const auto now=At(renderer.Render(flat,FrostParameters(1.0f,{},.7f,.6f,.5f),true),kMiddleX,kMiddleY);
-    Expect(now.alpha==255&&now.red>now.green+60&&now.green>now.blue+40&&now.red>old.red+30,
-        "tinted frost keeps the wallpaper's hue and is lighter: "+Text(now));
+    Expect(now.alpha==255&&now.red>now.green+30&&now.green>now.blue+20&&now.red<old.red,
+        "tinted frost keeps the wallpaper's hue under a readable smoked veil: "+Text(now));
     Image split(kSize*kSize);
     for(int y=0;y<static_cast<int>(kSize);++y)for(int x=0;x<static_cast<int>(kSize);++x)
         split[static_cast<std::size_t>(y)*kSize+static_cast<std::size_t>(x)]=x<kMiddleX?blue:orange;
@@ -429,9 +429,9 @@ void FrostedTint(Renderer& renderer){
         const auto& a=At(image,kLeft+40,kMiddleY);const auto& b=At(image,kRight-40,kMiddleY);
         return std::abs(a.red-b.red)+std::abs(a.blue-b.blue);
     };
-    const int even=gap(renderer.Render(split,FrostParameters(1.0f,{},1.0f,.6f,.5f),true));
-    const int kept=gap(renderer.Render(split,FrostParameters(1.0f,{},0.0f,0.0f,.5f),true));
-    Expect(even<kept,"colour pick-up evens the pane out: "+std::to_string(even)+" < "+std::to_string(kept));
+    const int rich=gap(renderer.Render(split,FrostParameters(1.0f,{},1.0f,.6f,.5f),true));
+    const int muted=gap(renderer.Render(split,FrostParameters(1.0f,{},0.0f,.6f,.5f),true));
+    Expect(rich>muted,"colour pick-up enriches local hue separation at the same blur: "+std::to_string(rich)+" > "+std::to_string(muted));
     const auto dim=At(renderer.Render(flat,FrostParameters(1.0f,{},.7f,.6f,0.0f),true),kMiddleX,kMiddleY);
     const auto light=At(renderer.Render(flat,FrostParameters(1.0f,{},.7f,.6f,1.0f),true),kMiddleX,kMiddleY);
     Expect(light.red>dim.red+20,"brightness lightens the pane: "+Text(dim)+" -> "+Text(light));

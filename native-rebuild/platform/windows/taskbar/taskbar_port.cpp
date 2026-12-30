@@ -214,6 +214,10 @@ struct WindowsTaskbarPort::Impl {
     }
     TaskbarPaths paths;
     const std::atomic_bool& cancel;
+    explorer_taskbar::Readiness readiness;
+    bool Ready(HWND primary) {
+        return readiness.Ready(primary, mode != taskbar::Mode::Classic);
+    }
     std::optional<bool> cancelledAutoHideWrite;
     taskbar::Mode mode = taskbar::Mode::Unknown;
     Composition get = nullptr, set = nullptr;
@@ -228,7 +232,10 @@ Error WindowsTaskbarPort::Acquire(bool transparency, taskbar::Mode& mode) { retu
 void WindowsTaskbarPort::Release() { impl_->Release(); }
 Error WindowsTaskbarPort::ReadAutoHide(bool& value) {
     const auto window = FindExplorerTaskbar();
-    if (!window) return Error::ReadAutoHide;
+    if (!window) { impl_->readiness = {}; return Error::ReadAutoHide; }
+    // ApplyHiding reads and may write ABS_AUTOHIDE before ReadVisibility.
+    // Don't journal a transient boot value or activate the edge prematurely.
+    if (IsExplorerTaskbar(window) && !impl_->Ready(window)) return Error::Discover;
     APPBARDATA data{}; data.cbSize = sizeof(data); data.hWnd = window;
     // SETSTATE may still be in flight after cancellation. Returning the old
     // bit here would let RestoreHiding discard its journal before the change.
@@ -254,6 +261,7 @@ Error WindowsTaskbarPort::WriteAutoHide(bool value, bool restoring) {
     if (impl_->cancelledAutoHideWrite) return Error::ApplyAutoHide;
     const auto window = FindExplorerTaskbar();
     if (!window) return Error::ApplyAutoHide;
+    if (!restoring && IsExplorerTaskbar(window) && !impl_->Ready(window)) return Error::Discover;
     APPBARDATA data{}; data.cbSize = sizeof(data); data.hWnd = window;
     const auto current = SHAppBarMessage(ABM_GETSTATE, &data);
     data.lParam = static_cast<LPARAM>(value ? current | ABS_AUTOHIDE : current & ~static_cast<UINT_PTR>(ABS_AUTOHIDE));
@@ -274,6 +282,7 @@ Error WindowsTaskbarPort::WriteAutoHide(bool value, bool restoring) {
     return Error::ApplyAutoHide;
 }
 Error WindowsTaskbarPort::ReadVisibility(std::vector<taskbar::Visibility>& output) {
+    if (!impl_->Ready(FindExplorerTaskbar())) return Error::Discover;
     struct State { std::vector<taskbar::Visibility> found; bool ok = true; } state;
     EnumWindows([](HWND window, LPARAM data) -> BOOL {
         auto& state = *reinterpret_cast<State*>(data);
@@ -298,6 +307,9 @@ Error WindowsTaskbarPort::Hide(const taskbar::Visibility& original) {
 Error WindowsTaskbarPort::Hide(const taskbar::Visibility& original, bool cloakOnly) {
     if (!impl_->paths.allowSystemEffects) return Error::SystemEffectsDisabled;
     if (!impl_->ownership) return Error::Busy;
+    // Saving the visibility journal can outlive the shell we captured.
+    // Check the primary again before touching any monitor's window.
+    if (!impl_->Ready(FindExplorerTaskbar())) return Error::Discover;
     if (!Current(original)) return Error::ApplyVisibility;
     return taskbar_visibility::Hide(reinterpret_cast<HWND>(static_cast<std::uintptr_t>(original.window)), !cloakOnly)
         ? Error::None : Error::ApplyVisibility;
