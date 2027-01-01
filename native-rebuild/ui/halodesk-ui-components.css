@@ -334,15 +334,12 @@
 /* ==========================================================================
    Smooth Responsive Layout (fluid resize without jarring jumps)
    ========================================================================== */
-.hd-shell {
-  transition: grid-template-columns 180ms cubic-bezier(0.22, 1, 0.36, 1);
-}
 .hd-sidebar {
   transition: padding 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 @media (max-width: 1020px) {
-  .hd-shell {
-    grid-template-columns: 188px minmax(0, 1fr);
+  #app {
+    --hd-sidebar-width: 188px;
   }
   .hd-topbar {
     padding: 14px 152px 10px 22px;
@@ -367,8 +364,8 @@
   }
 }
 @media (max-width: 840px) {
-  .hd-shell {
-    grid-template-columns: 68px minmax(0, 1fr);
+  #app {
+    --hd-sidebar-width: 68px;
   }
   .hd-sidebar {
     padding: 16px 10px;

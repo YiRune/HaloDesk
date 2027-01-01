@@ -309,7 +309,7 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
         const ULONGLONG now = GetTickCount64();
         if (lastManagerSelectedAt && now - lastManagerSelectedAt < 150) return;
         lastManagerSelectedAt = now;
-        desktop_level::ManagerSelected();
+        desktop_level::ManagerSelected(hwnd);
     }
     std::wstring verificationReadyScript;
     CommandHandler handler;

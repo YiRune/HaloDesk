@@ -48,6 +48,7 @@ constexpr double SearchSettleSeconds = .12;
 constexpr float PillHeight = 46, PanelPad = 18, FieldHeight = 48, FieldRadius = 14, TileRadius = 16;
 constexpr float MaxSpread = 1.06f;  // headroom for the fixed-size animation canvas
 constexpr float IconSize = 52, LabelSize = 12, LabelHeight = 18, DragThreshold = 6, EdgeBand = 32;
+constexpr float CategoryBarHeight = 28, CategoryPillHeight = 26, CategoryNavSize = 24, CategoryGap = 6;
 constexpr ULONGLONG EdgeDwellMs = 550;
 // overlay.rs and surface.rs: one spring carries all four sides and the
 // radius, while the new page fades in half a content_out after the old one.
@@ -301,6 +302,7 @@ struct LaunchpadWindow::Impl {
     HINSTANCE instance;
     LaunchpadPorts ports;
     HWND window = nullptr, search = nullptr;
+    bool dockBound = false;
     WNDPROC searchProcedure = nullptr;
     HFONT font = nullptr;
     unsigned dpi = 96, searchDpi = 0;
@@ -317,6 +319,32 @@ struct LaunchpadWindow::Impl {
     std::string mainQuery, renameQuery;
     std::string collectionId, dropCollectionId, renameId;
     std::wstring collectionTitle;
+    enum class CategoryHitKind { None, Pill, Prev, Next };
+    struct CategoryHit {
+        CategoryHitKind kind = CategoryHitKind::None;
+        int index = -1;
+    };
+    struct CategoryPill {
+        std::string id;  // empty for "全部"
+        std::wstring label;
+        WidgetRect rect{};
+    };
+    std::vector<dock::Collection> categoryList;
+    std::string activeCategoryId, dropCategoryId;
+    std::vector<dock::Entry> activeCategoryItems;
+    int hoverCategory = -1, hoverCategoryNav = 0;
+    int pressedCategory = -1, pressedCategoryNav = 0;
+    mutable std::vector<CategoryPill> categoryPills;
+    mutable std::vector<int> categoryPageStarts{0};
+    mutable WidgetRect categoryBarRect{}, categoryPrevRect{}, categoryNextRect{};
+    mutable int categoryPageCount = 1;
+    mutable int categoryPage = 0;
+    mutable bool categoryLayoutDirty = true;
+    mutable bool categoryLayoutHasCanvas = false;
+    mutable float categoryLayoutW = 0, categoryLayoutH = 0;
+    mutable int categoryLayoutScale = 0;
+    mutable unsigned categoryLayoutDpi = 0;
+    mutable bool categoryLayoutFull = false;
     OrganizerDropTarget dropTarget;
     bool caretVisible = true, itemsMoving = false, dirty = false;
     UINT caretInterval = 0;
@@ -716,7 +744,304 @@ struct LaunchpadWindow::Impl {
     Impl(HINSTANCE i, LaunchpadPorts p, Presentation presentation)
         : compact(presentation == Presentation::CollectionPopup), instance(i), ports(std::move(p)) {}
     ~Impl() { Stop(); }
-    Layout CurrentLayout() const { return compact ? PopupLayoutFor(width, height) : LayoutFor(width, height, collectionView,iconScale,Full()); }
+    bool CategoryBarActive() const { return !compact && !collectionView && !categoryList.empty(); }
+    bool CategoryBarVisible() const { return CategoryBarActive() && query.empty(); }
+    Layout CurrentLayout() const {
+        if (compact) return PopupLayoutFor(width, height);
+        auto layout = LayoutFor(width, height, collectionView, iconScale, Full());
+        if (CategoryBarVisible()) {
+            const float top = layout.search.y + layout.search.height + 10.f;
+            const float bottomPad = Full() ? 72.f : 56.f;
+            const float gridTop = top + CategoryBarHeight + 10.f;
+            layout.grid.y = gridTop;
+            layout.grid.height = std::max(60.f, height - gridTop - bottomPad);
+            const float icon = IconSize * static_cast<float>(std::clamp(iconScale, 50, 120)) / 100.f;
+            layout.rows = std::clamp(static_cast<int>(layout.grid.height / (icon + (Full() ? 64.f : 38.f))),
+                                     1, Full() ? MaximizedRows : dock::Rows);
+        }
+        return layout;
+    }
+    float MeasureCategoryText(const std::wstring& label) const {
+        if (canvas) return canvas->MeasureText(label, 12.f);
+        float w = 0.f;
+        for (const auto ch : label) w += ch > 127 ? 12.f : 7.f;
+        return w;
+    }
+    void EnsureCategoryPills(const Layout& layout) const {
+        if (!CategoryBarVisible()) {
+            categoryPills.clear();
+            categoryPageStarts = {0};
+            categoryBarRect = categoryPrevRect = categoryNextRect = {};
+            categoryPageCount = 1;
+            categoryLayoutDirty = true;
+            return;
+        }
+        if (!categoryLayoutDirty && categoryLayoutHasCanvas == (canvas != nullptr) &&
+            categoryLayoutW == layout.width && categoryLayoutH == layout.height &&
+            categoryLayoutScale == iconScale && categoryLayoutDpi == dpi && categoryLayoutFull == Full())
+            return;
+        categoryLayoutDirty = false;
+        categoryLayoutHasCanvas = canvas != nullptr;
+        categoryLayoutW = layout.width;
+        categoryLayoutH = layout.height;
+        categoryLayoutScale = iconScale;
+        categoryLayoutDpi = dpi;
+        categoryLayoutFull = Full();
+        categoryPills.clear();
+        categoryPageStarts.clear();
+        const float top = layout.search.y + layout.search.height + 10.f;
+        const float barWidth = std::max(0.f, layout.grid.width);
+        const float pillY = top + (CategoryBarHeight - CategoryPillHeight) * .5f;
+        categoryBarRect = {layout.grid.x, top, barWidth, CategoryBarHeight};
+        categoryPrevRect = categoryNextRect = {};
+        if (barWidth < 40.f) {
+            categoryPageStarts = {0};
+            categoryPageCount = 1;
+            return;
+        }
+        const float maxPillW = std::clamp(barWidth * .24f, 68.f, 148.f);
+        const auto pillWidthFor = [&](const std::wstring& text, float cap) {
+            return std::clamp(MeasureCategoryText(text) + 24.f, 44.f, std::max(44.f, cap));
+        };
+        const std::wstring allLabel = L"全部";
+        const float allW = pillWidthFor(allLabel, std::min(72.f, barWidth));
+        std::vector<float> customWidths;
+        customWidths.reserve(categoryList.size());
+        float totalCustom = 0.f;
+        for (const auto& cat : categoryList) {
+            const float w = pillWidthFor(OrganizerWide(cat.title), maxPillW);
+            customWidths.push_back(w);
+            totalCustom += CategoryGap + w;
+        }
+        if (allW + totalCustom <= barWidth + .5f) {
+            categoryPageStarts = {0};
+            categoryPageCount = 1;
+            categoryPage = 0;
+            const float startX = categoryBarRect.x + std::max(0.f, (barWidth - (allW + totalCustom)) * .5f);
+            float x = startX;
+            categoryPills.push_back({"", allLabel, {x, pillY, allW, CategoryPillHeight}});
+            x += allW;
+            for (std::size_t i = 0; i < categoryList.size(); ++i) {
+                x += CategoryGap;
+                categoryPills.push_back({categoryList[i].id, OrganizerWide(categoryList[i].title),
+                                         {x, pillY, customWidths[i], CategoryPillHeight}});
+                x += customWidths[i];
+            }
+            return;
+        }
+        const float stripX = categoryBarRect.x + allW + CategoryGap + CategoryNavSize + CategoryGap;
+        const float stripRight = categoryBarRect.x + barWidth - CategoryNavSize - CategoryGap;
+        const float stripW = std::max(44.f, stripRight - stripX);
+        std::size_t idx = 0;
+        while (idx < categoryList.size()) {
+            categoryPageStarts.push_back(static_cast<int>(idx));
+            float used = 0.f;
+            std::size_t count = 0;
+            while (idx < categoryList.size()) {
+                const float w = std::min(customWidths[idx], stripW);
+                const float next = used + (count ? CategoryGap : 0.f) + w;
+                if (count > 0 && next > stripW) break;
+                used = next;
+                ++idx;
+                ++count;
+            }
+        }
+        if (categoryPageStarts.empty()) categoryPageStarts.push_back(0);
+        categoryPageCount = static_cast<int>(categoryPageStarts.size());
+        categoryPage = std::clamp(categoryPage, 0, categoryPageCount - 1);
+        const int clampedPage = categoryPage;
+        const std::size_t start = static_cast<std::size_t>(categoryPageStarts[static_cast<std::size_t>(clampedPage)]);
+        const std::size_t end = clampedPage + 1 < categoryPageCount
+            ? static_cast<std::size_t>(categoryPageStarts[static_cast<std::size_t>(clampedPage + 1)])
+            : categoryList.size();
+        const float navY = top + (CategoryBarHeight - CategoryNavSize) * .5f;
+        categoryPills.push_back({"", allLabel, {categoryBarRect.x, pillY, allW, CategoryPillHeight}});
+        categoryPrevRect = {categoryBarRect.x + allW + CategoryGap, navY, CategoryNavSize, CategoryNavSize};
+        categoryNextRect = {categoryBarRect.x + barWidth - CategoryNavSize, navY, CategoryNavSize, CategoryNavSize};
+        float x = stripX;
+        for (std::size_t i = start; i < end; ++i) {
+            const float w = std::min(customWidths[i], stripW);
+            categoryPills.push_back({categoryList[i].id, OrganizerWide(categoryList[i].title),
+                                     {x, pillY, w, CategoryPillHeight}});
+            x += w + CategoryGap;
+        }
+    }
+    CategoryHit HitCategory(float x, float y) const {
+        if (!CategoryBarVisible()) return {};
+        EnsureCategoryPills(CurrentLayout());
+        if (!Inside(categoryBarRect, x, y)) return {};
+        if (categoryPageCount > 1) {
+            if (Inside(categoryPrevRect, x, y)) return {CategoryHitKind::Prev, -1};
+            if (Inside(categoryNextRect, x, y)) return {CategoryHitKind::Next, -1};
+        }
+        for (std::size_t i = 0; i < categoryPills.size(); ++i)
+            if (Inside(categoryPills[i].rect, x, y)) return {CategoryHitKind::Pill, static_cast<int>(i)};
+        return {};
+    }
+    std::string CategoryPillIdAt(float x, float y) const {
+        const auto hit = HitCategory(x, y);
+        if (hit.kind != CategoryHitKind::Pill || hit.index < 0 ||
+            static_cast<std::size_t>(hit.index) >= categoryPills.size()) return {};
+        return categoryPills[static_cast<std::size_t>(hit.index)].id;
+    }
+    std::string DropCategoryAt(POINT client) const {
+        if (!visible || closing || !CategoryBarVisible()) return {};
+        const float x = LayoutCoordinate(static_cast<float>(client.x), false);
+        const float y = LayoutCoordinate(static_cast<float>(client.y), true);
+        if (x < 0.f || y < 0.f || x > width || y > height) return {};
+        const auto layout = CurrentLayout();
+        EnsureCategoryPills(layout);
+        if (Inside(categoryBarRect, x, y)) return CategoryPillIdAt(x, y);
+        if (!activeCategoryId.empty() && Inside(layout.grid, x, y)) return activeCategoryId;
+        return {};
+    }
+    void EnsureCategoryVisible(const std::string& id) {
+        if (id.empty() || !CategoryBarVisible()) return;
+        EnsureCategoryPills(CurrentLayout());
+        if (categoryPageCount <= 1) return;
+        const auto found = std::find_if(categoryList.begin(), categoryList.end(),
+            [&](const auto& c) { return c.id == id; });
+        if (found == categoryList.end()) return;
+        const int idx = static_cast<int>(found - categoryList.begin());
+        int target = 0;
+        for (int p = 0; p < categoryPageCount; ++p) {
+            if (categoryPageStarts[static_cast<std::size_t>(p)] <= idx) target = p;
+            else break;
+        }
+        if (target != categoryPage) {
+            categoryPage = target;
+            categoryLayoutDirty = true;
+        }
+    }
+    void TurnCategoryPage(int delta) {
+        if (!CategoryBarVisible()) return;
+        EnsureCategoryPills(CurrentLayout());
+        const int next = std::clamp(categoryPage + delta, 0, std::max(0, categoryPageCount - 1));
+        if (next == categoryPage) return;
+        categoryPage = next;
+        hoverCategory = -1;
+        categoryLayoutDirty = true;
+        Paint();
+    }
+    void SelectCategory(const std::string& id) {
+        if (!CategoryBarActive()) return;
+        if (!id.empty() && std::none_of(categoryList.begin(), categoryList.end(),
+                [&](const auto& c) { return c.id == id; })) return;
+        const bool changed = activeCategoryId != id;
+        activeCategoryId = id;
+        activeCategoryItems = (!id.empty() && ports.categoryEntries)
+            ? ports.categoryEntries(id) : std::vector<dock::Entry>{};
+        EnsureCategoryVisible(id);
+        if (changed) {
+            page = 0;
+            hover = -1;
+            selectedIndex = -1;
+            wheelPager.Reset();
+            pageTurning = false;
+        }
+        Filter();
+        Animate();
+        Paint();
+    }
+    void CycleCategory(int delta, bool wrap) {
+        if (!CategoryBarVisible() || categoryList.empty()) return;
+        const int count = static_cast<int>(categoryList.size()) + 1;  // 0 = 全部
+        int current = 0;
+        if (!activeCategoryId.empty()) {
+            for (std::size_t i = 0; i < categoryList.size(); ++i) {
+                if (categoryList[i].id == activeCategoryId) { current = static_cast<int>(i) + 1; break; }
+            }
+        }
+        const int next = wrap ? (current + delta + count) % count : std::clamp(current + delta, 0, count - 1);
+        if (next == current) return;
+        SelectCategory(next == 0 ? std::string{} : categoryList[static_cast<std::size_t>(next - 1)].id);
+    }
+    void LoadCategories() {
+        if (collectionView) return;
+        if (compact || !ports.categories) {
+            categoryList.clear();
+            activeCategoryId.clear();
+            activeCategoryItems.clear();
+            dropCategoryId.clear();
+            categoryPage = 0;
+            categoryLayoutDirty = true;
+            return;
+        }
+        categoryList = ports.categories();
+        categoryLayoutDirty = true;
+        if (categoryList.empty()) {
+            activeCategoryId.clear();
+            activeCategoryItems.clear();
+            dropCategoryId.clear();
+            categoryPage = 0;
+            page = 0;
+            return;
+        }
+        if (!activeCategoryId.empty()) {
+            const bool exists = std::any_of(categoryList.begin(), categoryList.end(),
+                [&](const auto& c) { return c.id == activeCategoryId; });
+            if (!exists) {
+                activeCategoryId.clear();
+                activeCategoryItems.clear();
+                dropCategoryId.clear();
+                categoryPage = 0;
+                page = 0;
+            } else if (ports.categoryEntries) {
+                activeCategoryItems = ports.categoryEntries(activeCategoryId);
+            } else {
+                activeCategoryItems.clear();
+            }
+        }
+    }
+    bool RevealEntry(const std::string& path) {
+        if (path.empty() || !window || !visible || closing) return false;
+        const auto findIndex = [&](const std::vector<dock::Entry>& list) -> int {
+            for (std::size_t i = 0; i < list.size(); ++i)
+                if (list[i].path == path) return static_cast<int>(i);
+            const auto targetKey = dock_sources::PathKey(path);
+            if (!targetKey.empty()) {
+                for (std::size_t i = 0; i < list.size(); ++i)
+                    if (dock_sources::PathKey(list[i].path) == targetKey) return static_cast<int>(i);
+            }
+            return -1;
+        };
+        const auto focusIndex = [&](int idx) {
+            const int targetPage = idx / PageSize();
+            if (targetPage != page) Turn(targetPage - page);
+            selectedIndex = idx % PageSize();
+            calcSelected = false;
+            hover = -1;
+            hoverKind = HitKind::None;
+            dirty = true;
+            Animate();
+            Paint();
+            return true;
+        };
+        if (const int idx = findIndex(shown); idx >= 0) return focusIndex(idx);
+        std::vector<dock::Entry> candidate = all;
+        if (findIndex(candidate) < 0 && ports.entries) candidate = ports.entries();
+        if (findIndex(candidate) < 0) return false;
+        all = std::move(candidate);
+        if (!compact && !collectionView) {
+            activeCategoryId.clear();
+            activeCategoryItems.clear();
+            dropCategoryId.clear();
+            categoryPage = 0;
+            categoryLayoutDirty = true;
+            LoadCategories();
+        }
+        query.clear();
+        typed.clear();
+        if (search) {
+            preparingSearch = true;
+            SetWindowTextW(search, L"");
+            preparingSearch = false;
+        }
+        Filter();
+        const int idx = findIndex(shown);
+        if (idx < 0) return false;
+        return focusIndex(idx);
+    }
     WidgetRect TitleField() const { return compact ? CurrentLayout().search : WidgetRect{width / 2 - 120, height - 44, 240, 30}; }
     bool SearchReady() const {
         return visible && !closing && !renaming && !presenceMoving && !collectionMoving && !collectionClosing &&
@@ -749,7 +1074,7 @@ struct LaunchpadWindow::Impl {
             ++dragDiagnostics.previewCalls;
             dragDiagnostics.previewItemsCopied += shown.size();
         }
-        if (dragged < 0 || drop < 0) return shown;
+        if (dragged < 0 || drop < 0 || (CategoryBarVisible() && !activeCategoryId.empty())) return shown;
         auto result = shown;
         const auto moving = result[static_cast<std::size_t>(dragged)];
         result.erase(result.begin() + dragged);
@@ -771,7 +1096,7 @@ struct LaunchpadWindow::Impl {
         if (offset < -page || offset >= Pages() - page) return {};
         // The ordinary paint and hover paths only need one slice. A live drag
         // is the only case in which the arranged order can differ from shown.
-        const bool arranging = dragged >= 0 && drop >= 0;
+        const bool arranging = dragged >= 0 && drop >= 0 && !(CategoryBarVisible() && !activeCategoryId.empty());
         const auto reordered = arranging ? Preview() : std::vector<dock::Entry>{};
         const auto& preview = arranging ? reordered : shown;
         const std::size_t begin = std::min(preview.size(), static_cast<std::size_t>(page + offset) * PageSize());
@@ -916,6 +1241,13 @@ struct LaunchpadWindow::Impl {
             calcResult = dock::EvaluateExpression(query);
             if (calcResult.valid) calcSelected = true;
         }
+        if (!compact && !collectionView && query.empty() && !activeCategoryId.empty() && !categoryList.empty()) {
+            shown = activeCategoryItems;
+            page = std::clamp(page, 0, Pages() - 1);
+            hover = -1;
+            selectedIndex = -1;
+            return;
+        }
         shown = ports.filter ? ports.filter(all, query) : all;
         if (!compact && !collectionView && !query.empty() && ports.searchWindows) {
             auto winEntries = ports.searchWindows(query);
@@ -939,6 +1271,7 @@ struct LaunchpadWindow::Impl {
         // pointer; apply it once the drag ends.
         if (dragged >= 0) { refreshPending = true; return; }
         all = ports.entries ? ports.entries() : std::vector<dock::Entry>{};
+        LoadCategories();
         Filter();
     }
     void SetCollectionView(std::string id, std::string title) {
@@ -1004,6 +1337,12 @@ struct LaunchpadWindow::Impl {
         collectionClosing = false;
         collectionView = !collectionId.empty();
         collectionTitle = OrganizerWide(title);
+        dropCategoryId.clear();
+        hoverCategory = -1;
+        hoverCategoryNav = 0;
+        pressedCategory = -1;
+        pressedCategoryNav = 0;
+        categoryLayoutDirty = true;
         if (search) ShowWindow(search, SW_HIDE);
         searchShown = searchMasked = false;
         renaming = false;
@@ -1144,18 +1483,25 @@ struct LaunchpadWindow::Impl {
         return entry.collection ? entry.collectionId : std::string{};
     }
     void DropFeedback(const OrganizerDropFeedback& feedback) {
-        const auto id = feedback.phase != OrganizerDropFeedback::Phase::Leave && feedback.supported
-            ? CollectionAt(feedback.point) : std::string{};
-        if (id != dropCollectionId) {
-            dropCollectionId = id;
+        std::string colId, catId;
+        if (feedback.phase != OrganizerDropFeedback::Phase::Leave && feedback.supported) {
+            colId = CollectionAt(feedback.point);
+            if (colId.empty()) catId = DropCategoryAt(feedback.point);
+        }
+        if (colId != dropCollectionId || catId != dropCategoryId) {
+            dropCollectionId = std::move(colId);
+            dropCategoryId = std::move(catId);
             Paint();
         }
     }
     bool DropExternal(const std::vector<std::string>& paths, POINT client) {
         const auto id = CollectionAt(client);
+        const auto catId = id.empty() ? DropCategoryAt(client) : std::string{};
         dropCollectionId.clear();
+        dropCategoryId.clear();
         Paint();
         if (!id.empty() && ports.dropIntoCollection) return ports.dropIntoCollection(paths, id);
+        if (!catId.empty() && ports.dropToCategory) return ports.dropToCategory(paths, catId);
         return ports.dropPaths ? ports.dropPaths(paths) : false;
     }
     dock::Edge dockEdge = dock::Edge::Bottom;
@@ -1283,7 +1629,8 @@ struct LaunchpadWindow::Impl {
         if(!visible)return true;
         PositionSearch();return Paint();
     }
-    bool Show(RECT dockBounds, bool nextFrosted, bool nextTransparent, bool prepareOnly, dock::Edge edge, bool nextAcrylic) {
+    bool Show(RECT dockBounds, bool nextFrosted, bool nextTransparent, bool prepareOnly, dock::Edge edge,
+              bool nextAcrylic, HWND interactionDock) {
         if (!Create()) return false;
         if (prepareOnly && (visible || closing)) return true;
         ClearPress();
@@ -1298,6 +1645,11 @@ struct LaunchpadWindow::Impl {
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
         reducedMotion = !animate;
         if(!Geometry(dockBounds))return false;
+        // A reversed close can reuse the same HWND on a different Dock.
+        if (!prepareOnly && (interactionDock || dockBound)) {
+            dockBound = interactionDock != nullptr;
+            window_layer::BindDockPopup(window, interactionDock);
+        }
         if (!prepareOnly && !transparent && !acrylic) rewarm = false;
         // Never keep software RGBA buffers warm while hidden; only detach/free cleanly on hide.
         rewarm = false;
@@ -1326,6 +1678,12 @@ struct LaunchpadWindow::Impl {
         }
         closing = false;
         pressed = dragged = drop = -1;
+        dropCategoryId.clear();
+        hoverCategory = -1;
+        hoverCategoryNav = 0;
+        pressedCategory = -1;
+        pressedCategoryNav = 0;
+        categoryLayoutDirty = true;
         Refresh();
         visible = true;
         if (reducedMotion || prepareOnly) presence = {1, 0, 1};
@@ -1371,6 +1729,10 @@ struct LaunchpadWindow::Impl {
         window_layer::SetAboveApplications(window, true);
         SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
         ShowWindow(window, SW_SHOW);
+        if (interactionDock && (!visible || !IsWindowVisible(window))) {
+            Finish();
+            return false;
+        }
         holdUntil = AnimationSeconds() + .12;
         SetForegroundWindow(window);
         SetFocus(window);
@@ -1465,6 +1827,8 @@ struct LaunchpadWindow::Impl {
             material.Detach();
             lastMaterial = {};
         }
+        // Keep the binding through the last frame. Unbinding may send WM_CANCELMODE.
+        if (std::exchange(dockBound, false) && window) window_layer::BindDockPopup(window, nullptr);
     }
     void Stop() {
         FinishDragDiagnostics("stopped");
@@ -1494,6 +1858,19 @@ struct LaunchpadWindow::Impl {
         bitmap = {};
         collectionView = collectionClosing = false;
         collectionBackground.reset(); collectionSharp.reset();
+        categoryList.clear();
+        activeCategoryId.clear();
+        activeCategoryItems.clear();
+        dropCategoryId.clear();
+        categoryPills.clear();
+        categoryPageStarts = {0};
+        categoryPage = 0;
+        categoryPageCount = 1;
+        hoverCategory = -1;
+        hoverCategoryNav = 0;
+        pressedCategory = -1;
+        pressedCategoryNav = 0;
+        categoryLayoutDirty = true;
         if (was && ports.visibility) ports.visibility();
     }
     void Animate() {
@@ -1761,6 +2138,8 @@ struct LaunchpadWindow::Impl {
                 else DrawReadableText(collectionView ? L"搜索当前收纳" : L"搜索应用、窗口、计算或 >命令", text, 14 * s, 0xffffff, (plainTransparent ? .55f : .70f) * alpha);
             }
         }
+        // Optional custom category filter bar between the search field and the icon grid.
+        if (CategoryBarVisible()) DrawCategoryBar(layout, s, alpha);
         // Inline calculator result banner (pure C++ safe expression evaluator).
         if (!compact && !collectionView && calcResult.valid) {
             const WidgetRect calcBar{field.x, field.y + field.height + 6 * s, field.width, 32 * s};
@@ -1776,9 +2155,14 @@ struct LaunchpadWindow::Impl {
         }
         // Items; the dragged one floats above the rest.
         const auto items = PageEntries();
-        if (items.empty() && !calcResult.valid)
-            DrawReadableText(!query.empty() ? L"没有找到匹配的项目" : collectionView ? L"这个收纳还是空的" : L"桌面上没有项目",
-                             R(layout.grid), 15 * s, 0xffffff, plainTransparent ? .6f : .72f, false, WidgetTextAlign::Center);
+        if (items.empty() && !calcResult.valid) {
+            const wchar_t* emptyText = !query.empty() ? L"没有找到匹配的项目"
+                : collectionView ? L"这个收纳还是空的"
+                : CategoryBarVisible() && !activeCategoryId.empty() ? L"这个分类还是空的，可拖入或右键加入"
+                : L"桌面上没有项目";
+            DrawReadableText(emptyText, R(layout.grid), 15 * s, 0xffffff, plainTransparent ? .6f : .72f,
+                             false, WidgetTextAlign::Center);
+        }
         int floating = -1;
         for (std::size_t i = 0; i < items.size(); ++i) {
             if (IsDragged(items[i])) { floating = static_cast<int>(i); continue; }
@@ -1802,6 +2186,45 @@ struct LaunchpadWindow::Impl {
         // fallback for a ghost that could not be created.
         if (floating >= 0 && !ghost)
             DrawItem(items[static_cast<std::size_t>(floating)], static_cast<std::size_t>(floating), layout, s, true);
+    }
+    void DrawCategoryBar(const Layout& layout, float s, float alpha) {
+        EnsureCategoryPills(layout);
+        const auto drawPill = [&](const CategoryPill& pill, int idx) {
+            const bool active = pill.id == activeCategoryId;
+            const bool hovered = dragged < 0 && hoverCategory == idx;
+            const bool dropping = !pill.id.empty() && pill.id == dropCategoryId;
+            const float radius = pill.rect.height * .5f;
+            if (dropping) {
+                canvas->Rounded(pill.rect, radius, 0x3b82f6, .42f * alpha);
+                canvas->StrokeRounded(pill.rect, radius, 0x93c5fd, .90f * alpha, 1.5f);
+            } else if (active) {
+                canvas->Rounded(pill.rect, radius, 0xffffff, .24f * alpha);
+                canvas->StrokeRounded(pill.rect, radius, 0xffffff, .48f * alpha, 1.f);
+            } else if (hovered) {
+                canvas->Rounded(pill.rect, radius, 0xffffff, .16f * alpha);
+                canvas->StrokeRounded(pill.rect, radius, 0xffffff, .26f * alpha, 1.f);
+            } else {
+                canvas->Rounded(pill.rect, radius, 0xffffff, .08f * alpha);
+                canvas->StrokeRounded(pill.rect, radius, 0xffffff, .14f * alpha, 1.f);
+            }
+            const auto text = FitText(*canvas, pill.label, std::max(16.f, pill.rect.width - 16.f), 12.f * s);
+            const float textAlpha = (dropping || active || hovered ? .98f : (plainTransparent ? .74f : .84f)) * alpha;
+            DrawReadableText(text, {pill.rect.x + 6.f, pill.rect.y, std::max(0.f, pill.rect.width - 12.f), pill.rect.height},
+                             12.f * s, 0xffffff, textAlpha, dropping || active, WidgetTextAlign::Center);
+        };
+        for (std::size_t i = 0; i < categoryPills.size(); ++i) drawPill(categoryPills[i], static_cast<int>(i));
+        if (categoryPageCount > 1) {
+            const auto drawNav = [&](WidgetRect r, bool left, bool enabled, bool hovered) {
+                canvas->Rounded(r, r.height * .5f, 0xffffff, (hovered && enabled ? .18f : .08f) * alpha);
+                canvas->StrokeRounded(r, r.height * .5f, 0xffffff, (hovered && enabled ? .30f : .14f) * alpha, 1.f);
+                const float cx = r.x + r.width * .5f, cy = r.y + r.height * .5f, d = (left ? 2.5f : -2.5f) * s;
+                const float lineAlpha = (enabled ? (hovered ? .98f : .82f) : .26f) * alpha;
+                canvas->Line(cx + d, cy - 4.5f * s, cx - d, cy, 0xffffff, lineAlpha, 1.4f * s);
+                canvas->Line(cx - d, cy, cx + d, cy + 4.5f * s, 0xffffff, lineAlpha, 1.4f * s);
+            };
+            drawNav(categoryPrevRect, true, categoryPage > 0, hoverCategoryNav < 0);
+            drawNav(categoryNextRect, false, categoryPage + 1 < categoryPageCount, hoverCategoryNav > 0);
+        }
     }
     WidgetRect TileIcon(WidgetRect cell, const ItemMotion& m, std::size_t index) const {
         const float base = IconSide(cell);
@@ -2186,6 +2609,38 @@ struct LaunchpadWindow::Impl {
         });
         const auto layout = CurrentLayout();
         const auto entries = PageEntries();
+        if (CategoryBarVisible() && dragged >= 0 && static_cast<std::size_t>(dragged) < shown.size()) {
+            const auto& draggedEntry = shown[static_cast<std::size_t>(dragged)];
+            const auto catId = (!draggedEntry.collection && draggedEntry.kind == dock::EntryKind::File)
+                ? CategoryPillIdAt(dragX, dragY) : std::string{};
+            if (!catId.empty()) {
+                const bool changed = drop != dragged || dropCategoryId != catId || !dropCollectionId.empty();
+                drop = dragged;
+                if (changed) {
+                    if (dragDiagnostics.active) ++dragDiagnostics.dropChanges;
+                    dropCollectionId.clear();
+                    dropCategoryId = catId;
+                    Animate();
+                    Paint();
+                }
+                return;
+            }
+            if (!activeCategoryId.empty()) {
+                if (!dropCategoryId.empty() || !dropCollectionId.empty() || drop != dragged) {
+                    drop = dragged;
+                    dropCollectionId.clear();
+                    dropCategoryId.clear();
+                    Animate();
+                    Paint();
+                }
+                return;
+            }
+            if (!dropCategoryId.empty()) {
+                if (dragDiagnostics.active) ++dragDiagnostics.dropChanges;
+                dropCategoryId.clear();
+                Paint();
+            }
+        }
         std::string under;
         if (!collectionView && dragged >= 0 && static_cast<std::size_t>(dragged) < shown.size() &&
             !shown[static_cast<std::size_t>(dragged)].collection) {
@@ -2281,12 +2736,32 @@ struct LaunchpadWindow::Impl {
         const int from = dragged, to = drop;
         const auto source = shown[static_cast<std::size_t>(from)];
         const auto targetCollection = dropCollectionId;
+        const auto targetCategory = !dropCategoryId.empty() ? dropCategoryId
+            : (CategoryBarVisible() ? CategoryPillIdAt(dragX, dragY) : std::string{});
         const auto preview = Preview();
         // Land from where it was released.
         auto& m = motion[shown[static_cast<std::size_t>(from)].path];
         m.x = {dragX - grabX, 0};
         m.y = {dragY - grabY, 0};
         dragged = drop = -1;
+        dropCategoryId.clear();
+        if (commit && CategoryBarVisible() && !targetCategory.empty() && !source.collection &&
+            source.kind == dock::EntryKind::File) {
+            auto callback = ports.categorize;
+            dropCollectionId.clear();
+            Animate();
+            if (callback) (void)callback(source, targetCategory);
+            FinishDragDiagnostics(outcome);
+            return;
+        }
+        // Filtered category views never reorder the global Launchpad arrangement.
+        if (commit && CategoryBarVisible() &&
+            (!activeCategoryId.empty() || Inside(categoryBarRect, dragX, dragY))) {
+            dropCollectionId.clear();
+            Animate();
+            FinishDragDiagnostics(outcome);
+            return;
+        }
         const auto entries = PageEntries();
         const auto under = Hit(CurrentLayout(), entries.size(), page, Pages(), dragX, dragY, false);
         if (commit && !collectionView && !targetCollection.empty() && !source.collection && ports.moveIntoCollection) {
@@ -2726,6 +3201,10 @@ struct LaunchpadWindow::Impl {
             } else {
                 if (w == VK_ESCAPE) { self->Escape(); return 0; }
                 if (w == VK_RETURN) { self->ExecuteSelected(); return 0; }
+                if (self->CategoryBarVisible() && GetKeyState(VK_CONTROL) < 0) {
+                    if (w == VK_LEFT || w == VK_RIGHT) { self->CycleCategory(w == VK_LEFT ? -1 : 1, false); return 0; }
+                    if (w == VK_TAB) { self->CycleCategory(GetKeyState(VK_SHIFT) < 0 ? -1 : 1, true); return 0; }
+                }
                 if (w == VK_PRIOR || w == VK_NEXT) { self->Turn(w == VK_PRIOR ? -1 : 1); return 0; }
                 if (w == VK_TAB || w == VK_UP || w == VK_DOWN) {
                     if (self->NavigateSelection(w, GetKeyState(VK_SHIFT) < 0)) return 0;
@@ -2765,7 +3244,12 @@ struct LaunchpadWindow::Impl {
     float LayoutY(LPARAM l) const { return LayoutCoordinate(static_cast<float>(GET_Y_LPARAM(l)), true); }
     HitResult HitAt(LPARAM data) const {
         if (collectionClosing || (collectionView && collectionExpand.value < .95f)) return {};
-        return Hit(CurrentLayout(), PageEntries().size(), page, Pages(), LayoutX(data), LayoutY(data), collectionView);
+        const float x = LayoutX(data), y = LayoutY(data);
+        if (CategoryBarVisible()) {
+            EnsureCategoryPills(CurrentLayout());
+            if (Inside(categoryBarRect, x, y)) return {};
+        }
+        return Hit(CurrentLayout(), PageEntries().size(), page, Pages(), x, y, collectionView);
     }
     bool TowardDock(WidgetRect bounds, float x, float y) const {
         switch (dockEdge) {
@@ -2796,6 +3280,7 @@ struct LaunchpadWindow::Impl {
         case WM_CANCELMODE:
             if(window_layer::Suppressed(hwnd)) {
                 self->HideGhost();self->FreezeSearch();self->pressed=self->dragged=self->drop=-1;
+                self->pressedCategory=-1;self->pressedCategoryNav=0;self->dropCategoryId.clear();
                 self->rewarm=false;self->Finish();self->material.Detach();
                 if(self->ports.visibility)self->ports.visibility();
                 return 0;
@@ -2937,6 +3422,7 @@ struct LaunchpadWindow::Impl {
                         // own slot so the grid does not keep a stale preview.
                         self->drop = self->dragged;
                         self->dropCollectionId.clear();
+                        self->dropCategoryId.clear();
                         self->Animate();
                     }
                     // Leave a corridor to the Dock on every edge. A collection
@@ -2978,10 +3464,20 @@ struct LaunchpadWindow::Impl {
             }
             // Hover effects wait until the panel has opened; while it springs
             // open, a resting pointer must not force re-renders.
+            int nextHoverCat = -1, nextHoverNav = 0;
+            if (self->started && !self->presenceMoving && self->CategoryBarVisible()) {
+                const auto catHit = self->HitCategory(x, y);
+                if (catHit.kind == CategoryHitKind::Pill) nextHoverCat = catHit.index;
+                else if (catHit.kind == CategoryHitKind::Prev) nextHoverNav = -1;
+                else if (catHit.kind == CategoryHitKind::Next) nextHoverNav = 1;
+            }
             const auto hit = self->started && !self->presenceMoving ? self->HitAt(l) : HitResult{};
-            if (hit.kind != self->hoverKind || hit.index != self->hover) {
+            if (hit.kind != self->hoverKind || hit.index != self->hover ||
+                nextHoverCat != self->hoverCategory || nextHoverNav != self->hoverCategoryNav) {
                 self->hoverKind = hit.kind;
                 self->hover = hit.index;
+                self->hoverCategory = nextHoverCat;
+                self->hoverCategoryNav = nextHoverNav;
                 self->Animate();
                 self->Paint();
             }
@@ -2993,12 +3489,47 @@ struct LaunchpadWindow::Impl {
             return 0;
         }
         case WM_MOUSELEAVE:
-            if (self->dragged < 0) { self->hoverKind = HitKind::None; self->hover = -1; self->Animate(); self->Paint(); }
+            if (self->dragged < 0) {
+                self->hoverKind = HitKind::None;
+                self->hover = -1;
+                self->hoverCategory = -1;
+                self->hoverCategoryNav = 0;
+                self->Animate();
+                self->Paint();
+            }
             return 0;
-        case WM_MOUSEWHEEL: self->HandleWheel(GET_WHEEL_DELTA_WPARAM(w), false); return 0;
+        case WM_MOUSEWHEEL:
+            if (self->CategoryBarVisible() && self->categoryPageCount > 1) {
+                POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+                if (ScreenToClient(hwnd, &pt)) {
+                    self->EnsureCategoryPills(self->CurrentLayout());
+                    if (Inside(self->categoryBarRect,
+                               self->LayoutCoordinate(static_cast<float>(pt.x), false),
+                               self->LayoutCoordinate(static_cast<float>(pt.y), true))) {
+                        self->TurnCategoryPage(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1);
+                        return 0;
+                    }
+                }
+            }
+            self->HandleWheel(GET_WHEEL_DELTA_WPARAM(w), false);
+            return 0;
         case WM_MOUSEHWHEEL: self->HandleWheel(GET_WHEEL_DELTA_WPARAM(w), true); return 0;
         case WM_LBUTTONDOWN: {
             if (!self->visible) return 0;
+            if (self->CategoryBarVisible() && !self->renaming) {
+                const auto catHit = self->HitCategory(self->LayoutX(l), self->LayoutY(l));
+                if (catHit.kind != CategoryHitKind::None) {
+                    self->pressed = -1;
+                    self->pressedCategory = catHit.kind == CategoryHitKind::Pill ? catHit.index : -1;
+                    self->pressedCategoryNav = catHit.kind == CategoryHitKind::Prev ? -1
+                        : catHit.kind == CategoryHitKind::Next ? 1 : 0;
+                    self->ClearPress();
+                    SetCapture(hwnd);
+                    return 0;
+                }
+            }
+            self->pressedCategory = -1;
+            self->pressedCategoryNav = 0;
             const auto hit = self->HitAt(l);
             self->pressed = hit.kind == HitKind::Item ? self->page * self->PageSize() + hit.index : -1;
             self->pressPoint = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
@@ -3023,6 +3554,22 @@ struct LaunchpadWindow::Impl {
                     self->Paint();
                     return 0;
                 }
+            }
+            if (self->pressedCategory >= 0 || self->pressedCategoryNav != 0) {
+                const int pc = std::exchange(self->pressedCategory, -1);
+                const int pnav = std::exchange(self->pressedCategoryNav, 0);
+                if (GetCapture() == hwnd) ReleaseCapture();
+                const auto catHit = self->HitCategory(self->LayoutX(l), self->LayoutY(l));
+                if (pc >= 0 && catHit.kind == CategoryHitKind::Pill && catHit.index == pc &&
+                    static_cast<std::size_t>(pc) < self->categoryPills.size()) {
+                    const auto targetId = self->categoryPills[static_cast<std::size_t>(pc)].id;
+                    self->SelectCategory(targetId);
+                } else if (pnav < 0 && catHit.kind == CategoryHitKind::Prev) {
+                    self->TurnCategoryPage(-1);
+                } else if (pnav > 0 && catHit.kind == CategoryHitKind::Next) {
+                    self->TurnCategoryPage(1);
+                }
+                return 0;
             }
             const int pressed = self->pressed;
             self->pressed = -1;
@@ -3094,14 +3641,19 @@ struct LaunchpadWindow::Impl {
             if (self->dragged >= 0 && reinterpret_cast<HWND>(l) != hwnd) {
                 if (self->outside && self->ports.leaveOutside) self->ports.leaveOutside();
                 self->outside = false;
+                self->dropCategoryId.clear();
                 self->EndDrag(false, "capture-lost");
                 self->Paint();
                 self->FlushDragDiagnostics();
             }
             self->pressed = -1;
+            self->pressedCategory = -1;
+            self->pressedCategoryNav = 0;
             return 0;
         case WM_RBUTTONUP: {
             if (!self->visible || self->dragged >= 0) return 0;
+            if (self->CategoryBarVisible() && Inside(self->categoryBarRect, self->LayoutX(l), self->LayoutY(l)))
+                return 0;
             const auto hit = self->HitAt(l);
             const auto items = self->PageEntries();
             if (hit.kind == HitKind::Item && hit.index >= 0 && static_cast<std::size_t>(hit.index) < items.size() && self->ports.context) {
@@ -3123,6 +3675,10 @@ struct LaunchpadWindow::Impl {
                 return 0;
             }
             if (w == VK_RETURN) { self->ExecuteSelected(); return 0; }
+            if (self->CategoryBarVisible() && GetKeyState(VK_CONTROL) < 0) {
+                if (w == VK_LEFT || w == VK_RIGHT) { self->CycleCategory(w == VK_LEFT ? -1 : 1, false); return 0; }
+                if (w == VK_TAB) { self->CycleCategory(GetKeyState(VK_SHIFT) < 0 ? -1 : 1, true); return 0; }
+            }
             if (w == VK_PRIOR) { self->Turn(-1); return 0; }
             if (w == VK_NEXT) { self->Turn(1); return 0; }
             if (w == VK_LEFT || w == VK_RIGHT || w == VK_UP || w == VK_DOWN || w == VK_TAB) {
@@ -3174,8 +3730,12 @@ struct LaunchpadWindow::Impl {
 LaunchpadWindow::LaunchpadWindow(HINSTANCE instance, LaunchpadPorts ports, Presentation presentation)
     : impl_(std::make_unique<Impl>(instance, std::move(ports), presentation)) {}
 LaunchpadWindow::~LaunchpadWindow() = default;
-bool LaunchpadWindow::Show(RECT bounds, bool frosted, dock::Edge edge, bool transparent, bool acrylic) { return impl_->Show(bounds, frosted, transparent, false, edge, acrylic); }
-bool LaunchpadWindow::Prepare(RECT bounds, bool frosted, dock::Edge edge, bool transparent, bool acrylic) { return impl_->Show(bounds, frosted, transparent, true, edge, acrylic); }
+bool LaunchpadWindow::Show(RECT bounds, bool frosted, dock::Edge edge, bool transparent, bool acrylic, HWND interactionDock) {
+    return impl_->Show(bounds, frosted, transparent, false, edge, acrylic, interactionDock);
+}
+bool LaunchpadWindow::Prepare(RECT bounds, bool frosted, dock::Edge edge, bool transparent, bool acrylic) {
+    return impl_->Show(bounds, frosted, transparent, true, edge, acrylic, nullptr);
+}
 void LaunchpadWindow::Hide() { impl_->Hide(); }
 bool LaunchpadWindow::Visible() const { return impl_->visible; }
 void LaunchpadWindow::Refresh() {
@@ -3235,5 +3795,16 @@ float LaunchpadWindow::Presence() const { return impl_->presence.value; }
 float LaunchpadWindow::CollectionPresence() const { return impl_->collectionExpand.value; }
 WidgetRect LaunchpadWindow::CollectionBounds() const { return impl_->CollectionPanel(); }
 WidgetBitmap LaunchpadWindow::ContentSnapshot() const { return impl_->bitmap; }
+bool LaunchpadWindow::ContainsScreenPoint(POINT screen) const {
+    if (!impl_->visible || impl_->closing || !impl_->window || !IsWindowVisible(impl_->window)) return false;
+    RECT rect{};
+    return GetWindowRect(impl_->window, &rect) && PtInRect(&rect, screen) != FALSE;
+}
+std::string LaunchpadWindow::DropCategory(POINT screen) const {
+    if (!impl_->visible || impl_->closing || !impl_->window) return {};
+    ScreenToClient(impl_->window, &screen);
+    return impl_->DropCategoryAt(screen);
+}
+bool LaunchpadWindow::RevealEntry(const std::string& path) { return impl_->RevealEntry(path); }
 }  // namespace lume::platform::windows
 

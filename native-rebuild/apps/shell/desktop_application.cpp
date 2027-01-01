@@ -237,6 +237,9 @@ DesktopApplication::State::State(HINSTANCE instance,DesktopApplicationOptions op
                 return;
             }
             if(const auto reply=applicationSettings.HandlePage(*command,window.Handle()))Post(*reply);
+        } else if (const auto category = ui::ParseDockCategoryJson(message)) {
+            Post(dock.HandleCategory(*category));
+            Wake();
         } else if(const auto rename=ui::ParseOrganizerRenamePageJson(message)) {
             if(const auto reply=organizer.RenameFromPage(*rename)){Post(*reply);Wake();}
         }
@@ -430,15 +433,21 @@ void DesktopApplication::State::SetGamePreferences(const application_settings::P
 }
 bool DesktopApplication::State::ObserveGame(const window_layer::Context& state) {
     if(exiting)return false;
-    const bool idle=gamePolicy.Observe(state,GetTickCount64());
+    const bool policyIdle=gamePolicy.Observe(state,GetTickCount64());
+    // The game can temporarily give focus to the explicitly invoked Dock,
+    // its Start menu or another of its popups. Keep the rest of the desktop
+    // parked while that interaction owns the foreground.
+    const bool interacting=dock.OwnsGameInteraction(state.foreground);
+    const bool idle=policyIdle || (interacting && gamePolicy.PauseFullscreen());
+    const HWND game=interacting ? desiredGameWindow : gamePolicy.WinGame();
     // Keep a manager visible on another screen usable. Only suspend a
     // covered manager, and wake it immediately on Alt+Tab.
     const HWND manager=window.Handle();
     RECT bounds{},front{};
     const bool covered=gamePolicy.InFront() && manager && IsWindowVisible(manager) &&
         GetWindowRect(manager,&bounds) && GetWindowRect(state.foreground,&front) && window_layer::Covers(front,bounds);
-    if(desiredGameIdle!=idle || managerCovered!=covered) {
-        desiredGameIdle=idle;managerCovered=covered;Wake();
+    if(desiredGameIdle!=idle || managerCovered!=covered || desiredGameWindow!=game) {
+        desiredGameIdle=idle;desiredGameWindow=game;managerCovered=covered;Wake();
     }
     return idle;
 }
@@ -452,9 +461,10 @@ void DesktopApplication::State::DrainPendingWork(){
         gamePolicy.Configure(perf, applicationSettings.Preferences().gamePrograms);
         window_layer::Refresh();
     }
-    if (!exiting && appliedGameIdle!=desiredGameIdle) {
+    if (!exiting && (appliedGameIdle!=desiredGameIdle || appliedGameWindow!=desiredGameWindow)) {
         appliedGameIdle=desiredGameIdle;
-        dock.SetGameIdle(appliedGameIdle);
+        appliedGameWindow=desiredGameWindow;
+        dock.SetGameIdle(appliedGameIdle,appliedGameWindow);
     }
     if (!exiting) window.SetGameCovered(managerCovered);
     DrainMaterialCapturePermission();

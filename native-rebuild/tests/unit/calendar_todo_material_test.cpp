@@ -6,6 +6,7 @@
 #include "material_release_wait.h"
 #include <dwmapi.h>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <vector>
@@ -76,6 +77,23 @@ HWND Shadow(HWND owner) {
         if(GetWindow(found,GW_OWNER)==owner)return found;
     return nullptr;
 }
+HWND ReadyShadow(HWND window) {
+    // The picker requests its shadow on the first presented *visible* frame.
+    // Do not confuse a ready material with that subsequent popup presentation.
+    const auto deadline=GetTickCount64()+1500;
+    do {
+        if(!IsWindow(window)||!IsWindowVisible(window)||!GetPropW(window,L"LumeTodoGlassActive"))break;
+        const auto shadow=Shadow(window);
+        if(shadow&&IsWindowVisible(shadow)){DwmFlush();return shadow;}
+        Pump(10);
+    }while(GetTickCount64()<deadline);
+    DWORD pid=0;
+    GetWindowThreadProcessId(GetForegroundWindow(),&pid);
+    std::cerr<<"picker valid="<<IsWindow(window)<<" visible="<<IsWindowVisible(window)
+             <<" glass="<<(GetPropW(window,L"LumeTodoGlassActive")!=nullptr)
+             <<" shadow="<<(Shadow(window)!=nullptr)<<" ownForeground="<<(pid==GetCurrentProcessId())<<'\n';
+    return nullptr;
+}
 void Ready(HWND window,bool fallback) {
     const auto start=GetTickCount64();
     for(int i=0;i<1600&&!GetPropW(window,L"LumeTodoGlassActive")&&!fallback;++i) {
@@ -110,8 +128,105 @@ template<class T> T Resolve(HMODULE module,const char* name) {
     const auto address=GetProcAddress(module,name);T result=nullptr;
     static_assert(sizeof(result)==sizeof(address));std::memcpy(&result,&address,sizeof(result));return result;
 }
+struct BleedMetrics {
+    unsigned total=0;
+    unsigned significant=0;   // max(|dR|, |dG|, |dB|) >= 2
+    unsigned unitTint=0;      // all 3 channels shift magenta->green: dR<=-1, dG>=1, dB<=-1
+    int maxChannelDelta=0;
+    double meanSignedTint=0.; // mean(dG - (dR + dB) / 2)
+};
+bool InAnyRect(int x,int y,const std::vector<RECT>& excluded) {
+    for(const auto& r:excluded)if(x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom)return true;
+    return false;
+}
+BleedMetrics MeasureBleed(const std::vector<unsigned>& before,const std::vector<unsigned>& after,
+                          int stride,int height,const RECT& sample,const std::vector<RECT>& excluded) {
+    BleedMetrics m;
+    double signedSum=0.;
+    const int y0=std::max(0,static_cast<int>(sample.top));
+    const int y1=std::min(height,static_cast<int>(sample.bottom));
+    const int x0=std::max(0,static_cast<int>(sample.left));
+    const int x1=std::min(stride,static_cast<int>(sample.right));
+    for(int y=y0;y<y1;++y)for(int x=x0;x<x1;++x) {
+        if(InAnyRect(x,y,excluded))continue;
+        const auto i=static_cast<std::size_t>(y)*static_cast<std::size_t>(stride)+static_cast<std::size_t>(x);
+        const unsigned pb=before[i],pa=after[i];
+        const int dr=static_cast<int>((pa>>16)&255u)-static_cast<int>((pb>>16)&255u);
+        const int dg=static_cast<int>((pa>>8)&255u)-static_cast<int>((pb>>8)&255u);
+        const int db=static_cast<int>(pa&255u)-static_cast<int>(pb&255u);
+        const int peak=std::max({std::abs(dr),std::abs(dg),std::abs(db)});
+        ++m.total;
+        if(peak>m.maxChannelDelta)m.maxChannelDelta=peak;
+        if(peak>=2)++m.significant;
+        if(dr<=-1&&dg>=1&&db<=-1)++m.unitTint;
+        signedSum+=static_cast<double>(dg)-0.5*static_cast<double>(dr+db);
+    }
+    if(m.total>0)m.meanSignedTint=signedSum/static_cast<double>(m.total);
+    return m;
+}
+bool PanelPassesBleedCheck(const BleedMetrics& m) {
+    return m.total>500&&m.significant==0&&m.unitTint<=m.total/500&&std::fabs(m.meanSignedTint)<0.5;
+}
+RECT RelativeRect(HWND target,const RECT& origin,int expand=0) {
+    RECT r{};GetWindowRect(target,&r);
+    return {r.left-origin.left-expand,r.top-origin.top-expand,
+            r.right-origin.left+expand,r.bottom-origin.top+expand};
+}
+void CollectChildExclusions(HWND panel,const RECT& origin,bool editsOnly,std::vector<RECT>& out) {
+    struct Ctx { const RECT* origin; bool editsOnly; std::vector<RECT>* out; } ctx{&origin,editsOnly,&out};
+    EnumChildWindows(panel,[](HWND w,LPARAM p)->BOOL {
+        if(!IsWindowVisible(w))return TRUE;
+        auto& c=*reinterpret_cast<Ctx*>(p);
+        if(c.editsOnly) {
+            wchar_t cls[32]{};GetClassNameW(w,cls,32);
+            if(_wcsicmp(cls,L"EDIT")!=0)return TRUE;
+        }
+        c.out->push_back(RelativeRect(w,*c.origin,2));
+        return TRUE;
+    },reinterpret_cast<LPARAM>(&ctx));
+}
+void VerifyBleedDetector() {
+    constexpr int W=120,H=20;
+    const RECT full{0,0,W,H};
+    const unsigned base=0x00808080u;
+    std::vector<unsigned> before(static_cast<std::size_t>(W)*H,base);
+    auto dither=before;
+    // Mirror the exact +/-1 single-channel deltas observed in calendar-glass-bands.txt.
+    const unsigned noise[]{0x007f8080u,0x00807f80u,0x0080807fu,0x00808081u,0x00808180u,0x007f807fu};
+    for(std::size_t i=0;i<dither.size();i+=6)dither[i]=noise[(i/6)%6];
+    const auto ditherM=MeasureBleed(before,dither,W,H,full,{});
+    Expect(PanelPassesBleedCheck(ditherM),"single-channel 1-LSB quantization noise passes bleed detector");
+
+    // Counterexample 1: localized magenta->green bleed patch fails immediately.
+    auto patch=before;
+    for(int y=2;y<6;++y)for(int x=10;x<14;++x)patch[static_cast<std::size_t>(y)*W+x]=0x00748b78u;
+    Expect(!PanelPassesBleedCheck(MeasureBleed(before,patch,W,H,full,{})),
+        "localized background bleed must fail detector");
+
+    // Counterexample 2: uniform 1-LSB magenta->green bleed (maxDelta==1!) fails detector.
+    std::vector<unsigned> faint(static_cast<std::size_t>(W)*H,0x007f817fu);
+    Expect(!PanelPassesBleedCheck(MeasureBleed(before,faint,W,H,full,{})),
+        "uniform 1-LSB directional bleed must fail detector");
+
+    // Counterexample 3: inverted leak (dR=+3, dG=-3, dB=+3) fails detector.
+    auto inverted=before;
+    inverted[static_cast<std::size_t>(5)*W+5]=0x00837d83u;
+    Expect(!PanelPassesBleedCheck(MeasureBleed(before,inverted,W,H,full,{})),
+        "single pixel >=2/255 leak must fail detector");
+
+    // Counterexample 4: excluded EDIT caret is ignored, while spike outside exclusion fails.
+    auto caret=before;
+    caret[static_cast<std::size_t>(4)*W+40]=0x00ffffffu;
+    const std::vector<RECT> editBox{{38,2,43,7}};
+    Expect(PanelPassesBleedCheck(MeasureBleed(before,caret,W,H,full,editBox)),
+        "excluded EDIT caret pixel is ignored");
+    caret[static_cast<std::size_t>(4)*W+44]=0x00ffffffu;
+    Expect(!PanelPassesBleedCheck(MeasureBleed(before,caret,W,H,full,editBox)),
+        "spike outside EDIT exclusion still fails detector");
+}
 }
 int main(int argc,char**argv) {
+    VerifyBleedDetector();
     Expect(argc>=2,"artifact directory supplied");const std::string output=argv[1];
     const bool fallback=argc>2&&std::string(argv[2])=="--fallback";
     std::cout.setf(std::ios::unitbuf);
@@ -168,8 +283,9 @@ int main(int argc,char**argv) {
                 if((before[static_cast<std::size_t>(y)*820+x]&0xffffffu)!=(after[static_cast<std::size_t>(y)*820+x]&0xffffffu))++changed;
         Expect(fallback?changed==0:changed>100,"blank panel pixels follow real backdrop only with glass");
         Click(editor.Handle(),102);auto date=Picker(editor.Handle());Expect(date!=nullptr,"date dropdown");
-        Ready(date,fallback);const auto shadowed=Capture(owner,output+"/"+prefix+"-date.bmp");
-        Expect(fallback||Shadow(date),"original date popover has its CSS shadow");
+        Ready(date,fallback);
+        Expect(fallback||ReadyShadow(date),"original date popover has its CSS shadow");
+        const auto shadowed=Capture(owner,output+"/"+prefix+"-date.bmp");
         if(!fallback) {
             const auto style=GetWindowLongPtrW(Shadow(date),GWL_EXSTYLE);
             Expect((style&(WS_EX_TRANSPARENT|WS_EX_NOACTIVATE))==(WS_EX_TRANSPARENT|WS_EX_NOACTIVATE),
@@ -192,7 +308,7 @@ int main(int argc,char**argv) {
         if(stats)Expect(stats(&status)&&status.users==1,"date close releases its material lease");
         Click(editor.Handle(),104);auto lead=Picker(editor.Handle());Expect(lead!=nullptr,"reminder dropdown");
         Ready(lead,fallback);SetWindowTextW(Field(lead,210),L"37");Pump(100);
-        Expect(fallback||Shadow(lead),"original reminder popover has its CSS shadow");
+        Expect(fallback||ReadyShadow(lead),"original reminder popover has its CSS shadow");
         Capture(owner,output+"/"+prefix+"-reminder.bmp");Click(lead,208);
         Expect(!Picker(editor.Handle())&&todo_ui::Text(Field(editor.Handle(),104))==L"37 分钟前","native reminder commits to draft");
         Click(editor.Handle(),108);Pump(100);
@@ -257,16 +373,40 @@ int main(int argc,char**argv) {
         anchorAlternate=true;InvalidateRect(anchor,nullptr,TRUE);Pump(700);
         const auto after=Capture(owner,output+"/scene-anchor-after.bmp");
         // The ancestor's magenta/green foreground covers each panel's source
-        // rectangle. Shared scene anchoring must exclude it from both panels.
+        // rectangle. Exclude overlapping child EDIT carets (and the picker over
+        // the editor), assert the backdrop itself flipped, and reject both any
+        // >=2/255 channel change and any directional 1-LSB magenta->green bleed.
+        const auto edRel=RelativeRect(editor.Handle(),bounds,1);
+        const auto dateRel=RelativeRect(date,bounds,1);
+        const std::vector<RECT> anchorExcl{edRel,dateRel};
+        const auto anchorM=MeasureBleed(before,after,820,500,{0,20,820,480},anchorExcl);
+        std::cout<<"ANCHOR_BLEED total="<<anchorM.total<<" sig="<<anchorM.significant
+                 <<" unitTint="<<anchorM.unitTint<<" max="<<anchorM.maxChannelDelta
+                 <<" meanTint="<<anchorM.meanSignedTint<<'\n';
+        Expect(anchorM.total>500&&anchorM.significant>anchorM.total/2&&
+               anchorM.unitTint>anchorM.total/2&&anchorM.meanSignedTint>100.,
+               "backdrop foreground actually flipped magenta to green");
+
+        std::vector<RECT> sharedEdits;
+        CollectChildExclusions(editor.Handle(),bounds,true,sharedEdits);
+        CollectChildExclusions(date,bounds,true,sharedEdits);
         for(HWND panel:{editor.Handle(),date}) {
-            RECT r{};GetWindowRect(panel,&r);unsigned changed=0,total=0;
-            for(int y=r.top-bounds.top+6;y<r.top-bounds.top+12;++y)
-                for(int x=r.left-bounds.left+30;x<r.right-bounds.left-30;++x) {
-                    const auto i=static_cast<std::size_t>(y)*820+x;
-                    if((before[i]&0xffffffu)!=(after[i]&0xffffffu))++changed;
-                    ++total;
-                }
-            Expect(total>500&&changed<total/100,"panel pixels exclude ancestor foreground from shared scene");
+            RECT r{};GetWindowRect(panel,&r);
+            const char* name=panel==date?"picker":"editor";
+            auto excluded=sharedEdits;
+            if(panel==editor.Handle())excluded.push_back(dateRel);
+            const RECT topBand{r.left-bounds.left+30,r.top-bounds.top+6,r.right-bounds.left-30,r.top-bounds.top+12};
+            auto metrics=MeasureBleed(before,after,820,500,topBand,excluded);
+            if(metrics.total<=500) {
+                const RECT bottomBand{r.left-bounds.left+30,r.bottom-bounds.top-12,r.right-bounds.left-30,r.bottom-bounds.top-6};
+                auto allChildren=excluded;
+                CollectChildExclusions(panel,bounds,false,allChildren);
+                metrics=MeasureBleed(before,after,820,500,bottomBand,allChildren);
+            }
+            std::cout<<"PANEL_BLEED "<<name<<" total="<<metrics.total<<" sig="<<metrics.significant
+                     <<" unitTint="<<metrics.unitTint<<" max="<<metrics.maxChannelDelta
+                     <<" meanTint="<<metrics.meanSignedTint<<'\n';
+            Expect(PanelPassesBleedCheck(metrics),"panel pixels exclude ancestor foreground from shared scene");
         }
         editor.Close();calendarMaterial.Detach();DestroyWindow(anchor);Pump(100);
         Expect(material_test::Released(stats,status,Pump),

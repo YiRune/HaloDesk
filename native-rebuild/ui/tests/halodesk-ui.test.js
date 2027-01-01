@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { initialState } from "../state.js";
 import { overview, catalog, search, home } from "../pages.js";
 import { hdIcon, HALODESK_LOGO } from "../halodesk-icons.js";
@@ -87,4 +88,35 @@ test("search view renders inside HaloDesk shell with matching cards and empty fa
   const xss = search({ ...initialState(), query: `<img src=x onerror="alert(1)">` });
   assert.doesNotMatch(xss, /<img src=x/);
   assert.match(xss, /&lt;img src=x onerror=&quot;alert\(1\)&quot;&gt;/);
+});
+
+test("shell paints sidebar fill on #app and pins vertical line-heights for low-scale stability", () => {
+  const shellCss = readFileSync(new URL("../halodesk-ui-shell.css", import.meta.url), "utf8");
+  const settingsCss = readFileSync(new URL("../halodesk-ui-settings.css", import.meta.url), "utf8");
+  const componentsCss = readFileSync(new URL("../halodesk-ui-components.css", import.meta.url), "utf8");
+
+  // Single rounded clip-path AA pass: sidebar background moves to #app gradient.
+  assert.match(shellCss, /--hd-sidebar-width:\s*224px;/);
+  assert.match(shellCss, /linear-gradient\(90deg,\s*var\(--hd-sidebar\) 0 var\(--hd-sidebar-width\),\s*var\(--hd-bg\) var\(--hd-sidebar-width\)\);/);
+  assert.match(shellCss, /\.hd-shell\s*\{[^}]*grid-template-columns:\s*var\(--hd-sidebar-width\) minmax\(0, 1fr\);/s);
+  assert.match(shellCss, /\.hd-sidebar\s*\{[^}]*background:\s*transparent;/s);
+  assert.match(componentsCss, /@media \(max-width: 1020px\)\s*\{\s*#app\s*\{\s*--hd-sidebar-width:\s*188px;/s);
+  assert.match(componentsCss, /@media \(max-width: 840px\)\s*\{\s*#app\s*\{\s*--hd-sidebar-width:\s*68px;/s);
+
+  // Explicit pixel line-heights eliminate Chromium DPR rounding drift on home & beauty pages.
+  for (const [css, selector] of [
+    [shellCss, /\.hd-topbar__title\s*\{[^}]*line-height:\s*\d+px;/s],
+    [shellCss, /\.hd-topbar__subtitle\s*\{[^}]*line-height:\s*\d+px;/s],
+    [shellCss, /\.hd-stat-chip\s*\{[^}]*line-height:\s*\d+px;/s],
+    [shellCss, /\.hd-hero__eyebrow\s*\{[^}]*line-height:\s*\d+px;/s],
+    [shellCss, /\.hd-section__title\s*\{[^}]*line-height:\s*\d+px;/s],
+    [shellCss, /\.hd-link-btn\s*\{[^}]*line-height:\s*\d+px;/s],
+    [settingsCss, /\.hd-banner-link\s*\{[^}]*min-height:\s*\d+px;/s],
+    [settingsCss, /\.hd-banner-link__text strong\s*\{[^}]*line-height:\s*\d+px;/s],
+    [settingsCss, /\.hd-banner-link__text span\s*\{[^}]*line-height:\s*\d+px;/s],
+    [settingsCss, /\.hd-card__title\s*\{[^}]*line-height:\s*\d+px;/s],
+    [settingsCss, /\.hd-card__desc\s*\{[^}]*line-height:\s*\d+px;/s],
+  ]) {
+    assert.match(css, selector);
+  }
 });

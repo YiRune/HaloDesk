@@ -181,7 +181,7 @@ struct PanelShortcutMachine {
             return out;
         }
 
-        if (vk == kVkA && options.quickEnabled) {
+        if (vk == kVkA && (options.quickEnabled || aDown)) {
             const bool wasDown = aDown;
             aDown = down;
             // The first physical down owns every repeat and the matching up,

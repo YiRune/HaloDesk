@@ -2,6 +2,7 @@
 // isolated desktop. No input-desktop switch or running Lume is involved.
 #include "platform/windows/dock/dock_window.h"
 #include "platform/windows/dock/dock_sources.h"
+#include "platform/windows/dock/dock_minimize_target.h"
 #include "platform/windows/dock/dock_desktop_layer.h"
 #include "platform/windows/widget_ui/desktop_level.h"
 #include <objbase.h>
@@ -285,7 +286,19 @@ int Scenario() {
     // The HWND can be found while CreateWindowEx is still completing its
     // initial show. Wait for the actual taskbar provider to observe it.
     Check(WaitFor(listed), "open taskbar application is enumerated");
+    dock_sources::RunningWindowWatch watch;
+    const auto snapshot = dock_sources::RunningApps(&watch);
+    Check(!snapshot.empty() && !watch.windows.empty() && watch.Unchanged(),
+          "unchanged external windows allow a lightweight fallback scan");
+    SendMessageW(app, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"Download [17%]"));
+    Check(!watch.Unchanged(), "progress starting on a stable application invalidates the scan");
+    dock_sources::RunningApps(&watch);
+    Check(!watch.eligible, "progress remains on the normal full scan cadence");
+    SendMessageW(app, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"LumeProbeExternalApplication"));
+    dock_sources::RunningApps(&watch);
+    Check(watch.Unchanged(), "cleared progress returns to the lightweight scan");
     SetWindowLongPtrW(app, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(host));
+    Check(!watch.Unchanged(), "an owner change invalidates the cached task list");
     Check(!listed(), "ordinary owned popup is excluded");
     SetWindowLongPtrW(app, GWL_EXSTYLE, WS_EX_APPWINDOW | WS_EX_NOACTIVATE);
     Check(listed(), "explicit taskbar window is included despite owner and noactivate");
@@ -641,6 +654,30 @@ int Scenario() {
     dock.Stop();
     Check(!dock.Visible() && !IsWindow(dock.Handle()), "stop retires windows and event hooks");
     Check(dock.Show(items, true), "restart reattaches layer watcher");
+    {
+        DockAppearance smart;
+        smart.topmost = true;
+        smart.transparent = true;
+        Check(dock.Show(items, smart), "enable smart hide for recovery scans");
+        Check(dock.LayersVisible() && !dock.IsAutoHidden(), "smart hide starts without an overlapping window");
+        HWND blocker = Window(L"LumeProbeRecoveryBlocker", info.rcMonitor, WS_OVERLAPPEDWINDOW);
+        ShowWindow(blocker, SW_SHOWMAXIMIZED);
+        SendMessageW(dock.Handle(), DockDesktopLayer::Message, 0, 0);
+        Check(WaitFor([&] { return !IsWindowVisible(dock.Handle()) && !IsWindowVisible(dock.BarHandle()); }),
+              "smart hide finishes before measuring fallback ticks");
+        for (int tick = 0; tick < 3; ++tick) {
+            const auto before = DockDesktopLayer::ScanCountForTesting();
+            SendMessageW(dock.Handle(), WM_TIMER, DockDesktopLayer::FallbackTimer, 0);
+            Check(DockDesktopLayer::ScanCountForTesting() - before == 1u,
+                  "each covered fallback tick makes one fresh desktop scan");
+            Check(!IsWindowVisible(dock.Handle()) && !IsWindowVisible(dock.BarHandle()),
+                  "stable blocker keeps the pair hidden");
+        }
+        DestroyWindow(blocker);
+        SendMessageW(dock.Handle(), WM_TIMER, DockDesktopLayer::FallbackTimer, 0);
+        Check(dock.LayersVisible() && !dock.IsAutoHidden(),
+              "next fallback tick sees the removed blocker and restores the pair");
+    }
     dock.Stop();
     ShowWindow(app, SW_MINIMIZE);
     const auto previewRestores = CommandCount(app, SC_RESTORE);
@@ -685,6 +722,13 @@ int Scenario() {
         const auto group = dock_sources::ProgramWindowsFor(executable);
         const auto other = reinterpret_cast<HWND>(group[0].handle) == app ?
             reinterpret_cast<HWND>(group[1].handle) : reinterpret_cast<HWND>(group[0].handle);
+        const auto runningGroups = dock_sources::RunningApps();
+        const auto* firstTarget = dock_minimize::Group(runningGroups, reinterpret_cast<std::uint64_t>(app), appPid);
+        const auto* secondTarget = dock_minimize::Group(runningGroups, reinterpret_cast<std::uint64_t>(other),
+                                                        sibling.process.dwProcessId);
+        Check(firstTarget && firstTarget == secondTarget &&
+              !dock_minimize::Group(runningGroups, reinterpret_cast<std::uint64_t>(other), appPid),
+              "both actual tasks resolve to one native minimize group and require their own PID");
         Check(dock_sources::ActivateProgram(executable, app) && IsIconic(app) && IsIconic(other),
               "a foreground program click minimizes every task in the group");
         Check(dock_sources::FocusWindow(reinterpret_cast<std::uint64_t>(other)) && IsIconic(app) && !IsIconic(other),
@@ -705,6 +749,143 @@ int Scenario() {
               dock_sources::ActivateProgram(executable, app, true) && IsZoomed(other) && !IsIconic(app),
               "a pin restores its maximized sibling without losing the original placement");
         Check(CommandCount(other, SC_RESTORE) == maximizedRestores + 1, "maximized sibling receives SC_RESTORE");
+    }
+    {
+        // Multi-window group Z-order stability: 2 same-group windows + 1 foreign-exe window.
+        // An earlier test (line 534) leaves app in the topmost band; explicitly return it
+        // to the ordinary non-topmost band before verifying normal group behavior.
+        SetWindowPos(app, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        ShowWindow(app, SW_RESTORE);
+        Child sibling(L"--application", DesktopName());
+        Check(WaitFor([&] { return dock_sources::ProgramWindowsFor(executable).size() == 2; }),
+              "two task windows ready for Z-order regression");
+        const auto group = dock_sources::ProgramWindowsFor(executable);
+        const HWND first = app;
+        const HWND second = reinterpret_cast<HWND>(group[0].handle) == app ?
+            reinterpret_cast<HWND>(group[1].handle) : reinterpret_cast<HWND>(group[0].handle);
+        auto isTopmost = [](HWND w) {
+            return (GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        };
+        Check(!isTopmost(first) && !isTopmost(second), "group starts in normal non-topmost band");
+        // Spawn a distinct executable image so Windows treats it as a separate app group.
+        wchar_t selfPath[32768]{};
+        wchar_t tempDir[MAX_PATH]{};
+        Check(GetModuleFileNameW(nullptr, selfPath, 32768) != 0 && GetTempPathW(MAX_PATH, tempDir) != 0,
+              "locate fixture and temp directory");
+        const std::wstring foreignExe = std::wstring(tempDir) + L"lume_t04_foreign_" +
+            std::to_wstring(GetCurrentProcessId()) + L".exe";
+        Check(CopyFileW(selfPath, foreignExe.c_str(), FALSE) != FALSE, "copy distinct foreign fixture exe");
+        const auto desktop = DesktopName();
+        std::wstring foreignCmd = L"\"" + foreignExe + L"\" --application";
+        STARTUPINFOW fsi{}; fsi.cb = sizeof(fsi); fsi.lpDesktop = const_cast<wchar_t*>(desktop.c_str());
+        PROCESS_INFORMATION fpi{};
+        HANDLE foreignJob = CreateJobObjectW(nullptr, nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION flimits{};
+        flimits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        Check(foreignJob && SetInformationJobObject(foreignJob, JobObjectExtendedLimitInformation, &flimits, sizeof(flimits)),
+              "create foreign fixture lifetime job");
+        Check(CreateProcessW(foreignExe.c_str(), foreignCmd.data(), nullptr, nullptr, FALSE,
+            CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &fsi, &fpi) != FALSE,
+            "start distinct foreign fixture process");
+        Check(AssignProcessToJobObject(foreignJob, fpi.hProcess) &&
+            ResumeThread(fpi.hThread) != static_cast<DWORD>(-1), "resume foreign fixture process");
+        HWND foreign = nullptr;
+        Check(WaitFor([&] {
+            for (const auto& w : dock_sources::ProgramWindows()) {
+                DWORD pid = 0;
+                const auto hwnd = reinterpret_cast<HWND>(w.handle);
+                if (GetWindowThreadProcessId(hwnd, &pid) && pid == fpi.dwProcessId) {
+                    foreign = hwnd;
+                    return true;
+                }
+            }
+            return false;
+        }), "foreign fixture window appeared");
+        auto rankOf = [](HWND target) {
+            struct Probe { HWND target; int idx; int found; } probe{target, 0, -1};
+            EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+                auto* p = reinterpret_cast<Probe*>(lp);
+                if (h == p->target) { p->found = p->idx; return FALSE; }
+                ++p->idx;
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(&probe));
+            return probe.found;
+        };
+        auto waitZOrder = [&](auto&& pred) {
+            return WaitFor([&] {
+                MSG msg{};
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+                return pred();
+            });
+        };
+        // Sandwich foreign between first and second: [first, foreign, second].
+        SetWindowPos(first, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(foreign, first, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(second, foreign, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        Check(waitZOrder([&] { return rankOf(first) < rankOf(foreign) && rankOf(foreign) < rankOf(second); }),
+              "foreign window sits between group members");
+        Check(!isTopmost(first) && !isTopmost(second) && !isTopmost(foreign),
+              "all sandwiched windows remain non-topmost");
+        // Clicking while interrupted must pull second behind first above foreign without minimizing.
+        Check(dock_sources::ActivateProgram(executable, first) && !IsIconic(first) && !IsIconic(second),
+              "clicking an interrupted foreground group reunites it instead of minimizing");
+        Check(waitZOrder([&] { return rankOf(first) < rankOf(second) && rankOf(second) < rankOf(foreign); }),
+              "reunited group keeps lead ahead of sibling and both ahead of foreign");
+        Check(!isTopmost(first) && !isTopmost(second) && !isTopmost(foreign),
+              "reuniting never promotes ordinary windows to topmost");
+        // 8 consecutive minimize/restore clicks must never swap lead (first stays ahead of second).
+        for (int cycle = 0; cycle < 4; ++cycle) {
+            Check(dock_sources::ActivateProgram(executable, first) && IsIconic(first) && IsIconic(second),
+                  "complete foreground group minimizes on click");
+            Check(dock_sources::ActivateProgram(executable, foreign) && !IsIconic(first) && !IsIconic(second),
+                  "minimized group restores together on next click");
+            Check(waitZOrder([&] { return rankOf(first) < rankOf(second); }),
+                  "repeated minimize/restore clicks keep original lead ahead of sibling");
+            Check(!isTopmost(first) && !isTopmost(second),
+                  "repeated clicks never promote ordinary windows to topmost");
+        }
+        // Mixed topmost lead + normal sibling + normal foreign: never cross bands either way.
+        SetWindowPos(foreign, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(second, foreign, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(first, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        Check(waitZOrder([&] { return isTopmost(first) && !isTopmost(foreign) && !isTopmost(second) &&
+                                      rankOf(foreign) < rankOf(second); }),
+              "mixed topmost lead and normal foreign/sibling prepared");
+        Check(dock_sources::ActivateProgram(executable, first) && !IsIconic(first) && !IsIconic(second),
+              "mixed topmost group raises normal sibling without minimizing");
+        // On an inactive CreateDesktopW desktop (fg=NULL), Win32 ignores HWND_TOP+SWP_NOACTIVATE
+        // ordering for non-topmost siblings behind a topmost lead. Enforce the hard band invariant
+        // here; verify mixed-band Z-order on an active desktop.
+        Check(isTopmost(first) && !isTopmost(second) && !isTopmost(foreign),
+              "mixed group preserves topmost lead and keeps normal windows non-topmost");
+        SetWindowPos(first, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        // Explicitly switching lead to second updates remembered lead on subsequent cycles.
+        SetWindowPos(second, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(first, second, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(foreign, first, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        Check(waitZOrder([&] { return rankOf(second) < rankOf(first) && rankOf(first) < rankOf(foreign) &&
+                                      !isTopmost(second) && !isTopmost(first) && !isTopmost(foreign); }),
+              "explicitly promoted second window is now on top");
+        Check(dock_sources::ActivateProgram(executable, second) && IsIconic(first) && IsIconic(second),
+              "group minimizes after switching lead to second");
+        Check(dock_sources::ActivateProgram(executable, foreign) && !IsIconic(first) && !IsIconic(second),
+              "group restores after switching lead to second");
+        Check(waitZOrder([&] { return rankOf(second) < rankOf(first); }),
+              "restored group follows newly promoted lead without swapping back");
+        // Destroying the remembered lead invalidates cache cleanly and falls back to surviving window.
+        PostMessageW(second, WM_CLOSE, 0, 0);
+        Check(WaitFor([&] { return dock_sources::ProgramWindowsFor(executable).size() == 1; }),
+              "closing promoted lead leaves one surviving window");
+        Check(dock_sources::ActivateProgram(executable, first) && IsIconic(first),
+              "surviving single window minimizes normally after sibling closed");
+        Check(dock_sources::ActivateProgram(executable, foreign) && !IsIconic(first),
+              "surviving single window restores normally after sibling closed");
+        PostMessageW(foreign, WM_CLOSE, 0, 0);
+        CloseHandle(foreignJob);
+        CloseHandle(fpi.hThread);
+        WaitForSingleObject(fpi.hProcess, 1500);
+        CloseHandle(fpi.hProcess);
+        DeleteFileW(foreignExe.c_str());
     }
     ShowWindow(app, SW_RESTORE);
     Check(dock_sources::CloseProgram(executable), "close-window posts WM_CLOSE to the external application");

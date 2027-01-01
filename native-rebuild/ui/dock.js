@@ -3,6 +3,7 @@ import {settingsFrame,settingsGroup,syncSettingsControlBusy,settingsReset,validS
 import {glassSettingsSection} from './glass-settings.js';
 import {t} from './localization.js';
 import {settingsRange,syncSettingsRange} from './settings-range.js';
+import {dockCategoriesSection,syncDockCategories,validDockCategories,validDockCategoryEditor} from './dock-categories.js';
 
 function validRadialShortcut(code) {
   if(!Number.isSafeInteger(code)||code<1||code>4095)return false;
@@ -81,7 +82,7 @@ export function validDockState(message) {
   const keys=['version','type','enabled','running','material','reflection','systemTray',
     'iconScale','position','bottomOffset','iconSpacing','pinned','added',
     'materialStatus','loadStatus','error','result','saved'];
-  const optional=['screen','screenCount','screenNames','reflectionRatio','reflectionTransparency','showRunning','runningPreview','showStartMenu','startMenuAction','bounce','launchpadEnabled','edge','showNotificationArea','nativeSystemPanel','nativeSystemTray','embedTrayInControlCenter','showStatusNetwork','showStatusVolume','showStatusBattery','showImeIndicator','showClock','topmost','summonEnabled','summonMode','summonShortcutCode','summonHotkeyRegistered','visibleItems','layersVisible','missingIcons','iconCachePaths','launchpadScale','launchpadIconScale','launchpadMaximized','launchpadTheme','launchpadRemoved','positionMode','positionOffset'];
+  const optional=['screen','screenCount','screenNames','reflectionRatio','reflectionTransparency','showRunning','runningPreview','showStartMenu','startMenuAction','bounce','launchpadEnabled','categoriesEnabled','categories','categoryEditor','edge','showNotificationArea','nativeSystemPanel','nativeSystemTray','embedTrayInControlCenter','minimizeAnimation','minimizeToDock','showStatusCapsule','showStatusUsage','showStatusNetwork','showStatusVolume','showStatusBattery','showStatusBatteryPercent','showImeIndicator','showImeBadge','showTrayBadge','showClock','showStatusDate','showClockBadge','topmost','summonEnabled','summonMode','summonShortcutCode','summonHotkeyRegistered','visibleItems','layersVisible','missingIcons','iconCachePaths','launchpadScale','launchpadIconScale','launchpadMaximized','launchpadTheme','launchpadRemoved','positionMode','positionOffset'];
   return !!message&&typeof message==='object'&&!Array.isArray(message)&&
     keys.every(key=>Object.hasOwn(message,key))&&Object.keys(message).every(key=>keys.includes(key)||optional.includes(key))&&
     message.version===1&&message.type==='dock-state'&&
@@ -90,11 +91,20 @@ export function validDockState(message) {
     (!Object.hasOwn(message,'nativeSystemPanel')||typeof message.nativeSystemPanel==='boolean')&&
     (!Object.hasOwn(message,'nativeSystemTray')||typeof message.nativeSystemTray==='boolean')&&
     (!Object.hasOwn(message,'embedTrayInControlCenter')||typeof message.embedTrayInControlCenter==='boolean')&&
+    (!Object.hasOwn(message,'minimizeAnimation')||typeof message.minimizeAnimation==='boolean')&&
+    (!Object.hasOwn(message,'minimizeToDock')||typeof message.minimizeToDock==='boolean')&&
+    (!Object.hasOwn(message,'showStatusCapsule')||typeof message.showStatusCapsule==='boolean')&&
+    (!Object.hasOwn(message,'showStatusUsage')||typeof message.showStatusUsage==='boolean')&&
     (!Object.hasOwn(message,'showStatusNetwork')||typeof message.showStatusNetwork==='boolean')&&
     (!Object.hasOwn(message,'showStatusVolume')||typeof message.showStatusVolume==='boolean')&&
     (!Object.hasOwn(message,'showStatusBattery')||typeof message.showStatusBattery==='boolean')&&
+    (!Object.hasOwn(message,'showStatusBatteryPercent')||typeof message.showStatusBatteryPercent==='boolean')&&
     (!Object.hasOwn(message,'showImeIndicator')||typeof message.showImeIndicator==='boolean')&&
+    (!Object.hasOwn(message,'showImeBadge')||typeof message.showImeBadge==='boolean')&&
+    (!Object.hasOwn(message,'showTrayBadge')||typeof message.showTrayBadge==='boolean')&&
     (!Object.hasOwn(message,'showClock')||typeof message.showClock==='boolean')&&
+    (!Object.hasOwn(message,'showStatusDate')||typeof message.showStatusDate==='boolean')&&
+    (!Object.hasOwn(message,'showClockBadge')||typeof message.showClockBadge==='boolean')&&
     (!Object.hasOwn(message,'startMenuAction')||['smooth','launchpad','windows'].includes(message.startMenuAction))&&
     (!Object.hasOwn(message,'bounce')||validDockBounce(message.bounce))&&
     (!Object.hasOwn(message,'topmost')||typeof message.topmost==='boolean')&&
@@ -111,6 +121,9 @@ export function validDockState(message) {
     (!Object.hasOwn(message,'showRunning')||typeof message.showRunning==='boolean')&&
     (!Object.hasOwn(message,'runningPreview')||typeof message.runningPreview==='boolean')&&
     (!Object.hasOwn(message,'launchpadEnabled')||typeof message.launchpadEnabled==='boolean')&&
+    (!Object.hasOwn(message,'categoriesEnabled')||typeof message.categoriesEnabled==='boolean')&&
+    (!Object.hasOwn(message,'categories')||validDockCategories(message.categories))&&
+    (!Object.hasOwn(message,'categoryEditor')||validDockCategoryEditor(message.categoryEditor))&&
     (!Object.hasOwn(message,'showStartMenu')||typeof message.showStartMenu==='boolean')&&
     (!Object.hasOwn(message,'edge')||['top','bottom','left','right'].includes(message.edge))&&
     ['liquid-glass','frosted-glass','acrylic','none'].includes(message.material)&&inRange(message.iconScale,50,120)&&
@@ -127,7 +140,7 @@ export function validDockState(message) {
     (message.iconCachePaths===undefined||inRange(message.iconCachePaths,0,256)) &&
     ['inactive','native-ready','native-starting','transparent-fallback'].includes(message.materialStatus)&&
     ['fresh','loaded','recovered','failed'].includes(message.loadStatus)&&
-    ['','screen','runtime','save','rollback','launchpad','collection-popup','limit'].includes(message.error)&&['snapshot','applied'].includes(message.result)&&
+    ['','screen','runtime','save','rollback','launchpad','collection-popup','limit','category','animation'].includes(message.error)&&['snapshot','applied'].includes(message.result)&&
     (!message.saved||(message.result==='applied'&&message.error===''&&message.loadStatus==='loaded'));
 }
 
@@ -234,6 +247,8 @@ export function dockStatus(state) {
     launchpad:t('应用打开失败，请确认屏幕空间足够','Could not open Apps. Make sure the screen has enough space.'),
     'collection-popup':t('收纳组打开失败，请重试','Could not open the group. Please try again.'),
     limit:t('数量已达上限：Dock 最多固定 32 项，应用最多添加 200 项','Limit reached: up to 32 Dock items and 200 added app items.'),
+    animation:t('Windows 未能更改窗口动画，请检查系统性能选项','Windows could not change the animation. Check Performance Options.'),
+    category:t('分类名称重复或无效，或列表已更新，请刷新后重试','Category name is invalid or already exists, or the list changed. Refresh and try again.'),
   }[state.dockError]||t('Dock 配置读取失败，当前使用默认设置；尚未保存','Could not load Dock settings. Using defaults; not yet saved.');
   if(state.dockLoadStatus==='recovered')return t('已从备份恢复 Dock 配置，尚未保存到主配置','Dock settings restored from backup; not yet saved to the main configuration.');
   if(state.dockMaterialStatus==='transparent-fallback')return t('当前使用兼容材质','Using a compatible material.');
@@ -280,6 +295,27 @@ function trayState(dock) {
   return {active, blocked: !!native, text: reason + t(` 后台应用偏好为「${preference}」。`,` Background apps preference: ${preference}.`)};
 }
 
+function capsuleGates(dock, disabled) {
+  const capsuleOn = dock.showStatusCapsule ?? true;
+  const batteryOn = dock.showStatusBattery ?? true;
+  const imeOn = dock.showImeIndicator ?? true;
+  const clockOn = dock.showClock ?? true;
+  const dateOn = dock.showStatusDate ?? clockOn;
+  const tray = trayState(dock);
+  const trayBadgeActive = (dock.showNotificationArea ?? true) && !tray.active;
+  return {
+    capsuleOn,
+    childDisabled: disabled || !capsuleOn,
+    batteryPercentDisabled: disabled || !capsuleOn || !batteryOn,
+    imeBadgeDisabled: disabled || !capsuleOn || !imeOn,
+    clockBadgeDisabled: disabled || !capsuleOn || (!clockOn && !dateOn),
+    trayBadgeDisabled: disabled || !capsuleOn || !trayBadgeActive,
+    trayBadgeBlocked: !trayBadgeActive,
+    clockOn,
+    dateOn,
+  };
+}
+
 export function dockPage(state,tab='dock') {
   if(tab==='launchpad')tab='settings';
   if(!['dock','settings','details'].includes(tab))tab='dock';
@@ -321,6 +357,8 @@ export function dockPage(state,tab='dock') {
       <p>${t('显示桌面图标，以及你在启动台手动添加的文件和文件夹。','Includes desktop icons and files and folders added manually in Launchpad.')}</p>
       <button type="button" data-setting-link="applicationSettings.launchpadHotkey">${t('启动台热键','Launchpad hotkey')} →</button></div>
     <div class="setting-row"><label>${launchpadLabel}</label>${toggle(launchpadEnabled,launchpadLabel,'dock-launchpad-enabled',disabled)}</div>`+
+    `<div class="setting-row"><label>${t('应用分类','App categories')}<br><small>${t('首次开启时自动整理已有应用。之后可自由改名、排序和调整成员，关闭再开启会保留你的分类。','The first time you turn this on, your apps are grouped automatically. Rename, reorder or edit groups at any time. Turning this off keeps your changes.')}</small></label>${toggle(state.dock.categoriesEnabled??false,t('应用分类','App categories'),'dock-categories-enabled',disabled)}</div>`+
+    dockCategoriesSection(state)+
     `<div class="setting-row dock-display-row"><span id="dock-launchpad-theme-label">${t('应用主题','Apps theme')}</span><div class="island-appearance__segments" id="dock-launchpad-theme" role="group" aria-labelledby="dock-launchpad-theme-label">${[['dark',t('深色','Dark')],['transparent',t('透明','Transparent')]].map(([value,label])=>
       `<button type="button" data-dock-launchpad-theme="${value}" aria-pressed="${(state.dock.launchpadTheme??'dark')===value}" ${launchpadDisabled?'disabled':''}>${label}</button>`).join('')}</div></div>`+
     `<div class="setting-row">${rangeControl('dock-launchpad-scale',t('应用面板大小','Apps size'),state.dock.launchpadScale??100,60,140,'%',launchpadDisabled)}</div>`+
@@ -328,6 +366,8 @@ export function dockPage(state,tab='dock') {
   const motion=
     settingsGroup(`<div class="setting-row"><label>${t('启用唤出','Enable summon')}</label>${toggle(state.dock.summonEnabled,t('Dock 栏唤出','Summon Dock'),'dock-summon-enabled',disabled)}</div>`+
     summonShortcutRow(state)+
+    `<div class="setting-row"><label>${t('Windows 窗口动画','Windows window animations')}<br><small>${t('控制 Windows 的最小化和最大化动画，影响当前用户的所有窗口。','Changes the Windows minimize and maximize animation setting for all your windows.')}</small></label>${toggle(state.dock.minimizeAnimation===true,t('Windows 窗口动画','Windows window animations'),'minimizeAnimation',disabled||typeof state.dock.minimizeAnimation!=='boolean')}</div>`+
+    `<div class="setting-row"><label>${t('最小化到 Dock','Minimize to Dock')}<br><small>${t('开启 Windows 窗口动画后，支持的窗口会收向对应图标，也从这里还原到原来的大小或最大化。','With Windows animations on, supported windows minimize to their icon and expand back to their previous size or maximized state.')}</small></label>${toggle(state.dock.minimizeToDock??true,t('最小化到 Dock','Minimize to Dock'),'minimizeToDock',disabled||state.dock.minimizeAnimation!==true)}</div>`+
     `<div class="setting-row dock-display-row" data-dock-bounce-row><span class="setting-row__label"><span id="dock-bounce-label">${t('动画弹性','Animation bounce')}</span><small>${t('作用于开始、启动台、收纳、控制中心等 Smooth 弹窗。','Applies to Start, Launchpad, groups, Control Center and other Smooth popups.')}</small></span><div class="island-appearance__segments" id="dock-bounce" role="group" aria-labelledby="dock-bounce-label">${bounceOptions().map(([value,label])=>
       `<button type="button" data-dock-bounce="${value}" aria-pressed="${(state.dock.bounce??dockBounceDefault)===value}" ${disabled?'disabled':''}>${label}</button>`).join('')}</div></div>`,t('唤出与动效','Summon and motion'));
   const look=
@@ -351,12 +391,22 @@ export function dockPage(state,tab='dock') {
     `<div class="setting-row"><label>${t('使用 Windows 原生系统托盘','Use Windows system tray')}<br><small>${t('点击 Dock 上的箭头，用 Windows 查看后台应用图标','Open background app icons in Windows from the Dock arrow')}</small></label>${toggle(state.dock.nativeSystemTray??false,t('使用 Windows 原生系统托盘','Use Windows system tray'),'nativeSystemTray',disabled)}</div>`+
     `<div class="setting-row"><label>${t('使用 Windows 原生控制中心','Use Windows Quick Settings')}<br><small>${t('按 Win+A 或点击网络、音量和电池图标，打开 Windows 快速设置','Press Win+A or select network, volume or battery to open Windows Quick Settings')}</small></label>${toggle(state.dock.nativeSystemPanel??false,t('使用 Windows 原生控制中心','Use Windows Quick Settings'),'nativeSystemPanel',disabled)}</div>`+
     `<div class="setting-row"><label>${t('控制中心内嵌系统托盘','Embed System Tray in Control Center')}<br><small>${t('在 Smooth 控制中心底部直接显示后台应用图标（仅使用 Smooth 控制中心与托盘时生效）','Show background app icons inside the Smooth Control Center (requires Smooth Control Center and Tray)')}</small></label>${toggle(state.dock.embedTrayInControlCenter??true,t('控制中心内嵌系统托盘','Embed System Tray in Control Center'),'embedTrayInControlCenter',disabled||tray.blocked)}</div>`,t('面板与托盘','Panel and tray'));
+  const gates=capsuleGates(state.dock,disabled);
   const capsule=settingsGroup(
-    `<div class="setting-row"><label>${t('状态栏网络（Wi-Fi/以太网）','Status network (Wi-Fi/Ethernet)')}</label>${toggle(state.dock.showStatusNetwork??true,t('状态栏网络','Status network'),'dock-show-status-network',disabled)}</div>`+
-    `<div class="setting-row"><label>${t('状态栏音量（滚轮调节）','Status volume (scroll wheel)')}</label>${toggle(state.dock.showStatusVolume??true,t('状态栏音量','Status volume'),'dock-show-status-volume',disabled)}</div>`+
-    `<div class="setting-row"><label>${t('状态栏电池百分比','Status battery')}</label>${toggle(state.dock.showStatusBattery??true,t('状态栏电池百分比','Status battery'),'dock-show-status-battery',disabled)}</div>`+
-    `<div class="setting-row"><label>${t('输入法指示','IME indicator')}</label>${toggle(state.dock.showImeIndicator??true,t('输入法指示','IME indicator'),'dock-show-ime-indicator',disabled)}</div>`+
-    `<div class="setting-row"><label>${t('时间与通知中心','Clock & notifications')}</label>${toggle(state.dock.showClock??true,t('时间与通知中心','Clock & notifications'),'dock-show-clock',disabled)}</div>`+
+    `<div class="setting-row"><label>${t('状态胶囊总开关','Status capsule')}<br><small>${t('关闭仅隐藏整个胶囊，保留控制中心面板和快捷键','Hides only the capsule. Keeps the Control Center panel and shortcuts.')}</small></label>${toggle(gates.capsuleOn,t('状态胶囊总开关','Status capsule'),'showStatusCapsule',disabled)}</div>`+
+    `<div class="dock-capsule-children${gates.capsuleOn?'':' is-disabled'}" data-dock-capsule-children>`+
+    `<div class="setting-row"><label>${t('AI 额度环','AI usage ring')}<br><small>${t('显示 Antigravity 等服务剩余额度环','Shows remaining quota rings for Antigravity and other services')}</small></label>${toggle(state.dock.showStatusUsage??true,t('AI 额度环','AI usage ring'),'showStatusUsage',gates.childDisabled)}</div>`+
+    `<div class="setting-row"><label>${t('状态栏网络（Wi-Fi/以太网）','Status network (Wi-Fi/Ethernet)')}</label>${toggle(state.dock.showStatusNetwork??true,t('状态栏网络','Status network'),'dock-show-status-network',gates.childDisabled)}</div>`+
+    `<div class="setting-row"><label>${t('状态栏音量（滚轮调节）','Status volume (scroll wheel)')}</label>${toggle(state.dock.showStatusVolume??true,t('状态栏音量','Status volume'),'dock-show-status-volume',gates.childDisabled)}</div>`+
+    `<div class="setting-row"><label>${t('状态栏电池','Status battery')}</label>${toggle(state.dock.showStatusBattery??true,t('状态栏电池','Status battery'),'dock-show-status-battery',gates.childDisabled)}</div>`+
+    `<div class="setting-row setting-row--sub"><label>${t('电量百分比','Battery percentage')}</label>${toggle(state.dock.showStatusBatteryPercent??true,t('电量百分比','Battery percentage'),'showStatusBatteryPercent',gates.batteryPercentDisabled)}</div>`+
+    `<div class="setting-row"><label>${t('输入法指示','IME indicator')}</label>${toggle(state.dock.showImeIndicator??true,t('输入法指示','IME indicator'),'dock-show-ime-indicator',gates.childDisabled)}</div>`+
+    `<div class="setting-row setting-row--sub"><label>${t('输入法标识','IME badge')}<br><small>${t('不影响中英状态指示','Does not affect Chinese/English state')}</small></label>${toggle(state.dock.showImeBadge??true,t('输入法标识','IME badge'),'showImeBadge',gates.imeBadgeDisabled)}</div>`+
+    `<div class="setting-row"><label>${t('时间','Time')}<br><small>${t('仅控制时间显示；点击打开时钟与通知中心','Controls time only. Click opens Clock & notifications.')}</small></label>${toggle(gates.clockOn,t('时间','Time'),'dock-show-clock',gates.childDisabled)}</div>`+
+    `<div class="setting-row"><label>${t('日期','Date')}</label>${toggle(gates.dateOn,t('日期','Date'),'showStatusDate',gates.childDisabled)}</div>`+
+    `<div class="setting-row setting-row--sub"><label>${t('通知中心未读提示','Unread notification dot')}<br><small data-dock-clock-badge-hint${!gates.clockOn&&!gates.dateOn?'':' hidden'}>${t('启用时间或日期后生效','Active when time or date is shown')}</small></label>${toggle(state.dock.showClockBadge??true,t('通知中心未读提示','Unread notification dot'),'showClockBadge',gates.clockBadgeDisabled)}</div>`+
+    `<div class="setting-row"><label>${t('后台应用提醒点','Background app alert dot')}<br><small data-dock-tray-badge-hint${gates.trayBadgeBlocked?'':' hidden'}>${t('仅在未内嵌且后台应用开启时生效','Active only when background apps are shown outside Control Center')}</small></label>${toggle(state.dock.showTrayBadge??true,t('后台应用提醒点','Background app alert dot'),'showTrayBadge',gates.trayBadgeDisabled)}</div>`+
+    `</div>`+
     `<div class="hd-related"><p>${t('在 Smooth 面板内排列托盘图标、管理设备或开启勿扰与专注。点击时间查看通知历史。','Reorder tray icons, manage devices or enable Focus and Do Not Disturb in Smooth. Select the clock for notification history.')}</p>
       <button type="button" data-view="notifications">${t('通知与提醒','Notifications & alerts')} →</button></div>`,t('状态胶囊','Status capsule'));
   const mainBody=
@@ -446,6 +496,12 @@ export function syncDockControls(root,state) {
     button.classList.toggle('checked',launchpadEnabled);
     button.setAttribute('aria-checked',String(launchpadEnabled));syncSettingsControlBusy(button,disabled);
   });
+  const categoriesEnabled=state.dock.categoriesEnabled??false;
+  root.querySelectorAll('[data-action="dock-categories-enabled"]').forEach(button=>{
+    button.classList.toggle('checked',categoriesEnabled);
+    button.setAttribute('aria-checked',String(categoriesEnabled));syncSettingsControlBusy(button,disabled);
+  });
+  syncDockCategories(root,state);
   root.querySelectorAll('[data-action="dock-reflection"]').forEach(button=>{
     button.classList.toggle('checked',state.dock.reflection);
     button.setAttribute('aria-checked',String(state.dock.reflection));syncSettingsControlBusy(button,disabled);
@@ -495,23 +551,35 @@ export function syncDockControls(root,state) {
     button.classList.toggle('checked',enabled);
     button.setAttribute('aria-checked',String(enabled));syncSettingsControlBusy(button,disabled||unavailable);
   });
-  for(const [action,key] of [['dock-show-status-network','showStatusNetwork'],['dock-show-status-volume','showStatusVolume'],['dock-show-status-battery','showStatusBattery']]) {
+  const gates=capsuleGates(state.dock,disabled);
+  root.querySelectorAll('[data-action="showStatusCapsule"]').forEach(button=>{
+    button.classList.toggle('checked',gates.capsuleOn);
+    button.setAttribute('aria-checked',String(gates.capsuleOn));syncSettingsControlBusy(button,disabled);
+  });
+  root.querySelectorAll('[data-dock-capsule-children]').forEach(box=>{
+    box.classList.toggle('is-disabled',!gates.capsuleOn);
+  });
+  const syncSwitch=(action,checked,inactive)=>{
     root.querySelectorAll(`[data-action="${action}"]`).forEach(button=>{
-      const shown=state.dock[key]??true;
-      button.classList.toggle('checked',shown);
-      button.setAttribute('aria-checked',String(shown));syncSettingsControlBusy(button,disabled);
+      button.classList.toggle('checked',checked);
+      button.setAttribute('aria-checked',String(checked));syncSettingsControlBusy(button,inactive);
     });
-  }
-  root.querySelectorAll('[data-action="dock-show-ime-indicator"]').forEach(button=>{
-    const shown=state.dock.showImeIndicator??true;
-    button.classList.toggle('checked',shown);
-    button.setAttribute('aria-checked',String(shown));syncSettingsControlBusy(button,disabled);
-  });
-  root.querySelectorAll('[data-action="dock-show-clock"]').forEach(button=>{
-    const shown=state.dock.showClock??true;
-    button.classList.toggle('checked',shown);
-    button.setAttribute('aria-checked',String(shown));syncSettingsControlBusy(button,disabled);
-  });
+  };
+  syncSwitch('showStatusUsage',state.dock.showStatusUsage??true,gates.childDisabled);
+  syncSwitch('dock-show-status-network',state.dock.showStatusNetwork??true,gates.childDisabled);
+  syncSwitch('dock-show-status-volume',state.dock.showStatusVolume??true,gates.childDisabled);
+  syncSwitch('dock-show-status-battery',state.dock.showStatusBattery??true,gates.childDisabled);
+  syncSwitch('showStatusBatteryPercent',state.dock.showStatusBatteryPercent??true,gates.batteryPercentDisabled);
+  syncSwitch('dock-show-ime-indicator',state.dock.showImeIndicator??true,gates.childDisabled);
+  syncSwitch('showImeBadge',state.dock.showImeBadge??true,gates.imeBadgeDisabled);
+  syncSwitch('dock-show-clock',gates.clockOn,gates.childDisabled);
+  syncSwitch('showStatusDate',gates.dateOn,gates.childDisabled);
+  syncSwitch('showClockBadge',state.dock.showClockBadge??true,gates.clockBadgeDisabled);
+  syncSwitch('minimizeToDock',state.dock.minimizeToDock??true,disabled||state.dock.minimizeAnimation!==true);
+  syncSwitch('minimizeAnimation',state.dock.minimizeAnimation===true,disabled||typeof state.dock.minimizeAnimation!=='boolean');
+  syncSwitch('showTrayBadge',state.dock.showTrayBadge??true,gates.trayBadgeDisabled);
+  root.querySelectorAll('[data-dock-clock-badge-hint]').forEach(hint=>{hint.hidden=gates.clockOn||gates.dateOn;});
+  root.querySelectorAll('[data-dock-tray-badge-hint]').forEach(hint=>{hint.hidden=!gates.trayBadgeBlocked;});
   const reset=root.querySelector('[data-action="dock-reset"]');if(reset)syncSettingsControlBusy(reset,disabled);
   root.querySelectorAll('[data-action="dock-summon-enabled"]').forEach(button=>{
     button.classList.toggle('checked',state.dock.summonEnabled);

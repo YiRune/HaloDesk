@@ -9,6 +9,10 @@ using namespace quick_panel_internal;
 namespace {
 extern "C" float hd_panel_grow(float start, float span, float target, float space, int side);
 bool SameRect(const RECT& a, const RECT& b) { return EqualRect(&a, &b) != FALSE; }
+void BindPanelPair(HWND input, HWND visual, HWND dock) {
+    if (input) window_layer::BindDockPopup(input, dock);
+    if (visual) window_layer::BindDockPopup(visual, dock);
+}
 WidgetRect CapsuleRect(const RECT& a, const RECT& screen, float scale) {
     return {(a.left - screen.left) / scale, (a.top - screen.top) / scale,
             (a.right - a.left) / scale, (a.bottom - a.top) / scale};
@@ -89,18 +93,17 @@ void QuickPanel::Impl::EndInput() {
     EndTrayLaunch();
     tray.ClearAnchor();
     if (anchor.startGestures) anchor.startGestures->Closed();
-    // Start and the temporary Dock reveal retreat together. The input
-    // HWND remains visible until the composited exit animation settles.
-    if (anchor.entry == Page::Start && anchor.expanded)
-        std::exchange(anchor.expanded, {})(false);
     CancelComposition();
     if (view.page == Page::Start && hwnd) ImmAssociateContext(hwnd, nullptr);
 }
 
 void QuickPanel::Impl::Hide() {
+    // Return the Dock only after both popups are hidden and detached.
+    // The callback may synchronously change policy or open another panel.
+    const bool restore = visible || (open && anchor.entry == Page::Start);
+    auto expanded = std::exchange(anchor.expanded, {});
     EndInput();
     if (anchor.notifications) anchor.notifications->ShowDetails(false);
-    const bool restore = visible;
     secret.reset();
     changing = trayPending = false;
     shellMenuOpen = false;
@@ -135,7 +138,7 @@ void QuickPanel::Impl::Hide() {
     destination = {};
     dpi = 96;
     monitor = nullptr;
-    if (restore && anchor.expanded) anchor.expanded(false);
+    if (anchor.interactionDock) BindPanelPair(hwnd, visual, nullptr);
     nativeFlyoutTransition.Clear();
     start = {};
     trayNotices.clear();
@@ -143,11 +146,15 @@ void QuickPanel::Impl::Hide() {
     view = {};
     perform = {};
     keyFocus = {};
+    if (restore && expanded) expanded(false);
 }
 
 void QuickPanel::Impl::Close(bool deactivated) {
     if (!open) return;
+    if (deactivated && anchor.entry != Page::Start) dismissed = AnimationSeconds();
+    if (!visible || reduced) { Hide(); return; }
     EndInput();
+    if (open || !visible) return;
     if (anchor.notifications) anchor.notifications->ShowDetails(false);
     CancelTip();
     EndTrayMenu();
@@ -155,8 +162,6 @@ void QuickPanel::Impl::Close(bool deactivated) {
     changing = false;
     shellMenuOpen = false;
     fileSearch.Cancel();
-    if (deactivated && anchor.entry != Page::Start) dismissed = AnimationSeconds();
-    if (reduced) { Hide(); return; }
     sliding = false;
     if (GetCapture() == hwnd) ReleaseCapture();
     KillTimer(hwnd, RefreshWifi);
@@ -176,7 +181,11 @@ void QuickPanel::Impl::Close(bool deactivated) {
     }
     changedAt = AnimationSeconds();
     if (!surface.Present(view, geometry, true)) { Hide(); return; }
-    SetTimer(hwnd, Settle, 280, nullptr);
+    if (!SetTimer(hwnd, Settle, 280, nullptr)) { Hide(); return; }
+    // Start retreats with its temporary Dock. Arm cleanup before returning
+    // the reveal, since this callback may synchronously hide the pair.
+    if (anchor.entry == Page::Start && anchor.expanded)
+        std::exchange(anchor.expanded, {})(false);
 }
 
 bool QuickPanel::Impl::RefreshClock(const DockSnapshot& snapshot, bool initial) {
@@ -357,14 +366,17 @@ bool QuickPanel::Impl::Toggle(PanelAnchor next, const DockSnapshot& snapshot, Ac
     const auto page = next.background ? Page::Background : next.entry;
     next.entry = page;
     const bool sameOwner = page != Page::Start && next.statusOwner && next.statusOwner == anchor.statusOwner;
-    const bool sameAnchor = monitor == target && (sameOwner || SameRect(next.capsule, anchor.capsule)) &&
+    const bool sameAnchor = monitor == target && next.interactionDock == anchor.interactionDock &&
+                            (sameOwner || SameRect(next.capsule, anchor.capsule)) &&
                             (page == Page::Start) == (anchor.entry == Page::Start);
     if (open && sameAnchor) {
         if (anchor.entry != page) {
             if (anchor.notifications) anchor.notifications->ShowDetails(false);
             view.clock = {};
             anchor = std::move(next);
+            // sameAnchor keeps both windows bound to the same interaction Dock.
             Navigate(page);
+            if (!open) return true;
             SetStatus(snapshot);
             RefreshClock(snapshot, true);
             if (page == Page::Main) Fetch();
@@ -374,14 +386,17 @@ bool QuickPanel::Impl::Toggle(PanelAnchor next, const DockSnapshot& snapshot, Ac
     const double now = AnimationSeconds();
     if (page != Page::Start && !open && sameAnchor && now - dismissed < .20 && anchor.entry == page) return true;
     const bool resume = visible && sameAnchor && anchor.entry == page;
-    if (!resume) Hide();
-    else {
+    if (!resume) {
+        Hide();
+        if (open || visible) return true; // A return callback opened a replacement.
+    } else {
         view = {};
         start = {}; // A cancelled icon batch cannot be reused by a new snapshot.
     }
     suppressPopupChar = false;
     categoryFocus = menuFocus = keyFocus = {};
     anchor = std::move(next);
+    if (!resume && anchor.interactionDock) BindPanelPair(hwnd, visual, anchor.interactionDock);
     monitor = target;
     perform = std::move(action);
     BOOL motion = TRUE;
@@ -417,7 +432,7 @@ bool QuickPanel::Impl::Toggle(PanelAnchor next, const DockSnapshot& snapshot, Ac
     if (!open) return true;
     // Publish the guard before dismissing the toast. Restoring its Dock
     // capsule can dispatch messages before our first frame is visible.
-    if (anchor.opening) anchor.opening();
+    if (const auto opening = anchor.opening) opening();
     if (!open) return true;
     if (anchor.startGestures) anchor.startGestures->Opened();
     entering = !reduced;
@@ -446,6 +461,7 @@ bool QuickPanel::Impl::Toggle(PanelAnchor next, const DockSnapshot& snapshot, Ac
     }
     nativeFlyoutTransition.BeginOpen(nativeState, GetForegroundWindow() == hwnd);
     if ((!resume || page == Page::Start) && anchor.expanded) anchor.expanded(true);
+    if (!open) return true;
     if (page == Page::Main) Fetch();
     else if (page == Page::Start) LoadStart();
     else if (page == Page::Usage && anchor.refreshUsageCountdowns) anchor.refreshUsageCountdowns();
@@ -1155,7 +1171,7 @@ void QuickPanel::SetEmbedTray(bool enabled) {
 }
 bool QuickPanel::EmbedTray() const { return impl_ && impl_->embedTray; }
 void QuickPanel::Hide() {
-    if (impl_ && impl_->visible) impl_->Hide();
+    if (IsOpen()) impl_->Hide();
     else if (impl_ && impl_->backend) impl_->backend->Begin();
 }
 // Keep toasts out from the first composed frame through the closing animation.

@@ -29,7 +29,11 @@ struct Probe {
         scaled=text.find(L"\"iconScale\":73")!=std::wstring::npos;
     }
     void Tick(){
-        if(GetTickCount64()>deadline){Check(false,"organizer lifecycle deadline");app->Exit();return;}
+        if(GetTickCount64()>deadline){
+            std::cerr<<"organizer stage="<<stage<<" visits="<<ready<<" enabled="<<enabled
+                     <<" scale="<<scaled<<" material="<<material<<'\n';
+            Check(false,"organizer lifecycle deadline");app->Exit();return;
+        }
         if(stage==0&&app->ManagerReady()){
             if(!enabled||!material||!scaled)return;
             ++ready;widget=widget?widget:OrganizerWindow();Check(widget!=nullptr,"organizer native window created");
@@ -199,13 +203,21 @@ int main(int argc,char** argv){
     options.verification=true;options.onMessage=[&](const auto& message){state.Message(message);};
     options.readyScript=LR"JS((()=>{
       let enabling=false,material=false,opened=false,cycle=window.organizerNarrowVerification?0:3;
+      const navigated=new WeakSet();
       const act=()=>{
         const closeWhatsNew=document.querySelector('.hd-whats-new-backdrop[role="dialog"] [data-whats-new-close]');
         if(closeWhatsNew){closeWhatsNew.click();return;}
         if(!opened){
           const toggle=document.querySelector('.hd-card [data-action="organizer-toggle"]');
-          if(!toggle){document.querySelector('[data-action="back"]')?.click();return;}
-          if(toggle.disabled)return;
+          if(!toggle){
+            // The Beauty shortcut opens settings, but only the Widgets card
+            // exposes the enable switch. Include disabled widgets in the list.
+            const all=document.querySelector('[data-widget-filter="all"]');
+            const nav=all||document.querySelector('[data-view="widgets"]');
+            if(nav&&!navigated.has(nav)){navigated.add(nav);nav.click();}
+            return;
+          }
+          if(toggle.disabled||toggle.getAttribute('aria-disabled')==='true')return;
           if(cycle===0){if(toggle.getAttribute('aria-checked')!=='true')return;cycle=1;toggle.click();return;}
           if(cycle===1){if(toggle.getAttribute('aria-checked')!=='false')return;cycle=2;toggle.click();return;}
           if(cycle===2){if(toggle.getAttribute('aria-checked')!=='true')return;cycle=3;}
@@ -216,11 +228,12 @@ int main(int argc,char** argv){
         if(!slider||!number||slider.disabled||number.readOnly)return;
         if(slider.value!=='73'){number.value='73';number.dispatchEvent(new Event('input',{bubbles:true}));number.dispatchEvent(new Event('change',{bubbles:true}));return;}
         const select=document.querySelector('#organizer-material');
-        if(!select||select.disabled||material||select.textContent.includes('液态玻璃'))return;
-        material=true;select.click();document.querySelector('[data-select-owner="organizer-material"][data-select-value="liquid-glass"]').click();
+        const glass=document.querySelector('[data-select-owner="organizer-material"][data-select-value="liquid-glass"]');
+        if(!select||!glass||select.disabled||select.getAttribute('aria-disabled')==='true'||material||glass.getAttribute('aria-selected')==='true')return;
+        material=true;select.click();glass.click();
       };
-      const observer=new MutationObserver(act);observer.observe(document.querySelector('#content'),{subtree:true,childList:true,attributes:true});observer.observe(document.body,{childList:true});act();
-      window.addEventListener('beforeunload',()=>observer.disconnect(),{once:true});
+      const timer=setInterval(act,40);
+      window.addEventListener('beforeunload',()=>clearInterval(timer),{once:true});
     })();)JS";
     if(narrow)options.readyScript=L"window.organizerNarrowVerification=true;\n"+options.readyScript;
     shell::DesktopApplication app(GetModuleHandleW(nullptr),std::move(options));app.Open(shell::ManagerPage::Organizer);

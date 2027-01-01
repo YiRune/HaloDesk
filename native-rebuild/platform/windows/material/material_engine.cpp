@@ -41,6 +41,7 @@
 #include "desktop-window.h"
 #include "glass-wake.h"
 #include "glass-interaction.h"
+#include "glass_scene_policy.h"
 #include "studio-shape.h"
 #include "smooth_launchpad.h"
 

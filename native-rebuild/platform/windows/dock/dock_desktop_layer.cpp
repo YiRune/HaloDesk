@@ -155,6 +155,7 @@ bool WindowOverlapsDock(HWND window, const RECT& dockRect, HMONITOR target, Over
            (check == OverlapCheck::SmartHide && IsZoomed(window) &&
             MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) == target);
 }
+thread_local unsigned scanCount = 0;
 struct DesktopScan {
     bool overlapped = false;
     HWND ceiling = nullptr;
@@ -182,6 +183,7 @@ DesktopScan ScanDesktop(HWND bar, HWND host, const RECT* restBounds, OverlapChec
         HWND ceiling = nullptr;
     } search{host, shellPid, desktop_level::DesktopForeground(host),
              check, checkCeiling, dockRect, target, bar};
+    ++scanCount;
     EnumWindows([](HWND window, LPARAM data) -> BOOL {
         auto& s = *reinterpret_cast<Search*>(data);
         // Only real overlap above the resident bar can hide a notification
@@ -221,6 +223,17 @@ DesktopScan ScanDesktop(HWND bar, HWND host, const RECT* restBounds, OverlapChec
     out.overlapped = search.overlapped;
     out.ceiling = search.overlapped ? nullptr : search.ceiling;
     return out;
+}
+// Request the application ceiling on the first smart-hide probe as well.
+// The overlap predicate, desktop stop point and early exit stay identical.
+DesktopScan ScanRestack(HWND bar, HWND host, const RECT* rest, DockDesktopLayer::RestackScan& decision) {
+    const HWND foreground = GetForegroundWindow();
+    if (rest && decision.bar == bar && decision.host == host && decision.foreground == foreground &&
+        EqualRect(&decision.rest, rest))
+        return {decision.overlapped, decision.ceiling};
+    const auto scan = ScanDesktop(bar, host, rest, OverlapCheck::SmartHide, true);
+    if (rest) decision = {bar, host, foreground, scan.ceiling, *rest, scan.overlapped};
+    return scan;
 }
 constexpr UINT Flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
 bool DockVisual(HWND window, HWND icons, HWND bar) {
@@ -308,11 +321,13 @@ bool DockDesktopLayer::IsFullscreenProtected() const {
     const RECT* rest = hasRestBounds_ ? &restBounds_ : nullptr;
     return FullscreenProtected(bar_, rest);
 }
-bool DockDesktopLayer::ShouldCover() const {
+unsigned DockDesktopLayer::ScanCountForTesting() { return scanCount; }
+bool DockDesktopLayer::ShouldCover(RestackScan* decision) const {
     if (!bar_) return false;
     if (window_layer::balancedIdle) return true;
     const RECT* rest = hasRestBounds_ ? &restBounds_ : nullptr;
     if (FullscreenProtected(bar_, rest)) return true;
+    if (smartHide_ && decision) return ScanRestack(bar_, desktop_level::Host(), rest, *decision).overlapped;
     return smartHide_ && ScanDesktop(bar_, desktop_level::Host(), rest, OverlapCheck::SmartHide, false).overlapped;
 }
 bool DockDesktopLayer::IsObscured() const {
@@ -477,6 +492,10 @@ void CALLBACK DockDesktopLayer::Event(HWINEVENTHOOK hook, DWORD event, HWND wind
         }
 }
 void DockDesktopLayer::Place(bool allowHide) {
+    RestackScan decision;
+    Place(allowHide, decision);
+}
+void DockDesktopLayer::Place(bool allowHide, RestackScan& decision) {
     if (!icons_ || !bar_) return;
     if (summoned_ && !summonFullscreenBypass_ && FullscreenProtected(bar_, hasRestBounds_ ? &restBounds_ : nullptr)) {
         Restore();
@@ -526,13 +545,15 @@ void DockDesktopLayer::Place(bool allowHide) {
     const HWND host = desktop_level::Host();
     if ((IsIconic(icons_) || IsIconic(bar_)) && desktop_level::DesktopForeground(host) &&
         !window_layer::Suppressed(icons_)) {
+        decision = {}; // Restoring an input window can change Z-order.
         if (IsIconic(icons_)) ShowWindow(icons_, SW_SHOWNOACTIVATE);
         if (IsIconic(bar_)) ShowWindow(bar_, SW_SHOWNOACTIVATE);
     }
     const RECT* rest = hasRestBounds_ ? &restBounds_ : nullptr;
     const bool fullscreen = window_layer::Suppressed(icons_) || window_layer::Suppressed(bar_) || FullscreenProtected(bar_, rest);
-    const auto overlap = smartHide_ ? OverlapCheck::SmartHide : OverlapCheck::None;
-    const DesktopScan scan = fullscreen ? DesktopScan{} : ScanDesktop(bar_, host, rest, overlap, true);
+    const DesktopScan scan = fullscreen ? DesktopScan{} :
+        smartHide_ ? ScanRestack(bar_, host, rest, decision) :
+                     ScanDesktop(bar_, host, rest, OverlapCheck::None, true);
     const bool covered = fullscreen || (allowHide && scan.overlapped);
     if (smartHide_ && !locationHook_) UpdateLocationHook(GetForegroundWindow());
     if (covered != covered_) {
@@ -560,6 +581,8 @@ void DockDesktopLayer::Place(bool allowHide) {
             desktop_level::KeepOwnedGlassBelow(bar_);
         return;
     }
+    // The post-placement animation check must see any changes caused by moving the pair.
+    decision = {};
     // Show or hide only when visibility changes; even an unchanged show can
     // cause Windows to reorder owned input-method windows.
     for (const HWND window : {icons_, bar_}) {

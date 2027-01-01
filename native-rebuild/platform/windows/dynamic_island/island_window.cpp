@@ -10,6 +10,7 @@
 #include "platform/windows/dynamic_island/island_almanac_card.h"
 #include "platform/windows/dynamic_island/notification_icon.h"
 #include "platform/windows/dynamic_island/notification_display_policy.h"
+#include "platform/windows/dynamic_island/island_notice_layout.h"
 #include "vendor/nlohmann/json.hpp"
 #include <shellapi.h>
 #include <shlobj.h>
@@ -55,7 +56,7 @@ namespace lume::platform::windows {
 namespace {
 constexpr wchar_t ClassName[] = L"LumeWindowsDynamicIsland";
 constexpr UINT_PTR TickTimer = 1, HoverTimer = 3, CollapseTimer = 4, BarsTimer = 5, IdleTimer = 6, NoticeTimer = 7,
-    HudTimer = 16, SheenTimer = 17, EdgeReleaseTimer = 18;
+    HudTimer = 16, SheenTimer = 17, EdgeReleaseTimer = 18, NoticePageTimer = 19;
 constexpr UINT EnvironmentMessage = WM_APP + 0x6e2, OutsideMessage = WM_APP + 0x6e3, FrameMessage = WM_APP + 0x6e4,
                PerformanceMessage = WM_APP + 0x6e5;
 // Base sizes in DIP before the size option scales them.
@@ -399,6 +400,15 @@ struct IslandWindow::Impl {
     std::optional<Notice> notice;
     bool notificationDetail = false;
     float notificationScroll = 0, notificationContentHeight = 0;
+    mutable IslandNoticeLayout noticeLayout;
+    mutable std::size_t noticePageIndex = 0;
+    ULONGLONG noticeExpiresAt = 0;
+    mutable bool noticeLayoutValid = false, noticeLayoutExact = false;
+    mutable std::string noticeLayoutId;
+    mutable std::wstring noticeLayoutTitle, noticeLayoutBody;
+    mutable float noticeLayoutAvailW = 0, noticeLayoutAvailH = 0;
+    mutable unsigned noticeLayoutBurst = 1, noticeLayoutDuration = NotificationMilliseconds;
+    mutable bool noticeLayoutTransient = false, noticeLayoutVoice = false, noticeLayoutVoiceCaption = false, noticeLayoutUpdate = false;
     std::vector<Notice> reminders;  // Newest first, at most MaxReminders.
     std::deque<Notice> queued;      // Notices waiting for the current one to finish.
     NotificationIconCache notificationIcons;
@@ -532,7 +542,11 @@ struct IslandWindow::Impl {
         if (reminders.empty() && page == IslandPage::Reminder) page = IslandPage::Music;
         if (!homeSelectedExplicitly&&!Workspace() && !HasMedia() && page == IslandPage::Music && !reminders.empty()) page = IslandPage::Reminder;
         if (notificationDetail && notice) { width.target = PageWidth; height.target = PageHeight; }
-        else if (notice && !expanded) { width.target = NoticeWidth; height.target = NoticeHeight; }
+        else if (notice && !expanded) {
+            EnsureNoticeLayout(false);
+            width.target = noticeLayout.capsuleWidth;
+            height.target = noticeLayout.capsuleHeight;
+        }
         else if (activeHud && !expanded) {
             // crates/shell/src/views/bar.rs: keep the 130 DIP volume track
             // and a fixed percentage slot even when 9% becomes 100%.
@@ -2412,20 +2426,144 @@ struct IslandWindow::Impl {
         if (n.appIcon && c.ImageBitmap(n.appIcon, box, alpha, box.width * .24f)) return true;
         return n.icon && c.ImageBitmap(n.icon, box, alpha);
     }
+    void EnsureNoticeLayout(bool useLiveCanvas) const {
+        if (!notice) {
+            noticeLayout = {};
+            noticePageIndex = 0;
+            noticeLayoutValid = noticeLayoutExact = false;
+            return;
+        }
+        float availW = kIslandNoticeMaxWidthCap;
+        float availH = kIslandNoticeMaxHeightCap;
+        MONITORINFO monitor{sizeof(monitor)};
+        if (!sampleRendering && ReadMonitor(monitor)) {
+            const float pxToDip = 96.f / static_cast<float>(std::max(1u, CanvasDpi()));
+            availW = std::max(1.f,
+                std::min(CanvasWidth - 8.f, static_cast<float>(monitor.rcWork.right - monitor.rcWork.left) * pxToDip - 24.f));
+            availH = std::max(kIslandNoticeBaseHeight,
+                std::min(CanvasHeight - 24.f, static_cast<float>(monitor.rcWork.bottom - monitor.rcWork.top) * pxToDip - 24.f));
+        }
+        const bool transient = notice->transient;
+        const bool voiceCaption = transient && static_cast<bool>(notice->voiceCaption);
+        const bool voice = transient && static_cast<bool>(notice->audioLevel);
+        const bool update = notice->update;
+        const std::wstring& title = transient ? notice->time : notice->title;
+        const std::wstring& body = transient ? notice->title : notice->time;
+        const unsigned baseDuration = transient ? notice->durationMs : NoticeMilliseconds;
+        const bool sameInputs = noticeLayoutValid &&
+            noticeLayoutId == notice->id &&
+            noticeLayoutTitle == title &&
+            noticeLayoutBody == body &&
+            std::abs(noticeLayoutAvailW - availW) < .5f &&
+            std::abs(noticeLayoutAvailH - availH) < .5f &&
+            noticeLayoutBurst == notice->burstCount &&
+            noticeLayoutDuration == baseDuration &&
+            noticeLayoutTransient == transient &&
+            noticeLayoutVoice == voice &&
+            noticeLayoutVoiceCaption == voiceCaption &&
+            noticeLayoutUpdate == update;
+        if (sameInputs && (!useLiveCanvas || noticeLayoutExact)) return;
+
+        IslandNoticeLayoutInput input;
+        input.title = title;
+        input.body = transient ? std::wstring_view(body)
+            : (view.english ? std::wstring_view(L"To-do reminder") : std::wstring_view(L"待办提醒"));
+        input.availableWidth = availW;
+        input.availableHeight = availH;
+        input.transient = transient;
+        input.voice = voice;
+        input.voiceCaption = voiceCaption;
+        input.update = update;
+        input.burstCount = notice->burstCount;
+        input.baseDurationMs = baseDuration;
+
+        auto measureW = [&](std::wstring_view text, float size, bool semibold) -> float {
+            if (useLiveCanvas && canvas)
+                return canvas->MeasureText(std::wstring(text), size, semibold ? WidgetTextWeight::Semibold : WidgetTextWeight::Normal);
+            return EstimateNoticeTextWidth(text, size);
+        };
+        auto measureH = [&](std::wstring_view text, float wrapW, float size, bool semibold) -> float {
+            if (useLiveCanvas && canvas)
+                return canvas->MeasureWrappedText(std::wstring(text), wrapW, size,
+                    semibold ? WidgetTextWeight::Semibold : WidgetTextWeight::Normal);
+            return EstimateNoticeWrappedHeight(text, wrapW, size);
+        };
+        noticeLayout = ComputeIslandNoticeLayout(input, measureW, measureH);
+        if (noticeLayout.pages.empty()) noticeLayout.pages.emplace_back();
+        if (noticePageIndex >= noticeLayout.pages.size()) noticePageIndex = 0;
+        noticeLayoutValid = true;
+        noticeLayoutExact = useLiveCanvas && canvas != nullptr;
+        noticeLayoutId = notice->id;
+        noticeLayoutTitle = title;
+        noticeLayoutBody = body;
+        noticeLayoutAvailW = availW;
+        noticeLayoutAvailH = availH;
+        noticeLayoutBurst = notice->burstCount;
+        noticeLayoutDuration = baseDuration;
+        noticeLayoutTransient = transient;
+        noticeLayoutVoice = voice;
+        noticeLayoutVoiceCaption = voiceCaption;
+        noticeLayoutUpdate = update;
+    }
+    void SyncNoticeTimers() {
+        if (!hwnd || !notice) {
+            if (hwnd) KillTimer(hwnd, NoticePageTimer);
+            return;
+        }
+        const UINT baseDuration = notice->transient ? notice->durationMs : NoticeMilliseconds;
+        const UINT duration = noticeLayout.extended
+            ? std::max(baseDuration, noticeLayout.recommendedDurationMs)
+            : baseDuration;
+        noticeExpiresAt = GetTickCount64() + duration;
+        SetTimer(hwnd, NoticeTimer, duration, nullptr);
+        if (!expanded && !notificationDetail && noticeLayout.pages.size() > 1 &&
+            noticePageIndex + 1 < noticeLayout.pages.size()) {
+            SetTimer(hwnd, NoticePageTimer, noticeLayout.pageDwellMs, nullptr);
+        } else {
+            KillTimer(hwnd, NoticePageTimer);
+        }
+    }
     void NoticeView(float w, float h, float alpha) {
         if (!notice || alpha <= .01f) return;
+        EnsureNoticeLayout(true);
         auto& c = *canvas;
         const float cy = h / 2;
+        const auto drawBadgeAndPage = [&](float rightEdge) {
+            float topY = noticeLayout.extended ? 10.f : (cy - 21.f);
+            if (notice->transient && notice->burstCount > 1) {
+                const float pill = notice->burstCount >= 10 ? 26.f : 19.f;
+                const WidgetRect badge{rightEdge - pill, topY, pill, 16};
+                c.Rounded(badge, 8, 0xffffff, .18f * alpha);
+                c.Text(std::to_wstring(notice->burstCount), badge, 11, 0xffffff, alpha,
+                       WidgetTextWeight::Bold, WidgetTextAlign::Center);
+                topY += 19.f;
+            }
+            if (noticeLayout.pages.size() > 1) {
+                const std::wstring pageText = std::to_wstring(noticePageIndex + 1) + L"/" +
+                    std::to_wstring(noticeLayout.pages.size());
+                c.Text(pageText, {rightEdge - 42.f, topY, 42.f, 14.f}, 10.f, 0xffffff, .55f * alpha,
+                       WidgetTextWeight::Medium, WidgetTextAlign::Right);
+            }
+        };
         if (notice->transient && notice->voiceCaption) {
             if (!DrawNoticeIcon(c, *notice, {18, cy - 22, 44, 44}, alpha))
                 c.AnnularSector(40, cy, 0, 22, 0, 360, 0x83e6c5, alpha);
             constexpr float left = 76;
             const float textWidth = std::max(0.f, w - left - 74);
-            NoticeHeading(notice->time, left, left + textWidth, cy, alpha);
+            if (!noticeLayout.extended) {
+                NoticeHeading(notice->time, left, left + textWidth, cy, alpha);
+            } else {
+                const std::wstring& seg = noticeLayout.pages[std::min(noticePageIndex, noticeLayout.pages.size() - 1)];
+                const float titleW = noticeLayout.textWidth;
+                c.WrappedText(seg, {left, noticeLayout.titleY, titleW, noticeLayout.titleHeight},
+                              noticeLayout.titleFontSize, 0xffffff, .88f * alpha, WidgetTextWeight::Normal);
+                drawBadgeAndPage(left + textWidth);
+            }
             const auto caption = notice->voiceCaption();
             const float size = caption.size() == 1 ? 20.f : 15.f;
+            const float captionY = noticeLayout.extended ? noticeLayout.bodyY : (cy - 4);
             c.Text(FitWeightedText(c, caption, textWidth, size, WidgetTextWeight::Normal),
-                {left, cy - 4, textWidth, 25}, size, 0xffffff, alpha, WidgetTextWeight::Normal);
+                {left, captionY, textWidth, 25}, size, 0xffffff, alpha, WidgetTextWeight::Normal);
             VoiceBars(w - 57, cy, alpha, true);
             return;
         }
@@ -2453,9 +2591,34 @@ struct IslandWindow::Impl {
         const float left = voice ? 90.f : 62.f, right = w - (update ? 42.f : 20.f);
         const auto heading = notice->transient ? notice->time :
             (view.english ? L"To-do reminder" : L"待办提醒") + (notice->time.empty() ? std::wstring{} : L" · " + notice->time);
-        NoticeHeading(heading, left, right, cy, alpha);
-        c.Text(FitWeightedText(c, notice->title, right - left, 14.5f, WidgetTextWeight::Semibold), {left, cy - 4, right - left, 22}, 14.5f,
-               0xffffff, alpha, WidgetTextWeight::Semibold);
+        if (!noticeLayout.extended) {
+            NoticeHeading(heading, left, right, cy, alpha);
+            c.Text(FitWeightedText(c, notice->title, right - left, 14.5f, WidgetTextWeight::Semibold), {left, cy - 4, right - left, 22}, 14.5f,
+                   0xffffff, alpha, WidgetTextWeight::Semibold);
+            return;
+        }
+        const float titleW = noticeLayout.textWidth;
+        const std::wstring& seg = noticeLayout.pages[std::min(noticePageIndex, noticeLayout.pages.size() - 1)];
+        drawBadgeAndPage(right);
+        if (notice->transient) {
+            c.WrappedText(seg, {left, noticeLayout.titleY, titleW, noticeLayout.titleHeight},
+                          noticeLayout.titleFontSize, 0xffffff, .88f * alpha, WidgetTextWeight::Normal);
+            if (noticeLayout.showBody && !notice->title.empty()) {
+                c.Text(FitWeightedText(c, notice->title, right - left, 14.5f, WidgetTextWeight::Semibold),
+                       {left, noticeLayout.bodyY, right - left, noticeLayout.bodyHeight}, 14.5f,
+                       0xffffff, alpha, WidgetTextWeight::Semibold);
+            }
+        } else {
+            if (noticeLayout.showBody) {
+                c.Text(FitWeightedText(c, heading, titleW, 11.5f, WidgetTextWeight::Normal),
+                       {left, noticeLayout.titleY, titleW, noticeLayout.bodyHeight}, 11.5f, 0xffffff, .55f * alpha);
+                c.WrappedText(seg, {left, noticeLayout.titleY + noticeLayout.bodyHeight + 4.f, titleW, noticeLayout.titleHeight},
+                              14.5f, 0xffffff, alpha, WidgetTextWeight::Semibold);
+            } else {
+                c.WrappedText(seg, {left, noticeLayout.titleY, titleW, noticeLayout.titleHeight},
+                              14.5f, 0xffffff, alpha, WidgetTextWeight::Semibold);
+            }
+        }
     }
     float NotificationViewportHeight() const {
         return PageHeight - 80;
@@ -2500,6 +2663,7 @@ struct IslandWindow::Impl {
         if (!notice || !notice->transient || notice->activate || notice->voiceCaption || notificationDetail) return;
         notificationDetail = true;
         notificationScroll = notificationContentHeight = 0;
+        if (hwnd) KillTimer(hwnd, NoticePageTimer);
         // Preserve the capsule's existing delivery timer and hover grace period.
         // Opening the reminder does not create another delivery.
         Expand(true);
@@ -2599,8 +2763,12 @@ struct IslandWindow::Impl {
     void ArmNotice() {
         SyncNoticeLayer(notice && notice->transient);
         if (!notice || !hwnd) return;
-        const UINT duration = notice->transient ? notice->durationMs : NoticeMilliseconds;
-        SetTimer(hwnd, NoticeTimer, duration, nullptr);
+        noticePageIndex = 0;
+        noticeLayoutValid = noticeLayoutExact = false;
+        EnsureNoticeLayout(false);
+        SyncNoticeTimers();
+        const UINT baseDuration = notice->transient ? notice->durationMs : NoticeMilliseconds;
+        const UINT duration = noticeLayout.extended ? std::max(baseDuration, noticeLayout.recommendedDurationMs) : baseDuration;
         PresentNotice(true);
         Activity(duration);
         Animate();
@@ -2621,7 +2789,8 @@ struct IslandWindow::Impl {
         if (!NotificationsAllowed() || value.id.empty() || value.id.size() > 256 || value.title.empty()) return false;
         if (value.requireImmediate && notice) return false;
         if(value.coalesceKey.size()>32)return false;
-        Notice next{value.id, value.body.substr(0, 512), value.title.substr(0, 128), true, value.activate,
+        Notice next{value.id, TrimNoticeUtf16(value.body, kIslandNoticeMaxBodyUnits),
+            value.title, true, value.activate,
             GetTickCount64() + 60000, notificationIcons.Load(value.icon),value.coalesceKey,
             std::clamp(value.durationMs, 1000u, 60000u), value.presented, false, value.audioLevel, value.audioPlaying,
             value.voiceCaption, value.shown, value.dismiss, value.icon == "update",
@@ -2653,8 +2822,12 @@ struct IslandWindow::Impl {
             // ChangeContent compares ID and heading. Adopt the new key without
             // taking a departing snapshot or restarting the reveal.
             pageKey = ContentKey();
-            SetTimer(hwnd, NoticeTimer, notice->durationMs, nullptr);
-            Activity(notice->durationMs, false);
+            noticePageIndex = 0;
+            noticeLayoutValid = noticeLayoutExact = false;
+            EnsureNoticeLayout(false);
+            SyncNoticeTimers();
+            const UINT duration = noticeLayout.extended ? std::max(notice->durationMs, noticeLayout.recommendedDurationMs) : notice->durationMs;
+            Activity(duration, false);
             auto shown = std::exchange(notice->shown, {});
             PresentNotice(true);
             Animate(); // Invalidates the cached content before sampling the spring.
@@ -2724,7 +2897,12 @@ struct IslandWindow::Impl {
         if(notice->transient)diag::Log("island-notifications","capsule-end type="+
             (notice->coalesceKey.empty()?std::string("reminder"):notice->coalesceKey));
         notice.reset();
-        if (hwnd) KillTimer(hwnd, NoticeTimer);
+        noticePageIndex = 0;
+        noticeLayoutValid = noticeLayoutExact = false;
+        if (hwnd) {
+            KillTimer(hwnd, NoticeTimer);
+            KillTimer(hwnd, NoticePageTimer);
+        }
         if (all) queued.clear();
         while (!queued.empty() && queued.front().transient &&
                (queued.front().expiresAt <= GetTickCount64() || !NotificationsAllowed())) queued.pop_front();
@@ -3083,6 +3261,19 @@ struct IslandWindow::Impl {
         const float visiblePart = 1.f - std::clamp(tuck.x * 1.4f, 0.f, 1.f);
         PrepareMotionContent(visiblePart);
         if (!canvas->Begin(canvasWidth,canvasHeight,CanvasDpi())) return false;
+        if (notice && !expanded && !notificationDetail && !noticeLayoutExact) {
+            const float prevW = width.target, prevH = height.target;
+            EnsureNoticeLayout(true);
+            if (std::abs(noticeLayout.capsuleWidth - prevW) > .5f ||
+                std::abs(noticeLayout.capsuleHeight - prevH) > .5f) {
+                width.target = noticeLayout.capsuleWidth;
+                height.target = noticeLayout.capsuleHeight;
+                SyncNoticeTimers();
+                if (!animating) { animating = true; SyncFrameClock(); }
+            } else {
+                SyncNoticeTimers();
+            }
+        }
         const float paneRadius = shape.x > 0 || ClipCapsule() ? 0.f : Radius();
         if (Acrylic()) {
             canvas->Rounded({0,0,w,h},paneRadius,0x000000,1.f/255);
@@ -3329,6 +3520,8 @@ struct IslandWindow::Impl {
         lastTickHasBattery = lastTickPlugged = lastTickCharging = false;
         bitmap = {};
         canvasWidth=280;canvasHeight=72;
+        noticePageIndex = 0;
+        noticeLayoutValid = noticeLayoutExact = false;
         expanded = hoverExpanded = hovered = visible = transientLayer = false;
         sheenRunning=false;
         sheenPhase=0;
@@ -3898,8 +4091,34 @@ struct IslandWindow::Impl {
                 return 0;
             case NoticeTimer:
                 KillTimer(hwnd, NoticeTimer);
-                if (self->hovered && self->notice) SetTimer(hwnd, NoticeTimer, 2500, nullptr);  // Keep the capsule while it is being read.
+                if (self->notice && (self->hovered || (!self->expanded && !self->notificationDetail &&
+                    self->noticePageIndex + 1 < self->noticeLayout.pages.size())))
+                    SetTimer(hwnd, NoticeTimer, 2500, nullptr);  // Keep the capsule while it is being read.
                 else self->DismissNotice();
+                return 0;
+            case NoticePageTimer:
+                KillTimer(hwnd, NoticePageTimer);
+                if (!self->notice || self->expanded || self->notificationDetail ||
+                    self->noticeLayout.pages.size() <= 1) return 0;
+                if (self->hovered) {
+                    SetTimer(hwnd, NoticePageTimer, self->noticeLayout.pageDwellMs, nullptr);
+                    return 0;
+                }
+                if (self->noticePageIndex + 1 < self->noticeLayout.pages.size()) {
+                    ++self->noticePageIndex;
+                    // Hover or a busy desktop may delay the page change. Always give
+                    // the last page a full reading interval from the time it appears.
+                    if (self->noticePageIndex + 1 == self->noticeLayout.pages.size()) {
+                        const auto now = GetTickCount64();
+                        const auto left = self->noticeExpiresAt > now ? self->noticeExpiresAt - now : 0;
+                        const auto dwell = std::max<ULONGLONG>(left, self->noticeLayout.pageDwellMs);
+                        SetTimer(hwnd, NoticeTimer, static_cast<UINT>(dwell), nullptr);
+                    }
+                    self->InvalidateContent();
+                    if (!self->animating) self->Place();
+                    if (self->noticePageIndex + 1 < self->noticeLayout.pages.size())
+                        SetTimer(hwnd, NoticePageTimer, self->noticeLayout.pageDwellMs, nullptr);
+                }
                 return 0;
             case IdleTimer:
                 KillTimer(hwnd, IdleTimer);

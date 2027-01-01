@@ -1,4 +1,5 @@
 #include "platform/windows/widget_ui/native_widget_window.h"
+#include "platform/windows/lume_window_ids.h"
 #include "platform/windows/widget_ui/desktop_level.h"
 #include "platform/windows/calendar/native_calendar_window.h"
 #include "platform/windows/clock/native_clock_window.h"
@@ -6,6 +7,7 @@
 #include <objbase.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
@@ -82,7 +84,7 @@ LRESULT CALLBACK FixtureProcedure(HWND window, UINT message, WPARAM w, LPARAM l)
                          wcscmp(className, L"LumeOriginalPageWindow") == 0;
     if (manager && (message == WM_MOUSEACTIVATE ||
         (message == WM_ACTIVATE && LOWORD(w) != WA_INACTIVE)))
-        desktop_level::ManagerSelected();
+        desktop_level::ManagerSelected(window);
     // The real manager sends this notification when it is shown, activated or
     // moved. Use the same asynchronous widget path, not direct Place() calls.
     if (message == WM_ACTIVATE || message == WM_SHOWWINDOW || message == WM_WINDOWPOSCHANGED)
@@ -208,7 +210,51 @@ void Register(HINSTANCE instance, const wchar_t* name) {
           "register isolated window class");
 }
 
-void CheckLayer(const std::array<HWND, 3>& owners, HWND manager, const char* stage, bool syntheticManagerGlass) {
+// Catch a display crossing even when its glass worker fixes the order
+// before the next UI-thread sample. Observe only this fixture's display thread.
+std::atomic<unsigned> placementChecks{0}, placementInversions{0};
+LRESULT CALLBACK WatchPresentations(int code, WPARAM wp, LPARAM lp) {
+    if (code >= 0) {
+        const auto& msg = *reinterpret_cast<const CWPRETSTRUCT*>(lp);
+        if (msg.message == WM_WINDOWPOSCHANGED && msg.lParam &&
+            !(reinterpret_cast<const WINDOWPOS*>(msg.lParam)->flags & SWP_NOZORDER)) {
+            const auto input = static_cast<HWND>(GetPropW(msg.hwnd, lume::window_ids::DesktopCompanionOwnerProp));
+            if (input && IsWindowVisible(msg.hwnd)) {
+                const auto glass = static_cast<HWND>(GetPropW(input, window_layer::OwnerGlassSurfaceProp));
+                if (glass && IsWindowVisible(glass) && GetPropW(glass, lume::window_ids::GlassSurfaceOwnerProp) == input) {
+                    ++placementChecks;
+                    if (Below(msg.hwnd, glass) && IsWindowVisible(glass) &&
+                        GetPropW(input, window_layer::OwnerGlassSurfaceProp) == glass) {
+                        ++placementInversions;
+                        const auto& pos = *reinterpret_cast<const WINDOWPOS*>(msg.lParam);
+                        wchar_t insertClass[80]{};
+                        GetClassNameW(pos.hwndInsertAfter,insertClass,80);
+                        std::wcerr << L"placement inversion tick=" << GetTickCount64() << L" input=" << input
+                                   << L" display=" << msg.hwnd << L" glass=" << glass << L" flags=" << pos.flags
+                                   << L" after=" << pos.hwndInsertAfter << L" class=" << insertClass
+                                   << L" anchorInput=" << GetPropW(pos.hwndInsertAfter,lume::window_ids::GlassSurfaceOwnerProp)
+                                   << L" desktopAnchor=" << desktop_level::InDesktopLayer(pos.hwndInsertAfter)
+                                   << L" above=" << GetWindow(msg.hwnd,GW_HWNDPREV)
+                                   << L" aboveGlass=" << GetWindow(glass,GW_HWNDPREV)
+                                   << L" host=" << GetWindow(msg.hwnd,GW_OWNER) << L"/" << GetWindow(glass,GW_OWNER)
+                                   << L" pending=" << GetPropW(glass,lume::window_ids::GlassRestackPendingProp)
+                                   << L" stillReversed=" << Below(msg.hwnd,glass) << L'\n';
+                    }
+                }
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, code, wp, lp);
+}
+struct PlacementObserver {
+    HHOOK hook = nullptr;
+    ~PlacementObserver() { if (hook) UnhookWindowsHookEx(hook); }
+};
+struct Samples {
+    unsigned total=0, changing=0, reversed=0, aligned=0;
+};
+void CheckLayer(const std::array<HWND, 3>& owners, HWND manager, const char* stage, bool syntheticManagerGlass,
+                Samples* duringReconfigure=nullptr) {
     // Compare all related windows from the same Z-order enumeration. The
     // material threads can change their order independently of the UI thread.
     std::vector<HWND> fixedOrder;
@@ -233,7 +279,39 @@ void CheckLayer(const std::array<HWND, 3>& owners, HWND manager, const char* sta
     const auto ceiling = managerGlass && IsWindowVisible(managerGlass) ? managerGlass : manager;
     for (const auto owner : owners) {
         const auto glass = fixedSurface(owner);
-        if (!fixedBelow(owner, ceiling) || !fixedBelow(glass, ceiling) || !fixedBelow(glass, owner)) {
+        // The transparent input can be lower in the desktop stack. The layer
+        // that must paint above the material is its separate display window.
+        const auto visual = lume::window_ids::DisplayForInput(owner);
+        // A material change can replace and unregister a surface while EnumWindows
+        // is running. The manager ceiling applies continuously to every visible
+        // surface. Also require all pairs to be present and ordered after each change.
+        bool belowManager=fixedBelow(owner,ceiling)&&fixedBelow(visual,ceiling);
+        for(const auto candidate:fixedOrder) {
+            if(GetPropW(candidate,lume::window_ids::GlassSurfaceOwnerProp)==owner&&
+               IsWindowVisible(candidate)&&!fixedBelow(candidate,ceiling))belowManager=false;
+        }
+        const bool present=glass&&IsWindowVisible(glass);
+        const bool aligned=present&&fixedBelow(glass,visual);
+        if(duringReconfigure) {
+            ++duringReconfigure->total;
+            if(!present)++duringReconfigure->changing;
+            else if(!aligned) {
+                ++duringReconfigure->reversed;
+                std::cerr << "reversal at=" << GetTickCount64() << " slot=" << std::distance(owners.begin(),std::find(owners.begin(),owners.end(),owner))
+                          << " ranks input/display/glass=" << fixedRank(owner) << "/" << fixedRank(visual) << "/" << fixedRank(glass)
+                          << " input=" << owner << " display=" << visual << " glass=" << glass
+                          << " still_reversed=" << Below(visual,glass)
+                          << " host=" << GetWindow(visual,GW_OWNER) << "/" << GetWindow(glass,GW_OWNER)
+                          << " current=" << GetPropW(owner,window_layer::OwnerGlassSurfaceProp)
+                          << " pending=" << GetPropW(glass,lume::window_ids::GlassRestackPendingProp)
+                          << " visual_upper=" << GetWindow(visual,GW_HWNDPREV) << " glass_upper=" << GetWindow(glass,GW_HWNDPREV)
+                          << " ready=" << IsWindowVisible(visual) << "/" << IsWindowVisible(glass) << '\n';
+            }
+            else ++duringReconfigure->aligned;
+        }
+        if (!belowManager || (!duringReconfigure && !aligned)) {
+            std::cerr << "display=" << visual << " rank=" << fixedRank(visual)
+                      << " surface below display=" << fixedBelow(glass,visual) << '\n';
             std::cerr << "fixed snapshot: tick=" << GetTickCount64() << " windows=" << fixedOrder.size()
                       << " manager=" << manager << " managerRank=" << fixedRank(manager)
                       << " managerGlass=" << managerGlass << " managerGlassRank=" << fixedRank(managerGlass)
@@ -283,7 +361,7 @@ void CheckLayer(const std::array<HWND, 3>& owners, HWND manager, const char* sta
                            << L" owner=" << GetWindow(actual, GW_OWNER)
                            << L" materialOwner=" << GetPropW(actual, L"LumeGlassSurfaceOwner") << L'\n';
             }
-            throw std::runtime_error("a delayed widget or real glass surface crossed the manager");
+            throw std::runtime_error("an input, display or glass window violated the expected layer order");
         }
     }
 }
@@ -294,23 +372,33 @@ void Run() {
     window_layer::contextReader=[] {return window_layer::Context{};};
     ForegroundRestore foreground;
     const auto instance = GetModuleHandleW(nullptr);
-    Register(instance, L"LumeWidgetStressDesktopHost");
-    Register(instance, L"SHELLDLL_DefView");
     Register(instance, L"LumeOriginalPageWindow");
-    // Attach SHELLDLL_DefView before showing so FixtureProcedure's WM_SHOWWINDOW /
-    // WM_WINDOWPOSCHANGED cannot cache Explorer's real desktop host first.
-    FixtureWindow host{CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        L"LumeWidgetStressDesktopHost", L"Isolated desktop host", WS_POPUP,
-        80, 80, 1000, 680, nullptr, nullptr, instance, nullptr)};
-    Check(host.handle != nullptr, "create isolated desktop host");
-    Check(CreateWindowExW(0, L"SHELLDLL_DefView", L"", WS_CHILD | WS_VISIBLE,
-        0, 0, 1000, 680, host.handle, nullptr, instance, nullptr) != nullptr,
-        "create isolated desktop icon view");
-    ShowWindow(host.handle, SW_SHOWNOACTIVATE);
-    Check(SetWindowPos(host.handle, HWND_TOP, 0, 0, 0, 0,
-        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) != FALSE, "raise stand-in desktop host");
+    // Only the real shell process qualifies as a desktop owner for LumeGlass.
+    // The synthetic host can be raised at will, never raise or destroy Explorer.
+    const bool realHost=std::getenv("LUME_WIDGET_LAYER_EXPLORER_HOST")!=nullptr;
+    FixtureWindow fixture;
+    if(!realHost) {
+        Register(instance, L"LumeWidgetStressDesktopHost");
+        Register(instance, L"SHELLDLL_DefView");
+        // Attach SHELLDLL_DefView before showing so FixtureProcedure's WM_SHOWWINDOW /
+        // WM_WINDOWPOSCHANGED cannot cache Explorer's real desktop host first.
+        fixture.handle=CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            L"LumeWidgetStressDesktopHost", L"Isolated desktop host", WS_POPUP,
+            80, 80, 1000, 680, nullptr, nullptr, instance, nullptr);
+        Check(fixture.handle != nullptr, "create isolated desktop host");
+        Check(CreateWindowExW(0, L"SHELLDLL_DefView", L"", WS_CHILD | WS_VISIBLE,
+            0, 0, 1000, 680, fixture.handle, nullptr, instance, nullptr) != nullptr,
+            "create isolated desktop icon view");
+        ShowWindow(fixture.handle, SW_SHOWNOACTIVATE);
+        Check(SetWindowPos(fixture.handle, HWND_TOP, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) != FALSE, "raise stand-in desktop host");
+    }
     desktop_level::InvalidateHostCache();
-    Check(desktop_level::Host() == host.handle, "use only our stand-in desktop host");
+    const HWND desktop=desktop_level::Host();
+    DWORD process=0;
+    GetWindowThreadProcessId(desktop,&process);
+    Check(desktop && (realHost ? process && process!=GetCurrentProcessId() : desktop==fixture.handle),
+          "select expected desktop fixture");
 
     const lume::widget::Limits limits{340, 216, 320, 204, 720, 720};
     WidgetWindowPorts ports;
@@ -416,18 +504,34 @@ void Run() {
         clock.Stop();
     }
 
+    const auto displayThread = GetWindowThreadProcessId(lume::window_ids::DisplayForInput(owners.front()), nullptr);
+    Check(displayThread != 0, "display thread available");
+    PlacementObserver observer{SetWindowsHookExW(WH_CALLWNDPROCRET, WatchPresentations, nullptr, displayThread)};
+    Check(observer.hook != nullptr, "observe order synchronously on display thread");
     unsigned samples = 0;
+    Samples transitions;
+    ULONGLONG slowestManagerRestack = 0;
     for (unsigned cycle = 0; cycle < 24; ++cycle) {
         const HWND clicked = owners[cycle % owners.size()];
         SendMessageW(clicked, WM_MOUSEACTIVATE, reinterpret_cast<WPARAM>(clicked),
                      MAKELPARAM(HTCLIENT, WM_LBUTTONDOWN));
         SetActiveWindow(clicked);
         Check(GetActiveWindow() == clicked, "clicked fixture widget owns activation");
-        Check(WaitFor([&] {
+        const bool settled=WaitFor([&] {
             const HWND glass = Surface(clicked);
-            return Below(clicked, manager.handle) && glass && Below(glass, clicked) &&
-                   Below(glass, manager.handle);
-        }, 1000), "click keeps widget and its real glass below manager");
+            const HWND visual = lume::window_ids::DisplayForInput(clicked);
+            return Below(clicked, manager.handle) && Below(visual,manager.handle) &&
+                   Below(glass,visual) && Below(glass, manager.handle);
+        }, 1000);
+        if(!settled) {
+            const HWND visual=lume::window_ids::DisplayForInput(clicked), glass=Surface(clicked);
+            std::cerr<<"cycle="<<cycle<<" input="<<clicked<<" visual="<<visual<<" glass="<<glass
+                     <<" inputBelowManager="<<Below(clicked,manager.handle)<<" visualBelowManager="<<Below(visual,manager.handle)
+                     <<" glassBelowVisual="<<Below(glass,visual)<<" glassBelowInput="<<Below(glass,clicked)
+                     <<" visualBelowInput="<<Below(visual,clicked)<<" glassBelowManager="<<Below(glass,manager.handle)<<'\n';
+            CheckLayer(owners,manager.handle,"clicked widget layer",syntheticManagerGlass);
+        }
+        Check(settled,"click keeps widget and its real glass below manager");
         for (const auto owner : owners) {
             if (owner == clicked) continue;
             Check(Below(owner, manager.handle), "unclicked widgets retain application ceiling during selection");
@@ -448,7 +552,7 @@ void Run() {
         }
         // Host replacement/order transitions used to be covered only with
         // fake one-pixel glass. Material workers keep running throughout.
-        Check(SetWindowPos(host.handle, HWND_TOP, 0, 0, 0, 0,
+        if(!realHost)Check(SetWindowPos(fixture.handle, HWND_TOP, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) != FALSE, "raise isolated desktop host");
         if (cycle % 4 == 0) {
             ShowWindow(manager.handle, SW_HIDE);
@@ -463,6 +567,21 @@ void Run() {
         Check(GetActiveWindow() == manager.handle, "manager owns this test thread's activation");
         desktop_level::RequestAll();
         Pump();
+        if (syntheticManagerGlass) {
+            // This extra fixture, unlike the real WebView manager, intentionally
+            // raises only half a pair. Verify its own activation separately
+            // before measuring whether widget updates break that restored pair.
+            const auto raisedAt = GetTickCount64();
+            Check(WaitFor([&] {
+                const auto surface = Surface(manager.handle);
+                if (!surface || !IsWindowVisible(surface) || !Below(surface,manager.handle)) return false;
+                for (const auto owner : owners)
+                    if (!Below(owner,surface) || !Below(lume::window_ids::DisplayForInput(owner),surface) ||
+                        !Below(Surface(owner),surface)) return false;
+                return true;
+            }, 250), "synthetic manager and its own background both recover on activation");
+            slowestManagerRestack = std::max(slowestManagerRestack,GetTickCount64()-raisedAt);
+        }
 
         for (std::size_t index = 0; index < widgets.size(); ++index) {
             auto preferences = widgets[index]->Bounds();
@@ -491,39 +610,48 @@ void Run() {
         const auto deadline = GetTickCount64() + 180;
         do {
             Pump();
-            CheckLayer(owners, manager.handle, "delayed material wake after manager activation", syntheticManagerGlass);
+            CheckLayer(owners, manager.handle, "delayed material wake after manager activation", syntheticManagerGlass,&transitions);
             ++samples;
             Sleep(5);
         } while (GetTickCount64() < deadline);
+        CheckLayer(owners,manager.handle,"settled material wake",syntheticManagerGlass);
     }
+    std::cout<<"pair samples="<<transitions.total<<" aligned="<<transitions.aligned
+             <<" replacing="<<transitions.changing<<" reversed="<<transitions.reversed
+             <<" moves="<<placementChecks.load()<<" invertedMoves="<<placementInversions.load()
+             <<" extraManagerRestackMs="<<slowestManagerRestack<<'\n';
+    Check(transitions.total && transitions.aligned && !transitions.reversed &&
+          !placementInversions.load(), "glass never crosses the visible display during placement or material replacement");
     // Desktop activation must restack even when no widget was selected and
     // Explorer raised an already-visible host (there is no SHOW event).
-    desktop_level::ManagerSelected();
+    desktop_level::ManagerSelected(manager.handle);
     Pump();
-    Check(SetWindowPos(host.handle, HWND_TOP, 0, 0, 0, 0,
+    if(!realHost)Check(SetWindowPos(fixture.handle, HWND_TOP, 0, 0, 0, 0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) != FALSE, "raise active desktop without showing again");
-    desktop_level::Watcher::ForegroundChanged(host.handle);
+    desktop_level::Watcher::ForegroundChanged(desktop);
     Check(WaitFor([&] {
         for (const auto owner : owners)
-            if (!Below(host.handle, owner) || !Below(host.handle, Surface(owner))) return false;
+            if (!Below(desktop, owner) || !Below(desktop, Surface(owner))) return false;
         return true;
     }, 2000), "Show Desktop restores every widget and real glass above desktop");
     performance.Stop();
-    desktop_level::Watcher::ForegroundChanged(host.handle);
+    desktop_level::Watcher::ForegroundChanged(desktop);
     Pump();
     Check(!performance.Handle(), "desktop recovery does not reopen a stopped widget");
     SetForegroundWindow(manager.handle);
     desktop_level::Watcher::ForegroundChanged(manager.handle);
-    desktop_level::ManagerSelected();
+    desktop_level::ManagerSelected(manager.handle);
     SetWindowPos(manager.handle, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     Check(WaitFor([&] { return Below(weather.Handle(), manager.handle) &&
         Below(Surface(weather.Handle()), manager.handle) && Below(calendar.Handle(), manager.handle); }, 2000),
         "returning to manager restores widget and glass ceiling");
+    Check(placementInversions.load()==0,"glass stays behind its visible display on desktop and manager activation");
     watcher.Stop();
     if (syntheticManagerGlass) managerMaterial.Detach();
     calendar.Stop();
     weatherTooltip.Stop();
     for (auto* widget : widgets) widget->Stop();
+    Check(placementInversions.load()==0,"shutdown keeps retiring glass below the remaining widgets");
     window_layer::contextReader={};
     std::cout << "real widget/glass layer stress passed: 24 transitions, " << samples
               << " asynchronous samples\n";

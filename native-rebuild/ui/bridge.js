@@ -8,6 +8,7 @@ import {
 } from "./settings-account-protocol.js";
 import {validMusicDesktopCommand,validMusicDesktopMessage} from './music-desktop.js';
 import {validDockBounce,validDockState,validDockSummonMode,validDockSummonShortcut} from './dock.js';
+import {encodeDockCategoryCommand} from './dock-categories.js';
 import {validIslandState,validIslandSizePercent} from './dynamic-island.js';
 import {validIslandNotificationCommand,validIslandNotificationState} from './island-notifications-protocol.js';
 import {validExpandedLayout} from './expanded-widgets.js';
@@ -429,6 +430,16 @@ export function createBridge(webview = globalThis.window?.chrome?.webview) {
     },
     send(...parts) {
       const [kind, action, value] = parts;
+      if(kind==="dock"&&action==="category") {
+        const encoded=encodeDockCategoryCommand(parts.slice(2));
+        if(!encoded||typeof webview?.postMessage!=="function") return false;
+        try {
+          webview.postMessage(["v1",...encoded].join("|"));
+          return true;
+        } catch {
+          return false;
+        }
+      }
       if(kind==="organizer"&&action==="rename"&&parts.length===4) {
         const title=typeof parts[3]==="string"?parts[3].trim():"";
         if(!organizerCollectionId(value)||!title||title.length>2*organizerMaxTitleLength||
@@ -465,7 +476,7 @@ export function createBridge(webview = globalThis.window?.chrome?.webview) {
             (action==='material' && ['none','liquid-glass','frosted-glass','acrylic'].includes(value)))))) ||
         (kind === "ready" && parts.length === 1) ||
         (kind === 'dock' && ((parts.length===2 && action==='reset') ||
-          (parts.length===3 && ((['enabled','reflection','showRunning','runningPreview','showStartMenu','launchpadEnabled','systemTray','showNotificationArea','nativeSystemPanel','nativeSystemTray','embedTrayInControlCenter','showStatusNetwork','showStatusVolume','showStatusBattery','showImeIndicator','showClock','topmost','summonEnabled','summonCapture'].includes(action) && typeof value==='boolean') ||
+          (parts.length===3 && ((['enabled','reflection','showRunning','runningPreview','showStartMenu','launchpadEnabled','categoriesEnabled','systemTray','showNotificationArea','nativeSystemPanel','nativeSystemTray','embedTrayInControlCenter','minimizeAnimation','minimizeToDock','showStatusCapsule','showStatusUsage','showStatusNetwork','showStatusVolume','showStatusBattery','showStatusBatteryPercent','showImeIndicator','showImeBadge','showTrayBadge','showClock','showStatusDate','showClockBadge','topmost','summonEnabled','summonCapture'].includes(action) && typeof value==='boolean') ||
             (action==='startMenuAction' && ['smooth','launchpad','windows'].includes(value)) ||
             (action==='bounce' && validDockBounce(value)) ||
             (action==='screen' && integerIn(value,0,64)) ||

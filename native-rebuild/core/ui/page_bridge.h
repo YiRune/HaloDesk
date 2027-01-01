@@ -245,6 +245,16 @@ enum class PageCommand {
     DockEmbedTrayInControlCenterOn, DockEmbedTrayInControlCenterOff,
     IslandSizePercentFirst, IslandSizePercentLast = IslandSizePercentFirst + 75,
     IslandGlowAurora, IslandGlowSubtle, IslandGlowNone,
+    DockCategoriesOn, DockCategoriesOff,
+    DockStatusCapsuleOn, DockStatusCapsuleOff,
+    DockStatusUsageOn, DockStatusUsageOff,
+    DockStatusDateOn, DockStatusDateOff,
+    DockStatusBatteryPercentOn, DockStatusBatteryPercentOff,
+    DockImeBadgeOn, DockImeBadgeOff,
+    DockTrayBadgeOn, DockTrayBadgeOff,
+    DockClockBadgeOn, DockClockBadgeOff,
+    DockMinimizeAnimationOn, DockMinimizeAnimationOff,
+    DockMinimizeToDockOn, DockMinimizeToDockOff,
 };
 
 // Only the exact, versioned page protocol is accepted; no normalization.
@@ -252,6 +262,15 @@ PageCommand ParsePageCommand(std::wstring_view message) noexcept;
 
 // WebView JSON must be a canonical, unescaped JSON string with no surrounding whitespace.
 PageCommand ParsePageJson(std::wstring_view json) noexcept;
+
+struct DockCategoryCommand {
+    enum class Action { Create, Rename, Delete, Up, Down, Edit, Add, Remove };
+    Action action = Action::Edit;
+    std::string id, title, token;
+};
+// Page messages never carry filesystem paths. Member tokens are issued by the
+// current Dock session when the user opens a specific category editor.
+std::optional<DockCategoryCommand> ParseDockCategoryJson(std::wstring_view json) noexcept;
 
 struct OrganizerRenamePageCommand {
     std::string collectionId;

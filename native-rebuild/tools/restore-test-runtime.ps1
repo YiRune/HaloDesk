@@ -33,6 +33,8 @@ function Test-InstalledFilePath([string]$Relative) {
 $manifest = Get-Content -LiteralPath (Join-Path $src 'generated\ui_integrity_manifest.h') -Raw -Encoding UTF8
 $integrity = [regex]::Match($manifest,'UiIntegrityId\[\]\s*=\s*"([0-9a-f]{64})"').Groups[1].Value
 if (-not $integrity) { throw 'Missing UI integrity id' }
+. "$PSScriptRoot\test-runtime-ui-files.ps1"
+$uiAssets = @{}
 $stamp = 'ui-integrity.stamp'
 $files = [ordered]@{}
 foreach ($leaf in @('HaloDesk.exe','HaloDeskIconHost.exe','LumeGlass.dll','LumeGlass.NOTICE','WebView2Loader.dll')) {
@@ -54,6 +56,7 @@ foreach ($dir in @('ui','ui-recovery')) {
             if ((Get-ProductHash $path) -ne $m.Groups[3].Value) {throw "Protected file differs $name"}
             continue
         }
+        $uiAssets[$relative] = $m.Groups[3].Value
         $files[$relative] = $source
     }
     $files["$dir\payload-manifest.txt"] = Join-Path $src 'ui\payload-manifest.txt'
@@ -74,12 +77,64 @@ $toWrite = @()
 foreach ($relative in @($files.Keys) + @($stamp)) {
     if ($relative -match '\.json(\.|$)') {throw "Protected $relative"}
     $path = Test-InstalledFilePath $relative
+    if (!(Test-Path -LiteralPath $path)) {
+        # Permit new, hash-verified UI resources only. Executables, manifests,
+        # protected JSON and the integrity stamp retain the original checks.
+        $null = Get-HaloUiAssetPath $dst $relative $uiAssets
+        $oldHashes[$relative] = $null
+        $toWrite += $relative
+        continue
+    }
     $oldHashes[$relative] = Get-ProductHash $path
     if ($relative -eq $stamp) {
         if ((Get-Content -LiteralPath $path -Raw).Trim() -ne $integrity) { $toWrite += $relative }
     } elseif ($oldHashes[$relative] -ne (Get-ProductHash $files[$relative])) {$toWrite += $relative}
 }
 . "$PSScriptRoot\test-runtime-shutdown.ps1"
+function Test-SharingViolation([Exception]$Exception) {
+    $current = $Exception
+    while ($current -and $current -isnot [IO.IOException] -and $current.InnerException) {
+        $current = $current.InnerException
+    }
+    if ($current -isnot [IO.IOException]) { return $false }
+    $code = $current.HResult -band 0xFFFF
+    return $code -eq 32 -or $code -eq 33
+}
+function Wait-InstalledFilesUnlocked {
+    param(
+        [Parameter(Mandatory)][string[]]$Paths,
+        [Parameter(Mandatory)][string]$Directory,
+        [int]$TimeoutMs = 15000,
+        [int]$PollMs = 100,
+        [scriptblock]$CheckOwners = { Get-TestRuntimeOwners $Directory }
+    )
+    $existing = @($Paths | Where-Object { $_ -and (Test-Path -LiteralPath $_) })
+    if (!$existing.Count) { return }
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    foreach ($path in $existing) {
+        while ($true) {
+            $owners = @(& $CheckOwners)
+            if ($owners.Count) {
+                $detail = ($owners | ForEach-Object { "$($_.Path) (PID=$($_.Id))" }) -join ', '
+                throw "Runtime process active under ${Directory}: $detail. Aborting replacement."
+            }
+            $stream = $null
+            try {
+                $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+                break
+            } catch {
+                if (!(Test-SharingViolation $_.Exception)) { throw }
+                if ($timer.ElapsedMilliseconds -ge $TimeoutMs) {
+                    throw "File remained locked after ${TimeoutMs}ms: $path ($($_.Exception.Message)). Aborting replacement."
+                }
+                $remainingMs = [int][Math]::Max(1, $TimeoutMs - $timer.ElapsedMilliseconds)
+                Start-Sleep -Milliseconds ([Math]::Min($PollMs, $remainingMs))
+            } finally {
+                if ($null -ne $stream) { $stream.Dispose() }
+            }
+        }
+    }
+}
 function Get-InstalledShell {
     Get-TestRuntimeOwners $dst | Where-Object Path -eq $main
 }
@@ -104,7 +159,12 @@ $backup = Join-Path $root ('build-artifacts\red\deployment-'+(Get-Date -Format y
 [void](New-Item -ItemType Directory -Path $backup)
 Write-Output "Backup=$backup"
 # Preserve only files that are about to change, outside the live installation.
+$additions = @($toWrite | Where-Object { $null -eq $oldHashes[$_] })
+if ($additions.Count) {
+    $additions | Set-Content -LiteralPath (Join-Path $backup 'new-ui-assets.txt') -Encoding UTF8
+}
 foreach ($relative in $toWrite) {
+    if ($null -eq $oldHashes[$relative]) {continue}
     $saved = Join-Path $backup $relative
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($saved))
     Copy-Item -LiteralPath (Test-InstalledFilePath $relative) -Destination $saved
@@ -116,8 +176,15 @@ $stopped = $false
 try {
     Stop-TestRuntimeGracefully -Directory $dst
     $stopped = $true
+    $existingToWrite = @($toWrite | Where-Object { $null -ne $oldHashes[$_] } | ForEach-Object { Test-InstalledFilePath $_ })
+    Wait-InstalledFilesUnlocked -Paths $existingToWrite -Directory $dst
     foreach ($relative in $toWrite) {
         $path = Test-InstalledFilePath $relative
+        if ($null -eq $oldHashes[$relative]) {
+            Add-HaloUiAsset $dst $relative $uiAssets $files[$relative]
+            $edited.Add($relative)
+            continue
+        }
         if ((Get-ProductHash $path) -ne $oldHashes[$relative]) {throw "Product changed since backup $relative"}
         $edited.Add($relative)
         if ($relative -eq $stamp) {
@@ -134,14 +201,38 @@ try {
     Write-Output "Applied and verified $($edited.Count) changes"
 } catch {
     $failure = $_
-    if ($stopped) { Stop-TestRuntimeGracefully -Directory $dst }
+    $dirtyRollback = [Collections.Generic.List[string]]::new()
     foreach ($relative in $edited) {
+        if ($null -eq $oldHashes[$relative]) {continue}
         $path = Test-InstalledFilePath $relative
-        if (-not (Test-Path -LiteralPath $path) -or (Get-ProductHash $path) -ne $oldHashes[$relative]) {
-            Copy-Item -LiteralPath (Join-Path $backup $relative) -Destination $path -Force
-            if ((Get-ProductHash $path) -ne $oldHashes[$relative]) {throw "Rollback failed $relative"}
+        if (-not (Test-Path -LiteralPath $path)) {
+            $dirtyRollback.Add($relative)
+            continue
+        }
+        try {
+            if ((Get-ProductHash $path) -ne $oldHashes[$relative]) { $dirtyRollback.Add($relative) }
+        } catch {
+            if (!(Test-SharingViolation $_.Exception)) { throw }
+            $dirtyRollback.Add($relative)
         }
     }
+    if ($stopped -and $dirtyRollback.Count) {
+        Stop-TestRuntimeGracefully -Directory $dst
+        $rollbackPaths = @($dirtyRollback | ForEach-Object { Test-InstalledFilePath $_ })
+        Wait-InstalledFilesUnlocked -Paths $rollbackPaths -Directory $dst
+    }
+    foreach ($relative in $dirtyRollback) {
+        $path = Test-InstalledFilePath $relative
+        Copy-Item -LiteralPath (Join-Path $backup $relative) -Destination $path -Force
+        if ((Get-ProductHash $path) -ne $oldHashes[$relative]) {throw "Rollback failed $relative"}
+    }
+    $conflicts = [Collections.Generic.List[string]]::new()
+    foreach ($relative in $additions) {
+        if (!$edited.Contains($relative)) {continue}
+        try { Undo-HaloUiAsset $dst $relative $uiAssets }
+        catch { $conflicts.Add($_.Exception.Message) }
+    }
     if ($wasRunning -and -not (Get-InstalledShell)) {Start-InstalledShell}
+    if ($conflicts.Count) {throw "$($failure.Exception.Message). Rollback warnings: $($conflicts -join ', ')"}
     throw $failure
 }

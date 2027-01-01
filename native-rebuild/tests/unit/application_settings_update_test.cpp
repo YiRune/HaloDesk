@@ -13,7 +13,7 @@ void Check(bool ok, const char* reason) {
 }
 }
 int main(int argc, char** argv) {
-    Check(std::string(CurrentVersion) == "2.5.2", "workspace identifies the 2.5.2 release");
+    Check(std::string(CurrentVersion) == "2.6.0", "workspace identifies the 2.6.0 release");
     Check(CompareVersions(CurrentVersion, "2.1.1") == 1, "current release supersedes earlier versions");
     Check(CompareVersions("1.0.3.2", "1.0.2.1") == 1, "release is newer than the accepted baseline");
     Check(CompareVersions("1.0.3.2", "1.0.3") == 1, "fourth version segment identifies the patch release");
@@ -25,10 +25,10 @@ int main(int argc, char** argv) {
         Check(!CompareVersions(bad, CurrentVersion), "reject malformed or overflowing versions");
 
     // GitHub Releases API format (current & newer with native sha256 digest)
-    const std::string ghCurrent = R"({"tag_name":"v2.5.2","assets":[]})";
-    Check(EvaluateManifest(ghCurrent, "2.5.2").update.status == "current", "GitHub release matching current version is current");
-    const std::string ghNew = R"({"tag_name":"v2.5.2","assets":[{"name":"HaloDesk-Setup-2.5.2.exe","size":30000000,"digest":"sha256:)" +
-        std::string(64, 'b') + R"(","browser_download_url":"https://github.com/YiRune/HaloDesk/releases/download/v2.5.2/HaloDesk-Setup-2.5.2.exe"}]})";
+    const std::string ghCurrent = R"({"tag_name":"v2.6.0","assets":[]})";
+    Check(EvaluateManifest(ghCurrent, "2.6.0").update.status == "current", "GitHub release matching current version is current");
+    const std::string ghNew = R"({"tag_name":"v2.6.0","assets":[{"name":"HaloDesk-Setup-2.6.0.exe","size":30000000,"digest":"sha256:)" +
+        std::string(64, 'b') + R"(","browser_download_url":"https://github.com/YiRune/HaloDesk/releases/download/v2.6.0/HaloDesk-Setup-2.6.0.exe"}]})";
     const auto ghRelease = EvaluateManifest(ghNew, "2.1.1");
     Check(ghRelease.update.status == "available" && ghRelease.update.version == CurrentVersion &&
           ghRelease.error.empty() && ghRelease.installer.size == 30000000 &&
@@ -36,8 +36,8 @@ int main(int argc, char** argv) {
           "GitHub release with native digest produces a verified update descriptor");
 
     // Static manifest format
-    Check(EvaluateManifest(R"({"version":"2.5.2"})").update.status == "current", "current native version does not require an installer");
-    Check(EvaluateManifest(R"({"version":"2.5.2","downloadUrl":"https://github.com/YiRune/HaloDesk/releases/download/v2.5.2/HaloDesk-Setup-2.5.2.exe"})", "2.1.1").update.status == "incompatible",
+    Check(EvaluateManifest(R"({"version":"2.6.0"})").update.status == "current", "current native version does not require an installer");
+    Check(EvaluateManifest(R"({"version":"2.6.0","downloadUrl":"https://github.com/YiRune/HaloDesk/releases/download/v2.6.0/HaloDesk-Setup-2.6.0.exe"})", "2.1.1").update.status == "incompatible",
           "static manifest without explicit native identity is blocked");
     const std::string valid = R"({"version":"1.0.4","runtime":"native-win32","channel":"standalone","downloadUrl":"https://github.com/YiRune/HaloDesk/releases/download/v1.0.4/HaloDesk-Setup-1.0.4.exe","sha256":")" +
         std::string(64, 'a') + R"(","size":1024})";
@@ -99,22 +99,22 @@ int main(int argc, char** argv) {
 
     // Exact updates.json schema emitted by build-installer.ps1
     const std::string emittedSha = "c6199cb3173581d906c830f30a466a52982fd22eb56ad1174ae57f255c8717b0";
-    const std::string emittedUrl = "https://github.com/YiRune/HaloDesk/releases/download/v2.5.2/HaloDesk-Setup-2.5.2.exe";
+    const std::string emittedUrl = "https://github.com/YiRune/HaloDesk/releases/download/v2.6.0/HaloDesk-Setup-2.6.0.exe";
     const std::string emittedJson =
         "{\n"
-        "  \"version\": \"2.5.2\",\n"
+        "  \"version\": \"2.6.0\",\n"
         "  \"runtime\": \"native-win32\",\n"
         "  \"channel\": \"standalone\",\n"
         "  \"downloadUrl\": \"" + emittedUrl + "\",\n"
         "  \"sha256\": \"" + emittedSha + "\",\n"
         "  \"size\": 30456559\n"
         "}\n";
-    const auto emittedAvail = EvaluateManifest(emittedJson, "2.5.1");
-    Check(emittedAvail.update.status == "available" && emittedAvail.update.version == "2.5.2" &&
+    const auto emittedAvail = EvaluateManifest(emittedJson, "2.5.2");
+    Check(emittedAvail.update.status == "available" && emittedAvail.update.version == "2.6.0" &&
           emittedAvail.error.empty() && emittedAvail.installer.url == emittedUrl &&
           emittedAvail.installer.sha256 == emittedSha && emittedAvail.installer.size == 30456559,
           "updates.json emitted by build-installer.ps1 produces exact available descriptor");
-    Check(EvaluateManifest(emittedJson, "2.5.2").update.status == "current",
+    Check(EvaluateManifest(emittedJson, "2.6.0").update.status == "current",
           "updates.json matching current version returns current");
 
     const auto sizeField = valid.find("\"size\":1024");

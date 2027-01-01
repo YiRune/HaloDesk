@@ -63,7 +63,9 @@ struct Probe {
         }
         if(!latest.is_object())return;
         const bool settled=!latest.value("applying",true)&&latest.value("error","unknown").empty();
-        if(stage==0&&app->ManagerReady()&&settled&&latest.value("enabled",false)&&
+        // Transparency-off and the final hide-off ACK have identical toggle values.
+        // Wait for the actual full-hide cycle before asserting restoration.
+        if(stage==0&&app->ManagerReady()&&settled&&fixture->observedFullHide&&latest.value("enabled",false)&&
            latest.value("running",false)&&!latest.value("transparentTaskbar",true)&&!latest.value("autoHideTaskbar",true)) {
             Check(observedApplying&&observedActive,"page sees asynchronous application and running acknowledgement");
             Check(!fixture->core&&!fixture->hidden&&fixture->observedFullHide&&!fixture->fullyHidden,
@@ -100,13 +102,18 @@ int main() {
     options.onMessage=[&](const auto& message){probe.Message(message);};
     options.readyScript=LR"JS((()=>{
       let mode=null,step=0;
+      const returned=new WeakSet();
       const act=()=>{
         const closeWhatsNew=document.querySelector('.hd-whats-new-backdrop[role="dialog"] [data-whats-new-close]');
         if(closeWhatsNew){closeWhatsNew.click();return;}
         // A queued native navigation can replace the overview before the toggle ACK.
         if(step<2){
           const enabled=document.querySelector('.hd-card [data-action="taskbar-toggle"]');
-          if(!enabled){document.querySelector('[data-action="back"]')?.click();return;}
+          if(!enabled){
+            const back=document.querySelector('[data-action="back"]');
+            if(back&&!returned.has(back)){returned.add(back);back.click();}
+            return;
+          }
           if(enabled.disabled||enabled.getAttribute('aria-disabled')==='true')return;
           const checked=enabled.getAttribute('aria-checked');
           if(step===0){
@@ -119,20 +126,24 @@ int main() {
         if(mode==='disable')return;
         const transparency=document.querySelector('[data-action="taskbar-transparent"]');
         const autoHide=document.querySelector('[data-action="taskbar-autoHide"]');
-        if(step===2&&transparency&&!transparency.disabled){step++;transparency.click();return;}
-        if(step===3&&autoHide&&!autoHide.disabled&&autoHide.getAttribute('aria-disabled')!=='true'){step++;autoHide.click();return;}
+        const ready=el=>el&&!el.disabled&&el.getAttribute('aria-disabled')!=='true';
+        const checked=(el,value)=>ready(el)&&el.getAttribute('aria-checked')===String(value);
+        if(step===2&&checked(transparency,true)){step++;transparency.click();return;}
+        if(step===3&&checked(transparency,false)&&checked(autoHide,false)){step++;autoHide.click();return;}
         const behavior=document.querySelector('#taskbar-hide-behavior');
-        if((step===4||step===5)&&behavior&&!behavior.disabled&&behavior.getAttribute('aria-disabled')!=='true'){
+        const chosen=document.querySelector('[data-select-owner="taskbar-hide-behavior"][aria-selected="true"]')?.dataset.selectValue;
+        if((step===4||step===5)&&checked(autoHide,true)&&ready(behavior)&&
+           chosen===(step===4?'auto-hide':'fully-hidden')){
           const value=step===4?'fully-hidden':'auto-hide';step++;
           behavior.click();
           document.querySelector(`[data-select-owner="taskbar-hide-behavior"][data-select-value="${value}"]`).click();return;
         }
-        if(step===6&&autoHide&&!autoHide.disabled&&autoHide.getAttribute('aria-disabled')!=='true'){step++;autoHide.click();}
+        if(step===6&&checked(autoHide,true)&&ready(behavior)&&chosen==='auto-hide'){step++;autoHide.click();}
       };
-      const observer=new MutationObserver(act);
-      observer.observe(document.querySelector('#content'),{subtree:true,childList:true,attributes:true});
-      observer.observe(document.body,{childList:true});
-      act();window.addEventListener('beforeunload',()=>observer.disconnect(),{once:true});
+      // Navigation is asynchronous. Re-entering via MutationObserver during
+      // the transition can repeatedly click Back before WebView paints.
+      const timer=setInterval(act,40);
+      window.addEventListener('beforeunload',()=>clearInterval(timer),{once:true});
     })();)JS";
     shell::DesktopApplication app(GetModuleHandleW(nullptr),std::move(options));
     probe.app=&app;probe.deadline=GetTickCount64()+40000;active=&probe;

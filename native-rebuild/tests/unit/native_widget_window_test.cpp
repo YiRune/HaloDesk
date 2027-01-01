@@ -963,11 +963,17 @@ int main(int argc,char** argv){
                "all shared widgets participate in the shared snap protocol");
         RECT neighbor{},moving{};GetWindowRect(second.Handle(),&neighbor);GetWindowRect(first.Handle(),&moving);
         const auto width=moving.right-moving.left,height=moving.bottom-moving.top;
-        moving={neighbor.left-width-7,neighbor.top,neighbor.left-7,neighbor.top+height};
+        const auto snapDpi=GetDpiForWindow(first.Handle());
+        const int snapGap=MulDiv(8,static_cast<int>(snapDpi),96);
+        moving={neighbor.left-width-snapGap+1,neighbor.top,neighbor.left-snapGap+1,neighbor.top+height};
         widget_snap::BeginInteraction(first.Handle());
         SendMessageW(first.Handle(),WM_MOVING,0,reinterpret_cast<LPARAM>(&moving));
-        Expect(moving.right==neighbor.left-8&&moving.top==neighbor.top,
-               "shared widgets actively snap to neighbors using the original eight pixel gap");
+        if(moving.right!=neighbor.left-snapGap||moving.top!=neighbor.top)
+            std::cerr<<"snap DPI="<<snapDpi<<" expected gap="<<snapGap<<" actual gap="<<neighbor.left-moving.right
+                     <<" top delta="<<moving.top-neighbor.top<<" neighbor left="<<neighbor.left
+                     <<" width="<<width<<" visible="<<IsWindowVisible(second.Handle())<<'\n';
+        Expect(moving.right==neighbor.left-snapGap&&moving.top==neighbor.top,
+               "shared widgets actively snap to neighbors with an eight DIP gap");
         MSG pending{};
         while(PeekMessageW(&pending,nullptr,0,0,PM_REMOVE)){TranslateMessage(&pending);DispatchMessageW(&pending);}
         Expect(GetPropW(first.Handle(),widget_snap::ActiveEdges)&&GetPropW(second.Handle(),widget_snap::ActiveEdges),

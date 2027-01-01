@@ -20,6 +20,7 @@ import {
 } from "./pages.js";
 import {updateClockPreview} from './clock.js';
 import {mountDockSummonShortcut,syncDockControls} from './dock.js';
+import {mountDockCategories} from './dock-categories.js';
 import {islandStatus,syncIslandControls,validIslandHoverDelay,previewIslandHoverDelay} from './dynamic-island.js';
 import {createComponentSettingsController} from './component-settings.js';
 import {createComponentSettingsCommands} from './component-settings-commands.js';
@@ -147,11 +148,18 @@ const dockSummonShortcut = mountDockSummonShortcut(content, {
   onShortcut: code => request('dock', 'summonShortcut', code),
   onCaptureChange: active => bridge.send('dock', 'summonCapture', active),
 });
+const dockCategories = mountDockCategories(content, {
+  getState: () => state,
+  onCommand: (op, ...args) => request('dock', 'category', op, ...args),
+});
 const componentSettings = createComponentSettingsController({
   root: content,
   showNotice,
   afterSync: (scope) => {
-    if (scope === 'dock' || scope === 'all') dockSummonShortcut.sync();
+    if (scope === 'dock' || scope === 'all') {
+      dockSummonShortcut.sync();
+      dockCategories.sync();
+    }
     unmountChoice.refresh();
   },
 });
@@ -632,6 +640,7 @@ window.addEventListener("beforeunload", () => {
   unmountChoice();
   unmountRanges();
   dockSummonShortcut.dispose();
+  dockCategories.dispose();
   clockTimer.dispose();
   theme.dispose();
   applicationSettings.dispose();

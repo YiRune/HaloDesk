@@ -1,12 +1,12 @@
 #include "todo_test_support.h"
+#include "unique_test_directory.h"
 #include "platform/windows/local_settings_file_store.h"
 #include <windows.h>
 #include <filesystem>
 using namespace lume::todo;
 using namespace todo_test;
 int main() {
-    const auto root = std::filesystem::u8path(TODO_TEST_ARTIFACT_ROOT) /
-                      std::to_wstring(GetCurrentProcessId()) / L"\u65e5\u7a0b\U0001f600";
+    const auto root = UniqueTestDirectory(std::filesystem::u8path(TODO_TEST_ARTIFACT_ROOT)) / L"\u65e5\u7a0b\U0001f600";
     std::filesystem::create_directories(root / "local");
     const auto base = root.u8string(), path = (root / "local" / "todo-data.json").u8string();
     lume::platform::windows::LocalSettingsFileStore files;

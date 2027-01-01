@@ -97,7 +97,8 @@ struct Probe {
                 " clockSaved="<<clockSaveConfirmed<<" performanceSaved="<<performanceSaveConfirmed<<
                 " fiveLayout="<<layoutConfirmed<<" clockStyle="<<clockStyleConfirmed<<" progressSaved="<<progressStyleSaved<<
                 " digitalSaved="<<digitalStyleSaved<<" dateSaved="<<dateStyleSaved<<" previews="<<previews<<
-                " ready="<<ready<<" stage="<<stage<<" allScreens="<<allScreenChecks<<" singleScreen="<<singleScreenChecks<<
+                " visibility="<<visibilityConfirmed<<" animation="<<animationConfirmed<<" violet="<<violetStyleSaved<<
+                " almanac="<<almanacStyleSaved<<" ready="<<ready<<" stage="<<stage<<" allScreens="<<allScreenChecks<<" singleScreen="<<singleScreenChecks<<
                 " expansionRound="<<expansionRound<<'\n';
             Check(false,"real manager lifecycle deadline");app->Exit();return;
         }
@@ -266,20 +267,22 @@ int main(){
             }
           }
         }
+        // The layer selector now lives next to the picker on the Home page.
+        // Wait for the selected option, independent of the display language.
         if(material&&shape&&picker&&!layer){
-          section.querySelector('[data-tab="settings"]').click();return;
-        }
-        const displayLayer=section.querySelector('#dynamicIsland-layer');
-        if(displayLayer&&!layer){
-          if(displayLayer.disabled||displayLayer.getAttribute('aria-disabled')==='true')return;
-          if(!displayLayer.textContent.includes('应用上方')){
-            displayLayer.click();section.querySelector('[data-select-owner="dynamicIsland-layer"][data-select-value="above"]').click();return;
+          const displayLayer=section.querySelector('#dynamicIsland-layer');
+          const above=section.querySelector('[data-select-owner="dynamicIsland-layer"][data-select-value="above"]');
+          if(!displayLayer||!above||displayLayer.disabled||displayLayer.getAttribute('aria-disabled')==='true')return;
+          if(above.getAttribute('aria-selected')!=='true'){
+            if(displayLayer.getAttribute('aria-expanded')!=='true')displayLayer.click();
+            above.click();return;
           }
           layer=true;
+          section.querySelector('[data-tab="settings"]').click();
         }
-        if(layer&&displayLayer)section.querySelector('[data-tab="home"]').click();
       };
-      const observer=new MutationObserver(act);observer.observe(document.querySelector('#content'),{subtree:true,attributes:true,childList:true});observer.observe(document.body,{childList:true});act();
+      // Allow the page to finish its asynchronous tab change before acting again.
+      setInterval(act,40);act();
       window.addEventListener('beforeunload',()=>observer.disconnect(),{once:true});
     })();)JS";
     shell::DesktopApplication app(GetModuleHandleW(nullptr),std::move(options));

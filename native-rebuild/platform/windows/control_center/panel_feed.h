@@ -26,6 +26,9 @@ class PanelFeed {
 public:
     std::vector<std::wstring> TakeResetCaptions();
     bool RefreshCountdowns();
+    // Publish one completed account query on the Dock thread. CLI data only
+    // supplies Antigravity when that provider is absent from the Orca result.
+    void UpdateAccounts(std::vector<UsageWindow> orca, std::vector<UsageWindow> cli);
     void Poll(HWND owner, UINT message, bool refresh = false);
     void Dispatch(UINT_PTR generation);
     void Stop();

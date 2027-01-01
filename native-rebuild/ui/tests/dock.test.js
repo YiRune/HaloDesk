@@ -90,7 +90,7 @@ test('dock state reducer tracks saving, results and errors',()=>{
   let state=reduce(initialState(),{type:'request',scope:'dock',key:'enabled',value:true});
   assert.equal(state.dockStatus,'saving');
   state=reduce(state,{type:'host',message:snapshot({enabled:true,running:true,pinned:2,result:'applied',saved:true,loadStatus:'loaded'})});
-  assert.equal(state.dockStatus,'saved');assert.deepEqual(state.dock,{screen:1,screenCount:1,enabled:true,running:true,material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,showRunning:true,runningPreview:false,showStartMenu:true,startMenuAction:'smooth',bounce:1,launchpadEnabled:true,edge:'bottom',systemTray:false,showNotificationArea:true,nativeSystemPanel:false,nativeSystemTray:false,embedTrayInControlCenter:true,showStatusNetwork:true,showStatusVolume:true,showStatusBattery:true,showImeIndicator:true,showClock:true,topmost:false,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,iconScale:100,position:50,positionMode:'center',positionOffset:0,bottomOffset:0,iconSpacing:10,launchpadScale:100,launchpadIconScale:100,launchpadTheme:'dark',pinned:2,added:0});
+  assert.equal(state.dockStatus,'saved');assert.deepEqual(state.dock,{screen:1,screenCount:1,enabled:true,running:true,material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,showRunning:true,runningPreview:false,showStartMenu:true,startMenuAction:'smooth',bounce:1,launchpadEnabled:true,categoriesEnabled:false,categories:[],edge:'bottom',systemTray:false,showNotificationArea:true,nativeSystemPanel:false,nativeSystemTray:false,embedTrayInControlCenter:true,minimizeToDock:true,showStatusCapsule:true,showStatusUsage:true,showStatusNetwork:true,showStatusVolume:true,showStatusBattery:true,showStatusBatteryPercent:true,showImeIndicator:true,showImeBadge:true,showTrayBadge:true,showClock:true,showStatusDate:true,showClockBadge:true,topmost:false,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,iconScale:100,position:50,positionMode:'center',positionOffset:0,bottomOffset:0,iconSpacing:10,launchpadScale:100,launchpadIconScale:100,launchpadTheme:'dark',pinned:2,added:0});
   state=reduce(state,{type:'host',message:snapshot({error:'limit'})});
   assert.equal(state.dockStatus,'error');assert.match(dockStatus(state),/上限/);
   assert.equal(reduce(initialState(),{type:'unavailable',scope:'all'}).dockStatus,'unavailable');
@@ -539,5 +539,114 @@ test('embedded tray defaults on and available only with both Smooth providers',(
         assert.equal(hint.includes(' hidden'),!embedActive);
       }
     }
+  } finally {setLanguage('zh-CN');}
+});
+
+test('native minimize routing is independent of the Windows setting and fails closed on old hosts',()=>{
+  const sent=[],bridge=createBridge({postMessage:value=>sent.push(value)});
+  for(const action of ['minimizeAnimation','minimizeToDock']){
+    assert.equal(validHostMessage(snapshot({[action]:true})),true);
+    assert.equal(validDockState(snapshot({[action]:1})),false);
+    assert.equal(bridge.send('dock',action,true),true);
+    assert.equal(bridge.send('dock',action,false),true);
+    assert.equal(bridge.send('dock',action,'yes'),false);
+    assert.equal(bridge.send('dock',action,true,false),false);
+  }
+  assert.deepEqual(sent,['v1|dock|minimizeAnimation|true','v1|dock|minimizeAnimation|false',
+    'v1|dock|minimizeToDock|true','v1|dock|minimizeToDock|false']);
+  const button=(fields,action)=>{
+    const view=reduce(initialState(),{type:'host',message:snapshot(fields)});
+    const html=dockPage(view,'settings');
+    return html.match(new RegExp(`<button[^>]*data-action="${action}"[^>]*>`))?.[0]??'';
+  };
+  assert.match(button({},'minimizeAnimation'),/ disabled/);
+  assert.match(button({},'minimizeToDock'),/ disabled/);
+  assert.match(button({minimizeAnimation:false},'minimizeToDock'),/ disabled/);
+  assert.doesNotMatch(button({minimizeAnimation:false},'minimizeAnimation'),/ disabled/);
+  const active=button({minimizeAnimation:true,minimizeToDock:false},'minimizeToDock');
+  assert.doesNotMatch(active,/ disabled/);
+  assert.match(active,/aria-checked="false"/);
+  assert.match(button({minimizeAnimation:true},'minimizeToDock'),/aria-checked="true"/);
+});
+
+test('both animation settings are searchable under Dock motion, including restore to maximized',async()=>{
+  const {settingById}=await import('../settings-index.js');
+  for(const key of ['minimizeAnimation','minimizeToDock']){
+    const entry=settingById('dock.'+key);
+    assert.equal(entry.target.pillar,'dock');
+    assert.deepEqual(entry.path,settingById('dock.summonEnabled').path);
+    assert.equal(entry.target.selector,`[data-action="${key}"]`);
+  }
+  assert.ok(settingById('dock.minimizeToDock').keywords.includes('最大化'));
+});
+
+test('status capsule switches validate, preserve preferences, and gate children independently of panel providers',()=>{
+  const keys=['showStatusCapsule','showStatusUsage','showStatusBatteryPercent','showImeBadge','showTrayBadge','showStatusDate','showClockBadge'];
+  const sent=[],bridge=createBridge({postMessage:value=>sent.push(value)});
+  const defaults=initialState().dock;
+  for(const key of keys){
+    assert.equal(defaults[key],true,key);
+    assert.equal(validDockState(snapshot({[key]:false})),true,key);
+    assert.equal(validHostMessage(snapshot({[key]:true})),true,key);
+    assert.equal(validDockState(snapshot({[key]:'true'})),false,key);
+    assert.equal(bridge.send('dock',key,true),true,key);
+    assert.equal(bridge.send('dock',key,false),true,key);
+    assert.equal(bridge.send('dock',key,1),false,key);
+    assert.equal(bridge.send('dock',key,true,'extra'),false,key);
+  }
+  assert.equal(sent.length,keys.length*2);
+  assert.equal(sent[0],'v1|dock|showStatusCapsule|true');
+  assert.equal(sent[1],'v1|dock|showStatusCapsule|false');
+
+  // Legacy snapshot without showStatusDate inherits showClock.
+  assert.equal(reduce(initialState(),{type:'host',message:snapshot({showClock:false})}).dock.showStatusDate,false);
+  assert.equal(reduce(initialState(),{type:'host',message:snapshot({showClock:true})}).dock.showStatusDate,true);
+  assert.equal(reduce(initialState(),{type:'host',message:snapshot({showClock:false,showStatusDate:true})}).dock.showStatusDate,true);
+
+  const btn=(html,action)=>html.match(new RegExp(`<button[^>]*data-action="${action}"[^>]*>`))?.[0]||'';
+  // Turning off capsule disables all capsule items while keeping stored prefs and leaving panel/tray providers enabled.
+  const offCapsule=reduce(initialState(),{type:'host',message:snapshot({
+    showStatusCapsule:false,showStatusUsage:true,showStatusBattery:true,showStatusBatteryPercent:true,
+    showImeIndicator:true,showImeBadge:true,showClock:true,showStatusDate:true,showClockBadge:true,
+    showTrayBadge:true,showNotificationArea:true,nativeSystemPanel:false,nativeSystemTray:false,embedTrayInControlCenter:false,
+  })});
+  const offHtml=dockPage(offCapsule,'settings');
+  for(const action of ['showStatusUsage','dock-show-status-network','dock-show-status-volume','dock-show-status-battery','showStatusBatteryPercent','dock-show-ime-indicator','showImeBadge','dock-show-clock','showStatusDate','showClockBadge','showTrayBadge']){
+    assert.equal(btn(offHtml,action).includes(' disabled'),true,action);
+    assert.match(btn(offHtml,action),/aria-checked="true"/,action);
+  }
+  for(const action of ['dock-system-tray','dock-show-notification-area','nativeSystemPanel','nativeSystemTray','embedTrayInControlCenter']){
+    assert.equal(btn(offHtml,action).includes(' disabled'),false,action);
+  }
+
+  // Child dependencies: battery->percent, ime->badge, (clock||date)->clockBadge, (unembedded&&tray)->trayBadge.
+  const partial=reduce(initialState(),{type:'host',message:snapshot({
+    showStatusCapsule:true,showStatusBattery:false,showImeIndicator:false,showClock:false,showStatusDate:true,
+    showNotificationArea:true,nativeSystemPanel:false,nativeSystemTray:false,embedTrayInControlCenter:true,
+  })});
+  const partialHtml=dockPage(partial,'settings');
+  assert.equal(btn(partialHtml,'showStatusBatteryPercent').includes(' disabled'),true);
+  assert.equal(btn(partialHtml,'showImeBadge').includes(' disabled'),true);
+  assert.equal(btn(partialHtml,'showStatusDate').includes(' disabled'),false);
+  assert.equal(btn(partialHtml,'showClockBadge').includes(' disabled'),false);
+  assert.equal(btn(partialHtml,'showTrayBadge').includes(' disabled'),true);
+
+  const noClockOrDate=reduce(initialState(),{type:'host',message:snapshot({
+    showStatusCapsule:true,showClock:false,showStatusDate:false,showNotificationArea:true,nativeSystemPanel:true,
+  })});
+  const noClockHtml=dockPage(noClockOrDate,'settings');
+  assert.equal(btn(noClockHtml,'showClockBadge').includes(' disabled'),true);
+  assert.equal(btn(noClockHtml,'showTrayBadge').includes(' disabled'),false);
+
+  // Bilingual wording fix: showStatusBattery is battery overall, showStatusBatteryPercent is percentage.
+  try {
+    setLanguage('zh-CN');
+    const zh=dockPage(reduce(initialState(),{type:'host',message:snapshot()}),'settings');
+    assert.match(btn(zh,'dock-show-status-battery'),/aria-label="状态栏电池"/);
+    assert.match(btn(zh,'showStatusBatteryPercent'),/aria-label="电量百分比"/);
+    setLanguage('en');
+    const en=dockPage(reduce(initialState(),{type:'host',message:snapshot()}),'settings');
+    assert.match(btn(en,'dock-show-status-battery'),/aria-label="Status battery"/);
+    assert.match(btn(en,'showStatusBatteryPercent'),/aria-label="Battery percentage"/);
   } finally {setLanguage('zh-CN');}
 });

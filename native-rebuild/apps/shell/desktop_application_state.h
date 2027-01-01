@@ -223,6 +223,7 @@ struct DesktopApplication::State {
     MaterialCapturePermissionSession materialPermission;
     BalancedGamePolicy gamePolicy;
     bool desiredGameIdle=false,appliedGameIdle=false,managerCovered=false;
+    HWND desiredGameWindow=nullptr, appliedGameWindow=nullptr;
     bool visible=false,ready=false,opening=false,exiting=false,ran=false,awaitingQuit=false,remindersStarted=false;
     bool islandWeatherConsumer=false,calendarWeatherConsumer=false;
     std::map<std::string,std::string> tracedStates;

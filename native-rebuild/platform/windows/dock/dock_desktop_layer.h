@@ -22,10 +22,18 @@ public:
     DisplayToken IconsDisplay() const { return iconsDisplay_; }
     DisplayToken BarDisplay() const { return barDisplay_; }
     void Stop();
+    // Stack-local to one RestackVisible decision. Never keep this across messages.
+    struct RestackScan {
+        HWND bar = nullptr, host = nullptr, foreground = nullptr, ceiling = nullptr;
+        RECT rest{};
+        bool overlapped = false;
+    };
+    static unsigned ScanCountForTesting();
     void Place(bool allowHide = true);
+    void Place(bool allowHide, RestackScan& decision);
     void SetSmartHide(bool enabled);
     void SetRestBounds(const RECT& bounds);
-    bool ShouldCover() const;
+    bool ShouldCover(RestackScan* decision = nullptr) const;
     bool IsObscured() const;
     bool IsOverlappedByWindow() const;
     bool IsFullscreenProtected() const;

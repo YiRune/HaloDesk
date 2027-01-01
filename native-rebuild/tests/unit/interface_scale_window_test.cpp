@@ -65,9 +65,16 @@ int main(int argc,char** argv) {
                     Check(before.at("font")==after.at("font"),"font CSS size is unchanged at every scale");
                     const auto pixelTolerance=(std::max)(2.1,1.0/sample.at("dpr").get<double>()+
                         1.0/base.at("dpr").get<double>());
+                    const auto within=[&](const char* key,double tolerance) {
+                        const auto delta=std::abs(before.at(key).get<double>()-after.at(key).get<double>());
+                        if(delta<tolerance)return true;
+                        std::cerr<<"page="<<page<<" scale="<<message.at("percent")<<" index="<<index
+                                 <<" field="<<key<<" delta="<<delta<<" limit="<<tolerance
+                                 <<" before="<<before.dump()<<" after="<<after.dump()<<'\n';
+                        return false;
+                    };
                     for(const auto* key:{"w","h"})
-                        Check(std::abs(before.at(key).get<double>()-after.at(key).get<double>())<pixelTolerance,
-                            "control dimensions retain their proportions within font raster rounding");
+                        Check(within(key,pixelTolerance),"control dimensions retain their proportions within font raster rounding");
                     for(const auto* key:{"x","y"}) {
                         // Chromium rounds normal font line boxes at each raster
                         // scale. Long settings columns accumulate that rounding;
@@ -75,7 +82,7 @@ int main(int argc,char** argv) {
                         // above remain tight and the 75% restoration is exact.
                         const auto original=before.at(key).get<double>();
                         const auto tolerance=2.1+std::abs(original)*0.011;
-                        Check(std::abs(original-after.at(key).get<double>())<tolerance,
+                        Check(within(key,tolerance),
                             "scale keeps page layout without responsive reflow");
                     }
                     if(message.at("percent")==75)
@@ -154,7 +161,7 @@ int main(int argc,char** argv) {
             if(!scaleWait.ready)scaleTimeouts.push({page,percent,...scaleWait});
             const nodes=[...document.querySelectorAll('header,main,h1,h2,h3,label,button,input,select,.ModuleToolbar,.setting-row,.component-card')]
               .filter(node=>{const r=node.getBoundingClientRect();return r.width&&r.height&&getComputedStyle(node).visibility!=='hidden';})
-              .slice(0,48).map(node=>{const r=node.getBoundingClientRect();return {tag:node.tagName,x:r.x,y:r.y,w:r.width,h:r.height,font:parseFloat(getComputedStyle(node).fontSize)||0};});
+              .slice(0,48).map(node=>{const r=node.getBoundingClientRect();return {tag:node.tagName,id:node.id,role:node.className,x:r.x,y:r.y,w:r.width,h:r.height,font:parseFloat(getComputedStyle(node).fontSize)||0};});
             await send('sample',{page,percent,scaleWait,sample:{dpr:devicePixelRatio,nodes,overflow:document.documentElement.scrollWidth-innerWidth}});
           }
         }

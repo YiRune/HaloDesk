@@ -63,6 +63,7 @@ inline constexpr wchar_t WidgetMenuClass[] = L"LumeWidgetMenuWindow";
 inline constexpr wchar_t ManagerClass[] = L"LumeOriginalPageWindow";
 inline constexpr wchar_t TrayClass[] = L"LumeNativeApplicationTray";
 inline constexpr wchar_t GlassSurfaceClass[] = L"LumeSharedMaterialSurfaceV1";
+inline constexpr wchar_t DesktopDisplayClass[] = L"LumeWidgetDisplaySurface";
 
 // Private messages that cross a window or process boundary. A receiver must
 // never reuse one of these numbers for its own private message. Values are

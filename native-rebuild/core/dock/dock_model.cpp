@@ -1,5 +1,6 @@
 #include "core/dock/dock_model.h"
 #include "core/dock/dock_launch.h"
+#include "core/dock/launchpad_category_rules.h"
 #include "vendor/nlohmann/json.hpp"
 #include <algorithm>
 #include <cmath>
@@ -43,6 +44,15 @@ bool ValidCollectionTitle(std::string_view title) {
     if (title.empty() || title.size() > 80 || title.find('\0') != std::string::npos) return false;
     return title.find_first_not_of(" \t\r\n") != std::string_view::npos;
 }
+bool ValidCategoryTitle(std::string_view title) {
+    if (!ValidCollectionTitle(title) || title.front() == ' ' || title.back() == ' ') return false;
+    for (std::size_t i = 0; i < title.size(); ++i) {
+        const auto ch = static_cast<unsigned char>(title[i]);
+        if (ch < 32 || ch == 127 || (i && static_cast<unsigned char>(title[i-1]) == 0xc2 &&
+            ch >= 0x80 && ch <= 0x9f)) return false;
+    }
+    return true;
+}
 bool ValidOrder(const std::vector<std::string>& order, const std::vector<Collection>& collections,
                 const TextKey& pathKey) {
     if (order.size() > MaxOrder || !pathKey) return false;
@@ -77,8 +87,21 @@ bool ValidCollections(const std::vector<Collection>& collections, const TextKey&
     }
     return true;
 }
-bool ReadCollections(const Json& value, std::vector<Collection>& output) {
-    if (!value.is_array() || value.size() > MaxCollections) return false;
+Json CategoryRecord(const Collection& category) {
+    return {{"id", category.id}, {"title", category.title}, {"paths", category.paths}};
+}
+bool ValidCategories(const std::vector<Collection>& categories, const TextKey& pathKey) {
+    if (categories.size() > MaxCategories || !pathKey) return false;
+    std::set<std::string> ids;
+    for (const auto& category : categories) {
+        if (!ValidCollectionId(category.id) || !ids.insert(category.id).second ||
+            !ValidCategoryTitle(category.title) ||
+            !ValidPaths(category.paths, MaxCategoryPaths, pathKey)) return false;
+    }
+    return true;
+}
+bool ReadCollections(const Json& value, std::vector<Collection>& output, std::size_t maxCount = MaxCollections) {
+    if (!value.is_array() || value.size() > maxCount) return false;
     output.clear();
     for (const auto& item : value) {
         if (!item.is_object() || item.size() != 3 || !item.contains("id") || !item.contains("title") ||
@@ -366,12 +389,16 @@ bool Valid(const Preferences& value, const TextKey& pathKey) {
            ValidLumePosition(value.lumePosition, value.pinned.size()) &&
            ValidPaths(value.pinned, MaxPinned, pathKey) && ValidPaths(value.added, MaxAdded, pathKey) &&
            ValidPaths(value.removed, MaxOrder, pathKey) &&
-           ValidOrder(value.order, value.collections, pathKey) && ValidCollections(value.collections, pathKey);
+           ValidOrder(value.order, value.collections, pathKey) && ValidCollections(value.collections, pathKey) &&
+           ValidCategories(value.categories, pathKey);
 }
 
 bool Encode(const Preferences& value, std::string& output) {
     if (value.bounce < 0 || value.bounce > 2 || !ValidScreen(value) || !ValidDockSlots(value) || !ValidQuickTiles(value.quickTileOrder) || !ValidTrayOrder(value.trayOrder) ||
-        !ValidStartPins(value.startPins, value.startHiddenPins)) return false;
+        !ValidStartPins(value.startPins, value.startHiddenPins) || value.categories.size() > MaxCategories) return false;
+    for (const auto& category : value.categories)
+        if (!ValidCollectionId(category.id) || !ValidCategoryTitle(category.title) ||
+            category.paths.size() > MaxCategoryPaths) return false;
     try {
         Json collections = Json::array();
         for (const auto& collection : value.collections)
@@ -426,10 +453,25 @@ bool Encode(const Preferences& value, std::string& output) {
         if (!value.showStatusBattery) text["showStatusBattery"] = false;
         if (!value.showImeIndicator) text["showImeIndicator"] = false;
         if (!value.showClock) text["showClock"] = false;
+        if (!value.showStatusCapsule) text["showStatusCapsule"] = false;
+        if (!value.showStatusUsage) text["showStatusUsage"] = false;
+        if (value.showStatusDate.has_value()) text["showStatusDate"] = *value.showStatusDate;
+        if (!value.showStatusBatteryPercent) text["showStatusBatteryPercent"] = false;
+        if (!value.showImeBadge) text["showImeBadge"] = false;
+        if (!value.showTrayBadge) text["showTrayBadge"] = false;
+        if (!value.showClockBadge) text["showClockBadge"] = false;
+        if (!value.minimizeToDock) text["minimizeToDock"] = false;
         if (value.startMenuUsesLaunchpad) text["startMenuUsesLaunchpad"] = true;
         if (!value.startMenuUsesSmooth) text["startMenuUsesSmooth"] = false;
         if (value.topmost) text["topmost"] = true;
         if (value.launchpadTransparent) text["launchpadTransparent"] = true;
+        if (value.categoriesEnabled) text["categoriesEnabled"] = true;
+        if (value.categoriesInitialized || !value.categories.empty()) {
+            Json categories = Json::array();
+            for (const auto& category : value.categories)
+                categories.push_back(CategoryRecord(category));
+            text["categories"] = std::move(categories);
+        }
         auto encoded = text.dump();
         if (encoded.size() > MaxPreferencesBytes) return false;
         output = std::move(encoded);
@@ -446,8 +488,12 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
         if (!json.is_object()) return false;
         const bool ordered = json.contains("order");
         const bool hasCollections = json.contains("collections");
+        const bool hasCategoriesEnabled = json.contains("categoriesEnabled");
+        const bool hasCategories = json.contains("categories");
         std::size_t optional = ordered ? 1 : 0;
         optional += hasCollections ? 1 : 0;
+        optional += hasCategoriesEnabled ? 1 : 0;
+        optional += hasCategories ? 1 : 0;
         optional += json.contains("dockCollections") ? 1 : 0;
         optional += json.contains("dockCollectionSlots") ? 1 : 0;
         const bool hasTrayOrder = json.contains("trayOrder");
@@ -479,6 +525,9 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
         optional += json.contains("showStatusBattery") ? 1 : 0;
         optional += json.contains("showImeIndicator") ? 1 : 0;
         optional += json.contains("showClock") ? 1 : 0;
+        for (const auto* key : {"showStatusCapsule", "showStatusUsage", "showStatusDate",
+                                "showStatusBatteryPercent", "showImeBadge", "showTrayBadge", "showClockBadge", "minimizeToDock"})
+            optional += json.contains(key) ? 1 : 0;
         optional += json.contains("startMenuUsesLaunchpad") ? 1 : 0;
         optional += json.contains("startMenuUsesSmooth") ? 1 : 0;
         optional += json.contains("startPins") ? 1 : 0;
@@ -533,6 +582,38 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
         if (json.contains("showClock")) {
             if (!json.at("showClock").is_boolean()) return false;
             value.showClock = json.at("showClock").get<bool>();
+        }
+        if (json.contains("showStatusCapsule")) {
+            if (!json.at("showStatusCapsule").is_boolean()) return false;
+            value.showStatusCapsule = json.at("showStatusCapsule").get<bool>();
+        }
+        if (json.contains("showStatusUsage")) {
+            if (!json.at("showStatusUsage").is_boolean()) return false;
+            value.showStatusUsage = json.at("showStatusUsage").get<bool>();
+        }
+        if (json.contains("showStatusDate")) {
+            if (!json.at("showStatusDate").is_boolean()) return false;
+            value.showStatusDate = json.at("showStatusDate").get<bool>();
+        }
+        if (json.contains("showStatusBatteryPercent")) {
+            if (!json.at("showStatusBatteryPercent").is_boolean()) return false;
+            value.showStatusBatteryPercent = json.at("showStatusBatteryPercent").get<bool>();
+        }
+        if (json.contains("showImeBadge")) {
+            if (!json.at("showImeBadge").is_boolean()) return false;
+            value.showImeBadge = json.at("showImeBadge").get<bool>();
+        }
+        if (json.contains("showTrayBadge")) {
+            if (!json.at("showTrayBadge").is_boolean()) return false;
+            value.showTrayBadge = json.at("showTrayBadge").get<bool>();
+        }
+        if (json.contains("minimizeToDock")) {
+            if (!json.at("minimizeToDock").is_boolean()) return false;
+            value.minimizeToDock = json.at("minimizeToDock").get<bool>();
+        }
+        if (json.contains("showClockBadge")) {
+            if (!json.at("showClockBadge").is_boolean()) return false;
+            value.showClockBadge = json.at("showClockBadge").get<bool>();
         }
         if (json.contains("startMenuUsesLaunchpad")) {
             if (!json.at("startMenuUsesLaunchpad").is_boolean()) return false;
@@ -636,10 +717,16 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
         }
         if (json.contains("startPins") && !ReadStartPins(json.at("startPins"), value.startPins)) return false;
         if (json.contains("startHiddenPins") && !ReadStartPins(json.at("startHiddenPins"), value.startHiddenPins)) return false;
+        value.categoriesInitialized = hasCategories;
+        if (hasCategoriesEnabled) {
+            if (!json.at("categoriesEnabled").is_boolean()) return false;
+            value.categoriesEnabled = json.at("categoriesEnabled").get<bool>();
+        }
         if (!ReadPaths(json.at("pinned"), value.pinned) || !ReadPaths(json.at("added"), value.added) ||
             (json.contains("dockCollections") && !ReadPaths(json.at("dockCollections"), value.dockCollections)) ||
             (ordered && !ReadPaths(json.at("order"), value.order)) ||
             (hasCollections && !ReadCollections(json.at("collections"), value.collections)) ||
+            (hasCategories && !ReadCollections(json.at("categories"), value.categories, MaxCategories)) ||
             !Valid(value, pathKey)) return false;
         output = std::move(value);
         return true;
@@ -661,6 +748,11 @@ const Collection* FindCollection(const Preferences& value, std::string_view id) 
     const auto found = std::find_if(value.collections.begin(), value.collections.end(),
                                     [&](const auto& collection) { return collection.id == id; });
     return found == value.collections.end() ? nullptr : &*found;
+}
+const Collection* FindCategory(const Preferences& value, std::string_view id) {
+    const auto found = std::find_if(value.categories.begin(), value.categories.end(),
+                                    [&](const auto& category) { return category.id == id; });
+    return found == value.categories.end() ? nullptr : &*found;
 }
 std::vector<Entry> CollectionItems(const Collection& collection, const TextKey& pathKey) {
     std::vector<Entry> items;
@@ -857,7 +949,8 @@ std::vector<Item> DockItemsFor(const Preferences& prefs, const std::vector<std::
             return pathKey(app.executable) == pathKey(lumePath);
         })) openApps.push_back({std::string(lumePath), "HaloDesk"});
     auto items = DockItems(prefs.pinned, targets, openApps, pathKey, prefs.lumeVisible, prefs.lumePosition, lumePath,
-                           SystemTrayAvailable && prefs.controlCenter, prefs.showRunning, prefs.runningPreview);
+                           SystemTrayAvailable && prefs.controlCenter && prefs.showStatusCapsule,
+                           prefs.showRunning, prefs.runningPreview);
     for (auto& item : items) {
         if (item.kind != Kind::Pinned && item.kind != Kind::Running) continue;
         const auto key = pathKey(!item.runningProgram.empty() ? item.runningProgram :
@@ -882,31 +975,34 @@ std::vector<Item> DockItemsFor(const Preferences& prefs, const std::vector<std::
     }
     auto afterLaunchpad = prefs.launchpadEnabled ? items.begin() + 1 : items.erase(items.begin());
     if (prefs.showStartMenu) items.insert(afterLaunchpad, {Kind::StartMenu, {}, "开始菜单"});
-    const bool hasQuickCluster = prefs.showStatusNetwork || prefs.showStatusVolume || prefs.showStatusBattery;
-    const bool showNotificationArea = prefs.showNotificationArea && !(prefs.embedTrayInControlCenter && !prefs.nativeSystemPanel);
-    const bool hasRightSystem = showNotificationArea || hasQuickCluster ||
-                                prefs.showImeIndicator || prefs.showClock;
-    if (hasRightSystem) {
-        const auto center = std::find_if(items.begin(), items.end(), [](const Item& item) { return item.kind == Kind::SystemTray; });
-        if (center != items.end()) {
-            // Windows 11 native logic: when any of Network / Volume / Battery is shown,
-            // that unified Quick Settings cluster replaces the standalone Control Center icon.
-            // Keep the standalone SystemTray icon only as a fallback when all three are hidden.
-            auto insertAt = hasQuickCluster ? items.erase(center) : center;
-            if (showNotificationArea) insertAt = items.insert(insertAt, {Kind::NotificationArea, {}, "后台应用"}) + 1;
-            if (prefs.showStatusNetwork) insertAt = items.insert(insertAt, {Kind::Network, {}, "网络"}) + 1;
-            if (prefs.showStatusVolume) insertAt = items.insert(insertAt, {Kind::Volume, {}, "音量"}) + 1;
-            if (prefs.showStatusBattery) insertAt = items.insert(insertAt, {Kind::Battery, {}, "电量"}) + 1;
-            if (prefs.showImeIndicator) items.push_back({Kind::ImeIndicator, {}, "输入法"});
-            if (prefs.showClock) items.push_back({Kind::Clock, {}, "时间"});
-        } else {
-            if (!items.empty() && items.back().kind != Kind::Separator) items.push_back({Kind::Separator, {}, {}});
-            if (showNotificationArea) items.push_back({Kind::NotificationArea, {}, "后台应用"});
-            if (prefs.showStatusNetwork) items.push_back({Kind::Network, {}, "网络"});
-            if (prefs.showStatusVolume) items.push_back({Kind::Volume, {}, "音量"});
-            if (prefs.showStatusBattery) items.push_back({Kind::Battery, {}, "电量"});
-            if (prefs.showImeIndicator) items.push_back({Kind::ImeIndicator, {}, "输入法"});
-            if (prefs.showClock) items.push_back({Kind::Clock, {}, "时间"});
+    if (prefs.showStatusCapsule) {
+        const bool showClock = prefs.showClock || StatusDate(prefs);
+        const bool hasQuickCluster = prefs.showStatusNetwork || prefs.showStatusVolume || prefs.showStatusBattery;
+        const bool showNotificationArea = prefs.showNotificationArea && !(prefs.embedTrayInControlCenter && !prefs.nativeSystemPanel);
+        const bool hasRightSystem = showNotificationArea || hasQuickCluster ||
+                                    prefs.showImeIndicator || showClock;
+        if (hasRightSystem) {
+            const auto center = std::find_if(items.begin(), items.end(), [](const Item& item) { return item.kind == Kind::SystemTray; });
+            if (center != items.end()) {
+                // Windows 11 native logic: when any of Network / Volume / Battery is shown,
+                // that unified Quick Settings cluster replaces the standalone Control Center icon.
+                // Keep the standalone SystemTray icon only as a fallback when all three are hidden.
+                auto insertAt = hasQuickCluster ? items.erase(center) : center;
+                if (showNotificationArea) insertAt = items.insert(insertAt, {Kind::NotificationArea, {}, "后台应用"}) + 1;
+                if (prefs.showStatusNetwork) insertAt = items.insert(insertAt, {Kind::Network, {}, "网络"}) + 1;
+                if (prefs.showStatusVolume) insertAt = items.insert(insertAt, {Kind::Volume, {}, "音量"}) + 1;
+                if (prefs.showStatusBattery) insertAt = items.insert(insertAt, {Kind::Battery, {}, "电量"}) + 1;
+                if (prefs.showImeIndicator) items.push_back({Kind::ImeIndicator, {}, "输入法"});
+                if (showClock) items.push_back({Kind::Clock, {}, "时间"});
+            } else {
+                if (!items.empty() && items.back().kind != Kind::Separator) items.push_back({Kind::Separator, {}, {}});
+                if (showNotificationArea) items.push_back({Kind::NotificationArea, {}, "后台应用"});
+                if (prefs.showStatusNetwork) items.push_back({Kind::Network, {}, "网络"});
+                if (prefs.showStatusVolume) items.push_back({Kind::Volume, {}, "音量"});
+                if (prefs.showStatusBattery) items.push_back({Kind::Battery, {}, "电量"});
+                if (prefs.showImeIndicator) items.push_back({Kind::ImeIndicator, {}, "输入法"});
+                if (showClock) items.push_back({Kind::Clock, {}, "时间"});
+            }
         }
     }
     if (!items.empty() && items.front().kind == Kind::Separator) items.erase(items.begin());
@@ -1050,6 +1146,50 @@ Change Add(Preferences& value, const std::vector<std::string>& paths, const Text
         if (FindPath(next, *normalized, pathKey) != next.end()) continue;
         if (next.size() >= MaxAdded) return Change::Limit;
         next.push_back(*normalized);
+        changed = true;
+    }
+    if (!changed) return Change::Unchanged;
+    value.added = std::move(next);
+    value.removed = std::move(removed);
+    return Change::Changed;
+}
+
+Change AddToLaunchpad(Preferences& value, const std::vector<std::string>& paths,
+                      const std::vector<std::string>& desktop, const TextKey& pathKey) {
+    if (!pathKey) return Change::Invalid;
+    std::set<std::string> desktopKeys, addedKeys, collectionKeys;
+    for (const auto& path : desktop) {
+        const auto key = pathKey(path);
+        if (!key.empty()) desktopKeys.insert(key);
+    }
+    for (const auto& path : value.added) {
+        const auto key = pathKey(path);
+        if (!key.empty()) addedKeys.insert(key);
+    }
+    for (const auto& collection : value.collections) {
+        for (const auto& path : collection.paths) {
+            const auto key = pathKey(path);
+            if (!key.empty()) collectionKeys.insert(key);
+        }
+    }
+    auto next = value.added;
+    auto removed = value.removed;
+    bool changed = false;
+    for (const auto& path : paths) {
+        const auto normalized = organizer::NormalizeLocalPath(path);
+        if (!normalized) return Change::Invalid;
+        const auto key = pathKey(*normalized);
+        if (key.empty()) return Change::Invalid;
+        // Restoring a removed desktop item does not consume an added slot.
+        for (auto found = FindPath(removed, *normalized, pathKey); found != removed.end();
+             found = FindPath(removed, *normalized, pathKey)) {
+            removed.erase(found);
+            changed = true;
+        }
+        if (desktopKeys.count(key) || addedKeys.count(key) || collectionKeys.count(key)) continue;
+        if (next.size() >= MaxAdded) return Change::Limit;
+        next.push_back(*normalized);
+        addedKeys.insert(key);
         changed = true;
     }
     if (!changed) return Change::Unchanged;
@@ -1322,6 +1462,17 @@ Change RemoveFromLaunchpad(Preferences& value, std::string_view path, const std:
     }
     if (!changed) return Change::Unchanged;
     const auto key = pathKey(path);
+    // Only explicit removal detaches categories. A missing desktop link may
+    // be transient and collection members still have an application entry.
+    if (std::none_of(next.collections.begin(), next.collections.end(), [&](const auto& group) {
+            return std::any_of(group.paths.begin(), group.paths.end(),
+                               [&](const auto& member) { return pathKey(member) == key; });
+        })) {
+        for (auto& category : next.categories) {
+            const auto member = FindPath(category.paths, path, pathKey);
+            if (member != category.paths.end()) category.paths.erase(member);
+        }
+    }
     next.order.erase(std::remove_if(next.order.begin(), next.order.end(),
                                     [&](const std::string& item) { return !IsCollectionKey(item) && pathKey(item) == key; }),
                      next.order.end());
@@ -1373,6 +1524,160 @@ Change MoveFromDockCollection(Preferences& value, std::string_view id, std::stri
     if (RemoveFromCollection(next, id, path, pathKey) != Change::Changed) return Change::Invalid;
     value = std::move(next);
     return Change::Changed;
+}
+Change SetCategoriesEnabled(Preferences& value, bool enabled) {
+    if (value.categoriesEnabled == enabled) return Change::Unchanged;
+    value.categoriesEnabled = enabled;
+    return Change::Changed;
+}
+Change SeedLaunchpadCategories(Preferences& value, const std::vector<Entry>& visible, const TextKey& pathKey) {
+    if (!value.categoriesEnabled || value.categoriesInitialized || !value.categories.empty() || visible.empty())
+        return Change::Unchanged;
+    if (!pathKey) return Change::Invalid;
+    // Use ordinary editable groups. The keys are independent of the label, a
+    // renamed group or a different desktop order must not cause a second pass.
+    struct Group { const char* id; const char* title; };
+    static constexpr Group groups[] = {
+        {"browser", u8"浏览器"}, {"chat", u8"社交通讯"}, {"office", u8"办公学习"},
+        {"creative", u8"设计创作"}, {"media", u8"影音娱乐"}, {"dev", u8"开发工具"},
+        {"games", u8"游戏"}, {"tools", u8"实用工具"}, {"files", u8"文件与资料"}, {"other", u8"其他"}
+    };
+    static_assert(std::size(groups) == static_cast<std::size_t>(AppGroup::Other) + 1);
+    std::array<std::vector<std::string>, std::size(groups)> members;
+    std::set<std::string> unique;
+    for (const auto& entry : visible) {
+        if (entry.kind != EntryKind::File || entry.collection || entry.path.empty()) continue;
+        const auto normalized = organizer::NormalizeLocalPath(entry.path);
+        if (!normalized || *normalized != entry.path) continue;
+        const auto key = pathKey(entry.path);
+        if (key.empty() || !unique.insert(key).second) continue;
+        auto& bucket = members[static_cast<std::size_t>(ClassifyLaunchpadEntry(entry))];
+        if (bucket.size() < MaxCategoryPaths) bucket.push_back(entry.path);
+    }
+    if (unique.empty()) return Change::Unchanged;
+    auto next = value;
+    for (std::size_t i = 0; i < members.size(); ++i) {
+        if (members[i].empty()) continue;
+        next.categories.push_back({std::string("auto_") + groups[i].id, groups[i].title, std::move(members[i])});
+    }
+    next.categoriesInitialized = true;
+    if (!Valid(next, pathKey)) return Change::Invalid;
+    std::string encoded;
+    if (!Encode(next, encoded)) {
+        // Only a very large catalogue needs a byte budget. Preserve every existing
+        // preference and leave overflow entries accessible in All. Use the actual
+        // JSON representation so escaped paths and UTF-8 labels have the right cost.
+        auto generated = std::move(next.categories);
+        next.categories.clear();
+        if (!Encode(next, encoded)) return Change::Limit;
+        auto remaining = MaxPreferencesBytes - encoded.size();
+        try {
+            for (auto& group : generated) {
+                Collection kept{group.id, group.title, {}};
+                const auto header = CategoryRecord(kept).dump().size() + (next.categories.empty() ? 0 : 1);
+                if (remaining <= header) continue;
+                auto room = remaining - header;
+                for (auto& path : group.paths) {
+                    const auto cost = Json(path).dump().size() + (kept.paths.empty() ? 0 : 1);
+                    if (cost > room) continue;
+                    kept.paths.push_back(std::move(path));
+                    room -= cost;
+                }
+                if (kept.paths.empty()) continue;
+                next.categories.push_back(std::move(kept));
+                remaining = room;
+            }
+        } catch (const Json::exception&) { return Change::Invalid; }
+        if (!Encode(next, encoded)) return Change::Limit;
+    }
+    value = std::move(next);
+    return Change::Changed;
+}
+Change CreateCategory(Preferences& value, std::string id, std::string title) {
+    if (!ValidCollectionId(id) || !ValidCategoryTitle(title)) return Change::Invalid;
+    if (std::any_of(value.categories.begin(), value.categories.end(),
+                    [&](const auto& category) { return category.id == id; })) return Change::Invalid;
+    if (value.categories.size() >= MaxCategories) return Change::Limit;
+    value.categories.push_back({std::move(id), std::move(title), {}});
+    value.categoriesInitialized = true;
+    return Change::Changed;
+}
+Change RenameCategory(Preferences& value, std::string_view id, std::string_view title) {
+    if (!ValidCategoryTitle(title)) return Change::Invalid;
+    const auto found = std::find_if(value.categories.begin(), value.categories.end(),
+                                    [&](const auto& category) { return category.id == id; });
+    if (found == value.categories.end()) return Change::Invalid;
+    if (found->title == title) return Change::Unchanged;
+    found->title = std::string(title);
+    return Change::Changed;
+}
+Change DeleteCategory(Preferences& value, std::string_view id) {
+    const auto found = std::find_if(value.categories.begin(), value.categories.end(),
+                                    [&](const auto& category) { return category.id == id; });
+    if (found == value.categories.end()) return Change::Unchanged;
+    value.categories.erase(found);
+    value.categoriesInitialized = true;
+    return Change::Changed;
+}
+Change ArrangeCategories(Preferences& value, std::vector<std::string> ids) {
+    if (ids.size() != value.categories.size() || ids.size() > MaxCategories) return Change::Invalid;
+    std::map<std::string, Collection> byId;
+    for (const auto& category : value.categories) byId.emplace(category.id, category);
+    std::set<std::string> seen;
+    std::vector<Collection> reordered;
+    reordered.reserve(ids.size());
+    bool unchanged = true;
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const auto& id = ids[i];
+        const auto found = byId.find(id);
+        if (found == byId.end() || !seen.insert(id).second) return Change::Invalid;
+        if (value.categories[i].id != id) unchanged = false;
+        reordered.push_back(std::move(found->second));
+    }
+    if (unchanged) return Change::Unchanged;
+    value.categories = std::move(reordered);
+    return Change::Changed;
+}
+Change SetCategoryItem(Preferences& value, std::string_view id, std::string_view path, bool included,
+                       const TextKey& pathKey) {
+    if (!pathKey) return Change::Invalid;
+    const auto found = std::find_if(value.categories.begin(), value.categories.end(),
+                                    [&](const auto& category) { return category.id == id; });
+    if (found == value.categories.end()) return Change::Invalid;
+    const auto normalized = organizer::NormalizeLocalPath(path);
+    if (!normalized) return Change::Invalid;
+    const auto key = pathKey(*normalized);
+    if (key.empty()) return Change::Invalid;
+    if (included) {
+        if (FindPath(found->paths, *normalized, pathKey) != found->paths.end()) return Change::Unchanged;
+        if (found->paths.size() >= MaxCategoryPaths) return Change::Limit;
+        found->paths.push_back(*normalized);
+        return Change::Changed;
+    }
+    const auto before = found->paths.size();
+    found->paths.erase(std::remove_if(found->paths.begin(), found->paths.end(),
+                                      [&](const auto& item) { return pathKey(item) == key; }),
+                       found->paths.end());
+    return found->paths.size() == before ? Change::Unchanged : Change::Changed;
+}
+Change PruneCategoryPaths(Preferences& value, const std::vector<std::string>& validPaths, const TextKey& pathKey) {
+    if (!pathKey) return Change::Invalid;
+    std::set<std::string> validKeys;
+    for (const auto& path : validPaths) {
+        const auto normalized = organizer::NormalizeLocalPath(path);
+        if (!normalized) continue;
+        const auto key = pathKey(*normalized);
+        if (!key.empty()) validKeys.insert(key);
+    }
+    bool changed = false;
+    for (auto& category : value.categories) {
+        const auto before = category.paths.size();
+        category.paths.erase(std::remove_if(category.paths.begin(), category.paths.end(),
+                                            [&](const auto& item) { return validKeys.count(pathKey(item)) == 0; }),
+                             category.paths.end());
+        changed |= category.paths.size() != before;
+    }
+    return changed ? Change::Changed : Change::Unchanged;
 }
 bool Movable(const Item& item) {
     return item.kind == Kind::StartMenu || IsDockPin(item.kind) || item.kind == Kind::Running;

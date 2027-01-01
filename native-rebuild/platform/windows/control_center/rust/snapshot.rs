@@ -56,6 +56,7 @@ pub struct StatusLayout {
     pub slots: [Bounds; 7],
     pub dpi: u32, pub width: f32, pub height: f32, pub edge: u32,
     pub usage: Bounds,
+    pub hidden_parts: u32,
 }
 
 #[repr(C)]
@@ -63,7 +64,14 @@ pub struct Geometry {
     pub capsule: Bounds, pub panel: Bounds, pub width: f32, pub height: f32,
     pub scale: f32, pub ax: f32, pub ay: f32, pub reduced: u32, pub bounce: u32,
 }
-const _: () = assert!(size_of::<Row>() == 48 && size_of::<Snapshot>() == 240 && size_of::<StatusLayout>() == 144 && size_of::<Geometry>() == 60);
+const _: () = assert!(
+    size_of::<Row>() == 48 &&
+    size_of::<Snapshot>() == 240 &&
+    size_of::<StatusLayout>() == 148 &&
+    std::mem::offset_of!(StatusLayout, usage) == 128 &&
+    std::mem::offset_of!(StatusLayout, hidden_parts) == 144 &&
+    size_of::<Geometry>() == 60
+);
 
 fn toggle(value: i32) -> Option<bool> { (value >= 0).then_some(value != 0) }
 
@@ -540,5 +548,14 @@ mod tests {
         assert_eq!((track.position, track.duration), (45, 180));
         assert_eq!(track.source_count, 3);
         assert_eq!(track.source_name, "Spotify");
+    }
+
+    #[test]
+    fn status_layout_preserves_hidden_parts_bitflags() {
+        let mut layout = StatusLayout::default();
+        assert_eq!(layout.hidden_parts, 0);
+        layout.hidden_parts = crate::bar::HIDE_TIME | crate::bar::HIDE_BATTERY_PERCENT | crate::bar::HIDE_IME_BADGE;
+        let st = snapshot(&layout, 0, &[]).read(None);
+        assert_eq!(st.layout.hidden_parts, 1 | 4 | 8);
     }
 }

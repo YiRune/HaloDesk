@@ -26,6 +26,9 @@ struct Context {
     // Cached with the foreground policy, independently of fullscreen hiding.
     // Used only to suspend invisible desktop content, never to hide overlays.
     RECT foregroundBounds{};
+    // Shares the fullscreen hiding policy with exclusive D3D, but is not
+    // itself evidence that the user is playing a game.
+    bool presentation = false;
 };
 inline bool Covers(const RECT& window, const RECT& monitor) {
     return window.left <= monitor.left && window.top <= monitor.top &&
@@ -73,6 +76,7 @@ inline bool ForegroundCanOccludeContent(DWORD exStyle) {
 inline void ApplyForegroundProtection(Context& result, bool shellForeground, QUERY_USER_NOTIFICATION_STATE state) {
     result.exclusive = false;
     result.allDisplays = false;
+    result.presentation = !shellForeground && state == QUNS_PRESENTATION_MODE;
     if (shellForeground) {
         result.fullscreen.clear();
         result.maximized.clear();
@@ -206,6 +210,8 @@ struct Entry {
     bool aboveApplications = false, hideFullscreen = true;
     bool contentOccluded = false;
     bool fullscreenBypass = false;
+    // Logical attachment for a user-invoked Dock popup. Never a Win32 owner.
+    HWND interactionDock = nullptr;
 };
 inline thread_local std::unordered_map<HWND, Entry> windows;
 inline constexpr wchar_t OwnerGlassSurfaceProp[] = L"Lume.OwnerGlassSurface.v1";
@@ -349,9 +355,34 @@ inline bool OwnerBlocks(const Entry& entry) {
     }
     return false;
 }
+// Only descendants of the Dock that owns the current explicit interaction
+// may follow it above a game. Ordinary popups and widgets stay suppressed.
+inline HWND InteractionRoot(const Entry& entry, unsigned* distance = nullptr) {
+    const Entry* node = &entry;
+    for (unsigned depth = 0; depth < 8 && (node->kind == Kind::Popup || node->kind == Kind::ExplicitTool); ++depth) {
+        const HWND parent = node->interactionDock ? node->interactionDock : node->owner;
+        if (!parent) break;
+        const auto found = windows.find(parent);
+        if (found == windows.end()) break;
+        node = &found->second;
+        if (node->kind == Kind::Desktop && node->interactionDock == parent && node->fullscreenBypass) {
+            if (distance) *distance = depth + 1;
+            return parent;
+        }
+    }
+    return nullptr;
+}
+inline bool BelongsToDock(HWND window, HWND dock) {
+    const auto found = windows.find(window);
+    return dock && found != windows.end() && InteractionRoot(found->second) == dock;
+}
 inline bool Blocked(HWND window, const Entry& entry, const Context& state, const RECT* proposed = nullptr) {
     if (!enabled || entry.kind == Kind::ExplicitTool || entry.fullscreenBypass) return false;
     if (OwnerBlocks(entry)) return true;
+    if (entry.kind == Kind::Popup) {
+        const HWND dock = InteractionRoot(entry);
+        if (dock && IsWindowVisible(dock) && !Suppressed(dock)) return false;
+    }
     RECT bounds{}; if(proposed)bounds=*proposed;else GetWindowRect(window, &bounds);
     if (IsRectEmpty(&bounds) && entry.owner) GetWindowRect(entry.owner, &bounds);
     const auto* island=IslandPolicy(entry);
@@ -452,6 +483,7 @@ inline bool SameContext(const Context& a, const Context& b) {
         a.foreignForeground == b.foreignForeground &&
         a.allDisplays == b.allDisplays &&
         a.exclusive == b.exclusive &&
+        a.presentation == b.presentation &&
         EqualRect(&a.foregroundBounds, &b.foregroundBounds) &&
         SameRects(a.fullscreen, b.fullscreen) &&
         SameRects(a.maximized, b.maximized);
@@ -509,6 +541,7 @@ inline void Stop() {
     companions.clear();
     observer = {}; desktopForeground = {}; showInDesktopLayer = nullptr;
 }
+inline void EndDockInteraction(HWND dock);
 inline LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR) {
     if (message == WM_SYSCOMMAND && (w & 0xfff0) == SC_MINIMIZE) {
         const auto i = windows.find(window);
@@ -520,6 +553,7 @@ inline LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM w, LPARAM l,
         if(enabled)context=ReadContext();Apply(window);return 0;
     }
     if (message == WM_NCDESTROY) {
+        EndDockInteraction(window);
         windows.erase(window); ForgetCompanions(window); RemovePropW(window, lume::window_ids::LayerSuppressedProp);
         RemovePropW(window,lume::window_ids::ContentOccludedProp);
         desktop_peek::Forget(window);
@@ -607,7 +641,51 @@ inline void SetAboveApplications(HWND window,bool aboveApplications) {
     found->second.aboveApplications=aboveApplications;
     if(enabled){context=ReadContext();Apply(window);}
 }
+inline bool BeginDockInteraction(HWND dock) {
+    const auto root = windows.find(dock);
+    if (root == windows.end() || root->second.kind != Kind::Desktop || !root->second.fullscreenBypass ||
+        !root->second.aboveApplications || !IsWindowVisible(dock) || Suppressed(dock)) return false;
+    root->second.interactionDock = dock;
+    return true;
+}
+inline void BindDockPopup(HWND popup, HWND dock) {
+    const auto found = windows.find(popup);
+    if (found == windows.end() || found->second.kind != Kind::Popup) return;
+    const auto root = windows.find(dock);
+    if (dock && (root == windows.end() || root->second.interactionDock != dock ||
+                 root->second.kind != Kind::Desktop || !root->second.fullscreenBypass)) dock = nullptr;
+    if (found->second.interactionDock == dock) return;
+    found->second.interactionDock = dock;
+    // The caller hides both the input and visual HWNDs before unbinding.
+    // Reapplying during teardown could re-enter their WM_CANCELMODE handler.
+    if (dock && enabled) Apply(popup);
+}
+inline void EndDockInteraction(HWND dock) {
+    const auto root = windows.find(dock);
+    if (!dock || root == windows.end() || root->second.interactionDock != dock) return;
+    std::vector<std::pair<unsigned, HWND>> family;
+    for (const auto& [window, entry] : windows) {
+        unsigned depth = 0;
+        if (InteractionRoot(entry, &depth) == dock) family.emplace_back(depth, window);
+    }
+    root->second.interactionDock = nullptr;
+    // Close child menus before their owners, even with fullscreen protection
+    // disabled. Modal menus own capture and run a nested message pump.
+    std::sort(family.begin(), family.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (const auto& item : family) BindDockPopup(item.second, nullptr);
+    for (const auto& item : family) {
+        const HWND window = item.second;
+        if (windows.find(window) == windows.end()) continue;
+        if (lume::window_ids::IsClass(window, lume::window_ids::WidgetMenuClass)) {
+            SendMessageW(window, WM_CANCELMODE, 0, 0);
+            if (GetCapture() == window) ReleaseCapture();
+        } else if (enabled) {
+            Apply(window);
+        }
+    }
+}
 inline bool SetFullscreenBypass(HWND window,bool bypass) {
+    if (!bypass) EndDockInteraction(window);
     const auto found=windows.find(window);
     if(found==windows.end())return false;
     if(found->second.kind==Kind::Popup) {

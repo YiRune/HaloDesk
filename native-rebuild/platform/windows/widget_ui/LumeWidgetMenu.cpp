@@ -528,7 +528,7 @@ bool IsActionSubmenu(MenuKind kind)
 
 bool IsScrollableMenu(MenuKind kind)
 {
-	return kind == MenuKind::Size || kind == MenuKind::WeatherProvince ||
+	return kind == MenuKind::Root || kind == MenuKind::Size || kind == MenuKind::WeatherProvince ||
 		kind == MenuKind::WeatherCity || kind == MenuKind::WeatherDistrict;
 }
 
@@ -823,13 +823,17 @@ void OpenSubmenu(MenuState* state, int index)
 		state->x, state->y, state->scalePercent, state->locked, item.children.empty() ? nullptr : &item.children,
 		state->material, state->calendarTheme, state->timeStyle, false, state->scope, state->organizer, state->clockMaterial);
 	state->childOpen = false;
+	// WM_CANCELMODE may dismiss both menu levels from inside the child's
+	// nested pump. A cancelled parent must not take capture or focus back.
+	if (state->done || !IsWindow(state->window)) return;
 	if (command)
 	{
 		state->result = command;
 		state->done = true;
+		return;
 	}
 	SetCapture(state->window);
-	SetForegroundWindow(state->window);
+	if (!state->keepOwnerFocus) SetForegroundWindow(state->window);
 }
 
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
@@ -1412,9 +1416,15 @@ UINT LumeWidgetMenu::ShowNotes(HWND owner, POINT position, bool frosted, bool lo
 }
 
 namespace {
+const wchar_t* AppsActionLabel(UINT action)
+{
+    if (action == lume::dock_menu::AddToApps) return L"添加到应用";
+    if (action == lume::dock_menu::ShowInApps) return L"在应用中显示";
+    return nullptr;
+}
 UINT DockPopup(HWND owner, POINT position, bool frosted, bool none, bool startPinned,
                bool canPin, bool canRemove, bool canCloseWindow, bool acrylicAvailable, bool acrylic,
-               bool icon = false, bool shell = false)
+               bool icon = false, bool shell = false, UINT appsAction = 0, bool categories = false)
 {
     using M = LumeWidgetMenu;
     std::vector<MenuItem> items {
@@ -1424,6 +1434,10 @@ UINT DockPopup(HWND owner, POINT position, bool frosted, bool none, bool startPi
     if (icon) items.insert(items.begin(), MenuItem{L"打开", lume::dock_menu::OpenIcon, MenuKind::Root, MenuIcon::None});
     if (canPin) items.push_back({L"固定到 Dock", 20, MenuKind::Root, MenuIcon::Pin});
     if (shell) items.push_back({L"更多选项…", lume::dock_menu::ShellOptions, MenuKind::Root, MenuIcon::None});
+    if (const wchar_t* label = AppsActionLabel(appsAction))
+        items.push_back({label, appsAction, MenuKind::Root, MenuIcon::None});
+    if (categories)
+        items.push_back({L"应用分类…", lume::dock_menu::EditCategories, MenuKind::Root, MenuIcon::Settings});
     if (!startPinned) items.push_back({L"添加开始菜单", M::AddStartMenu, MenuKind::Root, MenuIcon::Create});
     items.push_back({L"", 0, MenuKind::Root, MenuIcon::None, true});
     items.push_back({L"打开设置", 11, MenuKind::Root, MenuIcon::Settings});
@@ -1435,9 +1449,11 @@ UINT DockPopup(HWND owner, POINT position, bool frosted, bool none, bool startPi
 }
 
 UINT lume::dock_menu::ShowIcon(HWND owner, POINT position, bool frosted, bool none, bool startPinned,
-                               bool pin, bool remove, bool closeWindow, bool acrylic, bool shell)
+                               bool pin, bool remove, bool closeWindow, bool acrylic, bool shell,
+                               UINT appsAction, bool categories)
 {
-    return DockPopup(owner, position, frosted, none, startPinned, pin, remove, closeWindow, true, acrylic, true, shell);
+    return DockPopup(owner, position, frosted, none, startPinned, pin, remove, closeWindow, true, acrylic, true, shell,
+                     appsAction, categories);
 }
 
 UINT LumeWidgetMenu::ShowDock(HWND owner, POINT position, bool frosted, bool none, bool startPinned, bool acrylicAvailable, bool acrylic)
@@ -1459,16 +1475,21 @@ UINT LumeWidgetMenu::ShowIsland(HWND owner, POINT position, bool frosted, bool n
 
 UINT LumeWidgetMenu::ShowDockItem(HWND owner, POINT position, bool pinned, bool removable,
                                   bool inCollection, bool dockActions, bool frosted, bool none, bool runningItem, bool startPinned, bool acrylicAvailable, bool acrylic,
-                                  bool canReveal)
+                                  bool canReveal, UINT appsAction, bool categories)
 {
     if (dockActions)
-        return DockPopup(owner, position, frosted, none, startPinned, !pinned, pinned, runningItem, acrylicAvailable, acrylic);
+        return DockPopup(owner, position, frosted, none, startPinned, !pinned, pinned, runningItem, acrylicAvailable, acrylic,
+                         false, false, appsAction, categories);
     std::vector<MenuItem> items;
     if (!pinned)
         items.push_back({ L"固定到 Dock", 20, MenuKind::Root, MenuIcon::Pin });
     else
-        items.push_back({ L"移除图标", 21, MenuKind::Root, MenuIcon::Close });
+        items.push_back({ L"从 Dock 取消固定", 21, MenuKind::Root, MenuIcon::Close });
     if (canReveal) items.push_back({ L"打开所在位置", 22, MenuKind::Root, MenuIcon::Position });
+    if (const wchar_t* label = AppsActionLabel(appsAction))
+        items.push_back({ label, appsAction, MenuKind::Root, MenuIcon::None });
+    if (categories)
+        items.push_back({ L"应用分类…", lume::dock_menu::EditCategories, MenuKind::Root, MenuIcon::Settings });
     if (inCollection)
     {
         items.push_back({ L"", 0, MenuKind::Root, MenuIcon::None, true });
@@ -1489,7 +1510,8 @@ UINT LumeWidgetMenu::ShowDockItem(HWND owner, POINT position, bool pinned, bool 
 UINT LumeWidgetMenu::ShowDockRunningItem(HWND owner, POINT anchorCenterTop, const std::wstring& appName,
                                          bool canClose,
                                          const std::uint32_t* iconPixels,
-                                         unsigned iconWidth, unsigned iconHeight)
+                                         unsigned iconWidth, unsigned iconHeight,
+                                         UINT appsAction, bool categories, bool canPin)
 {
     std::vector<MenuItem> items;
     MenuItem appEntry{ appName.empty() ? L"打开应用" : appName, ActivateRunningItem, MenuKind::Root, MenuIcon::None };
@@ -1500,6 +1522,12 @@ UINT LumeWidgetMenu::ShowDockRunningItem(HWND owner, POINT anchorCenterTop, cons
         appEntry.iconHeight = iconHeight;
     }
     items.push_back(std::move(appEntry));
+    if (canPin)
+        items.push_back({ L"固定到 Dock", 20, MenuKind::Root, MenuIcon::Pin });
+    if (const wchar_t* label = AppsActionLabel(appsAction))
+        items.push_back({ label, appsAction, MenuKind::Root, MenuIcon::None });
+    if (categories)
+        items.push_back({ L"应用分类…", lume::dock_menu::EditCategories, MenuKind::Root, MenuIcon::Settings });
     if (canClose)
         items.push_back({ L"关闭窗口", 24, MenuKind::Root, MenuIcon::Close });
     return ShowPopup(owner, anchorCenterTop, MenuKind::Root, 0, 0, 100, false, &items, {}, 0, 0,

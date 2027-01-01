@@ -13,6 +13,7 @@ add_library(lume-dock-session STATIC
   apps/shell/dock_session.cpp
   apps/shell/dock_session_events.cpp
   apps/shell/dock_session_actions.cpp
+  apps/shell/dock_session_apps.cpp
   apps/shell/dock_session_menus.cpp)
 target_include_directories(lume-dock-session PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(lume-dock-session PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)

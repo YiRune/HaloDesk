@@ -300,6 +300,116 @@ void TestRejectsOversizedPayload() {
     Check(ParseAntigravityUsage(huge, 1).empty(), "oversized payload must be rejected");
 }
 
+void TestBomNulFallbackDedupAndAgy167Shape() {
+    constexpr std::int64_t kSeen = 1798300000;
+    // UTF-8 BOM accepted; embedded NUL rejected on both parsers.
+    const std::string bomAgy = std::string("\xEF\xBB\xBF", 3) + R"({
+      "conversation_id": "synth",
+      "status": "SUCCESS",
+      "usage": {},
+      "command": {
+        "data": {
+          "description": "synthetic",
+          "groups": [
+            {
+              "name": "Group A",
+              "description": "desc",
+              "buckets": [
+                {"id": "w", "name": "Weekly", "window": "weekly", "remaining_fraction": 0.65, "reset_time": "2026-12-27T00:00:00Z"},
+                {"id": "h", "name": "5h", "window": "5h", "remaining_fraction": 0.85, "reset_time": "2026-12-27T00:00:00Z"}
+              ]
+            },
+            {
+              "name": "Group B",
+              "description": "desc",
+              "buckets": [
+                {"id": "w", "name": "Weekly", "window": "weekly", "remaining_fraction": 1},
+                {"id": "h", "name": "5h", "window": "5h", "remaining_fraction": 1}
+              ]
+            }
+          ]
+        }
+      }
+    })";
+    const auto agyRows = ParseAntigravityUsage(bomAgy, kSeen);
+    Check(agyRows.size() == 6 && !agyRows[0].isDetail && agyRows[0].seconds == 18000 &&
+              Near(agyRows[0].used, 15.0) && Near(agyRows[1].used, 35.0),
+          "BOM-prefixed agy 1.6.7 payload with int/double fractions and omitted reset_time parses");
+    std::string nulAgy = bomAgy;
+    nulAgy.push_back('\0');
+    Check(ParseAntigravityUsage(nulAgy, kSeen).empty(), "embedded NUL in agy payload rejected");
+
+    // Empty/not-read antigravityAccounts must fall back to rateLimits.antigravity even without status=ok.
+    const std::string bomOrca = std::string("\xEF\xBB\xBF", 3) + R"({
+      "ok": true,
+      "result": {
+        "codex": { "systemDefault": { "email": "Owner@Example.test" } },
+        "rateLimits": {
+          "antigravityAccounts": [
+            { "accountId": "empty-1", "email": "empty@example.test", "active": true,
+              "rateLimits": { "status": "ok", "session": null, "weekly": null, "buckets": [] } },
+            { "accountId": "skip-2", "email": "skip@example.test", "active": false,
+              "rateLimits": { "status": "not-read" } }
+          ],
+          "antigravity": {
+            "usageMetadata": { "account": { "email": "fb@example.test" } },
+            "session": { "usedPercent": 42, "windowMinutes": 300, "resetsAt": 1798310000 }
+          },
+          "codex": {
+            "status": "ok",
+            "weekly": { "usedPercent": 18, "windowMinutes": 10080, "resetsAt": 1798800000 }
+          },
+          "inactiveCodexAccounts": [
+            { "email": "owner@example.test",
+              "rateLimits": { "status": "ok", "weekly": { "usedPercent": 99, "windowMinutes": 10080, "resetsAt": 1798800000 } } }
+          ]
+        }
+      }
+    })";
+    const auto fbRows = ParseOrcaAccountsUsage(bomOrca, kSeen);
+    Check(fbRows.size() == 2 && fbRows[0].provider == L"Antigravity" && fbRows[0].account == L"fb" &&
+              Near(fbRows[0].used, 42.0) && fbRows[1].provider == L"Codex" && Near(fbRows[1].used, 18.0),
+          "empty/not-read antigravityAccounts falls back to status-less antigravity and deduplicates codex");
+    std::string nulOrca = bomOrca;
+    nulOrca.insert(10, 1, '\0');
+    Check(ParseOrcaAccountsUsage(nulOrca, kSeen).empty(), "embedded NUL in orca payload rejected");
+
+    // Duplicate account email keeps active entry; distinct domains with same local-part stay separate.
+    constexpr const char* kDup = R"({
+      "ok": true,
+      "result": {
+        "rateLimits": {
+          "antigravityAccounts": [
+            { "email": "alice@one.example", "active": false,
+              "rateLimits": { "status": "ok", "session": { "usedPercent": 91 } } },
+            { "email": "ALICE@one.example", "active": true,
+              "rateLimits": { "status": "ok", "session": { "usedPercent": 21 } } },
+            { "email": "alice@two.example", "active": false,
+              "rateLimits": { "status": "ok", "session": { "usedPercent": 55 } } }
+          ]
+        }
+      }
+    })";
+    const auto dupRows = ParseOrcaAccountsUsage(kDup, kSeen);
+    Check(dupRows.size() == 2 && dupRows[0].activeAccount && Near(dupRows[0].used, 21.0) &&
+              !dupRows[1].activeAccount && Near(dupRows[1].used, 55.0),
+          "duplicate email keeps active entry while distinct domains remain separate");
+
+    // Codex-only Orca payload never fabricates a 0% Antigravity window.
+    constexpr const char* kCodexOnly = R"({
+      "ok": true,
+      "result": {
+        "rateLimits": {
+          "antigravity": { "status": "unavailable", "session": null, "weekly": null, "buckets": [] },
+          "codex": { "status": "ok", "weekly": { "usedPercent": 30, "windowMinutes": 10080 } }
+        }
+      }
+    })";
+    const auto codexOnly = ParseOrcaAccountsUsage(kCodexOnly, kSeen);
+    Check(codexOnly.size() == 1 && codexOnly[0].provider == L"Codex" && Near(codexOnly[0].used, 30.0),
+          "codex-only orca payload emits no fake Antigravity window");
+}
+
 }  // namespace
 
 int main() {
@@ -310,6 +420,7 @@ int main() {
         TestOrcaFallbackAndClaudeAndInvalid();
         TestRejectsMalformedAndMissingFields();
         TestRejectsOversizedPayload();
+        TestBomNulFallbackDedupAndAgy167Shape();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;

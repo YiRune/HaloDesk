@@ -31,6 +31,12 @@ struct DockAppearance {
     std::optional<DisplayMonitor> monitor;
     bool topmost = false;
     int bounce = 1;
+    bool usageVisible = true;
+    bool usageStandalone = false;
+    bool showTime = true;
+    bool showDate = true;
+    bool showBatteryPercent = true;
+    bool showImeBadge = true;
 };
 struct DockSystemTrayStatus {
     std::wstring time;
@@ -78,6 +84,7 @@ struct DockStatusLayout {
     float width = 0, height = 0;
     unsigned edge = 0;  // 0 bottom, 1 top, 2 left, 3 right (including a single slot)
     WidgetRect usage{};  // optional 24 DIP square AI usage slot when openUsage is set
+    unsigned hiddenParts = 0; // Rust StatusLayout: time=1, date=2, battery percent=4, IME badge=8
 };
 struct DockWindowPorts {
     std::function<std::shared_ptr<const WidgetBitmap>(const dock::Item&)> icon;
@@ -118,6 +125,11 @@ struct DockWindowPorts {
     // Optional AI usage ring slot inside the status capsule (leading edge near tray).
     std::function<void()> openUsage = {};
     bool verification = false;
+    // Screen-space hit test for an open Launchpad grid accepting a dragged Dock item.
+    std::function<bool(POINT)> overLaunchpad = {};
+    // Commit a dragged Dock item to Launchpad (true = Launchpad icon center, false = open grid).
+    std::function<bool(const dock::Item&, POINT, bool)> dropToLaunchpad = {};
+    std::function<bool(const std::vector<std::string>&)> addApplications = {};
 };
 // The Dock: a glass bar at desktop level, positioned in the primary work
 // area (bottom-centre by default), with a transparent icon layer above it so icons can magnify past the
@@ -187,12 +199,12 @@ public:
     static WidgetRect Slot(const std::vector<dock::Item>&, std::size_t index, float spacing = Gap);
     // A drag from another Lume window (the launchpad) over the Dock: opens a gap
     // at the slot under the screen point and returns true while over the bar.
-    bool DragHover(POINT screen);
+    bool DragHover(POINT screen, bool shortcut = false);
     void DragLeave();
     // The fixed section slot of the open gap, or None when no gap is open.
     std::size_t DragSlot() const;
     std::string CollectionTarget() const;
-    bool DropPathsAt(const std::vector<std::string>& paths, POINT screen);
+    bool DropPathsAt(const std::vector<std::string>& paths, POINT screen, bool shortcut = false);
     // Testing: true while springs are still settling.
     bool Animating() const;
     // Testing: an item's current animated scale.
@@ -201,6 +213,10 @@ public:
     float GapOpen() const;
     // Testing: an icon's current on-screen rectangle (animated).
     RECT IconBounds(std::size_t index) const;
+    // Purely visual directional feedback after a confirmed native minimize/restore
+    // response (restore=false squashes on minimize; restore=true lifts on restore).
+    // Never alters hit-boxes, layout, or IconBounds.
+    void PulseWindowMotion(std::size_t index, bool restore, std::string_view motionKey = {});
     // Testing: the dragged icon is outside the Dock and would be removed on release.
     bool Removing() const;
     // Testing: the window drawn as a live thumbnail for items[index], if any.

@@ -970,6 +970,7 @@ bool OpenInstalledApp(std::string_view source) {
 }
 std::wstring BoundedText(const winrt::hstring& value, std::size_t limit) {
     std::wstring result(value.c_str(), std::min<std::size_t>(value.size(), limit));
+    if (result.size() < value.size() && !result.empty() && IS_HIGH_SURROGATE(result.back())) result.pop_back();
     for (auto& c : result) if (c < 0x20 || c == 0x7f) c = L' ';
     return result;
 }
@@ -1448,7 +1449,10 @@ struct IslandNotificationReceiver::Impl : std::enable_shared_from_this<Impl> {
             const auto binding = notification.Notification().Visual().GetBinding(KnownNotificationBindings::ToastGeneric());
             if (binding) {
                 const auto elements = binding.GetTextElements();
-                if (elements.Size() > 0) notice.title = BoundedText(elements.GetAt(0).Text(), 120);
+                if (elements.Size() > 0) {
+                    const auto title = elements.GetAt(0).Text();
+                    notice.title = BoundedText(title, title.size());
+                }
                 if (elements.Size() > 1) notice.body = BoundedText(elements.GetAt(1).Text(), 240);
             }
           } catch (...) { notice.title.clear(); notice.body.clear(); }

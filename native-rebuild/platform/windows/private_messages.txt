@@ -77,6 +77,7 @@
 0x7bd        local     apps/shell/dock_session_impl.h
 0x7be        local     apps/shell/dock_session_impl.h
 0x7bf        local     apps/shell/dock_session_impl.h
+0x7c0        local     apps/shell/dock_session_impl.h
 0x7c1        local     platform/windows/dock/dock_window.cpp
 0x7c2        local     platform/windows/dock/dock_desktop_layer.h
 0x7c3        local     platform/windows/dock/dock_window.cpp

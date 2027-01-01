@@ -5,45 +5,45 @@ import { escapeHTML as h } from "./dom.js";
 import { t } from "./localization.js";
 import { HALODESK_LOGO, hdIcon } from "./halodesk-icons.js";
 
-export const WHATS_NEW_VERSION = "2.5.1";
+export const WHATS_NEW_VERSION = "2.6.0";
 const STORAGE_KEY = "halodesk.seenWhatsNewVersion";
 
 const RELEASES = [
   {
-    version: "v2.5.1",
+    version: "v2.6.0",
     badge: () => t("新版本", "New"),
-    title: () => t("全组件 Smooth 材质与零闪烁桌面体验升级", "Smooth materials across every card and flicker-free desktop layering"),
+    title: () => t("游戏快捷唤出、启动台分类、状态胶囊开关与图标联动", "Game Dock shortcut, Launchpad categories, capsule controls and icon feedback"),
     items: [
       {
-        icon: "beauty",
-        title: () => t("全组件 Smooth 磨砂玻璃与亚克力升级", "Upgraded Smooth frosted glass and acrylic"),
+        icon: "dock",
+        title: () => t("支持的游戏中单按 Win 唤出 Dock", "Single-tap Win for Dock in supported games"),
         desc: () => t(
-          "全部 14 个组件与灵动岛同步升级：磨砂玻璃改用 16 次粗 mip 柔焦与烟熏高可读遮罩，更省显卡且纯白背景下白字清晰；亚克力新增高饱和壁纸柔焦、纵向景深渐变与顶部 1px 高光边。",
-          "All 14 components and Dynamic Island share the new look: frosted glass uses a lighter 16-tap blur with a smoked contrast veil so white text stays crisp over bright windows, while acrylic adds vibrant wallpaper blur, depth tinting and a subtle top rim."
-        ),
-      },
-      {
-        icon: "monitor",
-        title: () => t("独立呈现线程，Win+D 稳态不闪", "Dedicated display host for flicker-free Win+D"),
-        desc: () => t(
-          "全部桌面组件、Dock 与玻璃材质层由独立轻量呈现线程与桌面宿主协同跟随，从应用返回桌面或空桌面按 Win+D 均保持稳定可见，主界面与热键零阻塞。",
-          "Desktop widgets, the Dock and glass surfaces now present on a lightweight dedicated display host bound to the desktop layer so Win+D stays steady from apps or an empty desktop without blocking the main UI."
+          "在识别到的游戏或全屏窗口场景中，单按左或右 Win 可在对应屏幕唤出或收起可交互 Dock，并保留组合键与启动台热键保护（不保证覆盖独占全屏游戏）。",
+          "In detected games or fullscreen windows, tap left or right Win to toggle an interactive Dock on that monitor while keeping shortcuts and Launchpad hotkey protection intact (exclusive fullscreen is not guaranteed)."
         ),
       },
       {
         icon: "controlCenter",
-        title: () => t("Smooth 开始菜单图标缓存秒开", "Instant Start menu icon reopen"),
+        title: () => t("启动台应用分类与双向拖拽", "Launchpad App categories and drag-and-drop"),
         desc: () => t(
-          "开始菜单新增 96 项有界 LRU 图标缓存与首帧热目录直出，反复打开瞬间显示已缓存图标，不再闪烁重载；应用列表变动时自动更新并清理。",
-          "Smooth Start now keeps a bounded 96-icon LRU cache and renders warm catalogs on frame one so reopening Start shows icons immediately without reloading, while still refreshing automatically when apps change."
+          "「应用分类」默认关闭，首次开启会按本地规则整理已有应用；支持多分类、改名、排序与删除，关闭后保留配置。Dock 固定项与运行项可拖入启动台，菜单也提供应用与分类入口。",
+          "App categories are off by default and auto-group existing apps locally when first enabled. Assign multiple categories, rename, reorder or delete groups with changes kept when turned off. Drag pinned or running Dock items into Launchpad and access apps and categories from Dock menus."
         ),
       },
       {
-        icon: "dock",
-        title: () => t("Dock 固定区与运行区高对比分隔线", "High-contrast Dock section divider"),
+        icon: "settings",
+        title: () => t("状态胶囊总开关与分项控制", "Status capsule master and item switches"),
         desc: () => t(
-          "固定区与运行区之间的分隔线升级为双层对比描边，在无材质模式下覆盖纯白网页或浅色窗口时同样一眼清晰。",
-          "The divider between pinned and running Dock apps now uses a subtle dual-tone stroke so it stays clear over bright white windows even with No material enabled."
+          "状态胶囊支持独立开关 AI 额度环、网络、音量、电池与电量百分比、输入法指示与标识、时间、日期、通知中心未读提示及后台应用提醒点；关闭总开关仅隐藏胶囊，保留分项设置。",
+          "Independently toggle the AI usage ring, network, volume, battery and battery percentage, IME indicator and badge, time, date, unread notification dot and background app alert dot. Turning off the master switch hides the capsule while keeping your choices."
+        ),
+      },
+      {
+        icon: "beauty",
+        title: () => t("原生最小化与还原图标联动", "Native minimize and restore icon feedback"),
+        desc: () => t(
+          "开启 Windows 窗口动画与「最小化到 Dock」后，支持的窗口会收向对应图标，并伴随轻量有方向的压下或抬起视觉反馈；保留原生落点、命中区域与系统动效开关。",
+          "With Windows window animations and Minimize to Dock enabled, supported windows route to their matching icon with subtle directional squash or lift visual feedback while preserving native destinations, hit areas and motion settings."
         ),
       },
     ],

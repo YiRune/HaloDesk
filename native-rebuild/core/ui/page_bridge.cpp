@@ -55,6 +55,61 @@ std::optional<OrganizerRenamePageCommand> ParseOrganizerRenamePageJson(std::wstr
     } catch (...) { return {}; }
 }
 
+std::optional<DockCategoryCommand> ParseDockCategoryJson(std::wstring_view json) noexcept {
+    constexpr std::wstring_view prefix = L"\"v1|dock|category|";
+    if (json.size() < prefix.size() + 2 || json.size() > 256 || json.back() != L'"' ||
+        json.substr(0, prefix.size()) != prefix) return {};
+    const auto fields = json.substr(prefix.size(), json.size() - prefix.size() - 1);
+    const auto split = fields.find(L'|');
+    if (split == fields.npos) return {};
+    const auto op = fields.substr(0, split);
+    const auto args = fields.substr(split + 1);
+    const auto bar = args.find(L'|');
+    using A = DockCategoryCommand::Action;
+    try {
+        DockCategoryCommand result;
+        const auto id = [](std::wstring_view text, std::size_t maximum, std::string& out) {
+            if (text.empty() || text.size() > maximum) return false;
+            for (const auto c : text) {
+                if ((c < L'a' || c > L'z') && (c < L'A' || c > L'Z') &&
+                    (c < L'0' || c > L'9') && c != L'_' && c != L'-') return false;
+                out.push_back(static_cast<char>(c));
+            }
+            return true;
+        };
+        if (op != L"create" && !id(args.substr(0, bar), 64, result.id)) return {};
+        if (op == L"create" || op == L"rename") {
+            if ((op == L"create") != (bar == args.npos)) return {};
+            result.action = op == L"create" ? A::Create : A::Rename;
+            const auto hex = result.action == A::Create ? args : args.substr(bar + 1);
+            if (hex.empty() || hex.size() % 2 || hex.size() > 160) return {};
+            const auto nibble = [](wchar_t c) -> int {
+                if (c >= L'0' && c <= L'9') return c - L'0';
+                if (c >= L'a' && c <= L'f') return c - L'a' + 10;
+                return -1;
+            };
+            for (std::size_t n = 0; n < hex.size(); n += 2) {
+                const int hi = nibble(hex[n]), lo = nibble(hex[n+1]);
+                if (hi < 0 || lo < 0) return {};
+                const auto byte = hi * 16 + lo;
+                if (byte < 32 || byte == 127) return {};
+                result.title.push_back(static_cast<char>(byte));
+            }
+        } else if (op == L"add" || op == L"remove") {
+            if (bar == args.npos || !id(args.substr(bar + 1), 32, result.token)) return {};
+            result.action = op == L"add" ? A::Add : A::Remove;
+        } else {
+            if (bar != args.npos) return {};
+            if (op == L"edit") result.action = A::Edit;
+            else if (op == L"up") result.action = A::Up;
+            else if (op == L"down") result.action = A::Down;
+            else if (op == L"delete") result.action = A::Delete;
+            else return {};
+        }
+        return result;
+    } catch (...) { return {}; }
+}
+
 PageCommand ParsePageCommand(std::wstring_view message) noexcept {
     // The longest supported v1 message bounds work before any character access.
     constexpr std::wstring_view longestMessage = L"v1|dynamicIsland|calendarStyle|chinese-almanac";
@@ -461,6 +516,26 @@ PageCommand ParsePageCommand(std::wstring_view message) noexcept {
         {L"v1|dock|edge|top", PageCommand::DockEdgeTop},
         {L"v1|dock|edge|left", PageCommand::DockEdgeLeft},
         {L"v1|dock|edge|right", PageCommand::DockEdgeRight},
+        {L"v1|dock|categoriesEnabled|true", PageCommand::DockCategoriesOn},
+        {L"v1|dock|categoriesEnabled|false", PageCommand::DockCategoriesOff},
+        {L"v1|dock|showStatusCapsule|true", PageCommand::DockStatusCapsuleOn},
+        {L"v1|dock|showStatusCapsule|false", PageCommand::DockStatusCapsuleOff},
+        {L"v1|dock|showStatusUsage|true", PageCommand::DockStatusUsageOn},
+        {L"v1|dock|showStatusUsage|false", PageCommand::DockStatusUsageOff},
+        {L"v1|dock|showStatusDate|true", PageCommand::DockStatusDateOn},
+        {L"v1|dock|showStatusDate|false", PageCommand::DockStatusDateOff},
+        {L"v1|dock|showStatusBatteryPercent|true", PageCommand::DockStatusBatteryPercentOn},
+        {L"v1|dock|showStatusBatteryPercent|false", PageCommand::DockStatusBatteryPercentOff},
+        {L"v1|dock|showImeBadge|true", PageCommand::DockImeBadgeOn},
+        {L"v1|dock|showImeBadge|false", PageCommand::DockImeBadgeOff},
+        {L"v1|dock|showTrayBadge|true", PageCommand::DockTrayBadgeOn},
+        {L"v1|dock|showTrayBadge|false", PageCommand::DockTrayBadgeOff},
+        {L"v1|dock|showClockBadge|true", PageCommand::DockClockBadgeOn},
+        {L"v1|dock|showClockBadge|false", PageCommand::DockClockBadgeOff},
+        {L"v1|dock|minimizeToDock|true", PageCommand::DockMinimizeToDockOn},
+        {L"v1|dock|minimizeToDock|false", PageCommand::DockMinimizeToDockOff},
+        {L"v1|dock|minimizeAnimation|true", PageCommand::DockMinimizeAnimationOn},
+        {L"v1|dock|minimizeAnimation|false", PageCommand::DockMinimizeAnimationOff},
         {L"v1|dock|launchpadEnabled|true", PageCommand::DockLaunchpadEnable},
         {L"v1|dock|launchpadEnabled|false", PageCommand::DockLaunchpadDisable},
         {L"v1|dock|launchpadTheme|dark", PageCommand::DockLaunchpadThemeDark},

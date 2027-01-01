@@ -27,6 +27,10 @@ std::wstring CompactPeriod(std::int64_t seconds) {
 std::wstring DisplayProvider(const std::wstring& provider) {
     return provider == L"Antigravity" ? std::wstring(L"反重力") : provider;
 }
+bool HasProvider(const std::vector<UsageWindow>& windows, std::wstring_view provider) {
+    return std::any_of(windows.begin(), windows.end(),
+                       [provider](const UsageWindow& w) { return w.provider == provider; });
+}
 }
 std::wstring UsageCaption(const UsageWindow& window) {
     // Preserve the provider key for ring aggregation and the raw label for diagnostics.
@@ -93,6 +97,25 @@ bool PanelFeed::RefreshCountdowns() {
     return Publish();
 }
 
+void PanelFeed::UpdateAccounts(std::vector<UsageWindow> orca, std::vector<UsageWindow> cli) {
+    const auto observedAt = std::time(nullptr);
+    orca_ = std::move(orca);
+    resets_.Observe(orca_, observedAt);
+    if (HasProvider(orca_, L"Antigravity")) {
+        cli_.clear();
+        summary_.cliUnavailable = false;
+    } else {
+        // Preserve unrelated Orca cards while the CLI supplies Antigravity.
+        // An unavailable account must not appear as zero percent used.
+        cli_ = std::move(cli);
+        summary_.cliUnavailable = cli_.empty();
+        if (summary_.cliUnavailable) cliDue_ = GetTickCount64() + 120000;
+        resets_.Observe(cli_, observedAt);
+    }
+    summary_.refreshing = false;
+    Publish();
+}
+
 bool PanelFeed::Publish() {
     const auto now = std::time(nullptr);
     std::vector<std::wstring> orcaProviders;
@@ -112,7 +135,7 @@ bool PanelFeed::Publish() {
     auto collect = [&](const std::vector<UsageWindow>& source, bool isLocal, bool isOrca) {
         for (const auto& w : source) {
             if (w.provider.empty() || !std::isfinite(w.used)) continue;
-            if (isLocal && !orcaProviders.empty() &&
+            if (!isOrca && !orcaProviders.empty() &&
                 std::find(orcaProviders.begin(), orcaProviders.end(), w.provider) != orcaProviders.end()) {
                 continue;
             }
@@ -122,8 +145,8 @@ bool PanelFeed::Publish() {
             collected.push_back({w, expired, used});
         }
     };
-    if (!orca_.empty()) collect(orca_, false, true);
-    else collect(cli_, false, false);
+    collect(orca_, false, true);
+    collect(cli_, false, false);
     collect(local_, true, false);
 
     struct GroupBucket {
@@ -305,27 +328,13 @@ void PanelFeed::Poll(HWND owner, UINT message, bool refresh) {
         backend_->Async(owner, [this] {
             std::vector<UsageWindow> orca;
             try { orca = ReadOrcaAccountsUsage(); } catch (...) {}
+            const bool orcaHasAg = HasProvider(orca, L"Antigravity");
             std::vector<UsageWindow> cli;
-            if (orca.empty()) {
+            if (!orcaHasAg) {
                 try { cli = ReadAntigravityUsage(); } catch (...) {}
             }
             return [this, orcaData = std::move(orca), cliData = std::move(cli)]() mutable {
-                if (!orcaData.empty()) {
-                    orca_ = std::move(orcaData);
-                    cli_.clear();
-                    summary_.cliUnavailable = false;
-                    resets_.Observe(orca_, std::time(nullptr));
-                } else {
-                    orca_.clear();
-                    summary_.cliUnavailable = cliData.empty();
-                    // Treat CLI failures as unavailable, never as a zero balance.
-                    // Retry without waiting a whole normal background interval.
-                    if (summary_.cliUnavailable) cliDue_ = GetTickCount64() + 120000;
-                    cli_ = std::move(cliData);
-                    resets_.Observe(cli_, std::time(nullptr));
-                }
-                summary_.refreshing = false;
-                Publish();
+                UpdateAccounts(std::move(orcaData), std::move(cliData));
             };
         });
     }

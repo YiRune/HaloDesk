@@ -156,7 +156,7 @@ bool TaskbarWindow(HWND window) {
     return pid && pid != GetCurrentProcessId() && IsWindowVisible(window);
 }
 using Microsoft::WRL::ComPtr;
-struct Window { HWND handle; std::string key, target, name; bool explorer; };
+struct Window { HWND handle; std::string key, target, name; bool explorer; DWORD pid; };
 
 void ResolveExplorerLocations(std::vector<Window>& windows) {
     std::map<HWND, Window*> explorer;
@@ -240,7 +240,7 @@ std::vector<Window> Windows(bool resolveExplorer = true) {
         wchar_t name[64]{};
         if (explorer) GetClassNameW(window, name, ARRAYSIZE(name));
         state.first->push_back({window, PathKey(*normalized), *normalized, {},
-                                explorer && (wcscmp(name, L"CabinetWClass") == 0 || wcscmp(name, L"ExploreWClass") == 0)});
+                                explorer && (wcscmp(name, L"CabinetWClass") == 0 || wcscmp(name, L"ExploreWClass") == 0), pid});
         return TRUE;
     }, reinterpret_cast<LPARAM>(&context));
     if (resolveExplorer) ResolveExplorerLocations(windows);
@@ -924,7 +924,19 @@ std::uint64_t FileLastWriteStamp(const std::wstring& path) {
 }
 }  // namespace
 
-std::vector<dock::RunningApp> RunningApps() {
+bool RunningWindowWatch::Unchanged() const {
+    if (!eligible || foreground != GetForegroundWindow()) return false;
+    for (const auto& item : windows) {
+        DWORD pid = 0;
+        if (!GetWindowThreadProcessId(item.window, &pid) || pid != item.pid || !TaskbarWindow(item.window))
+            return false;
+        wchar_t title[256]{};
+        if (!GetWindowTextW(item.window, title, ARRAYSIZE(title)) || wcschr(title, L'%')) return false;
+    }
+    return true;
+}
+
+std::vector<dock::RunningApp> RunningApps(RunningWindowWatch* watch) {
     // Windows() is top-down Z-order and changes whenever a window is
     // activated. Assign each executable a stable first-seen sequence instead,
     // so the Dock does not reshuffle running icons on every foreground change.
@@ -933,15 +945,28 @@ std::vector<dock::RunningApp> RunningApps() {
     static std::map<std::string, CachedDescription> descriptions;
     std::vector<std::pair<std::uint64_t, dock::RunningApp>> ordered;
     std::map<std::string, std::size_t> seen;
+    if (watch) {
+        watch->windows.clear();
+        watch->foreground = GetForegroundWindow();
+        watch->eligible = true;
+    }
     const auto windows = Windows();
     std::lock_guard<std::mutex> lock(gRunningAppsMutex);
     for (const auto& window : windows) {
         wchar_t titleBuf[256]{};
         GetWindowTextW(window.handle, titleBuf, ARRAYSIZE(titleBuf));
-        const auto parsedProgress = dock::ParseTitleProgress(OrganizerUtf8(titleBuf));
+        const bool hasPercent = wcschr(titleBuf, L'%') != nullptr;
+        if (watch && watch->eligible) {
+            // Explorer navigation can change the target without changing the
+            // caption. Keep the original cadence for it and for progress.
+            if (window.explorer || !titleBuf[0] || hasPercent) watch->eligible = false;
+            else watch->windows.push_back({window.handle, window.pid});
+        }
+        const auto parsedProgress = hasPercent ? dock::ParseTitleProgress(OrganizerUtf8(titleBuf)) : dock::TitleProgress{};
         const auto [entry, first] = seen.emplace(window.key, ordered.size());
         if (!first) {
             auto& app = ordered[entry->second].second;
+            app.otherWindows.emplace_back(reinterpret_cast<std::uint64_t>(window.handle), window.pid);
             if (parsedProgress.value >= 0.f && (app.progress < 0.f ||
                 parsedProgress.state == dock::ProgressState::Error ||
                 (app.progressState != dock::ProgressState::Normal && parsedProgress.state == dock::ProgressState::Normal))) {
@@ -961,7 +986,7 @@ std::vector<dock::RunningApp> RunningApps() {
         const auto frontWindow = reinterpret_cast<std::uint64_t>(window.handle);
         if (!window.name.empty()) {
             ordered.push_back({sequence->second, {window.target, window.name, false, frontWindow,
-                parsedProgress.value, parsedProgress.state}});
+                parsedProgress.value, parsedProgress.state, window.pid}});
             continue;
         }
         // Version resources are disk reads: cache by (exePath, mtime) so updated
@@ -976,14 +1001,20 @@ std::vector<dock::RunningApp> RunningApps() {
         }
         const auto& name = cached->second.text;
         dock::RunningApp app{window.target, name.empty() ? dock::EntryName(window.target) : OrganizerUtf8(name), false, frontWindow,
-            parsedProgress.value, parsedProgress.state};
+            parsedProgress.value, parsedProgress.state, window.pid};
         ordered.push_back({sequence->second, std::move(app)});
     }
     std::stable_sort(ordered.begin(), ordered.end(),
         [](const auto& left, const auto& right) { return left.first < right.first; });
     std::vector<dock::RunningApp> apps;
     apps.reserve(ordered.size());
-    for (auto& entry : ordered) apps.push_back(std::move(entry.second));
+    for (auto& entry : ordered) {
+        // Background z-order is not a task-list change. Only the representative
+        // window and actual membership matter to previews and native routing.
+        auto& members = entry.second.otherWindows;
+        if (members.size() > 1) std::sort(members.begin(), members.end());
+        apps.push_back(std::move(entry.second));
+    }
     return apps;
 }
 
@@ -1144,6 +1175,72 @@ HWND LaunchedForeground(const std::string& executable, HWND foreground) {
     return actual == target || dock::InstallSubfolder(target, actual) ? window : nullptr;
 }
 
+namespace {
+struct RememberedGroupLead {
+    HWND window = nullptr;
+    DWORD pid = 0;
+    ULONGLONG tick = 0;
+};
+constexpr std::size_t MaxRememberedGroupLeads = 64;
+constexpr ULONGLONG RememberedGroupLeadTtlMs = 30ULL * 60ULL * 1000ULL;
+std::mutex gGroupLeadMutex;
+std::map<std::string, RememberedGroupLead> gGroupLeads;
+
+bool IsTopmostWindow(HWND window) {
+    return (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+}
+std::string GroupLeadKey(const ProgramSelector& selector) {
+    return selector.id.empty() ? selector.key : (std::string("aumid:") + OrganizerUtf8(selector.id));
+}
+void PruneGroupLeadsLocked(ULONGLONG now) {
+    for (auto it = gGroupLeads.begin(); it != gGroupLeads.end(); ) {
+        DWORD pid = 0;
+        const bool alive = it->second.window && IsWindow(it->second.window) &&
+            GetWindowThreadProcessId(it->second.window, &pid) && pid == it->second.pid;
+        const bool expired = now >= it->second.tick && (now - it->second.tick) > RememberedGroupLeadTtlMs;
+        if (!alive || expired) it = gGroupLeads.erase(it);
+        else ++it;
+    }
+    while (gGroupLeads.size() >= MaxRememberedGroupLeads) {
+        auto oldest = std::min_element(gGroupLeads.begin(), gGroupLeads.end(),
+            [](const auto& a, const auto& b) { return a.second.tick < b.second.tick; });
+        if (oldest == gGroupLeads.end()) break;
+        gGroupLeads.erase(oldest);
+    }
+}
+void RememberGroupLead(const std::string& groupKey, HWND window, DWORD pid) {
+    if (groupKey.empty() || !window || !pid || !IsWindow(window)) return;
+    const ULONGLONG now = GetTickCount64();
+    std::lock_guard<std::mutex> lock(gGroupLeadMutex);
+    PruneGroupLeadsLocked(now);
+    gGroupLeads[groupKey] = {window, pid, now};
+}
+void ForgetGroupLead(const std::string& groupKey) {
+    if (groupKey.empty()) return;
+    std::lock_guard<std::mutex> lock(gGroupLeadMutex);
+    gGroupLeads.erase(groupKey);
+}
+HWND LookupGroupLead(const std::string& groupKey, const std::vector<Window>& group) {
+    if (groupKey.empty()) return nullptr;
+    const ULONGLONG now = GetTickCount64();
+    std::lock_guard<std::mutex> lock(gGroupLeadMutex);
+    const auto found = gGroupLeads.find(groupKey);
+    if (found == gGroupLeads.end()) return nullptr;
+    DWORD pid = 0;
+    const bool expired = now >= found->second.tick && (now - found->second.tick) > RememberedGroupLeadTtlMs;
+    const bool valid = !expired && found->second.window && IsWindow(found->second.window) &&
+        GetWindowThreadProcessId(found->second.window, &pid) && pid == found->second.pid &&
+        std::any_of(group.begin(), group.end(), [&](const Window& w) {
+            return w.handle == found->second.window && w.pid == found->second.pid;
+        });
+    if (!valid) {
+        gGroupLeads.erase(found);
+        return nullptr;
+    }
+    return found->second.window;
+}
+}  // namespace
+
 bool ActivateProgram(const std::string& executable, HWND foreground, bool launcher) {
     if (executable.empty()) return false;
     const auto key = PathKey(executable);
@@ -1151,33 +1248,99 @@ bool ActivateProgram(const std::string& executable, HWND foreground, bool launch
         (key.rfind("shell:", 0) == 0 && PinnedAppId(executable).empty());
     const auto windows = Windows(needsExplorer);
     const ProgramSelector selector(executable, windows, launcher);
-    std::vector<HWND> group;
+    const std::string groupKey = GroupLeadKey(selector);
+    std::vector<Window> group;
     HWND active = nullptr, firstVisible = nullptr;
+    DWORD activePid = 0;
     bool anyMinimized = false;
-    for (const auto& window : windows) {
+    std::size_t firstGroupVisible = windows.size();
+    std::size_t lastGroupVisible = 0;
+    bool hasVisible = false;
+    for (std::size_t i = 0; i < windows.size(); ++i) {
+        const auto& window = windows[i];
         if (!selector.Matches(window)) continue;
-        group.push_back(window.handle);
-        if (IsIconic(window.handle)) anyMinimized = true;
-        else if (!firstVisible) firstVisible = window.handle;
-        if (OwnsDockForeground(window.handle, foreground)) active = window.handle;
-    }
-    if (group.empty()) return false;
-    // Decide once, before any system command changes the foreground. Work
-    // from back to front, keeping the active window and its modal popup last.
-    const HWND lead = active ? active : firstVisible ? firstVisible : group.front();
-    const bool minimize = active && !anyMinimized;
-    for (auto it = group.rbegin(); it != group.rend(); ++it) {
-        const HWND member = *it;
-        if (member == lead || !IsWindowVisible(member)) continue;
-        if (minimize) {
-            MinimizeFromDock(member);
+        group.push_back(window);
+        if (IsIconic(window.handle)) {
+            anyMinimized = true;
         } else {
-            if (!RestoreWindowLikeTaskbar(member) || IsIconic(member)) continue;
-            SetWindowPos(member, HWND_TOP, 0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            if (!firstVisible) {
+                firstVisible = window.handle;
+                firstGroupVisible = i;
+            }
+            lastGroupVisible = i;
+            hasVisible = true;
+        }
+        if (OwnsDockForeground(window.handle, foreground)) {
+            active = window.handle;
+            activePid = window.pid;
         }
     }
-    return minimize ? MinimizeFromDock(lead) : BringForward(lead);
+    if (group.empty()) {
+        ForgetGroupLead(groupKey);
+        return false;
+    }
+    // Use the bounded, expiring remembered lead only when every member is
+    // minimized and its HWND + PID identity still belongs to this group.
+    const HWND remembered = firstVisible ? nullptr : LookupGroupLead(groupKey, group);
+    const HWND lead = active ? active : firstVisible ? firstVisible : remembered ? remembered : group.front().handle;
+    DWORD leadPid = active ? activePid : 0;
+    if (!leadPid) {
+        for (const auto& item : group)
+            if (item.handle == lead) { leadPid = item.pid; break; }
+    }
+    // A foreground group is only complete when no normal non-topmost foreign
+    // window sits between its visible non-minimized members.
+    bool interrupted = false;
+    if (active && !anyMinimized && hasVisible && firstGroupVisible < lastGroupVisible) {
+        for (std::size_t i = firstGroupVisible + 1; i < lastGroupVisible; ++i) {
+            const auto& other = windows[i];
+            if (selector.Matches(other) || IsIconic(other.handle) || IsTopmostWindow(other.handle)) continue;
+            interrupted = true;
+            break;
+        }
+    }
+    // Decide once, before any system command changes the foreground.
+    const bool minimize = active && !anyMinimized && !interrupted;
+    if (minimize) {
+        // Remember lead before minimizing: SC_MINIMIZE reverses EnumWindows order.
+        RememberGroupLead(groupKey, lead, leadPid);
+        for (auto it = group.rbegin(); it != group.rend(); ++it) {
+            const HWND member = it->handle;
+            if (member == lead || !IsWindowVisible(member)) continue;
+            MinimizeFromDock(member);
+        }
+        return MinimizeFromDock(lead);
+    }
+    // Restore minimized siblings before activating lead so SC_RESTORE cannot
+    // steal foreground from lead. Preserve existing maximized placement.
+    std::vector<HWND> siblings;
+    siblings.reserve(group.size());
+    for (const auto& item : group) {
+        if (item.handle == lead || !IsWindowVisible(item.handle)) continue;
+        if (IsIconic(item.handle)) {
+            if (!RestoreWindowLikeTaskbar(item.handle) || IsIconic(item.handle)) continue;
+        }
+        siblings.push_back(item.handle);
+    }
+    const bool ok = BringForward(lead);
+    RememberGroupLead(groupKey, lead, leadPid);
+    // Stack non-topmost siblings directly behind lead without blocking on hung
+    // external processes (SWP_ASYNCWINDOWPOS) and without promoting to topmost.
+    // For a topmost lead, HWND_TOP places non-topmost siblings at the top of the
+    // non-topmost band (HWND_NOTOPMOST is a no-op for already non-topmost windows).
+    if (IsWindow(lead) && !IsIconic(lead)) {
+        const bool leadTopmost = IsTopmostWindow(lead);
+        HWND anchor = leadTopmost ? HWND_TOP : lead;
+        for (const HWND member : siblings) {
+            if (!IsWindow(member) || IsIconic(member) || IsTopmostWindow(member)) continue;
+            if (anchor != HWND_TOP && (!IsWindow(anchor) || IsIconic(anchor)))
+                anchor = leadTopmost ? HWND_TOP : lead;
+            SetWindowPos(member, anchor, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+            anchor = member;
+        }
+    }
+    return ok;
 }
 
 bool CloseProgram(const std::string& executable) {
@@ -1189,32 +1352,33 @@ bool CloseProgram(const std::string& executable) {
 }
 
 bool IsRecycleBin(const std::string& path) {
-    const auto wide = OrganizerWide(path);
-    if (wide == RecycleBinLocation) return true;
-    PIDLIST_ABSOLUTE recycle = nullptr;
-    if (FAILED(SHGetKnownFolderIDList(FOLDERID_RecycleBinFolder, 0, nullptr, &recycle)) || !recycle) return false;
+    return IsRecycleBinIcon(OrganizerWide(path)).value_or(false);
+}
+
+std::optional<bool> IsRecycleBinIcon(const std::wstring& wide) {
+    if (_wcsicmp(wide.c_str(), RecycleBinLocation) == 0) return true;
+    if (!EndsWithLnk(wide)) return false;
+    ComPtr<IShellLinkW> link;
+    ComPtr<IPersistFile> file;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) ||
+        FAILED(link.As(&file)) || FAILED(file->Load(wide.c_str(), STGM_READ))) return std::nullopt;
     PIDLIST_ABSOLUTE target = nullptr;
-    if (EndsWithLnk(wide)) {
-        IShellLinkW* link = nullptr;
-        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link)))) {
-            IPersistFile* file = nullptr;
-            if (SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&file)))) {
-                if (SUCCEEDED(file->Load(wide.c_str(), STGM_READ))) link->GetIDList(&target);
-                file->Release();
-            }
-            link->Release();
-        }
-    }
-    const bool same = target && ILIsEqual(target, recycle);
+    if (FAILED(link->GetIDList(&target))) return std::nullopt;
+    if (!target) return false;
+    PIDLIST_ABSOLUTE recycle = nullptr;
+    const HRESULT hr = SHGetKnownFolderIDList(FOLDERID_RecycleBinFolder, 0, nullptr, &recycle);
+    std::optional<bool> same;
+    if (SUCCEEDED(hr) && recycle) same = ILIsEqual(target, recycle) != FALSE;
     CoTaskMemFree(target);
     CoTaskMemFree(recycle);
     return same;
 }
 
-bool IsRecycleBinEmpty() {
+std::optional<bool> IsRecycleBinEmpty() {
     SHQUERYRBINFO info{};
     info.cbSize = sizeof(info);
-    return SUCCEEDED(SHQueryRecycleBinW(nullptr, &info)) && info.i64NumItems == 0;
+    if (FAILED(SHQueryRecycleBinW(nullptr, &info))) return std::nullopt;
+    return info.i64NumItems == 0;
 }
 
 bool CanRecycle(const std::string& path) {

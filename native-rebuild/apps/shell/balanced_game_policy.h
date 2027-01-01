@@ -19,6 +19,7 @@ public:
         gamePrograms.clear();
         for(const auto& path:paths) gamePrograms.push_back(std::filesystem::u8path(path).wstring());
         gameForeground=nullptr;
+        winGame=nullptr;
         lastPowerCheck=0;
         if(!enabled) {
             idle=wasGameIdle=inFront=selectedGame=powerThrottled=false;
@@ -34,6 +35,7 @@ public:
         gamePrograms.clear();
         for(const auto& path:paths) gamePrograms.push_back(std::filesystem::u8path(path).wstring());
         gameForeground=nullptr;
+        winGame=nullptr;
         lastPowerCheck=0;
         if(!fullscreenPause) {
             wasGameIdle=inFront=selectedGame=false;
@@ -41,10 +43,13 @@ public:
         }
     }
     bool Observe(const platform::windows::window_layer::Context& state,ULONGLONG now) {
-        const bool fullscreenHit=fullscreenPause && state.foreignForeground &&
-            (state.exclusive || !state.fullscreen.empty());
-        const bool gameHit=fullscreenPause && state.foreignForeground && SelectedGame(state.foreground);
-        inFront=fullscreenHit || gameHit;
+        // Confirmed games keep the same Win action even when the user has
+        // disabled throttling. For ambiguous borderless windows follow the
+        // existing fullscreen policy. A grace period is never an input match.
+        const bool fullscreen=state.exclusive || !state.fullscreen.empty();
+        const bool inferred=!state.presentation && (state.exclusive || (fullscreenPause && fullscreen));
+        winGame=state.foreignForeground && (inferred || SelectedGame(state.foreground)) ? state.foreground : nullptr;
+        inFront=fullscreenPause && state.foreignForeground && (fullscreen || winGame);
         if(inFront) resumeDesktopAt=now+2000;
         const bool gameIdle=fullscreenPause && (inFront || (wasGameIdle && now<resumeDesktopAt));
         wasGameIdle=gameIdle;
@@ -53,6 +58,8 @@ public:
         return idle;
     }
     bool InFront() const {return inFront;}
+    HWND WinGame() const {return winGame;}
+    bool PauseFullscreen() const {return fullscreenPause;}
     bool PowerThrottled() const {return powerThrottled;}
 private:
     void UpdatePowerState(ULONGLONG now) {
@@ -91,7 +98,7 @@ private:
     }
     bool fullscreenPause=true,batteryPause=false,powerSaverPause=false,remoteDesktopPause=false;
     bool idle=false,wasGameIdle=false,inFront=false,selectedGame=false,powerThrottled=false;
-    HWND gameForeground=nullptr;
+    HWND gameForeground=nullptr,winGame=nullptr;
     DWORD gamePid=0;
     ULONGLONG resumeDesktopAt=0,lastPowerCheck=0;
     std::vector<std::wstring> gamePrograms;

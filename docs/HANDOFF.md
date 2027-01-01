@@ -1,5 +1,16 @@
 # HaloDesk 新功能开发交接
 
+## 2027-01-01 · HaloDesk v2.6.0
+
+- **主要更新**：
+  - 支持在匹配的游戏或全屏场景下，单按左或右 Win 键打开或收起 Dock（保留 Win 组合键，独占全屏游戏可能限制显示）。
+  - 启动台新增可选「应用分类」（默认关闭，首次开启按本机规则自动分组，支持改名、排序与删除，搜索仍覆盖全部网格应用），并支持 Dock 与启动台之间双向拖动（临时窗口与命令项不可反向固定）。
+  - 状态胶囊支持总开关与分项开关（时间、日期、电量、输入法、网络与 AI 额度等），关闭总开关时保留各子项选择。
+  - 开启「Windows 窗口动画」与「最小化到 Dock」后，支持的窗口收向对应 Dock 图标，伴随收起压下、还原抬起的轻量视觉反馈。
+  - 修复同一应用多扇窗口反复收放交替置前与被其他应用遮挡的问题（分组激活与重聚）；改善灵动岛长标题完整显示、桌面玻璃层级与设置页缩放显示；减少 Dock 重复查询；放宽 Antigravity 额度查询超时并在来源缺失时保留已有显示。
+- **验证结果**：静默 Release `739/739` 通过。微信主窗与独立聊天窗实机组合仍待确认；刚最大化立即最小化曾观察到一次系统默认落点，待 Dock 收起后再操作可正常收向对应图标。
+- **发行说明**：见 [RELEASE-NOTES-v2.6.0.md](../RELEASE-NOTES-v2.6.0.md)。
+
 ## 2026-12-30 HaloDesk v2.5.2 纯修复补丁构建、全量静默回归与安装包 + updates.json 打包完成（待协调者推送与发布 Release）
 
 本轮在 `halodesk-recovery`（`YiRune/halodesk-recovery`，基于 `e315989`）完成 **v2.5.2**（纯修复补丁：更新检查优先静态 `updates.json` + 仅 404 回退 `api.github.com` 与 `ETag`/`304` 缓存）全部 15 个版本文件升版（提交 `d9efba8`），**严格保持 `native-rebuild/ui/whats-new.js` 为 `WHATS_NEW_VERSION = "2.5.1"` 未动**。清理 24 个受影响 `.obj`/`.res`（保留 `smooth-cargo` 与 `LumeGlass.dll`），完成全目标 Release 构建、`test-quiet.ps1 -Suite All` 全绿回归、打包并逐项校验 `HaloDesk-Setup-2.5.2.exe` / `.sha256` / `updates.json`，清理 `installer-stage`，并更新 `RELEASE-NOTES-v2.5.2.md`、`CHANGELOG.md`、`README.md`、`AGENTS.md` 与本交接记录。**未执行 `git push`、`git tag`、`gh release`，未触碰 `D:\Program Files\HaloDesk\`。**

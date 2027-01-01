@@ -28,6 +28,7 @@ const controlAliases = {
   'dock.bottomOffset': '距底部上移|Raise from bottom',
   'dock.runningPreview': '显示方式|Display style',
   'dock.launchpadEnabled': '启用应用|Enable Apps',
+  'dock.categoriesEnabled': '应用分类|App categories',
   'dock.summonEnabled': 'Dock 栏唤出|Summon Dock',
   'dock.summonShortcutCode': '唤出快捷键|Summon shortcut',
   'dock.clearShortcut': '清除快捷键|Clear shortcut',
@@ -35,6 +36,13 @@ const controlAliases = {
   'dock.reflectionTransparency': '透明度比例',
   'dock.showImeIndicator': '输入法指示|IME indicator',
   'dock.showClock': '时间与通知中心|Clock & notifications',
+  'dock.showStatusCapsule': '状态胶囊总开关|Status capsule',
+  'dock.showStatusUsage': 'AI 额度环|AI usage ring',
+  'dock.showStatusBatteryPercent': '电量百分比|Battery percentage',
+  'dock.showImeBadge': '输入法标识|IME badge',
+  'dock.showStatusDate': '日期|Date',
+  'dock.showClockBadge': '通知中心未读提示|Unread notification dot',
+  'dock.showTrayBadge': '后台应用提醒点|Background app alert dot',
   'dynamicIsland.animationSpeed': '展开 / 收缩速度|Expand / collapse speed|非常慢|非常快|Very slow|Very fast',
   'dynamicIsland.bounce': '弹动幅度|Bounce amount|轻微|常规|弹动|Subtle|Bouncy',
   'dynamicIsland.shape': '灵动岛形态|标准形态|胶囊形态|Island shape',
@@ -117,6 +125,7 @@ register('dock', 'dock', ['开始与启动台', 'Start and Launchpad'], [
   ['showStartMenu', '显示开始按钮', 'Show Start button', action('dock-show-start-menu'), '开始菜单|start menu'],
   ['startMenuAction', '开始按钮行为', 'Start button action', '[data-dock-start-action]', '单按 Win|Smooth 开始|系统开始', action('dock-show-start-menu')],
   ['launchpadEnabled', '应用启动台', 'Launchpad', action('dock-launchpad-enabled'), '启动台|应用面板|桌面文件夹'],
+  ['categoriesEnabled', '应用分类', 'App categories', action('dock-categories-enabled'), '自定义分类|分类标签|启动台分类|categories|app categories'],
   ['launchpadTheme', '应用主题', 'Apps theme', '[data-dock-launchpad-theme]', '透明|深色|transparent', action('dock-launchpad-enabled')],
   ['launchpadScale', '应用面板大小', 'Apps size', '#dock-launchpad-scale', '启动台大小', action('dock-launchpad-enabled')],
   ['launchpadIconScale', '应用图标大小', 'Apps icon size', '#dock-launchpad-icon-scale', '', action('dock-launchpad-enabled')],
@@ -125,6 +134,8 @@ register('dock', 'dock', ['唤出与动效', 'Summon and motion'], [
   ['summonEnabled', '启用唤出', 'Enable summon', action('dock-summon-enabled')],
   ['summonShortcutCode', 'Dock 唤出快捷键', 'Summon Dock shortcut', '#dock-summon-key', '录制|热键|hotkey', action('dock-summon-enabled')],
   ['clearShortcut', '清除唤出快捷键', 'Clear summon shortcut', action('dock-summon-clear'), '', action('dock-summon-enabled')],
+  ['minimizeAnimation', 'Windows 窗口动画', 'Windows window animations', action('minimizeAnimation'), '原生|最小化|最大化|minimize|maximize'],
+  ['minimizeToDock', '最小化到 Dock', 'Minimize to Dock', action('minimizeToDock'), '动画|收向 Dock|收回|还原|最大化|图标|原生|restore|maximize|window animation'],
   ['bounce', '动画弹性', 'Animation bounce', '[data-dock-bounce]', 'Smooth 弹窗'],
 ]);
 register('dock', 'dock', ['外观', 'Appearance'], [
@@ -142,11 +153,18 @@ register('dock', 'controlCenter', ['面板与托盘', 'Panel and tray'], [
   ['embedTrayInControlCenter', '控制中心内嵌系统托盘', 'Embed System Tray in Control Center', action('embedTrayInControlCenter'), '内嵌|^|托盘排序|隐藏 ^|embedded tray'],
 ]);
 register('dock', 'controlCenter', ['状态胶囊', 'Status capsule'], [
-  ['showStatusNetwork', '状态栏网络', 'Status network', action('dock-show-status-network'), 'Wi-Fi|以太网|Ethernet'],
-  ['showStatusVolume', '状态栏音量', 'Status volume', action('dock-show-status-volume'), '滚轮调节|wheel'],
-  ['showStatusBattery', '状态栏电池', 'Status battery', action('dock-show-status-battery'), '电量|本机电量|百分比'],
-  ['showImeIndicator', '输入法指示器', 'Input method', action('dock-show-ime-indicator'), 'IME'],
-  ['showClock', '显示时间', 'Show clock', action('dock-show-clock'), '通知中心|历史|notification history'],
+  ['showStatusCapsule', '状态胶囊总开关', 'Status capsule', action('showStatusCapsule'), '状态胶囊|隐藏胶囊|capsule'],
+  ['showStatusUsage', 'AI 额度环', 'AI usage ring', action('showStatusUsage'), '反重力|Antigravity|额度|usage', action('showStatusCapsule')],
+  ['showStatusNetwork', '状态栏网络', 'Status network', action('dock-show-status-network'), 'Wi-Fi|以太网|Ethernet', action('showStatusCapsule')],
+  ['showStatusVolume', '状态栏音量', 'Status volume', action('dock-show-status-volume'), '滚轮调节|wheel', action('showStatusCapsule')],
+  ['showStatusBattery', '状态栏电池', 'Status battery', action('dock-show-status-battery'), '电量|本机电量|电池图标', action('showStatusCapsule')],
+  ['showStatusBatteryPercent', '电量百分比', 'Battery percentage', action('showStatusBatteryPercent'), '百分比|percent', action('dock-show-status-battery')],
+  ['showImeIndicator', '输入法指示器', 'Input method', action('dock-show-ime-indicator'), 'IME', action('showStatusCapsule')],
+  ['showImeBadge', '输入法标识', 'IME badge', action('showImeBadge'), '拼|五|徽章|badge', action('dock-show-ime-indicator')],
+  ['showClock', '时间', 'Time', action('dock-show-clock'), '通知中心|历史|notification history', action('showStatusCapsule')],
+  ['showStatusDate', '日期', 'Date', action('showStatusDate'), '星期|周几|date', action('showStatusCapsule')],
+  ['showClockBadge', '通知中心未读提示', 'Unread notification dot', action('showClockBadge'), '未读|红点|通知点|badge', action('showStatusCapsule')],
+  ['showTrayBadge', '后台应用提醒点', 'Background app alert dot', action('showTrayBadge'), '托盘红点|提醒点|attention', action('showStatusCapsule')],
 ]);
 
 const islandHome = (group, rows) => register('dynamicIsland', 'dynamicIsland', group, rows, 'home');

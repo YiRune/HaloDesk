@@ -672,7 +672,7 @@ void TestTrayIdentity() {
 }
 
 void TestCapsule(SmoothSurface& surface) {
-    static_assert(sizeof(DockStatusLayout) == 144);
+    static_assert(sizeof(DockStatusLayout) == 148 && offsetof(DockStatusLayout, hiddenParts) == 144);
     PanelView idle;
     idle.status.audioAvailable = true;
     idle.status.audioVolume = 65;

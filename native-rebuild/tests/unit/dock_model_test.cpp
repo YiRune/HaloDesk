@@ -1,5 +1,6 @@
 #include "core/dock/dock_model.h"
 #include "core/dock/dock_launch.h"
+#include "core/dock/launchpad_category_rules.h"
 #include "core/ui/page_bridge.h"
 #include "core/ui/smooth_motion.h"
 #include <algorithm>
@@ -19,6 +20,76 @@ std::string Lower(std::string_view text) {
 const TextKey key = [](std::string_view text) { return Lower(text); };
 }  // namespace
 int main() {
+    {
+        Preferences p;
+        const std::vector<Entry> entries{
+            {"C:\\Apps\\Code.exe", "Visual Studio Code"}, {"c:\\apps\\CODE.exe", "Code"},
+            {"C:\\Apps\\weixin.lnk", u8"微信"}, {"C:\\Apps\\unknown.exe", "Unrecognised"},
+            {"C:\\Apps\\notes.txt", "notes.txt"}, {"", "Collection", false, true, "group"}
+        };
+        Check(SeedLaunchpadCategories(p, entries, key)==Change::Unchanged && !p.categoriesInitialized,
+              "disabled categories do no work");
+        p.categoriesEnabled=true;
+        Check(SeedLaunchpadCategories(p, {}, key)==Change::Unchanged && !p.categoriesInitialized,
+              "an empty desktop is not a completed first run");
+        Check(SeedLaunchpadCategories(p, entries, key)==Change::Changed && p.categories.size()==4 &&
+              p.categoriesInitialized && p.pinned.empty() && p.order.empty() && p.added.empty(),
+              "first run groups only eligible catalog files without modifying pins or order");
+        const auto* dev=FindCategory(p,"auto_dev");
+        Check(dev && dev->paths==std::vector<std::string>{entries[0].path} &&
+              FindCategory(p,"auto_chat") && FindCategory(p,"auto_other") && FindCategory(p,"auto_files"),
+              "automatic groups deduplicate aliases and keep unknowns editable");
+        Check(RenameCategory(p,"auto_dev","Custom")==Change::Changed &&
+              SetCategoryItem(p,"auto_dev",entries[0].path,false,key)==Change::Changed &&
+              SeedLaunchpadCategories(p,entries,key)==Change::Unchanged && FindCategory(p,"auto_dev")->paths.empty(),
+              "user rename and removal cannot be undone by another open");
+        while(!p.categories.empty()) {
+            const auto id=p.categories.back().id;
+            if(DeleteCategory(p,id)!=Change::Changed){Check(false,"auto groups are deletable");break;}
+        }
+        std::string saved;
+        Preferences loaded;
+        Check(SetCategoriesEnabled(p,false)==Change::Changed && Encode(p,saved) && Decode(saved,loaded,key) &&
+              SetCategoriesEnabled(loaded,true)==Change::Changed && loaded.categoriesInitialized &&
+              SeedLaunchpadCategories(loaded,entries,key)==Change::Unchanged && loaded.categories.empty(),
+              "an intentionally empty catalog survives save, reopen and a toggle");
+        Preferences manual;
+        manual.categoriesEnabled=true;
+        manual.categories={{"chosen","Chosen",{entries[0].path}}};
+        Check(SeedLaunchpadCategories(manual,entries,key)==Change::Unchanged && manual.categories.size()==1,
+              "pre-existing categories are never replaced during upgrade");
+        Preferences crowded;
+        crowded.categoriesEnabled=true;
+        std::vector<Entry> many;
+        for(std::size_t i=0;i<MaxCategoryPaths+1;++i)
+            many.push_back({"C:\\Apps\\Doc"+std::to_string(i)+".txt", "Doc"});
+        Check(SeedLaunchpadCategories(crowded,many,key)==Change::Changed && Valid(crowded,key) &&
+              crowded.categories.size()==1 && crowded.categories[0].paths.size()==MaxCategoryPaths &&
+              crowded.removed.empty(), "category cap never removes excess entries from All");
+
+        Preferences large;
+        large.categoriesEnabled=true;
+        for(std::size_t i=0;i<250;++i)
+            large.startPins.push_back(std::to_wstring(i)+std::wstring(2040,L'x'));
+        std::string before;
+        Check(Valid(large,key) && Encode(large,before) && before.size()<MaxPreferencesBytes,
+              "large but valid pre-existing preferences fit before auto grouping");
+        const auto oldPins=large.startPins;
+        std::vector<Entry> longPaths{{"relative.lnk","Not a local application"}};
+        for(std::size_t i=0;i<MaxCategoryPaths;++i)
+            longPaths.push_back({"C:\\Apps\\"+std::string(145,'a')+std::to_string(i)+u8"资料.txt","Document"});
+        Check(SeedLaunchpadCategories(large,longPaths,key)==Change::Changed && large.categoriesInitialized &&
+              large.categories.size()==1 && !large.categories.front().paths.empty() &&
+              large.categories.front().paths.size()<MaxCategoryPaths &&
+              large.categories.front().paths.front()==longPaths[1].path && large.removed.empty(),
+              "first grouping skips invalid entries and only spends the remaining JSON budget");
+        Preferences reloaded;
+        std::string reduced;
+        Check(Encode(large,reduced) && reduced.size()<=MaxPreferencesBytes && Decode(reduced,reloaded,key) &&
+              reloaded.startPins==oldPins && reloaded.categoriesEnabled && reloaded.categoriesInitialized &&
+              SeedLaunchpadCategories(reloaded,longPaths,key)==Change::Unchanged,
+              "budgeted categories survive a restart without touching existing pins or re-scanning");
+    }
     {
         PendingDockLaunch request{"chat.lnk", "chat.exe", 100};
         Check(request.Repeat("chat.lnk", 160) && request.withdraw, "second pin click requests immediate withdrawal");
@@ -1227,6 +1298,459 @@ int main() {
               !Decode(R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[],"startPins":[123]})",
                       reopened, key),
               "Decode rejects empty, control-char, and non-string Start pin IDs");
+    }
+    {
+        // AddToLaunchpad: desktop/added/collection dedup, restore removed desktop, atomicity, pinned untouched.
+        const std::vector<std::string> desktop{"C:\\Desktop\\App.exe", "C:\\Desktop\\Hidden.exe"};
+        Preferences lp;
+        lp.pinned = {"C:\\Pinned\\DockOnly.exe"};
+        lp.added = {"C:\\Extra\\Tool.exe"};
+        lp.removed = {"C:\\Desktop\\Hidden.exe"};
+        Check(CreateCollection(lp, "col1", "工具") == Change::Changed &&
+              AddToCollection(lp, "col1", {"C:\\Col\\InFolder.exe"}, key) == Change::Changed,
+              "AddToLaunchpad setup collection");
+        const auto pinnedBefore = lp.pinned;
+        Check(AddToLaunchpad(lp, {"c:/desktop/app.exe", "C:\\Extra\\tool.exe", "c:\\col\\infolder.exe"},
+                             desktop, key) == Change::Unchanged &&
+              lp.added.size() == 2 && lp.pinned == pinnedBefore,
+              "AddToLaunchpad skips desktop, added, and collection members without consuming slots");
+        Check(AddToLaunchpad(lp, {"C:\\Desktop\\App.exe"}, desktop, nullptr) == Change::Invalid,
+              "AddToLaunchpad rejects null pathKey");
+        // Original Add keeps its previous semantics (still records desktop path in added).
+        Preferences legacyAdd;
+        Check(Add(legacyAdd, {"C:\\Desktop\\App.exe"}, key) == Change::Changed &&
+              legacyAdd.added == std::vector<std::string>{"C:\\Desktop\\App.exe"},
+              "original Add semantics remain unchanged");
+        // Restoring a removed desktop item works even when added is at MaxAdded.
+        Preferences full;
+        full.pinned = {"C:\\Pinned\\Keep.exe"};
+        full.removed = {"C:\\Desktop\\Hidden.exe"};
+        for (std::size_t i = 0; i < MaxAdded; ++i)
+            full.added.push_back("C:\\Full\\" + std::to_string(i) + ".exe");
+        Check(AddToLaunchpad(full, {"c:/desktop/hidden.exe"}, desktop, key) == Change::Changed &&
+              full.removed.empty() && full.added.size() == MaxAdded &&
+              full.pinned == std::vector<std::string>{"C:\\Pinned\\Keep.exe"},
+              "AddToLaunchpad restores removed desktop item at MaxAdded without using a slot");
+        // Atomic rollback on Limit or Invalid (even after an earlier restore or new path in the batch).
+        Preferences atomic;
+        atomic.removed = {"C:\\Desktop\\Hidden.exe"};
+        for (std::size_t i = 0; i < MaxAdded - 1; ++i)
+            atomic.added.push_back("C:\\Atom\\" + std::to_string(i) + ".exe");
+        const auto atomicAdded = atomic.added;
+        const auto atomicRemoved = atomic.removed;
+        Check(AddToLaunchpad(atomic, {"C:\\Desktop\\Hidden.exe", "C:\\New\\One.exe", "C:\\New\\Two.exe"},
+                             desktop, key) == Change::Limit &&
+              atomic.added == atomicAdded && atomic.removed == atomicRemoved,
+              "AddToLaunchpad is atomic on Limit");
+        Check(AddToLaunchpad(atomic, {"C:\\Desktop\\Hidden.exe", "C:\\New\\One.exe", "relative\\bad.exe"},
+                             desktop, key) == Change::Invalid &&
+              atomic.added == atomicAdded && atomic.removed == atomicRemoved,
+              "AddToLaunchpad is atomic on Invalid");
+        // Batch deduplication and pinned path independence.
+        Check(AddToLaunchpad(atomic, {"C:\\Pinned\\DockOnly.exe", "c:/pinned/dockonly.exe"},
+                             desktop, key) == Change::Changed &&
+              atomic.added.size() == MaxAdded && atomic.pinned.empty(),
+              "AddToLaunchpad deduplicates batch and treats pinned items independently");
+    }
+    {
+        // Custom categories: independent of collections, multi-category membership, strict persistence.
+        Check(MaxCategories == 32 && MaxCategoryPaths == MaxAdded, "category limits match spec");
+        Preferences defaults;
+        std::string encoded;
+        Preferences reopened;
+        Check(!defaults.categoriesEnabled && defaults.categories.empty(),
+              "categories default to disabled and empty");
+        Check(Encode(defaults, encoded) &&
+              encoded.find("\"categoriesEnabled\"") == std::string::npos &&
+              encoded.find("\"categories\"") == std::string::npos,
+              "default categories fields are omitted when encoded");
+        Check(Decode(R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[]})",
+                     reopened, key) &&
+              !reopened.categoriesEnabled && reopened.categories.empty(),
+              "legacy config without categories defaults to disabled and empty");
+
+        Preferences cats;
+        cats.added = {"C:\\Apps\\Code.exe", "C:\\Apps\\Note.exe"};
+        cats.pinned = {"C:\\Apps\\Code.exe"};
+        Check(CreateCollection(cats, "dev", "收纳开发") == Change::Changed &&
+              AddToCollection(cats, "dev", {"C:\\Apps\\InCol.exe"}, key) == Change::Changed,
+              "category test setup collection");
+        Check(SetCategoriesEnabled(cats, false) == Change::Unchanged &&
+              SetCategoriesEnabled(cats, true) == Change::Changed && cats.categoriesEnabled &&
+              SetCategoriesEnabled(cats, true) == Change::Unchanged,
+              "SetCategoriesEnabled toggles cleanly");
+        Check(CreateCategory(cats, "dev", "开发工具") == Change::Changed &&
+              CreateCategory(cats, "office", "常用办公") == Change::Changed &&
+              CreateCategory(cats, "empty", "空分类") == Change::Changed,
+              "CreateCategory supports Chinese titles, empty categories, and collection-independent IDs");
+        Check(CreateCategory(cats, "dev", "重复") == Change::Invalid &&
+              CreateCategory(cats, "bad id", "标题") == Change::Invalid &&
+              CreateCategory(cats, "blank", "   ") == Change::Invalid,
+              "CreateCategory rejects duplicate ID, invalid ID, and blank title");
+        Check(FindCategory(cats, "dev") != nullptr && FindCategory(cats, "dev")->title == "开发工具" &&
+              FindCategory(cats, "missing") == nullptr,
+              "FindCategory looks up by ID");
+        Check(RenameCategory(cats, "office", "常用办公") == Change::Unchanged &&
+              RenameCategory(cats, "office", "办公套件") == Change::Changed &&
+              RenameCategory(cats, "office", "") == Change::Invalid &&
+              RenameCategory(cats, "missing", "有效") == Change::Invalid,
+              "RenameCategory validates title and ID");
+        // Multi-category membership, dedup by pathKey, collection member allowed, non-local keys rejected.
+        Check(SetCategoryItem(cats, "dev", "C:\\Apps\\Code.exe", true, key) == Change::Changed &&
+              SetCategoryItem(cats, "dev", "c:/apps/code.exe", true, key) == Change::Unchanged &&
+              SetCategoryItem(cats, "office", "C:\\Apps\\Code.exe", true, key) == Change::Changed &&
+              SetCategoryItem(cats, "dev", "C:\\Apps\\InCol.exe", true, key) == Change::Changed &&
+              FindCategory(cats, "dev")->paths.size() == 2 &&
+              FindCategory(cats, "office")->paths.size() == 1,
+              "SetCategoryItem allows multi-category and collection members with pathKey dedup");
+        Check(SetCategoryItem(cats, "dev", "collection:dev", true, key) == Change::Invalid &&
+              SetCategoryItem(cats, "dev", "command:lock", true, key) == Change::Invalid &&
+              SetCategoryItem(cats, "dev", "relative\\a.exe", true, key) == Change::Invalid &&
+              SetCategoryItem(cats, "missing", "C:\\Apps\\Code.exe", true, key) == Change::Invalid &&
+              SetCategoryItem(cats, "dev", "C:\\Apps\\Code.exe", true, nullptr) == Change::Invalid,
+              "SetCategoryItem rejects non-local keys, missing ID, and null pathKey");
+        // Ordering by complete unique ID list.
+        Check(ArrangeCategories(cats, {"dev", "office", "empty"}) == Change::Unchanged &&
+              ArrangeCategories(cats, {"office", "empty", "dev"}) == Change::Changed &&
+              cats.categories[0].id == "office" && cats.categories[2].id == "dev",
+              "ArrangeCategories reorders by complete ID list");
+        Check(ArrangeCategories(cats, {"office", "dev"}) == Change::Invalid &&
+              ArrangeCategories(cats, {"office", "office", "dev"}) == Change::Invalid &&
+              ArrangeCategories(cats, {"office", "unknown", "dev"}) == Change::Invalid &&
+              cats.categories[0].id == "office",
+              "ArrangeCategories rejects incomplete, duplicate, and unknown IDs atomically");
+        // Round-trip enabled, and verify disabling preserves categories.
+        Check(Valid(cats, key) && Encode(cats, encoded) &&
+              encoded.find("\"categoriesEnabled\":true") != std::string::npos &&
+              encoded.find("\"categories\"") != std::string::npos &&
+              Decode(encoded, reopened, key) && reopened.categoriesEnabled &&
+              reopened.categories.size() == 3 &&
+              reopened.categories[0].id == "office" &&
+              reopened.categories[0].title == "办公套件" &&
+              reopened.categories[1].paths.empty() &&
+              reopened.categories[2].paths.size() == 2,
+              "enabled categories with Chinese titles, empty group, and shared path round-trip");
+        Check(SetCategoriesEnabled(cats, false) == Change::Changed &&
+              Encode(cats, encoded) &&
+              encoded.find("\"categoriesEnabled\"") == std::string::npos &&
+              encoded.find("\"categories\"") != std::string::npos &&
+              Decode(encoded, reopened, key) && !reopened.categoriesEnabled &&
+              reopened.categories.size() == 3 && reopened.categories[2].paths.size() == 2,
+              "disabling categories omits flag while preserving configured categories");
+        // Removing one item affects only that category; pruning drops stale refs across all categories.
+        Check(SetCategoryItem(cats, "office", "c:\\apps\\CODE.EXE", false, key) == Change::Changed &&
+              SetCategoryItem(cats, "office", "C:\\Apps\\Code.exe", false, key) == Change::Unchanged &&
+              FindCategory(cats, "dev")->paths.size() == 2 &&
+              FindCategory(cats, "office")->paths.empty(),
+              "SetCategoryItem removes from target category only");
+        Check(SetCategoryItem(cats, "office", "C:\\Apps\\Gone.exe", true, key) == Change::Changed &&
+              PruneCategoryPaths(cats, {"c:\\apps\\code.exe", "collection:dev", "command:lock"}, key) == Change::Changed &&
+              PruneCategoryPaths(cats, {"c:\\apps\\code.exe"}, key) == Change::Unchanged &&
+              FindCategory(cats, "dev")->paths == std::vector<std::string>{"C:\\Apps\\Code.exe"} &&
+              FindCategory(cats, "office")->paths.empty() &&
+              FindCategory(cats, "empty") != nullptr,
+              "PruneCategoryPaths removes stale refs, ignores non-local keys, and keeps empty categories");
+        Check(PruneCategoryPaths(cats, {}, nullptr) == Change::Invalid,
+              "PruneCategoryPaths rejects null pathKey");
+        Preferences detached;
+        detached.pinned = detached.added = {"C:\\Apps\\Code.exe"};
+        detached.categories = {{"dev","Dev",detached.added},{"tools","Tools",detached.added}};
+        Check(RemoveFromLaunchpad(detached, "c:\\apps\\code.exe", {}, key) == Change::Changed &&
+              detached.categories[0].paths.empty() && detached.categories[1].paths.empty() &&
+              detached.pinned.size() == 1 && detached.added.empty(),
+              "explicit app removal leaves no dangling category rows and keeps pin");
+        Check(CreateCategory(detached, "ctrl", "a\nb") == Change::Invalid &&
+              RenameCategory(detached, "tools", "tools ") == Change::Invalid,
+              "malformed category labels cannot poison the settings snapshot");
+        // Deleting a category unbinds only and leaves collections/added/pinned intact.
+        const auto savedAdded = cats.added;
+        const auto savedPinned = cats.pinned;
+        const auto savedCollections = cats.collections.size();
+        Check(DeleteCategory(cats, "office") == Change::Changed &&
+              DeleteCategory(cats, "office") == Change::Unchanged &&
+              cats.categories.size() == 2 &&
+              cats.added == savedAdded && cats.pinned == savedPinned &&
+              cats.collections.size() == savedCollections,
+              "DeleteCategory unbinds only without touching files, pins, or collections");
+        // Limits and strict decoding checks.
+        Preferences catLimit;
+        for (std::size_t i = 0; i < MaxCategories; ++i)
+            Check(CreateCategory(catLimit, "c" + std::to_string(i), "类" + std::to_string(i)) == Change::Changed,
+                  "create category within MaxCategories");
+        Check(CreateCategory(catLimit, "overflow", "超限") == Change::Limit &&
+              Valid(catLimit, key) && Encode(catLimit, encoded),
+              "MaxCategories limit enforced");
+        catLimit.categories.push_back({"overflow", "超限", {}});
+        Check(!Valid(catLimit, key) && !Encode(catLimit, encoded),
+              "Valid and Encode reject more than MaxCategories");
+        Preferences pathLimit;
+        Check(CreateCategory(pathLimit, "many", "满") == Change::Changed, "create path-limit category");
+        for (std::size_t i = 0; i < MaxCategoryPaths; ++i)
+            Check(SetCategoryItem(pathLimit, "many", "C:\\Many\\" + std::to_string(i) + ".exe", true, key) == Change::Changed,
+                  "add category item within MaxCategoryPaths");
+        Check(SetCategoryItem(pathLimit, "many", "C:\\Many\\overflow.exe", true, key) == Change::Limit &&
+              Valid(pathLimit, key) && Encode(pathLimit, encoded),
+              "MaxCategoryPaths limit enforced");
+        pathLimit.categories[0].paths.push_back("C:\\Many\\overflow.exe");
+        Check(!Valid(pathLimit, key) && !Encode(pathLimit, encoded),
+              "Valid and Encode reject more than MaxCategoryPaths");
+        Check(!Decode(R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[],"categoriesEnabled":"yes"})",
+                      reopened, key) &&
+              !Decode(R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[],"categories":{}})",
+                      reopened, key) &&
+              !Decode(R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[],"categories":[{"id":"a","title":"甲","paths":["C:\\A.exe","c:\\a.exe"]}]})",
+                      reopened, key) &&
+              !Decode(R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[],"categories":[{"id":"a","title":"甲","paths":[]},{"id":"a","title":"乙","paths":[]}]})",
+                      reopened, key) &&
+              !Decode(R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[],"categories":[{"id":"a","title":"甲","paths":["C:/A.exe"]}]})",
+                      reopened, key),
+              "Decode rejects invalid categoriesEnabled type, shape, duplicate ID/pathKey, and unnormalized path");
+    }
+    {
+        // Status capsule visibility switches: defaults, omission, legacy showStatusDate, validation, and DockItemsFor.
+        Preferences defaults;
+        std::string encoded;
+        Preferences reopened;
+        Check(defaults.showStatusCapsule && defaults.showStatusUsage && !defaults.showStatusDate.has_value() &&
+              StatusDate(defaults) && defaults.showStatusBatteryPercent && defaults.showImeBadge &&
+              defaults.showTrayBadge && defaults.showClockBadge,
+              "status capsule switches default to enabled with unset showStatusDate");
+        Check(Encode(defaults, encoded), "default status capsule prefs encode");
+        for (const auto* field : {"\"showStatusCapsule\"", "\"showStatusUsage\"", "\"showStatusDate\"",
+                                  "\"showStatusBatteryPercent\"", "\"showImeBadge\"", "\"showTrayBadge\"", "\"showClockBadge\""})
+            Check(encoded.find(field) == std::string::npos, "default status capsule fields are omitted on encode");
+
+        // Legacy config without showStatusDate inherits showClock.
+        Check(Decode(R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[],"showClock":false})",
+                     reopened, key) &&
+              !reopened.showClock && !reopened.showStatusDate.has_value() && !StatusDate(reopened) &&
+              reopened.showStatusCapsule && reopened.showStatusUsage && reopened.showStatusBatteryPercent &&
+              reopened.showImeBadge && reopened.showTrayBadge && reopened.showClockBadge,
+              "legacy config without showStatusDate follows showClock=false");
+        const auto legacyItems = DockItemsFor(reopened, {}, {}, key);
+        Check(std::none_of(legacyItems.begin(), legacyItems.end(), [](const Item& item) { return item.kind == Kind::Clock; }),
+              "legacy showClock=false without showStatusDate emits no Clock item");
+
+        // Round-trip explicit false flags and independent showStatusDate.
+        Preferences custom;
+        custom.showStatusCapsule = false;
+        custom.showStatusUsage = false;
+        custom.showClock = false;
+        custom.showStatusDate = true;
+        custom.showStatusBatteryPercent = false;
+        custom.showImeBadge = false;
+        custom.showTrayBadge = false;
+        custom.showClockBadge = false;
+        Check(Encode(custom, encoded) && Decode(encoded, reopened, key) &&
+              !reopened.showStatusCapsule && !reopened.showStatusUsage && !reopened.showClock &&
+              reopened.showStatusDate.has_value() && *reopened.showStatusDate && StatusDate(reopened) &&
+              !reopened.showStatusBatteryPercent && !reopened.showImeBadge &&
+              !reopened.showTrayBadge && !reopened.showClockBadge,
+              "status capsule switches and explicit showStatusDate=true round-trip");
+        custom.showClock = true;
+        custom.showStatusDate = false;
+        Check(Encode(custom, encoded) && Decode(encoded, reopened, key) &&
+              reopened.showClock && reopened.showStatusDate.has_value() && !*reopened.showStatusDate && !StatusDate(reopened),
+              "explicit showStatusDate=false round-trips independently of showClock=true");
+
+        // Strict boolean rejection for all 7 keys.
+        for (const auto* field : {"showStatusCapsule", "showStatusUsage", "showStatusDate",
+                                  "showStatusBatteryPercent", "showImeBadge", "showTrayBadge", "showClockBadge"}) {
+            for (const auto* bad : {"\"true\"", "\"false\"", "0", "1", "null", "[]", "{}"}) {
+                Check(!Decode(std::string(R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[],")") +
+                              field + "\":" + bad + "}", reopened, key),
+                      "Decode rejects non-boolean status capsule switch values");
+            }
+        }
+
+        // Master switch off: zero right-side items, zero trailing separator, sub-prefs & shortcut preserved.
+        Preferences hidden;
+        hidden.pinned = {"C:\\Apps\\One.exe"};
+        hidden.summonEnabled = true;
+        hidden.summonShortcutCode = 2093;
+        hidden.controlCenter = true;
+        hidden.showStatusCapsule = false;
+        const auto hiddenItems = DockItemsFor(hidden, {}, {}, key);
+        Check(std::none_of(hiddenItems.begin(), hiddenItems.end(), [](const Item& item) { return IsSystemRightItem(item.kind); }) &&
+              (hiddenItems.empty() || hiddenItems.back().kind != Kind::Separator) &&
+              hidden.summonEnabled && hidden.summonShortcutCode == 2093 && hidden.showStatusNetwork && hidden.showClock,
+              "showStatusCapsule=false removes all right-side items and separator while keeping prefs and shortcut");
+
+        // Independent date/time combinations.
+        auto clockOnly = [] {
+            Preferences p;
+            p.controlCenter = false;
+            p.showNotificationArea = false;
+            p.showStatusNetwork = false;
+            p.showStatusVolume = false;
+            p.showStatusBattery = false;
+            p.showImeIndicator = false;
+            p.showStatusUsage = false;
+            p.showClock = false;
+            p.showStatusDate = false;
+            return p;
+        };
+        auto hasClock = [&](const Preferences& p) {
+            const auto out = DockItemsFor(p, {}, {}, key);
+            return std::any_of(out.begin(), out.end(), [](const Item& item) { return item.kind == Kind::Clock; });
+        };
+        {
+            auto dateOnly = clockOnly();
+            dateOnly.showStatusDate = true;
+            Check(hasClock(dateOnly), "showStatusDate=true alone emits Kind::Clock");
+            auto timeOnly = clockOnly();
+            timeOnly.showClock = true;
+            timeOnly.showStatusDate = false;
+            Check(hasClock(timeOnly), "showClock=true alone emits Kind::Clock");
+            auto neither = clockOnly();
+            Check(!hasClock(neither), "both showClock=false and showStatusDate=false omit Kind::Clock");
+            // All indicators off with controlCenter=true keeps fallback gear.
+            auto gearFallback = clockOnly();
+            gearFallback.controlCenter = true;
+            const auto gearItems = DockItemsFor(gearFallback, {}, {}, key);
+            Check(std::count_if(gearItems.begin(), gearItems.end(), [](const Item& item) { return item.kind == Kind::SystemTray; }) == 1,
+                  "controlCenter=true keeps SystemTray fallback gear when all indicators are off");
+            // All indicators off, controlCenter=false, showStatusUsage=true emits no fake gear or trailing separator.
+            auto usageOnly = clockOnly();
+            usageOnly.showStatusUsage = true;
+            const auto usageItems = DockItemsFor(usageOnly, {}, {}, key);
+            Check(std::none_of(usageItems.begin(), usageItems.end(), [](const Item& item) { return IsSystemRightItem(item.kind); }) &&
+                  (usageItems.empty() || usageItems.back().kind != Kind::Separator),
+                  "usage-only prefs add no fake gear or trailing separator in dock model");
+        }
+    }
+    {
+        auto entry = [](std::string path, std::string name, EntryKind kind = EntryKind::File, bool collection = false) {
+            Entry e;
+            e.path = std::move(path);
+            e.name = std::move(name);
+            e.kind = kind;
+            e.collection = collection;
+            return e;
+        };
+        // Core tools & bilingual categories.
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\Orca.lnk)", "Orca")) == AppGroup::Development,
+              "Orca classifies as Development");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\Antigravity.lnk)", "Antigravity")) == AppGroup::Development,
+              "Antigravity classifies as Development");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\Codex.lnk)", "Codex")) == AppGroup::Development,
+              "Codex classifies as Development");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\VS Code.lnk)", "Visual Studio Code")) == AppGroup::Development,
+              "VS Code classifies as Development");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Users\u\AppData\Local\Programs\Microsoft VS Code\Code.exe)", "Code")) == AppGroup::Development,
+              "exact Code.exe inside Microsoft VS Code classifies as Development");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\Notepad++.lnk)", "Notepad++")) == AppGroup::Development,
+              "Notepad++ classifies as Development instead of Utilities");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\Notepad.lnk)", u8"记事本")) == AppGroup::Utilities,
+              "Notepad classifies as Utilities");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\WeChat.lnk)", u8"微信")) == AppGroup::Chat,
+              "WeChat classifies as Chat");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\QQ.lnk)", u8"腾讯QQ")) == AppGroup::Chat,
+              "QQ with Chinese prefix classifies as Chat");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\QQMusic.lnk)", u8"QQ音乐")) == AppGroup::Media,
+              "QQMusic overrides Chat and classifies as Media");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\QQBrowser.lnk)", u8"QQ浏览器")) == AppGroup::Browser,
+              "QQBrowser overrides Chat and classifies as Browser");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\QQMail.lnk)", u8"QQ邮箱")) == AppGroup::Office,
+              "QQMail overrides Chat and classifies as Office");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\QQLive.lnk)", u8"QQ影音")) == AppGroup::Media,
+              "QQ影音 classifies as Media");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\CloudMusic.lnk)", u8"网易云音乐")) == AppGroup::Media,
+              "网易云音乐 classifies as Media");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\QQGame.lnk)", u8"QQ游戏")) == AppGroup::Games,
+              "QQ游戏 overrides Chat and classifies as Games");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\Steam.lnk)", "Steam")) == AppGroup::Games,
+              "Steam classifies as Games");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\Dota 2.url)", "Dota 2")) == AppGroup::Games,
+              "Dota 2 .url shortcut classifies as Games");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Games\Steam\steamapps\common\Indie\launch.exe)", "Indie")) == AppGroup::Games,
+              "explicit steamapps directory marker classifies as Games");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\Microsoft Edge.lnk)", "Microsoft Edge")) == AppGroup::Browser,
+              "Microsoft Edge classifies as Browser");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe)", "Work")) == AppGroup::Browser,
+              "msedge explicit path classifies as Browser");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\Edge.url)", "Edge")) == AppGroup::Browser,
+              "exact Edge.url classifies as Browser");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Tools\Edge.exe)", "My Browser")) == AppGroup::Browser,
+              "exact Edge.exe stem classifies as Browser");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Windows\explorer.exe)", "My Files")) == AppGroup::Files,
+              "exact explorer.exe stem classifies as Files");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\Microsoft Office.lnk)", "Office")) == AppGroup::Office,
+              "Office classifies as Office");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\Photoshop.lnk)", "Photoshop")) == AppGroup::Creative,
+              "Photoshop classifies as Creative");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\CapCut.lnk)", u8"剪映专业版")) == AppGroup::Creative,
+              "CapCut/剪映 classifies as Creative");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\7-Zip.lnk)", "7-Zip")) == AppGroup::Utilities,
+              "7-Zip classifies as Utilities");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\QuarkDrive.lnk)", u8"夸克网盘")) == AppGroup::Files,
+              "夸克网盘 classifies as Files instead of Browser");
+
+        // False-positive regressions: edge/qq/code/word/excel/steam/git/line/origin/everything.
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Tools\Knowledge.exe)", "Knowledge")) == AppGroup::Other,
+              "Knowledge must not match edge");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Tools\Ledger.exe)", "Ledger")) == AppGroup::Other,
+              "Ledger must not match edge");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Tools\Edgeworth.exe)", "Edgeworth")) == AppGroup::Other,
+              "Edgeworth must not match edge");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Tools\Edge Case.lnk)", "Edge Case")) == AppGroup::Other,
+              "Edge Case must not match edge");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Tools\QQLookup.exe)", "QQLookup")) == AppGroup::Other,
+              "QQLookup must not match qq");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Tools\ABQQ.exe)", "ABQQ")) == AppGroup::Other,
+              "ABQQ must not match qq");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Tools\Codec.exe)", "Codec")) == AppGroup::Other,
+              "Codec must not match code");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Tools\Barcode.exe)", "Barcode Studio")) == AppGroup::Other,
+              "Barcode must not match code");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Tools\QR Code.lnk)", "QR Code Generator")) == AppGroup::Other,
+              "QR Code Generator must not match code");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Tools\Unicode.exe)", "Unicode Helper")) == AppGroup::Other,
+              "Unicode Helper must not match code");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Tools\Password.exe)", "Password")) == AppGroup::Other,
+              "Password must not match word");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Tools\WordPress.lnk)", "WordPress")) == AppGroup::Other,
+              "WordPress must not match word");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Tools\Excellent.exe)", "Excellent")) == AppGroup::Other,
+              "Excellent must not match excel");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Tools\Steamer.exe)", "Steamer")) == AppGroup::Other,
+              "Steamer must not match steam");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Tools\DigitalClock.exe)", "DigitalClock")) == AppGroup::Other,
+              "DigitalClock must not match git");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Tools\Pipeline.exe)", "Pipeline")) == AppGroup::Other,
+              "Pipeline must not match line");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Tools\Original.exe)", "Original")) == AppGroup::Other,
+              "Original must not match origin");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Tools\EverythingElse.exe)", "EverythingElse")) == AppGroup::Other,
+              "EverythingElse must not match everything");
+
+        // Documents/archives beat app keywords; non-file EntryKinds return Other.
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\VS Code Guide.pdf)", "VS Code Guide")) == AppGroup::Files,
+              "PDF named after VS Code classifies as Files");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\Edge Spec.docx)", "Edge Spec")) == AppGroup::Files,
+              "DOCX named after Edge classifies as Files");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\Steam Receipt.xlsx)", "Steam Receipt")) == AppGroup::Files,
+              "XLSX named after Steam classifies as Files");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\QQ Backup.zip)", u8"QQ 备份")) == AppGroup::Files,
+              "ZIP named after QQ classifies as Files");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\report.docx.lnk)", "report.docx")) == AppGroup::Files,
+              ".lnk targeting a document classifies as Files");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\track.flac.lnk)", "track.flac")) == AppGroup::Files,
+              ".lnk targeting a .flac media file classifies as Files");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\WeChat.txt)", u8"微信聊天记录.txt")) == AppGroup::Files,
+              "TXT file named after WeChat classifies as Files");
+        Check(ClassifyLaunchpadEntry(entry("", "")) == AppGroup::Other,
+              "empty entry classifies as Other");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\Mystery.exe)", "Mystery")) == AppGroup::Other,
+              "unknown app classifies as Other");
+        Check(ClassifyLaunchpadEntry(entry(R"(C:\Desktop\UnknownSite.url)", "UnknownSite")) == AppGroup::Other,
+              "unknown .url classifies as Other");
+        Check(ClassifyLaunchpadEntry(entry("collection:c1", "Steam", EntryKind::Collection, true)) == AppGroup::Other,
+              "Collection entry classifies as Other");
+        Check(ClassifyLaunchpadEntry(entry("", "Edge", EntryKind::Window)) == AppGroup::Other,
+              "Window entry classifies as Other");
+        Check(ClassifyLaunchpadEntry(entry(">settings", "Settings", EntryKind::Command)) == AppGroup::Other,
+              "Command entry classifies as Other");
     }
     if (failures) return 1;
     std::cout << "dock model passed\n";

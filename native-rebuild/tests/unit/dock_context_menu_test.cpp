@@ -11,9 +11,13 @@
 #include "platform/windows/organizer/organizer_text.h"
 #include "platform/windows/ui_stall_trace.h"
 #include "platform/windows/widget_ui/desktop_level.h"
+#include "platform/windows/widget_ui/window_layer_policy.h"
+#include "platform/windows/control_center/panel_shortcut_machine.h"
+#include "platform/windows/control_center/quick_panel.h"
 #include "support/dock_layout.h"
 #include "vendor/nlohmann/json.hpp"
 #include <windowsx.h>
+#include <commctrl.h>
 #include <objbase.h>
 #include <algorithm>
 #include <cmath>
@@ -29,7 +33,12 @@ namespace {
 using lume::shell::DockSession;
 using lume::platform::windows::DockWindow;
 using lume::ui::PageCommand;
+bool traceGame = false;
 void Check(bool ok, const char* why) {
+    if (traceGame) {
+        std::fprintf(stderr, "%llu %s %s\n", GetTickCount64(), ok ? "OK" : "FAIL", why);
+        std::fflush(stderr);
+    }
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", why); std::exit(1); }
 }
 struct Files final : lume::settings::IFileStore {
@@ -63,7 +72,8 @@ HWND Find(const wchar_t* name, HWND owner = nullptr) {
     }, reinterpret_cast<LPARAM>(&search));
     return search.result;
 }
-enum class Action { Cancel, Settings, LastSettings, UnpinAfterRefresh, DisableWhileOpen, NewCollection, Rename, Delete, ActivateLume, AddStart, MaterialLiquid };
+enum class Action { Cancel, Settings, LastSettings, UnpinAfterRefresh, DisableWhileOpen, NewCollection,
+                    Rename, Delete, ActivateLume, AddStart, MaterialLiquid, DismissGameSubmenu, BackFromGameSubmenu };
 unsigned glassFrames = 0, fallbackFrames = 0;
 void CheckMenuFrame(HWND menu) {
     const auto visual = Find(L"HaloDesk.MenuGlass", menu);
@@ -79,31 +89,84 @@ void CheckMenuFrame(HWND menu) {
           "Smooth glass is visible on the first input turn and its shadow never intercepts input");
     ++glassFrames;
 }
-struct Drive { DockSession* session; Action action; unsigned opened = 0; HWND rootMenu = nullptr; };
+struct Drive {
+    DockSession* session;
+    Action action;
+    unsigned opened = 0;
+    HWND rootMenu = nullptr;
+    bool recaptured = false;
+    bool backingOut = false;
+    UINT_PTR timer = 0;
+    ULONGLONG phaseStarted = GetTickCount64();
+};
 Drive* drive = nullptr;
+LRESULT CALLBACK MonitorMenuCapture(HWND window, UINT message, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR data) {
+    // Installed after the child took capture. Any subsequent release by
+    // the cancelled parent would mean it reclaimed input during teardown.
+    if (message == WM_CAPTURECHANGED) reinterpret_cast<Drive*>(data)->recaptured = true;
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(window, MonitorMenuCapture, id);
+    return DefSubclassProc(window, message, w, l);
+}
 void CALLBACK MenuTimer(HWND, UINT, UINT_PTR timer, DWORD) {
-    if (drive->action == Action::MaterialLiquid) {
+    if (!drive || timer != drive->timer) return;
+    if (GetTickCount64() - drive->phaseStarted > 2000) {
+        std::fprintf(stderr, "menu driver timeout, action=%d root=%p capture=%p back=%d\n",
+            static_cast<int>(drive->action), static_cast<void*>(drive->rootMenu),
+            static_cast<void*>(GetCapture()), drive->backingOut ? 1 : 0);
+        Check(false, drive->rootMenu ? "material submenu did not complete" : "root menu did not open");
+    }
+    if (drive->action == Action::MaterialLiquid || drive->action == Action::DismissGameSubmenu ||
+        drive->action == Action::BackFromGameSubmenu) {
         if (!drive->rootMenu) {
-            const HWND root = Find(L"LumeWidgetMenuWindow");
-            if (!root) return;
+            const HWND root = Find(L"LumeWidgetMenuWindow", drive->session->Handle());
+            if (!root || !IsWindowVisible(root) || GetCapture() != root) return;
             CheckMenuFrame(root);
             drive->rootMenu = root;
             ++drive->opened;
-            PostMessageW(root, WM_KEYDOWN, VK_HOME, 0);
-            PostMessageW(root, WM_KEYDOWN, VK_DOWN, 0); // Material
-            PostMessageW(root, WM_KEYDOWN, VK_RIGHT, 0);
+            drive->phaseStarted = GetTickCount64();
+            SendMessageW(root, WM_KEYDOWN, VK_HOME, 0);
+            SendMessageW(root, WM_KEYDOWN, VK_DOWN, 0); // Material
+            Check(PostMessageW(root, WM_KEYDOWN, VK_RIGHT, 0) != FALSE, "request material submenu");
             return;
         }
         const HWND child = Find(L"LumeWidgetMenuWindow", drive->rootMenu);
-        if (!child) return;
+        if (drive->backingOut) {
+            if (child) return;
+            KillTimer(nullptr, timer);
+            Check(GetCapture() == drive->rootMenu && drive->session->OwnsGameInteraction(drive->rootMenu),
+                  "ordinary Escape returns input to a live parent menu");
+            PostMessageW(drive->rootMenu, WM_KEYDOWN, VK_ESCAPE, 0);
+            return;
+        }
+        if (!child || !IsWindowVisible(child) || GetCapture() != child) return;
         CheckMenuFrame(child);
+        if (drive->action == Action::BackFromGameSubmenu) {
+            drive->backingOut = true;
+            drive->phaseStarted = GetTickCount64();
+            PostMessageW(child, WM_KEYDOWN, VK_ESCAPE, 0);
+            return;
+        }
         KillTimer(nullptr, timer);
+        if (drive->action == Action::DismissGameSubmenu) {
+            Check(drive->session->OwnsGameInteraction(drive->rootMenu) &&
+                  drive->session->OwnsGameInteraction(child), "both modal levels belong to the current Dock");
+            const auto helper = FindWindowExW(HWND_MESSAGE, nullptr, L"LumeDockSession", nullptr);
+            Check(helper && GetWindowThreadProcessId(helper, nullptr) == GetCurrentThreadId(),
+                  "game menu belongs to the local helper");
+            Check(GetCapture() == child && SetWindowSubclass(drive->rootMenu, MonitorMenuCapture, 1,
+                  reinterpret_cast<DWORD_PTR>(drive)), "observe cancelled parent after child takes capture");
+            SendMessageW(helper, WM_APP + 0x7c0, 0, 0);
+            Check(!GetCapture(), "game toggle releases capture in the nested menu pump");
+            return;
+        }
         PostMessageW(child, WM_KEYDOWN, VK_HOME, 0); // Liquid is first in Dock's material submenu.
         PostMessageW(child, WM_KEYDOWN, VK_RETURN, 0);
         return;
     }
     const HWND menu = Find(L"LumeWidgetMenuWindow");
     if (!menu) return;
+    if (drive->session->OwnsGameInteraction(drive->session->Handle()))
+        Check(drive->session->OwnsGameInteraction(menu), "modal menu retains its game Dock owner");
     CheckMenuFrame(menu);
     KillTimer(nullptr, timer);
     ++drive->opened;
@@ -157,10 +220,12 @@ LPARAM At(DockSession& session, float x, float y) {
 void RightClick(DockSession& session, float x, float y, Action action = Action::Cancel) {
     Drive current{&session, action}; drive = &current;
     const auto timer = SetTimer(nullptr, 0, 20, MenuTimer);
+    current.timer = timer;
     Check(timer != 0, "start modal menu driver");
     SendMessageW(session.Handle(), WM_RBUTTONUP, 0, At(session, x, y));
     KillTimer(nullptr, timer); drive = nullptr;
     Check(current.opened == 1 && !Find(L"LumeWidgetMenuWindow"), "one real menu opens and closes");
+    Check(!current.recaptured, "cancelled parent must not retake mouse capture while unwinding");
 }
 void Pump(DWORD ms) {
     const auto end = GetTickCount64() + ms;
@@ -599,6 +664,183 @@ void DisplayScenario() {
         actual.Shutdown();
     }
 }
+void GameWinScenario() {
+    traceGame = GetEnvironmentVariableW(L"LUME_TRACE_GAME_DOCK", nullptr, 0) > 0;
+    namespace wl = lume::platform::windows::window_layer;
+    namespace cc = lume::platform::windows::control_center;
+    using lume::platform::windows::DisplayMonitor;
+    BOOL input = TRUE;
+    DWORD bytes = 0;
+    Check(GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_IO, &input, sizeof(input), &bytes) &&
+          !input, "game Win fixture requires a private non-input desktop");
+    Check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "initialize game fixture COM");
+    {
+        const RECT bounds{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+        const DisplayMonitor screen{L"GAME", bounds, bounds, true};
+        const auto instance = GetModuleHandleW(nullptr);
+        const HWND game = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"Game fixture", WS_POPUP,
+            0, 0, bounds.right, bounds.bottom, nullptr, nullptr, instance, nullptr);
+        Check(game != nullptr, "create private game fixture");
+        ShowWindow(game, SW_SHOWNOACTIVATE);
+        Files files;
+        lume::dock::Preferences prefs;
+        prefs.enabled = prefs.transparent = prefs.launchpadEnabled = true;
+        prefs.summonEnabled = prefs.topmost = false;
+        prefs.startMenuUsesSmooth = true;
+        Check(lume::dock::Encode(prefs, files.values["game.json"]), "save default Dock without a custom summon shortcut");
+        const auto saved = files.values.at("game.json");
+        unsigned nativeStarts = 0;
+        lume::shell::DockSessionOptions options{"game.json", true};
+        options.monitors = [screen] { return std::vector<DisplayMonitor>{screen}; };
+        options.sendStartInput = [&](UINT count, INPUT*, int) { ++nativeStarts; return count; };
+        DockSession session(instance, std::move(options), {}, {}, {}, {}, &files);
+        wl::Context context;
+        bool paused = false;
+        wl::contextReader = [&] { return context; };
+        wl::balancedPolicy = [&](const auto&) { return paused; };
+        wl::Start();
+        Check(session.Restore() && session.Running(), "restore Dock before entering game");
+        const auto helper = FindWindowExW(HWND_MESSAGE, nullptr, L"LumeDockSession", nullptr);
+        const auto icons = session.Handle();
+        const auto bar = Find(lume::window_ids::DockBarClass);
+        Check(helper && GetWindowThreadProcessId(helper, nullptr) == GetCurrentThreadId() && icons && bar,
+              "only the fixture owns the game helper and both layers");
+        auto win = [&](unsigned vk = cc::PanelShortcutMachine::kVkLWin) {
+            cc::PanelShortcutMachine machine;
+            constexpr cc::ShortcutOptions gameKeys{false, true};
+            const auto down = machine.Step(vk, true, {}, gameKeys);
+            Check(!down.triggerStart && !down.swallow, "let game Win down through for combinations");
+            const auto up = machine.ConfirmMask(machine.Step(vk, false, {true}, gameKeys), 2);
+            Check(up.maskWinRelease && up.triggerStart && !up.triggerQuick && !up.swallow, "single Win release only");
+            SendMessageW(helper, WM_APP + 0x7c0, 0, 0);
+        };
+        const auto raised = [&] {
+            for (const auto window : {icons, bar}) {
+                if (!IsWindowVisible(window) || wl::Suppressed(window) ||
+                    !(GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST)) return false;
+            }
+            return session.OwnsGameInteraction(game);
+        };
+        const auto parked = [&] {
+            return !session.OwnsGameInteraction(game) && wl::Suppressed(icons) && wl::Suppressed(bar) &&
+                   !IsWindowVisible(icons) && !IsWindowVisible(bar);
+        };
+        paused = true;
+        wl::Refresh();
+        session.SetGameIdle(true);
+        win();
+        Check(parked(), "power or remote pause alone never authorizes a game reveal");
+        context.foreground = game;
+        context.foreignForeground = true;
+        context.fullscreen = {bounds};
+        wl::Refresh();
+        session.SetGameIdle(true, game);
+        win();
+        Check(raised() && !nativeStarts && !Find(L"HaloDesk.QuickPanel"), "Win shows only the real Dock pair");
+        session.TriggerLaunchpad();
+        Check(!IsWindowVisible(Find(lume::window_ids::LaunchpadClass)), "game Alt+Space protection stays in effect");
+        for (unsigned i = 0; i != 3; ++i) {
+            SendMessageW(helper, WM_TIMER, 0x7ba, 0); // stale smart-hide timer
+            SendMessageW(helper, WM_TIMER, 0x7b3, 0); // fallback refresh
+            wl::Refresh();
+            Pump(100);
+            Check(raised(), "no automatic retreat across policy, timer and layout refreshes");
+        }
+        RightClick(session, 2, 50);
+        Check(raised(), "dismissing a real Dock menu keeps game interaction available");
+        RightClick(session, 2, 50, Action::BackFromGameSubmenu);
+        Check(raised() && !GetCapture(), "dismissing the child then the parent leaves the Dock available");
+        const auto model = lume::dock::DockItemsFor(session.Snapshot(), {}, {},
+            lume::platform::windows::dock_sources::PathKey);
+        const auto start = std::find_if(model.begin(), model.end(), [](const auto& item) {
+            return item.kind == lume::dock::Kind::StartMenu;
+        });
+        Check(start != model.end(), "game Dock includes the Start icon");
+        const auto startSlot = DockWindow::Slot(model, static_cast<std::size_t>(start - model.begin()));
+        RightClick(session, startSlot.x + startSlot.width / 2, 50);
+        Check(raised() && GetCapture() == nullptr, "Start context menu is an explicit tool owned by game Dock");
+        {
+            // Exercise the real input/visual pair without installing any
+            // system hooks, tray hosts or live notification sources.
+            cc::QuickPanel panel;
+            cc::PanelAnchor anchor;
+            anchor.interactionDock = icons;
+            anchor.statusOwner = icons;
+            Check(GetWindowRect(bar, &anchor.bar) != FALSE, "get real panel anchor bounds");
+            anchor.capsule = anchor.bar;
+            anchor.capsule.left = std::max(anchor.capsule.left, anchor.capsule.right - 120);
+            anchor.dpi = GetDpiForWindow(icons);
+            anchor.entry = cc::Page::Clock;
+            unsigned opens = 0, closes = 0;
+            anchor.expanded = [&](bool expanded) { if (expanded) ++opens; else ++closes; };
+            Check(panel.Toggle(anchor, {}, {}) && panel.Visible(), "clock panel opens over parked game");
+            const auto inputPanel = FindWindowW(lume::window_ids::QuickPanelClass, L"HaloDesk 控制中心");
+            const auto visual = Find(lume::window_ids::QuickPanelClass, inputPanel);
+            Check(inputPanel && visual && wl::BelongsToDock(inputPanel, icons) && wl::BelongsToDock(visual, icons) &&
+                  IsWindowVisible(visual) && session.OwnsGameInteraction(inputPanel), "panel pair follows one Dock");
+            wl::Refresh();
+            Check(panel.Visible() && raised(), "clock survives policy refresh");
+            panel.Hide();
+            Check(!wl::BelongsToDock(inputPanel, icons) && !wl::BelongsToDock(visual, icons) &&
+                  !panel.Visible() && opens == 1 && closes == 1, "release both panel windows exactly once");
+            anchor.entry = cc::Page::Start;
+            anchor.statusOwner = nullptr;
+            anchor.startGestures = std::make_shared<cc::StartGestures>();
+            Check(panel.Toggle(anchor, {}, {}) && panel.Visible() && anchor.startGestures->Current(),
+                  "explicit Smooth Start can reuse the game panel pair");
+            panel.Hide();
+            Check(!anchor.startGestures->Current() && opens == 2 && closes == 2 && raised(),
+                  "explicit Start dismissal does not dismiss the game Dock");
+        }
+        Check(session.ToggleLaunchpad(), "explicit Dock click can open Launchpad in a game");
+        Pump(320);
+        const auto pad = Find(lume::window_ids::LaunchpadClass);
+        Check(pad && IsWindowVisible(pad) && !wl::Suppressed(pad) && session.OwnsGameInteraction(pad),
+              "Launchpad visible with a scoped game parent");
+        session.ToggleLaunchpad();
+        Pump(420);
+        Check(raised(), "closing Launchpad retains Dock");
+        Pump(1500);
+        wl::Refresh();
+        Check(raised(), "outlast game grace without timed dismissal");
+        win(cc::PanelShortcutMachine::kVkRWin);
+        Check(parked(), "second Win closes and reparks both layers");
+        win(); Check(raised(), "can reopen immediately");
+        RightClick(session, 2, 50, Action::DismissGameSubmenu);
+        Check(parked() && !GetCapture(), "second Win cancels nested modal menus and releases capture");
+        win(); Check(raised(), "menu cancellation leaves game Dock reusable");
+        SendMessageW(helper, WM_APP + 0x7b6, 12, 12); // outside both layers, on the game
+        Check(parked(), "an explicit click back into the game dismisses the temporary Dock");
+        win(); Check(raised(), "clicking outside leaves Win usable");
+        session.SetGameIdle(true);
+        Check(parked(), "leaving game for another pause reason revokes the grant");
+        win(); Check(parked(), "late game request does not bypass the grace period");
+        context = {};
+        paused = false;
+        wl::Refresh();
+        session.SetGameIdle(false);
+        win();
+        Check(!session.OwnsGameInteraction(game) && !nativeStarts && files.values.at("game.json") == saved,
+              "no stale toggle or settings change after game exit");
+        wl::Start(false);
+        session.SetGameIdle(false, game);
+        win();
+        Check(raised(), "configured game works with both throttling and fullscreen protection disabled");
+        RightClick(session, 2, 50, Action::DismissGameSubmenu);
+        Pump(360);
+        Check(!session.OwnsGameInteraction(game) && !GetCapture() && !Find(lume::window_ids::WidgetMenuClass),
+              "Win releases nested menu capture without relying on suppression");
+        win(); Check(raised(), "reopen when throttling is disabled");
+        const auto disabled = session.HandlePage(PageCommand::DockDisable);
+        Check(disabled && !session.Running() && !session.OwnsGameInteraction(game) && !IsWindow(icons),
+              "disabling Dock while summoned releases the game pair and stops interception");
+        session.Shutdown();
+        wl::Stop();
+        wl::contextReader = {};
+        DestroyWindow(game);
+    }
+    CoUninitialize();
+}
 void StartupRecoveryScenario() {
     Check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "initialize startup recovery fixture COM");
     using lume::platform::windows::DisplayMonitor;
@@ -653,14 +895,16 @@ void StartupRecoveryScenario() {
 }
 // Exercise the same Smooth menu path for the real Shell provider and its isolated substitute.
 unsigned iconMenuCount = 0;
+bool chooseApplicationEntry = false;
 void CALLBACK DriveIconMenu(HWND, UINT, UINT_PTR, DWORD) {
     const HWND popup = Find(L"LumeWidgetMenuWindow");
     if (!popup) return;
     CheckMenuFrame(popup);
     if (++iconMenuCount == 1) {
-        // Open, New collection, Material, More options. Only More options may call Explorer.
+        // Open, New collection, Material, More options, Add to Apps / Show in Apps.
         PostMessageW(popup, WM_KEYDOWN, VK_HOME, 0);
-        for (int i = 0; i < 3; ++i) PostMessageW(popup, WM_KEYDOWN, VK_DOWN, 0);
+        const int down = chooseApplicationEntry ? 4 : 3;
+        for (int i = 0; i < down; ++i) PostMessageW(popup, WM_KEYDOWN, VK_DOWN, 0);
         PostMessageW(popup, WM_KEYDOWN, VK_RETURN, 0);
     } else {
         PostMessageW(popup, WM_KEYDOWN, VK_ESCAPE, 0);
@@ -765,10 +1009,145 @@ void ShellMenuScenario() {
           lume::dock::Decode(files.values["shell-menu.json"], persisted, dock_sources::PathKey) &&
           persisted.pinned == session.Snapshot().pinned,
           "system menu unpins and saves the clicked target after the Dock item list refreshes");
+    Pump(600);
+    chooseApplicationEntry = true;
+    click(1);
+    Check(requests == 5 && session.Snapshot().added == std::vector<std::string>{prefs.pinned[0]} &&
+          session.Snapshot().pinned == session.Snapshot().added,
+          "the Apps action adds a shortcut without removing its source pin or invoking Explorer");
+    click(1);
+    chooseApplicationEntry = false;
+    Pump(320);
+    const auto grid = Find(lume::window_ids::LaunchpadClass);
+    Check(grid && IsWindowVisible(grid) && session.Snapshot().added.size() == 1 &&
+          session.Snapshot().pinned == session.Snapshot().added,
+          "the same action reveals the existing item in the real grid instead of duplicating it");
+    SendMessageW(grid, WM_KEYDOWN, VK_ESCAPE, 0);
+    session.Shutdown();
+}
+void AppsSettingsScenario() {
+    using namespace lume;
+    using Json = nlohmann::json;
+    Files files;
+    dock::Preferences prefs;
+    prefs.added = {R"(C:\LumeFixture\HaloCatFixtureX.exe)"};
+    prefs.collections.push_back({"set1","Set",{R"(C:\LumeFixture\HaloCatGroupedX.exe)"}});
+    const auto file = "apps-fixture.json";
+    Check(dock::Encode(prefs, files.values[file]), "encode category fixture");
+    bool enabled = false, deny = false;
+    unsigned writes = 0;
+    shell::DockSessionOptions options{file, true};
+    options.animationPreference = [&](std::optional<bool> request) -> std::optional<bool> {
+        if (request) {
+            ++writes;
+            if (deny) return {};
+            enabled = *request;
+        }
+        return enabled;
+    };
+    DockSession session(GetModuleHandleW(nullptr), std::move(options), {}, {}, {}, []{ return false; }, &files);
+    Check(session.Restore() && !session.Running() && !writes, "restore does not change system animations");
+    const auto initial = Json::parse(session.State());
+    Check(!initial.at("minimizeAnimation").get<bool>() && !initial.at("categoriesEnabled").get<bool>(),
+          "system animation readback and categories default");
+    const auto setting = [&](std::wstring_view key, bool on) {
+        const auto msg = L"v1|dock|" + std::wstring(key) + (on ? L"|true" : L"|false");
+        const auto result = session.HandlePage(ui::ParsePageCommand(msg));
+        Check(result.has_value(), "typed Dock settings command reaches the session");
+        return Json::parse(*result);
+    };
+    const auto category = [&](const std::string& op) {
+        const auto cmd = ui::ParseDockCategoryJson(L"\"v1|dock|category|" + std::wstring(op.begin(), op.end()) + L"\"");
+        Check(cmd.has_value(), "category command parses");
+        return Json::parse(session.HandleCategory(*cmd));
+    };
+    const auto token = [&](const Json& json, const std::string& label, bool member) {
+        for (const auto& row : json.at("categoryEditor").at("items")) {
+            if (row.at("name") != label) continue;
+            Check(row.at("member") == member && !row.contains("path"), "category editor exposes membership and no raw paths");
+            return row.at("token").get<std::string>();
+        }
+        Check(false, "app exists in editor");
+        return std::string{};
+    };
+    const auto before = files.values[file];
+    Check(setting(L"minimizeAnimation", true).at("minimizeAnimation") == true && writes == 1,
+          "explicit toggle changes only the injected animation setting");
+    deny = true;
+    const auto failed = setting(L"minimizeAnimation", false);
+    Check(failed.at("saved") == false && failed.at("error") == "animation" &&
+          failed.at("minimizeAnimation") == true && files.values[file] == before, "failed system change rolls back");
+    Check(initial.at("minimizeToDock") == true && setting(L"minimizeToDock", false).at("minimizeToDock") == false &&
+          Json::parse(files.values[file]).at("minimizeToDock") == false && writes == 2,
+          "native destination opt-out persists without altering system animation");
+    files.failWrites = true;
+    const auto deniedTarget = setting(L"minimizeToDock", true);
+    Check(!deniedTarget.at("saved").get<bool>() && deniedTarget.at("minimizeToDock") == false &&
+          writes == 2 && !session.Snapshot().minimizeToDock, "failed destination write does not change live route");
+    files.failWrites = false;
+    Check(setting(L"minimizeToDock", true).at("minimizeToDock") == true && writes == 2,
+          "restoring Dock destination never changes system preference");
+    Check(category("create|e5b7a5e4bd9c").at("saved") == false, "disable blocks edits");
+    const auto automatic = setting(L"categoriesEnabled", true);
+    Check(automatic.at("saved") == true && !automatic.at("categories").empty(),
+          "enabling the category bar groups the existing catalog");
+    const auto seeded = session.Snapshot();
+    const auto* others = dock::FindCategory(seeded, "auto_other");
+    Check(others && std::count(others->paths.begin(), others->paths.end(), prefs.added.front()) == 1 &&
+          std::count(others->paths.begin(), others->paths.end(), prefs.collections.front().paths.front()) == 1,
+          "auto category includes manual entries and collection members exactly once");
+    for (const auto& group : seeded.categories)
+        Check(category("delete|" + group.id).at("saved") == true, "auto categories are editable");
+    setting(L"categoriesEnabled", false);
+    Check(setting(L"categoriesEnabled", true).at("categories").empty(), "do not restore deliberately deleted groups");
+    const auto first = category("create|e5b7a5e4bd9c").at("categories").at(0);
+    const auto id = first.at("id").get<std::string>();
+    Check(first.at("title") == u8"工作" && category("create|e5b7a5e4bd9c").at("saved") == false &&
+          category("create|416c6c").at("saved") == false && category("create|ff").at("saved") == false,
+          "UTF-8 roundtrip, duplicate, reserved tab and malformed text");
+    Check(!ui::ParseDockCategoryJson(L"\"v1|dock|category|add|set1|C:\\bad\"") &&
+          !ui::ParseDockCategoryJson(L"\"v1|dock|category|create|0a\"") &&
+          !ui::ParseDockCategoryJson(L"\"v1|dock|category|delete|set1|x\""), "bounded category wire format");
+    auto items = category("edit|" + id);
+    const auto old = token(items, dock::EntryName(prefs.added[0]), false);
+    items = category("add|" + id + "|" + old);
+    Check(items.at("saved") == true && category("remove|" + id + "|" + old).at("saved") == false,
+          "successful edit rotates item tokens");
+    items = category("add|" + id + "|" + token(items, dock::EntryName(prefs.collections[0].paths[0]), false));
+    Check(items.at("categories")[0].at("count") == 2 && session.Snapshot().collections.size() == 1,
+          "categories can include collection items without moving them");
+    const auto snapshot = files.values[file];
+    files.failWrites = true;
+    items = category("remove|" + id + "|" + token(items, dock::EntryName(prefs.added[0]), true));
+    Check(items.at("saved") == false && files.values[file] == snapshot && items.at("categories")[0].at("count") == 2,
+          "failed category edit retains memory and disk");
+    files.failWrites = false;
+    items = category("remove|" + id + "|" + token(items, dock::EntryName(prefs.added[0]), true));
+    Check(items.at("categories")[0].at("count") == 1, "member removal updates count");
+    Check(category("rename|" + id + "|44657369676e").at("categories")[0].at("title") == "Design",
+          "rename category");
+    category("create|47616d6573");
+    Check(category("down|" + id).at("categories")[1].at("id") == id &&
+          category("up|" + id).at("categories")[0].at("id") == id, "reorder both directions");
+    const auto stale = token(category("edit|" + id), dock::EntryName(prefs.collections[0].paths[0]), true);
+    setting(L"categoriesEnabled", false);
+    Check(setting(L"categoriesEnabled", true).at("categories")[0].at("count") == 1 &&
+          category("remove|" + id + "|" + stale).at("saved") == false, "hide retains categories but invalidates editor");
+    Check(category("delete|" + id).at("categories").size() == 1 && session.Snapshot().added == prefs.added &&
+          session.Snapshot().collections.front().paths == prefs.collections.front().paths, "delete preserves app sources");
+    for (const std::string key : {"showStatusUsage","showStatusBatteryPercent","showImeBadge","showTrayBadge",
+                                  "showClockBadge","showStatusDate","showStatusCapsule"}) {
+        const std::wstring name(key.begin(),key.end());
+        Check(setting(name, false).at(key) == false && setting(name, true).at(key) == true, "capsule option roundtrip");
+    }
+    Check(setting(L"showClock", false).at("showStatusDate") == true && setting(L"showStatusCapsule", false).at("showClock") == false &&
+          setting(L"showStatusCapsule", true).at("showStatusDate") == true, "independent time and date survive master toggle");
+    Check(writes == 2 && !session.Running(), "editing settings never starts Dock or writes animation preference implicitly");
     session.Shutdown();
 }
 void Scenario() {
     Check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "initialize COM");
+    AppsSettingsScenario();
     ShellMenuScenario();
     {
         Files files;
@@ -802,6 +1181,7 @@ void Scenario() {
             return count;
         };
         options.sendStartInput = recordStartInput;
+        options.verifyNativeQuickLinks = true;
         DockSession session(GetModuleHandleW(nullptr), std::move(options), {}, {}, [&] { ++settings; }, [] { return false; }, &files);
         Check(session.Restore() && session.Running(), "restore real Dock session");
         const HWND helper = FindWindowExW(HWND_MESSAGE, nullptr, L"LumeDockSession", nullptr);
@@ -1023,6 +1403,7 @@ void Scenario() {
         session.Shutdown();
         lume::shell::DockSessionOptions restartedOptions{"dock.json", true};
         restartedOptions.sendStartInput = recordStartInput;
+        restartedOptions.verifyNativeQuickLinks = true;
         DockSession restarted(GetModuleHandleW(nullptr), std::move(restartedOptions), {}, {}, {}, [] { return false; }, &files);
         Check(restarted.Snapshot().launchpadScale == 83 && restarted.Snapshot().launchpadIconScale == 57 &&
               restarted.Snapshot().iconScale == 73 && !restarted.Snapshot().reflection &&
@@ -1446,6 +1827,14 @@ void ManagerCompatScenario() {
         SendMessageW(session.Handle(), WM_LBUTTONUP, 0, pt);
     };
 
+    const auto managerIcon = session.MinimizeDestination(manager);
+    const auto nonTask = session.MinimizeDestination(session.Handle());
+    Check(!IsRectEmpty(&managerIcon) && IsRectEmpty(&nonTask), "resolve a real manager icon, never the Dock itself");
+    Check(session.HandlePage(PageCommand::DockMinimizeToDockOff).has_value(), "disable native Dock coordinates");
+    const auto disabledIcon = session.MinimizeDestination(manager);
+    Check(IsRectEmpty(&disabledIcon), "disabled routing leaves the Shell in charge");
+    Check(session.HandlePage(PageCommand::DockMinimizeToDockOn).has_value(), "restore native Dock coordinates");
+
     // 1. Foreground manager: clicking Running area minimizes it and keeps it in the Running area.
     const auto initialCount = nlohmann::json::parse(session.State()).value("visibleItems", std::size_t{0});
     SetForegroundWindow(manager);
@@ -1454,6 +1843,9 @@ void ManagerCompatScenario() {
     clickKind(dock::Kind::Running);
     Pump(250);
     Check(IsIconic(manager) && isShown(), "clicking Running HaloDesk minimizes foreground window while keeping it shown");
+    const auto clickedIcon = session.MinimizeDestination(manager);
+    Check(!IsRectEmpty(&clickedIcon) && clickedIcon.left > managerIcon.left,
+          "recent Running click takes priority over the fixed manager icon");
     session.Refresh();
     Pump(120);
     Check(nlohmann::json::parse(session.State()).value("visibleItems", std::size_t{0}) == initialCount,
@@ -1516,6 +1908,11 @@ int wmain(int argc, wchar_t** argv) {
         return 0;
     }
     if (argc > 1 && wcscmp(argv[1], L"--preview") == 0) { PopupProbe(true); return 0; }
+    if (argc > 1 && wcscmp(argv[1], L"--game-win-scenario") == 0) {
+        GameWinScenario();
+        std::puts("PASS isolated game Win toggle, foreground, explicit controls and suspension");
+        return 0;
+    }
     if (argc > 1 && wcscmp(argv[1], L"--startup-recovery-scenario") == 0) {
         StartupRecoveryScenario();
         std::puts("PASS isolated Dock startup recovery and cancellation after user disable");
@@ -1526,12 +1923,20 @@ int wmain(int argc, wchar_t** argv) {
         std::puts("PASS isolated acrylic launchpad drag diagnostics and unchanged pointer behavior");
         return 0;
     }
+    if (argc > 1 && wcscmp(argv[1], L"--popup-drag-scenario") == 0) {
+        PopupProbe(false);
+        DragGhostProbe();
+        Check(!Find(L"HaloDesk.MenuGlass"), "no menu surface survives popup and drag probes");
+        std::puts("PASS isolated collection popup paging, launch and the launchpad drag pointer window");
+        return 0;
+    }
     if (argc > 1 && wcscmp(argv[1], L"--scenario") == 0) {
-        StartupRecoveryScenario();
-        SummonEdgeScenario(); Scenario(); PopupProbe(false); DragGhostProbe();
+        // Keep startup retries and popup/drag probes in their own private
+        // desktops. Each group has the original 25 second watchdog.
+        SummonEdgeScenario(); Scenario();
         Check(!Find(L"HaloDesk.MenuGlass"), "no menu surface survives dismissal");
         std::printf("Menu first frames: %u composed, %u fallback\n", glassFrames, fallbackFrames);
-        std::puts("PASS Dock collection lifecycle, transactional dragging, popup paging and launch, menu crash regressions and the launchpad drag pointer window");
+        std::puts("PASS Dock collection lifecycle, transactional dragging and menu crash regressions");
         return 0;
     }
     const auto name = L"LumeDockContextTest-" + std::to_wstring(GetCurrentProcessId());
@@ -1541,10 +1946,14 @@ int wmain(int argc, wchar_t** argv) {
     const bool diagnosticOnly = argc > 1 && wcscmp(argv[1], L"--drag-diagnostics") == 0;
     const bool toggleOnly = argc > 1 && wcscmp(argv[1], L"--toggle-latency") == 0;
     const bool recoveryOnly = argc > 1 && wcscmp(argv[1], L"--startup-recovery") == 0;
+    const bool popupOnly = argc > 1 && wcscmp(argv[1], L"--popup-drag") == 0;
+    const bool gameWinOnly = argc > 1 && wcscmp(argv[1], L"--game-win") == 0;
     const bool managerCompatOnly = argc > 1 && wcscmp(argv[1], L"--manager-compat") == 0;
     auto command = std::wstring(L"\"") + executable + (managerCompatOnly ? L"\" --manager-compat-scenario" :
         toggleOnly ? L"\" --toggle-latency-scenario" :
+        gameWinOnly ? L"\" --game-win-scenario" :
         recoveryOnly ? L"\" --startup-recovery-scenario" :
+        popupOnly ? L"\" --popup-drag-scenario" :
         diagnosticOnly ? L"\" --drag-diagnostics-scenario" : L"\" --scenario");
     auto location = std::wstring(L"WinSta0\\") + name;
     STARTUPINFOW startup{}; startup.cb = sizeof(startup); startup.lpDesktop = location.data();

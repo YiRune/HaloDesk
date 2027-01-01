@@ -16,7 +16,7 @@ class StartGestures;
 // release (when `startMessage != 0`), posting asynchronously to `owner`.
 // Passing 0 for either message leaves that shortcut entirely with Windows;
 // passing 0 for both stops interception. Calling Start with identical
-// parameters is idempotent; changing parameters restarts cleanly.
+// parameters is idempotent. Bare-Win routes switch in place on a shared owner.
 // Uses RegisterHotKey for Win+A-only mode (falling back to WH_KEYBOARD_LL if
 // reserved), and dedicated-thread WH_KEYBOARD_LL (+ non-swallowing WH_MOUSE_LL)
 // when single-tap Win interception is enabled. The hook always passes Win

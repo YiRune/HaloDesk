@@ -45,6 +45,14 @@ struct LaunchpadPorts {
     std::function<void(dock::QuickCommandId)> runQuickCommand;
     // Page turns and search results change icon demand without a visibility change.
     std::function<void()> pageChanged;
+    // Optional custom category filter bar for the non-compact, non-collection Launchpad grid.
+    // Returning empty disables the bar and preserves the original layout verbatim.
+    std::function<std::vector<dock::Collection>()> categories = {};
+    std::function<std::vector<dock::Entry>(const std::string&)> categoryEntries = {};
+    // Adds an ordinary file entry to a custom category without removing or moving it.
+    std::function<bool(const dock::Entry&, const std::string&)> categorize = {};
+    // External OLE file drops released onto a category pill or inside an active category view.
+    std::function<bool(const std::vector<std::string>&, const std::string&)> dropToCategory = {};
 };
 // A paged glass grid above the Dock with a native search box. It springs open
 // from the Dock and fades out on close. Items can be dragged to rearrange,
@@ -66,7 +74,8 @@ public:
     enum class Presentation { Launchpad, CollectionPopup };
     LaunchpadWindow(HINSTANCE, LaunchpadPorts, Presentation = Presentation::Launchpad);
     ~LaunchpadWindow();
-    bool Show(RECT dock, bool frosted, dock::Edge edge = dock::Edge::Bottom, bool transparent = false, bool acrylic = false);
+    bool Show(RECT dock, bool frosted, dock::Edge edge = dock::Edge::Bottom, bool transparent = false,
+              bool acrylic = false, HWND interactionDock = nullptr);
     // Creates the window and its glass while hidden, so the first Show does not
     // pay the material start-up during its opening animation.
     bool Prepare(RECT dock, bool frosted, dock::Edge edge = dock::Edge::Bottom, bool transparent = false, bool acrylic = false);
@@ -110,6 +119,14 @@ public:
     // Testing: retained foreground pixels, without capturing the user's desktop
     // or claiming that the separate glass surface is part of the snapshot.
     WidgetBitmap ContentSnapshot() const;
+    // Screen-space containment test for the visible Launchpad panel (including collection and search).
+    bool ContainsScreenPoint(POINT screen) const;
+    // Returns the custom category id under screen (a category pill, or the grid while that category
+    // is active); empty in collection view, search mode, compact popup, or when disabled.
+    std::string DropCategory(POINT screen) const;
+    // Locate, turn to, and highlight an entry in the current group (collection or root),
+    // resetting category/search filters when needed.
+    bool RevealEntry(const std::string& path);
     // Testing: skip to the end of running animations.
     void Settle();
     static constexpr int MaximizedRows = 5;

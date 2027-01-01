@@ -3,6 +3,7 @@
 // animation and ports. No program is started.
 #include "platform/windows/dock/dock_window.h"
 #include "platform/windows/dock/dock_spring.h"
+#include "platform/windows/dock/dock_window_feedback.h"
 #include "support/persistent_window.h"
 #include "support/dock_layout.h"
 #include "platform/windows/dock/launchpad_window.h"
@@ -1380,6 +1381,88 @@ int main(int argc, char** argv) {
                  At(dropPad.Handle(), target.x + target.width / 2, target.y + target.height / 2));
     Check(movedInto == "C:\\Items\\a.txt|c1", "dropping an item on a collection moves it into the collection");
     dropPad.Stop();
+
+    // Pure policy assertions for directional native minimize/restore feedback.
+    {
+        using namespace dock_feedback;
+        Pulse p;
+        Check(!p.Trigger(1.0, false, false) && !p.ActiveAt(1.0, true), "disabled feedback never triggers");
+        Check(p.Trigger(1.0, true, false) && p.ActiveAt(1.0, true) && !p.restore, "minimize feedback triggers");
+        Check(!p.Trigger(1.0 + CoalesceSeconds * 0.5, true, false), "same-direction callback inside coalesce window is deduplicated");
+        // Reverse direction (restore) inside coalesce window must NEVER be swallowed.
+        const double revT = 1.0 + CoalesceSeconds * 0.5;
+        Check(p.Trigger(revT, true, true) && p.restore && p.start == revT,
+              "direction reversal inside coalesce window restarts immediately");
+        const auto liftBottom = Sample(p, revT + RestoreDurationSeconds * 0.35, true, lume::dock::Edge::Bottom, 1);
+        const auto liftTop    = Sample(p, revT + RestoreDurationSeconds * 0.35, true, lume::dock::Edge::Top, 1);
+        const auto liftLeft   = Sample(p, revT + RestoreDurationSeconds * 0.35, true, lume::dock::Edge::Left, 1);
+        const auto liftRight  = Sample(p, revT + RestoreDurationSeconds * 0.35, true, lume::dock::Edge::Right, 1);
+        Check(liftBottom.moving && liftBottom.scaleY > 1.f && liftBottom.shiftY < 0.f,
+              "restore lifts upward and expands slightly on bottom edge");
+        Check(liftTop.shiftY > 0.f && liftLeft.shiftX > 0.f && liftRight.shiftX < 0.f,
+              "restore lifts toward desktop interior across all 4 edges");
+        const auto restoreSettled = Sample(p, revT + TotalSecondsFor(true) + 0.01, true, lume::dock::Edge::Bottom, 1);
+        Check(!restoreSettled.moving && !p.Advance(revT + TotalSecondsFor(true) + 0.01, true),
+              "restore settles within 380ms and stops clock");
+
+        const double t0 = 5.0;
+        Check(p.Trigger(t0, true, false) && !p.restore, "minimize restarts cleanly after restore");
+        const auto waitFrame = Sample(p, t0 + MinimizeDelaySeconds * 0.5, true, lume::dock::Edge::Bottom, 1);
+        Check(waitFrame.moving && waitFrame.scaleY == 1.f && waitFrame.shiftY == 0.f,
+              "minimize delay holds rest pose while keeping clock active");
+        const auto peakBottom = Sample(p, t0 + MinimizeDelaySeconds + MinimizeDurationSeconds * 0.22, true, lume::dock::Edge::Bottom, 1);
+        const auto peakTop    = Sample(p, t0 + MinimizeDelaySeconds + MinimizeDurationSeconds * 0.22, true, lume::dock::Edge::Top, 1);
+        const auto peakLeft   = Sample(p, t0 + MinimizeDelaySeconds + MinimizeDurationSeconds * 0.22, true, lume::dock::Edge::Left, 1);
+        const auto peakRight  = Sample(p, t0 + MinimizeDelaySeconds + MinimizeDurationSeconds * 0.22, true, lume::dock::Edge::Right, 1);
+        Check(peakBottom.moving && peakBottom.scaleY < 1.f && peakBottom.scaleX > 1.f && peakBottom.shiftY > 0.f,
+              "minimize squashes slightly and shifts toward bottom edge");
+        Check(peakTop.shiftY < 0.f && peakLeft.shiftX < 0.f && peakRight.shiftX > 0.f,
+              "minimize shifts toward each of the 4 Dock edges");
+        Check(TotalSecondsFor(false) <= 0.38 && TotalSecondsFor(true) <= 0.38,
+              "both directional pulses complete within 380ms");
+        Check(!Sample(p, t0 + MinimizeDelaySeconds + MinimizeDurationSeconds * 0.22, false, lume::dock::Edge::Bottom, 1).moving,
+              "disabled/reduced-motion sample snaps cleanly to neutral");
+        const auto settled = Sample(p, t0 + TotalSecondsFor(false) + 0.01, true, lume::dock::Edge::Bottom, 1);
+        Check(!settled.moving && settled.scaleX == 1.f && settled.scaleY == 1.f && settled.shiftY == 0.f,
+              "minimize settles cleanly back to rest pose");
+        Check(!p.Advance(t0 + TotalSecondsFor(false) + 0.01, true) && !p.active,
+              "Advance resets pulse after completion so no idle frames spin");
+
+        struct PlainRect { float x, y, width, height; };
+        const PlainRect base{100.f, 40.f, 48.f, 48.f};
+        const auto anchoredBottom = ApplyVisual(base, peakBottom, lume::dock::Edge::Bottom);
+        const auto anchoredTop    = ApplyVisual(base, peakTop, lume::dock::Edge::Top);
+        const auto anchoredLeft   = ApplyVisual(base, peakLeft, lume::dock::Edge::Left);
+        const auto anchoredRight  = ApplyVisual(base, peakRight, lume::dock::Edge::Right);
+        Check(anchoredBottom.y > base.y && anchoredTop.y < base.y &&
+              anchoredLeft.x < base.x && anchoredRight.x > base.x,
+              "ApplyVisual anchors compression on each Dock edge side");
+        Check(ApplyVisual(base, settled, lume::dock::Edge::Bottom).x == base.x &&
+              ApplyVisual(base, settled, lume::dock::Edge::Bottom).width == base.width,
+              "settled ApplyVisual restores exact original geometry");
+
+        // Short-lived pending minimize pulse while covered: never queues restore,
+        // expires cleanly, clears on disabled/reduced-motion, rejects wrong item.
+        PendingPulse pending;
+        Check(!pending.Arm("pinned:a", 1.0, false, false) && !pending.valid,
+              "disabled covered pulse never arms");
+        Check(!pending.Arm("pinned:a", 1.0, true, true) && !pending.valid,
+              "restore while covered never arms pending pulse");
+        Check(pending.Arm("pinned:a", 1.0, true, false) && pending.valid,
+              "minimize while covered arms identity-bound pending pulse");
+        Check(!pending.TakeIfFresh("pinned:b", 1.1, true) && pending.valid,
+              "mismatched item does not steal pending pulse");
+        Check(pending.TakeIfFresh("pinned:a", 1.1, true) && !pending.valid,
+              "fresh matching uncover consumes pending pulse once");
+        Check(!pending.TakeIfFresh("pinned:a", 1.1, true),
+              "consumed pending pulse never replays twice");
+        Check(pending.Arm("pinned:a", 2.0, true, false) &&
+              !pending.TakeIfFresh("pinned:a", 2.0 + PendingTtlSeconds + 0.01, true) && !pending.valid,
+              "stale pending pulse expires without replaying");
+        Check(pending.Arm("pinned:a", 3.0, true, false) &&
+              !pending.TakeIfFresh("pinned:a", 3.1, false) && !pending.valid,
+              "disabled or reduced-motion clears pending pulse immediately");
+    }
 
     CoUninitialize();
     if (failures) return 1;

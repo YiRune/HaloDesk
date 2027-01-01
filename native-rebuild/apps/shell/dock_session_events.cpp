@@ -1,4 +1,6 @@
 #include "apps/shell/dock_session_impl.h"
+#include "apps/shell/dock_shortcut_policy.h"
+#include "platform/windows/dock/dock_minimize_target.h"
 
 namespace lume::shell {
 using namespace platform::windows;
@@ -152,7 +154,7 @@ bool DockSession::Impl::WantsSmartEdgeReveal() const {
     return ready && helper && !stopped && !summonCapturing && prefs.enabled && prefs.topmost;
 }
 bool DockSession::Impl::WantsEdgeSummon() const {
-    if (options.verification) return false;
+    if (options.verification || gameWindow || interactionDock) return false;
     return WantsSmartEdgeReveal() ||
         (ready && helper && !stopped && !gameIdle && !summonCapturing && prefs.enabled && prefs.summonEnabled &&
          prefs.summonMode == dock::SummonMode::Edge);
@@ -302,10 +304,13 @@ void DockSession::Impl::ResetSummonEdge() {
 }
 bool DockSession::Impl::SmoothStart() const { return prefs.startMenuUsesSmooth && !prefs.startMenuUsesLaunchpad; }
 void DockSession::Impl::SyncPanelShortcut() {
-    if (!helper || !ready || stopped || gameIdle || !prefs.enabled || options.verification) {
+    const auto route = SelectDockShortcuts(helper && ready && !stopped && prefs.enabled,
+        options.verification, gameIdle, gameWindow != nullptr, summonCapturing, prefs.nativeSystemPanel, SmoothStart());
+    const UINT start = route.win == DockWinAction::ToggleDock ? ToggleGameDock :
+                       route.win == DockWinAction::SmoothStart ? OpenSmoothStart : 0;
+    if (!start && !route.quickPanel) {
         panelShortcut.Stop();
-    } else if (!panelShortcut.Start(helper, prefs.nativeSystemPanel ? 0 : OpenControlCenter,
-                                   SmoothStart() ? OpenSmoothStart : 0)) {
+    } else if (!panelShortcut.Start(helper, route.quickPanel ? OpenControlCenter : 0, start)) {
         diag::Log("dock", "Unable to register panel shortcuts");
     }
 }
@@ -328,7 +333,8 @@ void DockSession::Impl::UpdateSummonTriggers(bool resetEdge) {
     UpdateLaunchpadHotkey();
     SyncPanelShortcut();
     const auto code = prefs.summonShortcutCode;
-    if (!prefs.enabled || (!prefs.topmost && (!prefs.summonEnabled || (prefs.summonMode == dock::SummonMode::Shortcut && !code)))) EndSummon();
+    if (!prefs.enabled || (!interactionDock && !prefs.topmost &&
+        (!prefs.summonEnabled || (prefs.summonMode == dock::SummonMode::Shortcut && !code)))) EndSummon();
     if (WantsEdgeSummon()) {
         if (resetEdge || !mouseThread.joinable()) ResetSummonEdge();
         else SyncMouseHookState();
@@ -405,12 +411,24 @@ void DockSession::Impl::EndSummon() {
     StopSmartHidePoll();
     const bool wasSummoned = summoned;
     summoned = false;
+    const HWND interaction = std::exchange(interactionDock, nullptr);
+    if (interaction) {
+        quickPanel.Hide();
+        collectionPopup.Hide();
+        launchpad.Hide();
+        window_layer::EndDockInteraction(interaction);
+    }
     SyncMouseHookState(false, true);
     if (!WantsEdgeSummon()) ReleaseSummonMouseHook();
     if (wasSummoned && summonedSlot < docks.size()) docks[summonedSlot]->RestoreDesktopLayer();
+    if (interaction) SyncGameIdle();
 }
 void DockSession::Impl::DismissSummonedDock(POINT point) {
     if (!summoned || summonedSlot >= docks.size() || HitSummonedDock(point)) return;
+    // A modal menu or panel can consume the click before the hook's posted
+    // message arrives. Let it finish without dropping the whole interaction.
+    if (interactionDock && (quickPanel.IsOpen() || launchpad.Visible() || collectionPopup.Visible() ||
+        docks[summonedSlot]->BusyInteracting() || docks[summonedSlot]->ContainsPreviewPoint(point))) return;
     // While a status panel is open it owns the capsule pixels. Keep the
     // complete Dock up until the panel has handed the capsule back. Arm
     // before calling Close because reduced motion completes synchronously.
@@ -426,6 +444,58 @@ void DockSession::Impl::RaiseDock(std::size_t slot, bool allowFullscreen, bool s
     smartLeaveAt = 0;
     SyncMouseHookState();
     if (smartAutoHide && helper) SetTimer(helper, SmartHideTimer, SmartHidePollMs, nullptr);
+}
+bool DockSession::Impl::OwnsGameInteraction(HWND foreground) const {
+    if (!interactionDock || !gameWindow || !summoned || summonedSlot >= docks.size()) return false;
+    DWORD pid = 0;
+    if (!GetWindowThreadProcessId(gameWindow, &pid) || pid != gamePid) return false;
+    if (!foreground || foreground == gameWindow || docks[summonedSlot]->OwnsInputWindow(foreground)) return true;
+    if (window_layer::BelongsToDock(foreground, interactionDock)) return true;
+    return pendingMenu.has_value() || quickPanel.IsOpen() || quickPanel.IsTrayPopup(foreground) ||
+           launchpad.Visible() || collectionPopup.Visible() || IsTransientTopmostMenu(foreground) ||
+           control_center::IsQuickSettingsOpen() || control_center::IsTrayOverflowOpen();
+}
+void DockSession::Impl::ToggleGameInteraction() {
+    if (!helper || !ready || stopped || !prefs.enabled || summonCapturing || !gameWindow) return;
+    const HWND game = gameWindow;
+    DWORD pid = 0;
+    const bool alive = GetWindowThreadProcessId(game, &pid) && pid == gamePid;
+    if (interactionDock) {
+        const HWND foreground = GetForegroundWindow();
+        // An outgoing panel can still be visible after Alt+Tab. It is not
+        // permission to take focus back from the newly selected application.
+        const bool giveBack = alive && !options.verification && foreground != game &&
+            (foreground == interactionDock || window_layer::BelongsToDock(foreground, interactionDock));
+        EndSummon();
+        if (giveBack && game == gameWindow && GetWindowThreadProcessId(game, &pid) && pid == gamePid) {
+            if (IsIconic(game)) ShowWindowAsync(game, SW_RESTORE);
+            SetForegroundWindow(game);
+        }
+        return;
+    }
+    if (!alive || (!options.verification && (GetForegroundWindow() != game || !CurrentDesktopAcceptsInput()))) return;
+    if (summoned) EndSummon();
+    // Resuming telemetry below refreshes the task list. Do not synchronously
+    // enumerate Explorer and all windows twice on a warm Win press.
+    if ((!checkedScreens || projected.empty()) && !Refresh(true)) return;
+    if (projected.empty()) return;
+    // Prefer the game's display. A single-screen configuration can still
+    // intentionally point at a different monitor.
+    const HMONITOR monitor = MonitorFromWindow(game, MONITOR_DEFAULTTONEAREST);
+    std::size_t slot = 0;
+    for (std::size_t i = 0; i < projected.size(); ++i) {
+        if (MonitorFromRect(&projected[i].bounds, MONITOR_DEFAULTTONULL) == monitor) { slot = i; break; }
+    }
+    RaiseDock(slot, true, false);
+    if (!summoned) return;
+    const HWND root = docks[slot]->Handle();
+    if (!window_layer::BeginDockInteraction(root)) { EndSummon(); return; }
+    interactionDock = root;
+    SyncGameIdle();
+    // An explicit request may take foreground so a game that captures its
+    // pointer on focus can yield it. Do not alter the game's capture or clip.
+    if (!options.verification && interactionDock == root && GetForegroundWindow() == game)
+        SetForegroundWindow(root);
 }
 void DockSession::Impl::BeginShortcutSummon() {
     if (stopped || summonCapturing || !prefs.enabled || !prefs.summonEnabled ||
@@ -481,6 +551,8 @@ bool DockSession::Impl::HitSummonedDock(POINT point) const {
     // the actual hit so a click through this area dismisses the Dock.
     const HWND hit = GetAncestor(WindowFromPoint(point), GA_ROOT);
     if (!hit) return false;
+    if (interactionDock && hit == gameWindow) return false;
+    if (window_layer::BelongsToDock(hit, interactionDock)) return true;
     if (docks[summonedSlot]->OwnsInputWindow(hit) ||
         hit == launchpad.Handle() || hit == launchpad.SearchHandle() ||
         hit == collectionPopup.Handle()) return true;
@@ -602,21 +674,25 @@ void DockSession::Impl::UpdateTrayStatus() {
     }
     trayStatus = ReadLiveTrayStatus(lastExternalForeground, telemetryState ? &liveIme : nullptr);
     if (helper && !options.verification && !gameIdle && !stopped) {
+        // Deliver already scheduled reminders even when the ring is hidden.
+        // No new quota reads are needed until the capsule or panel needs them.
         const auto resets = panelFeed.TakeResetCaptions();
-        panelFeed.Poll(helper, PanelFeedReady);
+        if ((prefs.showStatusCapsule && prefs.showStatusUsage) || quickPanel.Visible()) {
+            panelFeed.Poll(helper, PanelFeedReady);
+            trayStatus.usagePercent = panelFeed.Usage().used;
+            trayStatus.usageRings = panelFeed.Usage().rings;
+            trayStatus.usageAccent = panelFeed.Accent();
+        }
         if (!resets.empty() && options.onUsageReset) options.onUsageReset(resets);
-        trayStatus.usagePercent = panelFeed.Usage().used;
-        trayStatus.usageRings = panelFeed.Usage().rings;
-        trayStatus.usageAccent = panelFeed.Accent();
     }
     const bool autoCleared = PruneAttention();
     // A taskbar flash on its own is common during logon. Only a message
     // source or a blinking tray registration lights the background-apps
     // indicator. Pinning the same app to the Dock does not consume it.
     if (doNotDisturb) control_center::ForgetTrayPreviews(trayNotices);
-    trayStatus.trayHasAttention = !trayNotices.empty();
-    trayStatus.trayAttentionTooltip = control_center::TrayNoticeSummary(trayNotices, !doNotDisturb);
-    trayStatus.clockNotificationCount = prefs.showClock ? systemNotifications.Count() : 0u;
+    trayStatus.trayHasAttention = prefs.showStatusCapsule && prefs.showTrayBadge && !trayNotices.empty();
+    if (trayStatus.trayHasAttention) trayStatus.trayAttentionTooltip = control_center::TrayNoticeSummary(trayNotices, !doNotDisturb);
+    trayStatus.clockNotificationCount = ClockVisible() && prefs.showClockBadge ? systemNotifications.Count() : 0u;
     // All potentially blocking telemetry (audio COM, WLAN/adapters, battery, tray presence,
     // theme registry) is polled asynchronously on TelemetryWorker so the UI thread stays 0ms-blocked.
     trayStatus.lightTheme = liveLightTheme;
@@ -646,8 +722,8 @@ void DockSession::Impl::UpdateTrayStatus() {
         trayStatus.batteryTooltip = std::move(tip);
     }
     if (doNotDisturb) {
-        if (!trayStatus.clockTooltip.empty()) trayStatus.clockTooltip += L" · 灵动岛勿扰已开启";
-        else trayStatus.clockTooltip = L"灵动岛勿扰已开启";
+        if (!trayStatus.clockTooltip.empty()) trayStatus.clockTooltip += L" · 勿扰已开启";
+        else trayStatus.clockTooltip = L"勿扰已开启";
     }
     trayStatus.network = liveNetwork.label;
     trayStatus.networkConnected = liveNetwork.connected;
@@ -784,6 +860,7 @@ void DockSession::Impl::NotifyAttention(std::string source, DWORD pid, HWND flas
             n.preview = true;
         }
         control_center::RecordTrayNotice(trayNotices, std::move(n));
+        if (!recheckAttention && helper && !gameIdle) SetTimer(helper, StatusTimer, StatusPollMs, nullptr);
         recheckAttention = true;
     }
     UpdateTrayStatus();
@@ -837,6 +914,49 @@ void DockSession::Impl::TrayProgramsChanged(const std::vector<std::wstring>& pro
     QueueRunningRefresh();
     if (cachedRunningApps) Refresh();
 }
+RECT DockSession::Impl::MinimizeDestination(HWND source, MinimizePulseTarget* pulseTarget) const {
+    if (pulseTarget) *pulseTarget = {};
+    if (!ready || applying || stopped || gameIdle || !prefs.enabled || !prefs.minimizeToDock ||
+        projected.empty() || docks.size() < projected.size()) return {};
+    DWORD pid = 0;
+    if (!GetWindowThreadProcessId(source, &pid) || !pid) return {};
+    const bool manager = pid == GetCurrentProcessId() && options.managerWindow && options.managerWindow() == source;
+    const auto handle = reinterpret_cast<std::uint64_t>(source);
+    const auto* app = !manager && minimizeApps ? dock_minimize::Group(*minimizeApps, handle, pid) : nullptr;
+    if (!manager && !app) return {};
+
+    std::optional<std::size_t> clicked;
+    if (minimizeClick.at && GetTickCount64() - minimizeClick.at <= 500 &&
+        minimizeClick.monitor < projected.size() && minimizeClick.item < items.size() &&
+        minimizeClick.identity == dock::MotionKey(items[minimizeClick.item])) clicked = minimizeClick.item;
+    const auto item = dock_minimize::ItemIndex(items, pathKey, handle, manager ? lumePath : app->executable,
+                                                manager, clicked);
+    if (!item) return {};
+    std::size_t slot = 0;
+    if (item == clicked) slot = minimizeClick.monitor;
+    else if (projected.size() > 1) {
+        const auto monitor = MonitorFromWindow(source, MONITOR_DEFAULTTONULL);
+        MONITORINFO info{};
+        info.cbSize = sizeof(info);
+        if (!monitor || !GetMonitorInfoW(monitor, &info)) return {};
+        for (; slot < projected.size(); ++slot)
+            if (EqualRect(&projected[slot].bounds, &info.rcMonitor)) break;
+        if (slot == projected.size()) return {};
+    }
+    const auto& bar = *docks[slot];
+    if (!bar.Visible()) return {};
+    const auto visible = bar.ItemAt(*item);
+    if (!visible || dock::MotionKey(*visible) != dock::MotionKey(items[*item])) return {};
+    // Auto-hide already supplies the resting icon, including the side edges.
+    const RECT icon = bar.IconBounds(*item);
+    RECT overlap{};
+    if (!IntersectRect(&overlap, &icon, &projected[slot].bounds)) return {};
+    // Confirmed on Windows 11 Build 26300 during synchronous HSHELL_GETMINRECT (inSend=1):
+    // IsIconic(source)==TRUE means minimizing; FALSE means restoring.
+    if (pulseTarget) *pulseTarget = {slot, *item, dock::MotionKey(items[*item]), !IsIconic(source), true};
+    return icon;
+}
+
 LRESULT CALLBACK DockSession::Impl::ShellHookProc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
     auto* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (message == WM_NCCREATE) {
@@ -844,6 +964,17 @@ LRESULT CALLBACK DockSession::Impl::ShellHookProc(HWND hwnd, UINT message, WPARA
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
     }
     if (self && self->shellHookMessage && message == self->shellHookMessage) {
+        if (w == HSHELL_GETMINRECT && self->prefs.minimizeToDock && !self->gameIdle) {
+            MinimizePulseTarget pulse{};
+            const LRESULT ret = dock_minimize::Respond(l, [self, &pulse](HWND source) {
+                return self->MinimizeDestination(source, &pulse);
+            });
+            if (ret == TRUE && pulse.valid && !self->gameIdle &&
+                self->prefs.minimizeToDock && pulse.slot < self->docks.size() && self->docks[pulse.slot]) {
+                self->docks[pulse.slot]->PulseWindowMotion(pulse.item, pulse.restore, pulse.identity);
+            }
+            return ret;
+        }
         if (w == HSHELL_WINDOWDESTROYED || w == HSHELL_WINDOWCREATED) self->QueueRunningRefresh();
         if (w == HSHELL_FLASH) self->MarkAttentionWindow(reinterpret_cast<HWND>(l));
         else if (w == HSHELL_WINDOWACTIVATED || w == HSHELL_RUDEAPPACTIVATED)
@@ -900,7 +1031,7 @@ bool DockSession::Impl::CreateHelper() {
         energySaverNotify = RegisterPowerSettingNotification(helper, &dock_sources::EnergySaverStatusGuid(), DEVICE_NOTIFY_WINDOW_HANDLE);
         powerSavingNotify = RegisterPowerSettingNotification(helper, &dock_sources::PowerSavingStatusGuid(), DEVICE_NOTIFY_WINDOW_HANDLE);
         systemNotifications.Start(helper, SystemNotificationsUpdated);
-        systemNotifications.SetPaused(gameIdle || !prefs.showClock);
+        systemNotifications.SetPaused(gameIdle || !ClockVisible() || !prefs.showClockBadge);
         StartTelemetryWorker();
     }
     if (!gameIdle) {
@@ -966,7 +1097,7 @@ void CALLBACK DockSession::Impl::ForegroundEvent(HWINEVENTHOOK, DWORD, HWND wind
         if (!current->gameIdle) {
             SetTimer(current->helper, StatusTimer, 40, nullptr);
             const auto now = GetTickCount64();
-            if (current->prefs.showClock && now - current->lastNotificationWakeAt >= 350) {
+            if (current->ClockVisible() && current->prefs.showClockBadge && now - current->lastNotificationWakeAt >= 350) {
                 current->lastNotificationWakeAt = now;
                 current->systemNotifications.Wake();
             }
@@ -1020,6 +1151,12 @@ LRESULT CALLBACK DockSession::Impl::HelperProcedure(HWND hwnd, UINT message, WPA
     if (self && message == DesktopChangedMessage) {
         self->launchpadDesktopValid = false;
         self->firstPage.reset();
+        if (!self->prefs.launchpadEnabled && self->telemetryState) {
+            auto& state = *self->telemetryState;
+            std::lock_guard lock(state.mutex);
+            if (state.demand.ReloadShortcuts()) state.cv.notify_one();
+            return 0;
+        }
         if (self->launchpad.Visible()) {
             self->launchpad.Refresh();
             self->UpdateIcons();
@@ -1033,10 +1170,10 @@ LRESULT CALLBACK DockSession::Impl::HelperProcedure(HWND hwnd, UINT message, WPA
             std::memcpy(&val, setting->Data, sizeof(DWORD));
             if (IsEqualGUID(setting->PowerSetting, dock_sources::EnergySaverStatusGuid())) {
                 dock_sources::NotifyEnergySaverStatus(val != 0);
-                self->SyncTelemetryOptions(true);
+                self->RefreshPowerStatus();
             } else if (IsEqualGUID(setting->PowerSetting, dock_sources::PowerSavingStatusGuid())) {
                 dock_sources::NotifyPowerSavingStatus(val != 0);
-                self->SyncTelemetryOptions(true);
+                self->RefreshPowerStatus();
             }
         }
         return TRUE;
@@ -1081,10 +1218,14 @@ LRESULT CALLBACK DockSession::Impl::HelperProcedure(HWND hwnd, UINT message, WPA
         if (self->ready && !self->stopped && !self->gameIdle) self->UpdateTrayStatus();
         return 0;
     }
+    if (self && message == ToggleGameDock) {
+        self->ToggleGameInteraction();
+        return 0;
+    }
     if (self && (message == OpenControlCenter || message == OpenSmoothStart)) {
         const bool start = message == OpenSmoothStart;
         if (!self->prefs.enabled || (start ? !self->SmoothStart() : self->prefs.nativeSystemPanel)) return 0;
-        if (!self->ready || self->gameIdle || self->stopped || self->options.verification) return 0;
+        if (!self->ready || self->gameIdle || self->gameWindow || self->stopped || self->options.verification) return 0;
         POINT cursor{};
         if (GetCursorPos(&cursor)) {
             for (std::size_t slot = 0; slot < self->projected.size(); ++slot) {
@@ -1135,12 +1276,20 @@ LRESULT CALLBACK DockSession::Impl::HelperProcedure(HWND hwnd, UINT message, WPA
         return 0;
     }
     if (self && message == WM_TIMER && w == StatusTimer) {
+        // A timer message queued before entering game idle must not rearm itself.
+        if (self->gameIdle || self->stopped) { KillTimer(hwnd, StatusTimer); return 0; }
         self->CheckPendingLaunch();
         if (std::exchange(self->recheckAttention, false) && !self->trayNotices.empty() &&
             self->EraseAttentionForWindow(GetForegroundWindow())) SetTimer(hwnd, SettleTimer, 15, nullptr);
         self->UpdateTrayStatus();
         if (self->panelTelemetry != self->quickPanel.Visible()) self->SyncTelemetryOptions();
-        SetTimer(hwnd, StatusTimer, StatusPollMs, nullptr);
+        if (!self->gameIdle && !self->stopped && self->helper == hwnd) {
+            SYSTEMTIME now{};
+            GetLocalTime(&now);
+            const bool active = !self->pendingLaunch.pin.empty() || self->panelTelemetry ||
+                self->recheckAttention || !self->foregroundHook;
+            SetTimer(hwnd, StatusTimer, DockStatusDelay(active, now.wSecond * 1000u + now.wMilliseconds), nullptr);
+        }
         return 0;
     }
     if (self && message == WM_TIMER && (w == SettleTimer || w == PollTimer)) {

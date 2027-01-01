@@ -268,16 +268,31 @@ void LayoutJson(std::ofstream& out,const CalendarLayout& l,calendar::Theme theme
 }
 void Capture(HWND window,const char* name) {
     RECT r{}; GetClientRect(window,&r);
-    HDC screen=GetDC(window), dc=CreateCompatibleDC(screen); void* pixels=nullptr;
+    // The input window has no swap surface. The display thread owns its pixels.
+    HWND visual=nullptr;
+    const auto deadline=GetTickCount64()+1500;
+    do {
+        visual=window_ids::DisplayForInput(window);
+        RECT displayed{};
+        if(visual&&IsWindowVisible(visual)&&GetClientRect(visual,&displayed)&&EqualRect(&r,&displayed))break;
+        visual=nullptr;PumpFor(10);
+    } while(GetTickCount64()<deadline);
+    Check(visual!=nullptr,"calendar display matches input size before capture");
+    HDC screen=GetDC(visual), dc=CreateCompatibleDC(screen); void* pixels=nullptr;
     BITMAPINFO i{}; i.bmiHeader.biSize=sizeof(BITMAPINFOHEADER); i.bmiHeader.biWidth=r.right;
     i.bmiHeader.biHeight=-r.bottom; i.bmiHeader.biPlanes=1; i.bmiHeader.biBitCount=32;
     HBITMAP bitmap=CreateDIBSection(screen,&i,DIB_RGB_COLORS,&pixels,nullptr,0);
     auto old=SelectObject(dc,bitmap);
-    Check(PrintWindow(window,dc,PW_CLIENTONLY|2)!=FALSE,"own window PrintWindow");
+    Check(bitmap&&pixels&&old,"allocate calendar window capture");
+    ZeroMemory(pixels,static_cast<std::size_t>(r.right)*r.bottom*4);
+    DWORD_PTR result{};
+    Check(SendMessageTimeoutW(visual,WM_PRINTCLIENT,reinterpret_cast<WPARAM>(dc),PRF_CLIENT,
+        SMTO_ABORTIFHUNG|SMTO_BLOCK,1500,&result)!=0,"print calendar display pixels");
+    GdiFlush();
     CalendarBitmap frame; frame.width=static_cast<unsigned>(r.right); frame.height=static_cast<unsigned>(r.bottom);
     frame.pixels.assign(static_cast<std::uint32_t*>(pixels),static_cast<std::uint32_t*>(pixels)+frame.width*frame.height);
     Check(std::any_of(frame.pixels.begin(),frame.pixels.end(),[](auto p){return (p&0xffffff)!=0;}),"own window capture contains pixels");
-    Save(frame,name); SelectObject(dc,old); DeleteObject(bitmap); DeleteDC(dc); ReleaseDC(window,screen);
+    Save(frame,name); SelectObject(dc,old); DeleteObject(bitmap); DeleteDC(dc); ReleaseDC(visual,screen);
 }
 void CheckIslandTheme() {
     CalendarRenderer renderer;Check(renderer.Initialize(),"island renderer initializes");

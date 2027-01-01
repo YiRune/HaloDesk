@@ -3,6 +3,7 @@
 #include "platform/windows/widget_ui/widget_corner.h"
 #include "platform/windows/lume_window_ids.h"
 #include "platform/windows/dock/dock_spring.h"
+#include "platform/windows/dock/dock_window_feedback.h"
 #include "platform/windows/dock/dock_reflection.h"
 #include "platform/windows/dock/dock_desktop_layer.h"
 #include "platform/windows/dock/dock_popup_bounds.h"
@@ -342,7 +343,7 @@ struct StatusGlass {
 
 // Only these seven items belong to Smooth's collapsed Status island.
 // The separate tray pin row and the app strip have their own surfaces.
-static_assert(sizeof(DockStatusLayout) == 144, "Keep the layout in sync with Rust snapshot.rs::StatusLayout");
+static_assert(offsetof(DockStatusLayout, hiddenParts) == 144 && sizeof(DockStatusLayout) == 148, "Keep the layout in sync with Rust snapshot.rs::StatusLayout");
 static_assert(static_cast<unsigned>(dock::Edge::Bottom) == 0 && static_cast<unsigned>(dock::Edge::Top) == 1 &&
               static_cast<unsigned>(dock::Edge::Left) == 2 && static_cast<unsigned>(dock::Edge::Right) == 3);
 constexpr std::size_t StatusSlotIndex(dock::Kind kind) {
@@ -365,7 +366,7 @@ struct StatusArtwork {
     bool checked = false;
 
     bool Matches(const DockStatusLayout& next, const DockSystemTrayStatus& state) const {
-        if (!checked || layout.dpi != next.dpi || layout.edge != next.edge ||
+        if (!checked || layout.dpi != next.dpi || layout.edge != next.edge || layout.hiddenParts != next.hiddenParts ||
             layout.width != next.width || layout.height != next.height || data.lightTheme != state.lightTheme) return false;
         for (std::size_t n = 0; n < std::size(layout.slots); ++n) {
             const auto& a = layout.slots[n];
@@ -501,6 +502,9 @@ struct DockWindow::Impl {
     struct Motion {
         DockSpring scale{1, 0}, offset, lift, press{1, 0}, highlight;
         smooth::Animated away;
+        dock_feedback::Pulse windowPulse;
+        WidgetRect windowPulseLastRect{};
+        bool windowPulseDirty = false;
         float departure = 0, attention = 0;
     };
     HINSTANCE instance;
@@ -540,6 +544,7 @@ struct DockWindow::Impl {
     std::vector<dock::Item> items;
     std::vector<std::size_t> order;  // display order (indices into items)
     std::map<std::string, Motion> motion;
+    dock_feedback::PendingPulse pendingWindowPulse;
     std::vector<Motion*> itemMotion;
     std::vector<float> layoutX;      // animated left edge per item index (bar-relative)
     Motion& MotionOf(std::size_t index) {
@@ -616,6 +621,9 @@ struct DockWindow::Impl {
     std::size_t gapSlot = None, lastGapSlot = 0;
     std::size_t collectTarget = None;
     std::size_t discardTarget = None;  // The Recycle Bin under a dragged Dock icon.
+    std::size_t launchpadTarget = None;  // The Launchpad icon under a dragged Dock item.
+    bool launchpadGrid = false;          // An open Launchpad grid under a dragged Dock item.
+    static constexpr char AppTarget[] = "launchpad:";
     std::string dropCollection;
     std::string dropHover;
     DockSpring gap;
@@ -713,11 +721,14 @@ struct DockWindow::Impl {
         StatusMetrics next;
         for (const auto& item : items) {
             if (item.kind == dock::Kind::Clock) {
-                next.time = trayStatus.time.empty() ? L"--:--" : trayStatus.time;
-                next.timeWidth = statusType.Sized(next.time, L"20:00", 13.5f, true, 35.f);
-                if (!trayStatus.date.empty())
-                    next.dateWidth = statusType.Sized(trayStatus.date, nullptr, 13.f, false, 44.f);
-            } else if (item.kind == dock::Kind::Battery) {
+                if (look.showTime) {
+                    next.time = trayStatus.time.empty() ? L"--:--" : trayStatus.time;
+                    next.timeWidth = statusType.Sized(next.time, L"20:00", 13.5f, true, 35.f);
+                }
+                // Reserve a two-digit day so the entire Dock does not shift on the 1st or 10th.
+                if (look.showDate && !trayStatus.date.empty())
+                    next.dateWidth = statusType.Sized(trayStatus.date, L"周三 28", 13.f, false, 44.f);
+            } else if (item.kind == dock::Kind::Battery && look.showBatteryPercent) {
                 next.percent = std::to_wstring(std::clamp(trayStatus.batteryPercent, 0, 100)) + L"%";
                 next.percentWidth = statusType.Sized(next.percent, L"88%", 12.5f, false, 25.f);
             }
@@ -730,12 +741,15 @@ struct DockWindow::Impl {
     float SlotWidth(std::size_t index, float scale = 1.f) const {
         const auto kind = items[index].kind;
         if (kind == dock::Kind::Clock) {
-            const float date = metrics.dateWidth > 0 ? (Vertical() ? 18.f : metrics.dateWidth + 7.f) : 0.f;
-            return 2 * ChunkPad + date + (Vertical() ? 17.f : metrics.timeWidth);
+            const bool both = metrics.dateWidth > 0.f && look.showTime;
+            const float date = metrics.dateWidth > 0.f ? (Vertical() ? 15.f : metrics.dateWidth) : 0.f;
+            const float time = look.showTime ? (Vertical() ? 17.f : metrics.timeWidth) : 0.f;
+            return 2 * ChunkPad + date + time + (both ? (Vertical() ? 3.f : 7.f) : 0.f);
         }
         if (kind == dock::Kind::Battery)
-            return BeforeQuick(items, index) + BatteryGlyphWidth + 3.f +
-                   (Vertical() ? 16.f : metrics.percentWidth) + AfterQuick(items, index);
+            return BeforeQuick(items, index) + BatteryGlyphWidth + AfterQuick(items, index) +
+                   (look.showBatteryPercent ? 3.f + (Vertical() ? 16.f : metrics.percentWidth) : 0.f);
+        if (kind == dock::Kind::ImeIndicator && !look.showImeBadge) return 32.f;
         if (StatusZoneItem(kind)) return RestItemWidth(items, index);
         return ItemWidth(items[index], scale);
     }
@@ -746,8 +760,8 @@ struct DockWindow::Impl {
         usageHighlight = {};
         if (releaseCapture && wasPressed && icons && GetCapture() == icons) ReleaseCapture();
     }
-    bool HasUsageSlot() const noexcept { return static_cast<bool>(ports.openUsage) && statusFirst != None; }
-    float UsageAdvance() const noexcept { return ports.openUsage ? (DockWindow::UsageWidth + DockWindow::StatusGap) : 0.f; }
+    bool HasUsageSlot() const noexcept { return look.usageVisible && ports.openUsage && statusFirst != None; }
+    float UsageAdvance() const noexcept { return look.usageVisible && ports.openUsage ? (DockWindow::UsageWidth + DockWindow::StatusGap) : 0.f; }
     WidgetRect UsageSlot() const {
         if (!HasUsageSlot() || !usagePlaced) return {};
         const auto zone = StatusRest();
@@ -762,7 +776,7 @@ struct DockWindow::Impl {
         return x >= slot.x && x < slot.x + slot.width && y >= slot.y && y < slot.y + slot.height;
     }
     WidgetRect StatusRest() const {
-        if (statusFirst >= layoutX.size()) return {};
+        if (statusFirst == None || statusFirst > layoutX.size()) return {};
         const float x = barLeft + statusStart - StatusPadding;
         return {x, Headroom + (BarHeight - StatusHeight) * .5f, barLeft + barWidth - x, StatusHeight};
     }
@@ -910,7 +924,9 @@ struct DockWindow::Impl {
                 width += SlotWidth(i) - RestItemWidth(items, i);
             }
         }
-        if (hasStatus && ports.openUsage) width += DockWindow::UsageWidth + DockWindow::StatusGap;
+        if (hasStatus) width += UsageAdvance();
+        else if (look.usageStandalone && UsageAdvance() > 0.f)
+            width += StatusZoneLeadGap + 2.f * StatusPadding + UsageWidth;
         return width;
     }
     float GapWidth() const { return gap.value * (IconSize + Spacing()); }
@@ -965,6 +981,14 @@ struct DockWindow::Impl {
         }
         if (!gapPlaced) x += GapWidth();
         barWidth = std::max(Lead(items) + Trail(items), x + Trail(items));
+        if (statusFirst == None && look.usageStandalone && usageAdvance > 0.f) {
+            // The boundary after the last application is a layout anchor. It
+            // never enters the list of actionable icons or the pin order.
+            statusFirst = items.size();
+            statusStart = usageStart = barWidth + StatusZoneLeadGap + StatusPadding;
+            usagePlaced = true;
+            barWidth = statusStart + UsageWidth + StatusPadding;
+        }
         Anchor();
     }
     float Centered() const { return std::max(0.f, (overlayWidth - barWidth) / 2); }
@@ -1270,10 +1294,11 @@ struct DockWindow::Impl {
             }
             return;
         }
+        DockDesktopLayer::RestackScan decision;
         const bool wasCovered = desktopLayer.Covered();
         const bool suppressed = window_layer::Suppressed(icons);
         if (!desktopLayer.Summoned()) {
-            const bool shouldCover = suppressed || desktopLayer.ShouldCover();
+            const bool shouldCover = suppressed || desktopLayer.ShouldCover(&decision);
             if (shouldCover && !wasCovered) {
                 if (!suppressed && !reducedMotion && !window_layer::balancedIdle) {
                     BeginHideAnimation(false);
@@ -1281,19 +1306,23 @@ struct DockWindow::Impl {
                 }
             } else if (!shouldCover && hiding) {
                 CancelHideAnimation();
+                decision = {};
             } else if (!shouldCover && wasCovered) {
                 // Set the transparent first frame before SWP_SHOWWINDOW.
                 hiding = pendingRestore = false;
                 Carry(true);
                 Paint();
+                decision = {};
             }
         }
         // Explorer can hide either input window during a desktop-host
         // restart. Reinsert both windows as one pair and explicitly show
         // them so a refresh can recover without restarting Lume.
         const bool allowDirectHide = desktopLayer.Summoned() || suppressed || reducedMotion || window_layer::balancedIdle || wasCovered;
-        desktopLayer.Place(allowDirectHide);
+        desktopLayer.Place(allowDirectHide, decision);
         SyncPreviewZOrder();
+        // An unrelated background window can move during placement without a
+        // foreground change. The visible pair needs a fresh animation check.
         if (!allowDirectHide && !desktopLayer.Covered() && desktopLayer.ShouldCover()) {
             BeginHideAnimation(false);
             return;
@@ -1319,7 +1348,25 @@ struct DockWindow::Impl {
                 return;
             }
             if (carrying) Animate();
+            ConsumePendingWindowPulse();
         }
+    }
+    void ConsumePendingWindowPulse() {
+        if (!pendingWindowPulse.valid) return;
+        const double now = AnimationSeconds();
+        const bool enabled = visible && !hiding && !reducedMotion && !window_layer::balancedIdle && !desktopLayer.Covered();
+        if (!enabled || now < pendingWindowPulse.at || (now - pendingWindowPulse.at) > dock_feedback::PendingTtlSeconds) {
+            pendingWindowPulse.Reset();
+            return;
+        }
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            if (i == dragged || StatusZoneItem(items[i].kind)) continue;
+            const auto key = Key(items[i]);
+            if (!pendingWindowPulse.TakeIfFresh(key, now, enabled)) continue;
+            if (motion[key].windowPulse.Trigger(now, true, false)) Animate();
+            return;
+        }
+        pendingWindowPulse.Reset();
     }
     bool Show(std::vector<dock::Item> next, const DockAppearance& nextLook) {
         if (!Create()) return false;
@@ -1354,6 +1401,11 @@ struct DockWindow::Impl {
         items = std::move(next);
         const bool nowItemAttention = std::any_of(items.begin(), items.end(), [](const dock::Item& it) { return it.attention; });
         if (nowItemAttention && !hadItemAttention && !reducedMotion) attentionPulseUntil = AnimationSeconds() + 2.4;
+        if (pendingWindowPulse.valid &&
+            (reducedMotion || window_layer::balancedIdle ||
+             std::none_of(items.begin(), items.end(), [&](const auto& item) { return Key(item) == pendingWindowPulse.key; }))) {
+            pendingWindowPulse.Reset();
+        }
         runningOrder.erase(std::remove_if(runningOrder.begin(), runningOrder.end(), [&](const auto& key) {
             return std::none_of(items.begin(), items.end(), [&](const auto& item) { return Key(item) == key; });
         }), runningOrder.end());
@@ -1591,6 +1643,7 @@ struct DockWindow::Impl {
             else moving |= m.lift.Step(lift, dt, smooth::WithBounce(smooth::Follow, look.bounce), .02f, effectsOff);
             moving |= m.press.Step(down ? smooth::PressScale : 1.f, dt, down ? smooth::Feedback : smooth::WithBounce(smooth::Bounce, look.bounce), .0005f, effectsOff);
             moving |= m.highlight.Step(hot ? 1.f : 0.f, dt, smooth::Feedback, .005f, effectsOff);
+            moving |= m.windowPulse.Advance(now, !effectsOff && i != dragged && !StatusZoneItem(items[i].kind));
             m.attention = 0;
             if (items[i].attention && !effectsOff && now < attentionPulseUntil) {
                 const double cycle = std::fmod(now, 2.2);
@@ -2103,6 +2156,8 @@ struct DockWindow::Impl {
         DockStatusLayout result;
         result.dpi = dpi;
         result.edge = static_cast<unsigned>(look.edge);
+        result.hiddenParts = (look.showTime ? 0u : 1u) | (look.showDate ? 0u : 2u) |
+                             (look.showBatteryPercent ? 0u : 4u) | (look.showImeBadge ? 0u : 8u);
         const bool vertical = Vertical();
         // Advance from the capsule's own left/top edge. Subtracting two
         // moving screen positions would add rounding noise to the cache key.
@@ -2137,7 +2192,7 @@ struct DockWindow::Impl {
                                            : WidgetRect{start, StatusInset, extent, cross};
             along += length + StatusGap;
         }
-        if (sawStatus && !placedUsage && usageAdvance > 0.f) {
+        if ((sawStatus || look.usageStandalone) && !placedUsage && usageAdvance > 0.f) {
             placeUsage(along);
             along += usageAdvance;
         }
@@ -2313,7 +2368,7 @@ struct DockWindow::Impl {
             const auto color = state.batteryPowerSaver ? (state.lightTheme ? 0xb45309u : 0xfbbf24u) :
                 low ? (state.lightTheme ? 0xdc2626u : 0xf87171u) : c.text;
             glyph(BatteryGlyph(state), span(start, BatteryGlyphWidth), 17.f, color, a);
-            text(metrics.percent, span(start + BatteryGlyphWidth + 3.f, vertical ? 16.f : metrics.percentWidth),
+            if (look.showBatteryPercent) text(metrics.percent, span(start + BatteryGlyphWidth + 3.f, vertical ? 16.f : metrics.percentWidth),
                  12.5f, c.ink, a * c.dim, false, vertical);
             return;
         }
@@ -2325,7 +2380,9 @@ struct DockWindow::Impl {
             // DockSession for IME and Caps Lock commands on every edge.
             const auto label = state.capsLock ? L"A" : state.input.empty() ? L"EN" : state.input;
             const auto ink = state.capsLock ? (state.lightTheme ? 0xb45309u : 0xfbbf24u) : c.text;
-            if (!state.imeBadge.empty()) {
+            if (!look.showImeBadge) {
+                text(label, box, 13.f, ink, a, true, true);
+            } else if (!state.imeBadge.empty()) {
                 text(state.imeBadge, span(length * .5f - 18.f, 18.f), 13.f, c.ink, a * c.dim, false, true);
                 text(label, span(length * .5f, 18.f), 13.f, ink, a, true, true);
             } else {
@@ -2336,12 +2393,12 @@ struct DockWindow::Impl {
         }
         case dock::Kind::Clock: {
             float start = ChunkPad;
-            if (!state.date.empty()) {
+            if (look.showDate && !state.date.empty()) {
                 text(state.date, span(start, vertical ? 15.f : metrics.dateWidth), 13.f, c.ink,
                      a * c.dim, false, vertical);
                 start += vertical ? 18.f : metrics.dateWidth + 7.f;
             }
-            text(metrics.time, span(start, vertical ? 17.f : metrics.timeWidth), 13.5f, c.text, a, true, vertical);
+            if (look.showTime) text(metrics.time, span(start, vertical ? 17.f : metrics.timeWidth), 13.5f, c.text, a, true, vertical);
             return;
         }
         default: return;
@@ -2373,8 +2430,24 @@ struct DockWindow::Impl {
             return;
         }
         const auto sprite = ItemRect(i);
-        const auto r = Physical(sprite);
-        MarkDirty(r);
+        const auto baseR = Physical(sprite);
+        const bool pulseAllowed = !reducedMotion && !window_layer::balancedIdle &&
+                                  i != dragged && !StatusZoneItem(item.kind);
+        const auto fb = dock_feedback::Sample(m.windowPulse, AnimationSeconds(), pulseAllowed,
+                                              dock::Edge::Bottom, look.bounce);
+        const auto r = fb.moving
+            ? Physical(dock_feedback::ApplyVisual(sprite, fb, dock::Edge::Bottom))
+            : baseR;
+        MarkDirty(baseR);
+        if (m.windowPulseDirty) {
+            MarkDirty(m.windowPulseLastRect);
+            m.windowPulseDirty = false;
+        }
+        if (fb.moving) {
+            MarkDirty(r);
+            m.windowPulseLastRect = r;
+            m.windowPulseDirty = true;
+        }
         const float size = sprite.width, left = sprite.x;
         const float bottom = AppFrame({0, Headroom + BarHeight - IconBottom, 0, 0}).y;
         const bool pulseActive = !reducedMotion && AnimationSeconds() < attentionPulseUntil;
@@ -2432,8 +2505,19 @@ struct DockWindow::Impl {
         if (item.window) {
             const auto cover = item.kind == dock::Kind::Window && ports.cover ? ports.cover(item) : nullptr;
             const auto found = thumbnails.find(item.window);
-            const auto box = WindowBox(i, cover || found == thumbnails.end() ? SIZE{1, 1} : found->second.source);
+            const auto rawBox = WindowBox(i, cover || found == thumbnails.end() ? SIZE{1, 1} : found->second.source);
+            const auto box = fb.moving
+                ? dock_feedback::ApplyVisual(rawBox, dock_feedback::Sample(m.windowPulse, AnimationSeconds(), pulseAllowed, look.edge, look.bounce), look.edge)
+                : rawBox;
+            MarkDirty(rawBox);
             MarkDirty(box);
+            if (fb.moving) {
+                const float uLeft = std::min(r.x, box.x);
+                const float uTop = std::min(r.y, box.y);
+                const float uRight = std::max(r.x + r.width, box.x + box.width);
+                const float uBot = std::max(r.y + r.height, box.y + box.height);
+                m.windowPulseLastRect = {uLeft, uTop, uRight - uLeft, uBot - uTop};
+            }
             if (cover) iconCanvas->ImageBitmap(cover, box, alpha);
             if (cover || (found != thumbnails.end() && found->second.visible)) {
                 const float badge = size * BadgeSize;
@@ -2449,6 +2533,8 @@ struct DockWindow::Impl {
             // Fall back to the app icon if DWM cannot supply a thumbnail.
         }
         if (item.kind == dock::Kind::Launchpad) {
+            if (i == launchpadTarget || dropCollection == AppTarget)
+                iconCanvas->Rounded(r, size * .22f, 0xffffff, alpha * (frosted ? .24f : .16f));
             if (const auto bitmap = Icon(item)) iconCanvas->ImageBitmap(bitmap, r, alpha, 0, highQuality);
             else LaunchpadGlyph(*iconCanvas, r, alpha);
         }
@@ -2929,14 +3015,17 @@ struct DockWindow::Impl {
         const WidgetRect r{(width - size) / 2, labelHeight + labelGap, size, size};
         if (const auto bitmap = Icon(item)) ghostCanvas->ImageBitmap(bitmap, r, removing ? .8f : 1.f);
         else ghostCanvas->Rounded(r, size * .22f, 0xffffff, .14f);
-        if (organizerDrop || removing) {
+        if (organizerDrop || LaunchpadHit() || removing) {
             const std::wstring label = organizerDrop ? L"添加到收纳" :
+                LaunchpadHit() ? L"添加到应用" :
                 item.kind == dock::Kind::Running ? L"关闭窗口" : L"移除图标";
             SetWindowTextW(ghost, label.c_str());
             const float labelWidth = ghostCanvas->MeasureText(label, 12) + 22;
             const WidgetRect pill{(width - labelWidth) / 2, 0, labelWidth, labelHeight};
             ghostCanvas->Rounded(pill, 8, 0x1c1c1e, .78f);
             ghostCanvas->Text(label, pill, 12, 0xffffff, .95f, false, WidgetTextAlign::Center);
+        } else {
+            SetWindowTextW(ghost, L"HaloDesk Dock");
         }
         if (!ghostCanvas->Finish(ghostBitmap)) return;
         const auto slot = Physical({dragX - grabOffset * DragScale, dragY - grabOffsetY * DragScale, size, size});
@@ -3204,50 +3293,87 @@ struct DockWindow::Impl {
         grabOffsetY = std::clamp(Dip(start, true) - top, 0.f, IconSize * scale) / scale;
         removing = false;
         organizerDrop = nullptr;
+        launchpadTarget = None;
+        launchpadGrid = false;
         dropSlot = TargetAt(DraggedCentre(), dragged);
         Reorder(DisplayOrder());
         Animate();
     }
-    void Drag(float x, float y) {
+    bool OverBar(float x, float y) const {
+        return y >= Headroom && y <= Headroom + BarHeight &&
+               x >= barLeft && x <= barLeft + barWidth;
+    }
+    bool CanDropToLaunchpad(const dock::Item& item) const {
+        return ports.dropToLaunchpad &&
+               (item.kind == dock::Kind::Pinned || item.kind == dock::Kind::Running) &&
+               !item.path.empty();
+    }
+    bool LaunchpadHit() const { return launchpadTarget != None || launchpadGrid; }
+    void Drag(float x, float y, const POINT* screenPoint = nullptr) {
         dragX = x;
         dragY = y;
-        const auto& item = items[dragged];
-        const auto pointer = ScreenRect(Physical({x, y, 0, 0}));
+        const auto current = dragged;
+        const auto& item = items[current];
+        const auto fallback = ScreenRect(Physical({x, y, 0, 0}));
+        const POINT pointer = screenPoint ? *screenPoint : POINT{fallback.left, fallback.top};
+        const auto previousDiscardTarget = discardTarget;
+        const auto previousLaunchpadTarget = launchpadTarget;
+        const bool previousLaunchpadGrid = launchpadGrid;
+        const bool canLaunchpad = CanDropToLaunchpad(item);
+        const bool overBar = OverBar(x, y);
         organizerDrop = (item.kind == dock::Kind::Pinned || item.kind == dock::Kind::Running) && !item.path.empty()
-            ? OrganizerDropTarget::ShelfAt({pointer.left, pointer.top}) : nullptr;
+            ? OrganizerDropTarget::ShelfAt(pointer) : nullptr;
+        const auto hit = organizerDrop ? None : HitAt(x, y);
+        // The centre collects a file. The outer bands allow reordering
+        // between adjacent groups without changing their membership.
+        const auto nextCollect = !organizerDrop && hit != None && items[hit].kind == dock::Kind::Collection &&
+            item.kind == dock::Kind::Pinned && OverDropCenter(hit, x) ? hit : None;
+        // Pinned icons and Lume can be dropped on a discard target (Recycle Bin) to leave the Dock.
+        const auto nextDiscard = !organizerDrop && nextCollect == None && hit != None && hit != current &&
+            AcceptsDiscard(hit) &&
+            (item.kind == dock::Kind::Pinned || item.kind == dock::Kind::Lume ||
+             item.kind == dock::Kind::StartMenu) ? hit : None;
+        // Dock targets keep priority over external grid hits. The Launchpad icon
+        // center adds a shortcut without unpinning or closing the dragged item.
+        const auto nextLaunchpadTarget = !organizerDrop && nextCollect == None && nextDiscard == None &&
+            canLaunchpad && hit != None && hit != current && items[hit].kind == dock::Kind::Launchpad &&
+            OverDropCenter(hit, x) ? hit : None;
+        bool nextLaunchpadGrid = false;
+        if (!organizerDrop && nextCollect == None && nextDiscard == None && nextLaunchpadTarget == None &&
+            canLaunchpad && !overBar && ports.overLaunchpad) {
+            const auto probe = ports.overLaunchpad;
+            nextLaunchpadGrid = probe(pointer);
+            if (dragged != current || current >= items.size()) return;
+        }
         // Shortcuts leave the Dock; running items request their windows to close.
         const bool outside = y < Headroom - RemoveDistance || y > Headroom + BarHeight + RemoveDistance || x < barLeft - RemoveDistance ||
                              x > barLeft + barWidth + RemoveDistance;
-        const bool nextRemoving = !organizerDrop && outside && Removable(item);
+        const bool nextRemoving = !organizerDrop && !nextLaunchpadGrid && outside && Removable(items[current]);
         if (nextRemoving != removing) {
             removing = nextRemoving;
             if (!removing) {
-                dropSlot = TargetAt(DraggedCentre(), dragged);
+                dropSlot = TargetAt(DraggedCentre(), current);
                 Reorder(DisplayOrder());
             }
         }
-        if (organizerDrop || removing) { collectTarget = discardTarget = None; Animate(); return; }
-        const auto hit = HitAt(x, y);
-        // The centre collects a file. The outer bands allow reordering
-        // between adjacent groups without changing their membership.
-        collectTarget = hit != None && items[hit].kind == dock::Kind::Collection &&
-            item.kind == dock::Kind::Pinned && OverDropCenter(hit, x) ? hit : None;
-        if (collectTarget != None) { discardTarget = None; Animate(); return; }
-        // Pinned icons and Lume can be dropped on a discard target (Recycle Bin) to leave the Dock.
-        const auto previousDiscardTarget = discardTarget;
-        discardTarget = hit != None && hit != dragged && AcceptsDiscard(hit) &&
-            (items[dragged].kind == dock::Kind::Pinned || items[dragged].kind == dock::Kind::Lume ||
-             items[dragged].kind == dock::Kind::StartMenu) ? hit : None;
-        if (discardTarget != previousDiscardTarget) RequestPaint();
-        if (discardTarget != None) { Animate(); return; }
-        if (items[dragged].kind == dock::Kind::StartMenu) { Animate(); return; }
+        collectTarget = nextCollect;
+        discardTarget = nextDiscard;
+        launchpadTarget = nextLaunchpadTarget;
+        launchpadGrid = nextLaunchpadGrid;
+        if (discardTarget != previousDiscardTarget || launchpadTarget != previousLaunchpadTarget ||
+            launchpadGrid != previousLaunchpadGrid) RequestPaint();
+        if (organizerDrop || removing || collectTarget != None || discardTarget != None || LaunchpadHit()) {
+            Animate();
+            return;
+        }
+        if (items[current].kind == dock::Kind::StartMenu) { Animate(); return; }
         const bool wasPinning = pinningRunning;
-        if (items[dragged].kind == dock::Kind::Running) {
-            const auto divider = std::find_if(items.begin(), items.end(), [](const auto& item) { return item.kind == dock::Kind::Separator; });
+        if (items[current].kind == dock::Kind::Running) {
+            const auto divider = std::find_if(items.begin(), items.end(), [](const auto& entry) { return entry.kind == dock::Kind::Separator; });
             const float restLeft = barLeft + (barWidth - RestWidth()) / 2;
             pinningRunning = divider != items.end() && x < restLeft + Slot(items, static_cast<std::size_t>(divider - items.begin()), Spacing()).x;
         }
-        const auto target = TargetAt(DraggedCentre(), dragged);
+        const auto target = TargetAt(DraggedCentre(), current);
         if (wasPinning != pinningRunning || target != dropSlot) {
             dropSlot = target;
             Reorder(DisplayOrder());
@@ -3270,6 +3396,8 @@ struct DockWindow::Impl {
         const auto committedOrder = DisplayOrder();
         collectTarget = None;
         discardTarget = None;
+        launchpadTarget = None;
+        launchpadGrid = false;
         organizerDrop = nullptr;
         removing = false;
         HideGhost();
@@ -3304,7 +3432,7 @@ struct DockWindow::Impl {
             ports.place(from, target.pinnedSlot, target.lumePosition);
         if (hasPending) Show(std::move(pending), pendingLook);
     }
-    void DragOver(const OrganizerDropFeedback& feedback) {
+    void DragOver(const OrganizerDropFeedback& feedback, bool shortcut = false) {
         clickedApp = None;
         if (!visible) return;
         if (feedback.phase == OrganizerDropFeedback::Phase::Leave || !feedback.supported) {
@@ -3317,10 +3445,12 @@ struct DockWindow::Impl {
         const auto point = MAKELPARAM(feedback.point.x, feedback.point.y);
         const float x = Dip(point, false);
         const auto hit = HitAt(x, Dip(point, true));
-        const bool openTarget = hit != None && !feedback.hasShellLocations && AcceptsDrop(hit) && OverDropCenter(hit, x);
+        const bool appTarget = hit != None && ports.addApplications && items[hit].kind == dock::Kind::Launchpad &&
+                               OverDropCenter(hit, x);
+        const bool openTarget = !shortcut && hit != None && !feedback.hasShellLocations && AcceptsDrop(hit) && OverDropCenter(hit, x);
         const bool group = hit != None && items[hit].kind == dock::Kind::Collection && OverDropCenter(hit, x);
-        dropCollection = group || openTarget ? items[hit].path : std::string{};
-        SetDropHover(openTarget ? items[hit].path : std::string{});
+        dropCollection = appTarget ? AppTarget : (group || openTarget ? items[hit].path : std::string{});
+        SetDropHover(appTarget ? AppTarget : (openTarget ? items[hit].path : std::string{}));
         if (!dropCollection.empty()) {
             gapSlot = hover = None;
             hovering = false;
@@ -3354,20 +3484,23 @@ struct DockWindow::Impl {
         if (index >= items.size() || items[index].kind != dock::Kind::Pinned) return false;
         return ports.acceptsDiscard && ports.acceptsDiscard(items[index]);
     }
-    bool OverDropCenter(std::size_t index, float x) const {
+    bool OverDropCenter(std::size_t index, float x) {
         if (index >= items.size() || index >= layoutX.size()) return false;
-        const auto* m = FindMotion(index);
-        const float scale = m ? m->scale.value : 1.f;
-        const float left = barLeft + layoutX[index] + (m ? m->offset.value : 0.f);
-        const float width = ItemWidth(items[index], scale);
-        return x >= left + width * .22f && x <= left + width * .78f;
+        // Use the same animated bounds as drawing and HitAt, including the opening wave.
+        const auto slot = ItemRect(index);
+        return x >= slot.x + slot.width * .22f && x <= slot.x + slot.width * .78f;
     }
-    bool DropPaths(const std::vector<std::string>& paths, POINT point) {
+    bool DropPaths(const std::vector<std::string>& paths, POINT point, bool shortcut = false) {
         const auto position = MAKELPARAM(point.x, point.y);
         const float dropDipX = Dip(position, false);
         const auto hit = HitAt(dropDipX, Dip(position, true));
+        if (hit != None && items[hit].kind == dock::Kind::Launchpad && ports.addApplications && OverDropCenter(hit, dropDipX)) {
+            dropCollection.clear(); SetDropHover({}); gapSlot = None; gap = {0, 0}; Animate();
+            return !paths.empty() && ports.addApplications(paths);
+        }
+        // A shortcut dragged out of the grid pins rather than opening as a document.
         // Shell locations must be pinned, never passed as file arguments.
-        if (hit != None && AcceptsDrop(hit) && OverDropCenter(hit, dropDipX) &&
+        if (!shortcut && hit != None && AcceptsDrop(hit) && OverDropCenter(hit, dropDipX) &&
             std::none_of(paths.begin(), paths.end(), IsManagedShellLocationShortcut)) {
             const auto target = items[hit];  // The port may refresh items.
             dropCollection.clear(); SetDropHover({}); gapSlot = None; gap = {0, 0}; Animate();
@@ -3417,7 +3550,9 @@ struct DockWindow::Impl {
         desktopLayer.Stop();
         pointerKnown = hovering = false;
         dragged = pressed = hover = gapSlot = None;
-        collectTarget = discardTarget = None; dropCollection.clear();
+        collectTarget = discardTarget = launchpadTarget = None;
+        launchpadGrid = false;
+        dropCollection.clear();
         dropHover.clear();
         removing = false;
         HidePreview();
@@ -3686,7 +3821,11 @@ struct DockWindow::Impl {
                     self->dragY = y;
                     self->BeginDrag();
                 }
-                if (self->dragged != None) self->Drag(x, y);
+                if (self->dragged != None) {
+                    POINT screen = point;
+                    ClientToScreen(hwnd, &screen);
+                    self->Drag(x, y, &screen);
+                }
             }
             self->Pointer(x, y);
             if (self->pressed == None && self->hover != self->clickedApp) self->clickedApp = None;
@@ -3746,8 +3885,29 @@ struct DockWindow::Impl {
                     OrganizerDropTarget::DropOnShelf(shelf, screen, {item.path});
                     return 0;
                 }
+                const bool wasLaunchpadGrid = self->launchpadGrid;
+                const float prevX = self->dragX, prevY = self->dragY;
                 const float x = self->Dip(l, false), y = self->Dip(l, true);
-                if (x != self->dragX || y != self->dragY) self->Drag(x, y);
+                if (self->CanDropToLaunchpad(item) || x != prevX || y != prevY)
+                    self->Drag(x, y, &screen);
+                if (self->dragged == None) {
+                    if (GetCapture() == hwnd) ReleaseCapture();
+                    return 0;
+                }
+                if (self->LaunchpadHit()) {
+                    const bool toIcon = self->launchpadTarget != None;
+                    auto callback = self->ports.dropToLaunchpad;
+                    self->EndDrag(false);
+                    if (GetCapture() == hwnd) ReleaseCapture();
+                    if (callback) (void)callback(item, screen, toIcon);
+                    return 0;
+                }
+                if (wasLaunchpadGrid &&
+                    (self->removing || !self->OverBar(x, y) || (x == prevX && y == prevY))) {
+                    self->EndDrag(false);
+                    if (GetCapture() == hwnd) ReleaseCapture();
+                    return 0;
+                }
                 self->EndDrag(true);
                 if (GetCapture() == hwnd) ReleaseCapture();
                 return 0;
@@ -3953,7 +4113,7 @@ void DockWindow::RestoreDesktopLayer() {
     auto& s = *impl_;
     const bool wasSummoned = s.desktopLayer.Summoned();
     if (wasSummoned && s.visible && !s.reducedMotion && !window_layer::balancedIdle &&
-        (s.desktopLayer.ShouldCover() || s.desktopLayer.IsObscured())) {
+        s.desktopLayer.IsObscured()) {
         s.BeginHideAnimation(true);
         return;
     }
@@ -4055,7 +4215,26 @@ RECT DockWindow::IconBounds(std::size_t index) const {
     }
     return s.ScreenRect(s.IconRect(index));
 }
-bool DockWindow::DragHover(POINT screen) {
+void DockWindow::PulseWindowMotion(std::size_t index, bool restore, std::string_view motionKey) {
+    auto& s = *impl_;
+    if (index >= s.items.size() || !s.visible || s.hiding || s.reducedMotion ||
+        window_layer::balancedIdle || index == s.dragged || StatusZoneItem(s.items[index].kind)) {
+        return;
+    }
+    const auto key = Key(s.items[index]);
+    if (!motionKey.empty() && key != motionKey) return;
+    const double now = AnimationSeconds();
+    if (s.desktopLayer.Covered()) {
+        // Never wake FrameClock, raise the Dock, or queue restore while covered.
+        s.pendingWindowPulse.Arm(key, now, true, restore);
+        return;
+    }
+    s.pendingWindowPulse.Reset();
+    auto& m = s.motion[key];
+    if (!m.windowPulse.Trigger(now, true, restore)) return;
+    s.Animate();
+}
+bool DockWindow::DragHover(POINT screen, bool shortcut) {
     auto& s = *impl_;
     if (!s.icons || !s.visible) return false;
     RECT bar{};
@@ -4065,7 +4244,7 @@ bool DockWindow::DragHover(POINT screen) {
     if (!PtInRect(&bar, screen)) { DragLeave(); return false; }
     POINT client = screen;
     ScreenToClient(s.icons, &client);
-    s.DragOver({OrganizerDropFeedback::Phase::Over, client, 1, true});
+    s.DragOver({OrganizerDropFeedback::Phase::Over, client, 1, true}, shortcut);
     return true;
 }
 void DockWindow::DragLeave() {
@@ -4075,9 +4254,9 @@ void DockWindow::DragLeave() {
 }
 std::size_t DockWindow::DragSlot() const { return impl_->gapSlot; }
 std::string DockWindow::CollectionTarget() const { return impl_->dropCollection; }
-bool DockWindow::DropPathsAt(const std::vector<std::string>& paths, POINT screen) {
+bool DockWindow::DropPathsAt(const std::vector<std::string>& paths, POINT screen, bool shortcut) {
     if (!impl_->visible || !impl_->icons) return false;
     ScreenToClient(impl_->icons, &screen);
-    return impl_->DropPaths(paths, screen);
+    return impl_->DropPaths(paths, screen, shortcut);
 }
 }  // namespace lume::platform::windows

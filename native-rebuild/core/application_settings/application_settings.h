@@ -11,7 +11,7 @@
 #include <vector>
 
 namespace lume::application_settings {
-inline constexpr char CurrentVersion[] = "2.5.2";
+inline constexpr char CurrentVersion[] = "2.6.0";
 inline constexpr char NativeRuntime[] = "native-win32";
 inline constexpr char NativeChannel[] = "standalone";
 inline constexpr char ManifestUrl[] = "https://github.com/YiRune/HaloDesk/releases/latest/download/updates.json";

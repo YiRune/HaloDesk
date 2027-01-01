@@ -29,11 +29,11 @@ test('Dock running-area switch uses the real page, acknowledgement and saved sta
             if(!this.pending)throw new Error('No Dock request is pending');
             const [,,key,value]=this.pending.split('|');this.pending=null;
             if(!fail){
-              if(['showRunning','runningPreview','showStartMenu','launchpadEnabled','summonEnabled','reflection'].includes(key))state[key]=value==='true';
+              if(['showRunning','runningPreview','showStartMenu','launchpadEnabled','categoriesEnabled','summonEnabled','reflection'].includes(key))state[key]=value==='true';
               else if(['screen','reflectionRatio','reflectionTransparency'].includes(key))state[key]=Number(value);
               else if(['material','edge','summonMode','startMenuAction'].includes(key))state[key]=value;
               else if(key==='summonShortcut')Object.assign(state,{summonShortcutCode:Number(value),summonHotkeyRegistered:!!Number(value)});
-              else if(key==='reset')Object.assign(state,{screen:1,showRunning:true,showStartMenu:true,startMenuAction:'smooth',launchpadEnabled:true,edge:'bottom',material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,
+              else if(key==='reset')Object.assign(state,{screen:1,showRunning:true,showStartMenu:true,startMenuAction:'smooth',launchpadEnabled:true,categoriesEnabled:false,edge:'bottom',material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,
                 iconScale:100,position:50,bottomOffset:0,iconSpacing:10,launchpadScale:100,launchpadIconScale:100});
               else throw new Error(`Unexpected Dock action ${key}`);
               localStorage.setItem('dock-running-area-test',JSON.stringify(state));
@@ -146,7 +146,7 @@ test('Dock running-area switch uses the real page, acknowledgement and saved sta
           [...box.querySelectorAll('[data-action^="dock-"],[data-dock-material],[data-dock-summon-shortcut]')].map(control=>
             control.dataset.action||control.dataset.dockMaterial||'shortcut')).filter(group=>group.length));
         assert.deepEqual(groups,[
-          ['dock-show-running'],['dock-show-start-menu','dock-launchpad-enabled'],
+          ['dock-show-running'],['dock-show-start-menu','dock-launchpad-enabled','dock-categories-enabled'],
           ['dock-summon-enabled','shortcut','dock-summon-clear'],
           ['liquid-glass','frosted-glass','acrylic','none'],['dock-reflection'],
           ['dock-system-tray','dock-show-notification-area'],
@@ -204,6 +204,25 @@ test('Dock running-area switch uses the real page, acknowledgement and saved sta
         });
         assert.deepEqual(geometry,{next:true,below:true,fits:true});
         report.cases.push('localized order, layout and legacy default');await capture('default');
+        const categories=page.locator('[data-action="dock-categories-enabled"]');
+        const editor=page.locator('[data-dock-categories-panel]');
+        assert.equal(await categories.getAttribute('aria-checked'),'false','legacy snapshots keep the flat grid');
+        assert.equal(await editor.count(),0);
+        await categories.click();
+        assert.equal(await page.evaluate(()=>runningAreaFixture.pending),'v1|dock|categoriesEnabled|true');
+        assert.equal(await editor.count(),0,'wait for the host before showing the editor');
+        await page.evaluate(()=>runningAreaFixture.reply(true));
+        assert.equal(await categories.getAttribute('aria-checked'),'false','failed toggle leaves grid unchanged');
+        assert.equal(await editor.count(),0);
+        await categories.click();await page.evaluate(()=>runningAreaFixture.reply());
+        assert.equal(await categories.getAttribute('aria-checked'),'true');
+        assert.ok(await editor.isVisible());
+        assert.ok(await editor.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+        await categories.click();
+        assert.equal(await page.evaluate(()=>runningAreaFixture.pending),'v1|dock|categoriesEnabled|false');
+        await page.evaluate(()=>runningAreaFixture.reply());
+        assert.equal(await editor.count(),0);
+        report.cases.push('category default, failed and successful changes, editor layout');
         const launchpad=page.locator('[data-action="dock-launchpad-enabled"]');
         assert.equal(await page.locator('[data-tab="launchpad"]').count(),0);
         assert.equal(await launchpad.getAttribute('aria-checked'),'true');

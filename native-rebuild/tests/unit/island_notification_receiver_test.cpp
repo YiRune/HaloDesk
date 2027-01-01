@@ -2,6 +2,7 @@
 #include "platform/windows/control_center/tray_chevron_match.h"
 #include "platform/windows/control_center/qq_tray_wake.h"
 #include "core/dynamic_island/expanded_widgets.h"
+#include "private_desktop_scenario.h"
 #include <windows.h>
 #include <appmodel.h>
 #include <atomic>
@@ -13,6 +14,7 @@
 
 using namespace lume::platform::windows;
 namespace {
+constexpr auto DesktopPrefix = L"LumeIslandReceiver-";
 void CheckAt(bool condition, int line) {
     if (!condition) {
         const DWORD err = GetLastError();
@@ -153,7 +155,10 @@ struct AttentionFixture {
         }
         Check(copied);
         auto command = L"\"" + executable + L"\" --attention-fixture";
+        auto desktop = lume::test::PrivateDesktopName(DesktopPrefix);
+        Check(!desktop.empty());
         STARTUPINFOW startup{}; startup.cb = sizeof(startup); startup.dwFlags = STARTF_USESHOWWINDOW; startup.wShowWindow = SW_HIDE;
+        startup.lpDesktop = desktop.data();
         bool started = false;
         for (int attempt = 0; attempt < 6 && !started; ++attempt) {
             auto cmdCopy = command;
@@ -174,8 +179,7 @@ void SendAttention(HWND receiver, HWND source) {
                               reinterpret_cast<LPARAM>(source), SMTO_ABORTIFHUNG, 1000, &result) != 0);
 }
 }
-int main(int argc, char** argv) {
-    if (argc == 2 && std::strcmp(argv[1], "--attention-fixture") == 0) return FixtureMain();
+static void RunReceiverTests() {
     Check(IsQQNotificationSource(L"QQ"));
     for (const auto* source : {L"", L"qq", L"QQMusic", L"Tencent.QQMusic", L"NotQQ", L"QQ.exe", L"QQ "})
         Check(!IsQQNotificationSource(source));
@@ -378,6 +382,7 @@ int main(int argc, char** argv) {
         PumpMessages(); Check(probe.count == 1);
         const auto pending = receiver.Drain();
         Check(pending.size() == 1 && pending[0].source == "wechat" && pending[0].title.empty() && pending[0].body.empty());
+        Check(pending[0].processId == fixture.process.dwProcessId);
 
         receiver.SetWakeTarget(nullptr, 0, 0);
         SendAttention(hook, second.window);
@@ -442,4 +447,19 @@ int main(int argc, char** argv) {
     Check(!receiver.RequestAccess());
     Check(!receiver.Snapshot().qqRealtime);
     Check(std::chrono::steady_clock::now() - start < std::chrono::seconds(18));
+}
+
+int main(int argc, char** argv) {
+    if (argc == 1) return lume::test::RunOnPrivateDesktop(DesktopPrefix);
+    if (argc != 2 || lume::test::PrivateDesktopName(DesktopPrefix).empty()) return 2;
+    if (std::strcmp(argv[1], "--attention-fixture") == 0) return FixtureMain();
+    if (std::strcmp(argv[1], "--private-test") != 0) return 2;
+    try {
+        RunReceiverTests();
+        return 0;
+    } catch (const std::exception& error) {
+        // Unwind the fixture owners even when an invariant fails.
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
 }

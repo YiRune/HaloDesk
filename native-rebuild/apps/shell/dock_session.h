@@ -41,6 +41,12 @@ struct DockSessionOptions {
     std::function<void()> toggleSystemTaskbar;
     platform::windows::IslandTodoSource todos;
     platform::windows::MediaTransport media;
+    // Only legacy Win+X tests substitute an input sequence for the real
+    // Start context menu. Recording Win alone must not select that route.
+    bool verifyNativeQuickLinks = false;
+    // Verification runs never write Windows preferences. Supply a fake port
+    // when testing a read / user-initiated change / readback sequence.
+    std::function<std::optional<bool>(std::optional<bool>)> animationPreference;
 };
 // The Dock bar and its launchpad: pinned and running programs, the Lume
 // manager, and a searchable grid of desktop items plus user-added paths.
@@ -54,6 +60,7 @@ public:
     bool Restore();
     void SetMaterialSelectionHandler(MaterialSelectionHandler);
     std::optional<std::wstring> HandlePage(ui::PageCommand);
+    std::wstring HandleCategory(const ui::DockCategoryCommand& command);
     std::wstring State() const;
     bool Running() const;
     HWND Handle() const;
@@ -65,10 +72,14 @@ public:
     void OpenUsage();
     platform::windows::dock_sources::SystemNotificationWatcher& NotificationHistory();
     RECT NotificationAnchor() const;
+    // Physical icon rectangle, or empty to keep the Shell's native position.
+    // Query only the current snapshot. Never starts a window scan or an animation.
+    RECT MinimizeDestination(HWND source) const;
     bool QuickPanelOpen() const;
     void SetStatusCapsuleSuppressed(bool active);
     bool FocusActive() const;
-    void SetGameIdle(bool idle);
+    void SetGameIdle(bool idle, HWND foregroundGame = nullptr);
+    bool OwnsGameInteraction(HWND foreground) const;
     // Opens or closes the launchpad; false when the Dock is not running.
     bool ToggleLaunchpad();
     void TriggerLaunchpad();

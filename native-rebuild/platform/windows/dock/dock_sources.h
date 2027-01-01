@@ -3,6 +3,7 @@
 #include "core/dock/dock_model.h"
 #include <windows.h>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -89,9 +90,18 @@ LiveNetworkStatus ReadLiveNetwork();
 bool SystemUsesLightTheme();
 // The program a shortcut starts, or the path itself for anything else.
 std::string ShortcutTarget(const std::string& path);
+// Only used on the Dock telemetry thread. Keep identities for all windows
+// before grouping so progress in a non-front tab/window is still detected.
+struct RunningWindowWatch {
+    struct Identity { HWND window; DWORD pid; };
+    std::vector<Identity> windows;
+    HWND foreground = nullptr;
+    bool eligible = false;
+    bool Unchanged() const;
+};
 // Programs with a taskbar-style window (visible, unowned, not a tool window,
 // not cloaked), excluding this process and Explorer's shell windows.
-std::vector<dock::RunningApp> RunningApps();
+std::vector<dock::RunningApp> RunningApps(RunningWindowWatch* watch = nullptr);
 // A program click shows the whole group or minimizes it if already active
 // and fully restored. Only pins may resolve a separate launcher executable.
 bool ActivateProgram(const std::string& executable, HWND foreground = GetForegroundWindow(), bool launcher = false);
@@ -108,8 +118,10 @@ bool ActivateWindow(std::uint64_t handle, HWND foreground = GetForegroundWindow(
 bool FocusWindow(std::uint64_t handle);
 // True when `path` is the Recycle Bin, or a shortcut to it.
 bool IsRecycleBin(const std::string& path);
-// True when the Windows Recycle Bin currently contains zero items.
-bool IsRecycleBinEmpty();
+// An unreadable link can be retried without treating it as a negative result.
+std::optional<bool> IsRecycleBinIcon(const std::wstring& path);
+// Empty on query failure. A valid false means the bin contains items.
+std::optional<bool> IsRecycleBinEmpty();
 // Accepts existing, real local targets. Managed Shell shortcuts and drive roots
 // are never passed to the Recycle Bin.
 bool CanRecycle(const std::string& path);

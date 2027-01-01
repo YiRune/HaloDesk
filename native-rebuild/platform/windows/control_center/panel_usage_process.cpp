@@ -14,7 +14,8 @@ namespace lume::platform::windows::control_center {
 namespace {
 constexpr auto PipePrefix = LR"(\\.\pipe\HaloDesk.Quota.)";
 constexpr DWORD ConnectMs = 3500;
-constexpr DWORD CliMs = 12000;
+constexpr DWORD AgyCliMs = 40000;   // agy 1.6.7 `usage --json` takes ~17-22s on desktop.
+constexpr DWORD OrcaCliMs = 12000;
 constexpr DWORD IoMs = 2000;
 constexpr std::uint8_t AckByte = 0x06u;
 
@@ -52,6 +53,7 @@ struct CliSpec {
     const wchar_t* helperFlag = nullptr;
     const wchar_t* args = nullptr;
     std::optional<std::pair<std::wstring, std::wstring>> (*resolve)() = nullptr;
+    DWORD timeoutMs = OrcaCliMs;
 };
 
 struct ScopedAttributeList {
@@ -391,8 +393,8 @@ std::optional<std::pair<std::wstring, std::wstring>> ResolveOrcaExecutable() {
     return std::nullopt;
 }
 
-constexpr CliSpec kAgySpec{L"--usage-antigravity", L"usage --json", &ResolveAgyExecutable};
-constexpr CliSpec kOrcaSpec{L"--usage-orca", L"account list --json", &ResolveOrcaExecutable};
+constexpr CliSpec kAgySpec{L"--usage-antigravity", L"usage --json", &ResolveAgyExecutable, AgyCliMs};
+constexpr CliSpec kOrcaSpec{L"--usage-orca", L"account list --json", &ResolveOrcaExecutable, OrcaCliMs};
 
 bool WaitOverlapped(HANDLE pipe, OVERLAPPED& ov, DWORD timeoutMs, DWORD* transferred = nullptr) noexcept {
     const DWORD wait = WaitForSingleObject(ov.hEvent, timeoutMs);
@@ -589,7 +591,7 @@ std::optional<std::string> RunLocalQuery(const CliSpec& spec) {
         return std::nullopt;
     }
     thread.Reset();
-    return ReadReply(process.handle, readPipe.handle, CliMs);
+    return ReadReply(process.handle, readPipe.handle, spec.timeoutMs);
 }
 
 bool OrdinaryUser(HANDLE token) {
@@ -647,7 +649,7 @@ std::optional<std::string> QueryViaDesktop(HANDLE self, const CliSpec& spec) {
                 TerminateProcess(process.handle, ERROR_TIMEOUT);
                 return std::nullopt;
             }
-            return ReadPipeReply(process.handle, input.handle, CliMs + IoMs);
+            return ReadPipeReply(process.handle, input.handle, spec.timeoutMs + IoMs);
         }
         const ULONGLONG now = GetTickCount64();
         if (now >= endAt) break;

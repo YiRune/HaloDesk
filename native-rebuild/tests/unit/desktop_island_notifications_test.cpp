@@ -46,7 +46,9 @@ struct Probe {
         const auto revision = state.at("revision").get<unsigned>();
         if (revision == 0 && state.at("result") == "snapshot") {
             initial = true;
-            Check(preferences.size() == 25 && preferences.at("updateEnabled") == true &&
+            Check(preferences.size() == 27 && preferences.at("updateEnabled") == true &&
+                preferences.at("systemTakeoverEnabled") == true && preferences.at("notificationBubbleMode") == "auto" &&
+                preferences.at("messageCooldownSeconds") == 30 && preferences.at("batteryTieredAlerts") == true &&
                 !preferences.contains("careEnabled") && !preferences.contains("messagesEnabled") &&
                 !preferences.contains("weatherEnabled") && preferences.at("waterEnabled") == false &&
                 preferences.at("offWorkEnabled") == false && preferences.at("offWorkTime") == "18:00" &&

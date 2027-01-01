@@ -6,6 +6,11 @@ use crate::ui::{g, Ui};
 use smooth_compose::painter::Shared;
 use smooth_shapes::{color::Color, rect, Rect};
 
+pub const HIDE_TIME: u32 = 1;
+pub const HIDE_DATE: u32 = 2;
+pub const HIDE_BATTERY_PERCENT: u32 = 4;
+pub const HIDE_IME_BADGE: u32 = 8;
+
 /// Lays things out from left to right. Without a painter it only measures.
 struct Flow<'u, 'a, 'p> {
     ui: Option<&'u mut Ui<'a, 'p>>,
@@ -78,6 +83,7 @@ pub fn status(ui: &mut Ui) {
     if layout.width > 0. && layout.height > 0. {
         let (st, c) = (ui.st, ui.c);
         let vertical = layout.edge >= 2;
+        let hidden = layout.hidden_parts;
         let [tray, network, volume, battery, settings, ime, clock] = layout.slots.map(Rect::from);
         let visible = |r: Rect| r.w > 0. && r.h > 0.;
         if visible(layout.usage.into()) {
@@ -94,33 +100,50 @@ pub fn status(ui: &mut Ui) {
             ui.p.icon(volume_glyph(st), volume, 15., if st.sound.muted || !st.sound.available { c.dim } else { c.text });
         }
         if let Some(b) = st.battery.filter(|_| visible(battery)) {
-            let mut r = battery;
-            let icon = if vertical { r.cut_top(19.) } else { r.cut_left(19.) };
-            ui.p.icon(battery_glyph(&b), icon, 17., if b.percent <= 10 && !b.plugged { c.bad } else { c.text });
-            if vertical { r.cut_top(3.); } else { r.cut_left(3.); }
-            ui.center(&format!("{}%", b.percent), r, 12.5, 400, c.dim);
+            let icon_color = if b.percent <= 10 && !b.plugged { c.bad } else { c.text };
+            if hidden & HIDE_BATTERY_PERCENT != 0 {
+                ui.p.icon(battery_glyph(&b), battery, 17., icon_color);
+            } else {
+                let mut r = battery;
+                let icon = if vertical { r.cut_top(19.) } else { r.cut_left(19.) };
+                ui.p.icon(battery_glyph(&b), icon, 17., icon_color);
+                if vertical { r.cut_top(3.); } else { r.cut_left(3.); }
+                ui.center(&format!("{}%", b.percent), r, 12.5, 400, c.dim);
+            }
         }
         if visible(settings) { ui.p.icon(g::SETTINGS, settings, 14., c.text); }
         if visible(ime) {
-            let mut r = ime;
-            if st.ime.is_empty() {
-                let arrow = if vertical { r.cut_bottom(16.) } else { r.cut_right(16.) };
-                ui.p.icon(g::DOWN, arrow, 9., c.dim);
+            if hidden & HIDE_IME_BADGE != 0 {
+                ui.center(&st.input, ime, 13., 600, c.text);
             } else {
-                let badge = if vertical { r.cut_top(ime.h / 2.) } else { r.cut_left(ime.w / 2.) };
-                ui.center(&st.ime, badge, 13., 400, c.dim);
+                let mut r = ime;
+                if st.ime.is_empty() {
+                    let arrow = if vertical { r.cut_bottom(16.) } else { r.cut_right(16.) };
+                    ui.p.icon(g::DOWN, arrow, 9., c.dim);
+                } else {
+                    let badge = if vertical { r.cut_top(ime.h / 2.) } else { r.cut_left(ime.w / 2.) };
+                    ui.center(&st.ime, badge, 13., 400, c.dim);
+                }
+                ui.center(&st.input, r, 13., 600, c.text);
             }
-            ui.center(&st.input, r, 13., 600, c.text);
         }
         if visible(clock) {
-            let mut r = clock;
-            if !st.date.is_empty() {
-                let width = ui.p.measure(&st.date, 13., 400).ceil() + 1.;
+            let show_time = hidden & HIDE_TIME == 0;
+            let show_date = hidden & HIDE_DATE == 0 && !st.date.is_empty();
+            if show_date && show_time {
+                let mut r = clock;
+                // Match the C++ Dock slot on both single- and double-digit days.
+                let reserve = ui.p.measure("周三 28", 13., 400);
+                let width = ui.p.measure(&st.date, 13., 400).max(reserve).ceil() + 1.;
                 let date = if vertical { r.cut_top(15.) } else { r.cut_left(width) };
                 ui.center(&st.date, date, 13., 400, c.dim);
                 if vertical { r.cut_top(3.); } else { r.cut_left(7.); }
+                ui.center(if st.time.is_empty() { "--:--" } else { &st.time }, r, 13.5, 600, c.text);
+            } else if show_date {
+                ui.center(&st.date, clock, 13., 400, c.dim);
+            } else if show_time {
+                ui.center(if st.time.is_empty() { "--:--" } else { &st.time }, clock, 13.5, 600, c.text);
             }
-            ui.center(if st.time.is_empty() { "--:--" } else { &st.time }, r, 13.5, 600, c.text);
         }
         return;
     }
@@ -145,4 +168,157 @@ pub fn status(ui: &mut Ui) {
     f.text(&st.date, 13.0, 400, c.dim);
     f.gap(7.0);
     f.sized(&st.time, "20:00", 13.5, 600, c.text);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::{Bounds, StatusLayout};
+    use crate::Ctx;
+
+    fn render(gfx: &smooth_compose::Gfx, st: &State) -> Vec<u8> {
+        let w = st.layout.width.ceil().max(1.) as u32;
+        let h = st.layout.height.ceil().max(1.) as u32;
+        let ctx = Ctx { apps: 0, monitor: 0, w: st.layout.width, h: st.layout.height };
+        gfx.offscreen(w, h, 1.0, |p| {
+            let mut ui = Ui::new(p, st, ctx);
+            status(&mut ui);
+        }).expect("offscreen status draw")
+    }
+
+    fn ink_stats(pixels: &[u8], w: u32, h: u32) -> (usize, f32, f32) {
+        let mut count = 0usize;
+        let (mut min_x, mut max_x) = (w, 0u32);
+        let (mut min_y, mut max_y) = (h, 0u32);
+        for y in 0..h {
+            for x in 0..w {
+                let a = pixels[((y * w + x) * 4 + 3) as usize];
+                if a > 8 {
+                    count += 1;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        if count == 0 {
+            return (0, 0., 0.);
+        }
+        (count, (min_x + max_x) as f32 * 0.5, (min_y + max_y) as f32 * 0.5)
+    }
+
+    fn base_state(edge: u32, slot_index: usize, slot_w: f32, slot_h: f32, hidden_parts: u32) -> State {
+        let mut st = crate::quick::tests::embedded_state();
+        st.page = Quick::Main;
+        st.date = "周三 1".into();
+        st.time = "12:34".into();
+        st.ime = "拼".into();
+        st.input = "中".into();
+        st.battery = Some(Battery { percent: 75, plugged: false, charging: false, saver: false });
+        let vertical = edge >= 2;
+        let (w, h) = if vertical { (slot_h + 8., slot_w + 12.) } else { (slot_w + 12., slot_h + 8.) };
+        let slot = if vertical { Bounds(4., 6., slot_h, slot_w) } else { Bounds(6., 4., slot_w, slot_h) };
+        let mut layout = StatusLayout { dpi: 96, width: w, height: h, edge, hidden_parts, ..StatusLayout::default() };
+        layout.slots[slot_index] = slot;
+        st.layout = layout;
+        st
+    }
+
+    #[test]
+    fn clock_hidden_parts_support_date_only_time_only_and_both_on_all_edges() {
+        let _queue = crate::Queue::current().expect("dispatcher queue");
+        let gfx = smooth_compose::Gfx::new().expect("headless gfx");
+        for edge in 0u32..4 {
+            let vertical = edge >= 2;
+            let both = base_state(edge, 6, 104., 32., 0);
+            let date_only = base_state(edge, 6, 72., 32., HIDE_TIME);
+            let mut empty_date_only = base_state(edge, 6, 72., 32., HIDE_TIME);
+            empty_date_only.date.clear();
+            let time_only = base_state(edge, 6, 72., 32., HIDE_DATE);
+            let mut plain_time = base_state(edge, 6, 72., 32., 0);
+            plain_time.date.clear();
+            let neither = base_state(edge, 6, 72., 32., HIDE_TIME | HIDE_DATE);
+
+            let (bw, bh) = (both.layout.width.ceil() as u32, both.layout.height.ceil() as u32);
+            let (dw, dh) = (date_only.layout.width.ceil() as u32, date_only.layout.height.ceil() as u32);
+            assert!(ink_stats(&render(&gfx, &both), bw, bh).0 > 0);
+
+            let date_px = render(&gfx, &date_only);
+            let (dc, dcx, dcy) = ink_stats(&date_px, dw, dh);
+            assert!(dc > 0, "date-only draws date on edge {edge}");
+            if vertical {
+                assert!((dcy - dh as f32 * 0.5).abs() <= 4., "date-only centered vertically on edge {edge}");
+            } else {
+                assert!((dcx - dw as f32 * 0.5).abs() <= 4., "date-only centered horizontally on edge {edge}");
+            }
+            // Empty date with HIDE_TIME must not fall back to "--:--".
+            assert_eq!(ink_stats(&render(&gfx, &empty_date_only), dw, dh).0, 0);
+
+            // HIDE_DATE matches a state with empty date identically.
+            assert_eq!(render(&gfx, &time_only), render(&gfx, &plain_time));
+
+            // Both hidden emits no ink at all.
+            assert_eq!(ink_stats(&render(&gfx, &neither), dw, dh).0, 0);
+        }
+    }
+
+    #[test]
+    fn battery_icon_only_and_ime_without_badge_or_arrow_center_on_all_edges() {
+        let _queue = crate::Queue::current().expect("dispatcher queue");
+        let gfx = smooth_compose::Gfx::new().expect("headless gfx");
+        for edge in 0u32..4 {
+            let vertical = edge >= 2;
+            let bat_full = base_state(edge, 3, 60., 32., 0);
+            let bat_icon = base_state(edge, 3, 30., 32., HIDE_BATTERY_PERCENT);
+            let full_n = ink_stats(&render(&gfx, &bat_full), bat_full.layout.width.ceil() as u32, bat_full.layout.height.ceil() as u32).0;
+            let (bw, bh) = (bat_icon.layout.width.ceil() as u32, bat_icon.layout.height.ceil() as u32);
+            let (icon_n, icx, icy) = ink_stats(&render(&gfx, &bat_icon), bw, bh);
+            assert!(icon_n > 0 && icon_n < full_n, "battery icon-only draws fewer pixels on edge {edge}");
+            if vertical {
+                assert!((icy - bh as f32 * 0.5).abs() <= 4.);
+            } else {
+                assert!((icx - bw as f32 * 0.5).abs() <= 4.);
+            }
+
+            let ime_with_badge = base_state(edge, 5, 32., 32., HIDE_IME_BADGE);
+            let mut ime_without_badge = base_state(edge, 5, 32., 32., HIDE_IME_BADGE);
+            ime_without_badge.ime.clear();
+            let px_with = render(&gfx, &ime_with_badge);
+            let px_without = render(&gfx, &ime_without_badge);
+            assert_eq!(px_with, px_without, "HIDE_IME_BADGE hides both badge and dropdown arrow on edge {edge}");
+            let (iw, ih) = (ime_with_badge.layout.width.ceil() as u32, ime_with_badge.layout.height.ceil() as u32);
+            let (in_, ecx, ecy) = ink_stats(&px_with, iw, ih);
+            assert!(in_ > 0);
+            if vertical {
+                assert!((ecy - ih as f32 * 0.5).abs() <= 4.);
+            } else {
+                assert!((ecx - iw as f32 * 0.5).abs() <= 4.);
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_ai_usage_ring_draws_with_all_slots_empty_on_all_edges() {
+        let _queue = crate::Queue::current().expect("dispatcher queue");
+        let gfx = smooth_compose::Gfx::new().expect("headless gfx");
+        for edge in 0u32..4 {
+            let mut st = crate::quick::tests::embedded_state();
+            st.page = Quick::Main;
+            st.usage.rings[0] = Some(0.35);
+            st.layout = StatusLayout {
+                dpi: 96,
+                width: 40.,
+                height: 40.,
+                edge,
+                usage: Bounds(8., 8., 24., 24.),
+                hidden_parts: HIDE_TIME | HIDE_DATE | HIDE_BATTERY_PERCENT | HIDE_IME_BADGE,
+                ..StatusLayout::default()
+            };
+            let px = render(&gfx, &st);
+            let (count, cx, cy) = ink_stats(&px, 40, 40);
+            assert!(count > 0, "standalone AI ring draws on edge {edge}");
+            assert!((cx - 20.).abs() <= 3. && (cy - 20.).abs() <= 3.);
+        }
+    }
 }

@@ -5,6 +5,7 @@
 #include "platform/windows/dynamic_island/notification_icon.h"
 #include "platform/windows/dynamic_island/off_work_voice_captions.h"
 #include "platform/windows/dynamic_island/notification_display_policy.h"
+#include "platform/windows/dynamic_island/island_notice_layout.h"
 #include "platform/windows/dynamic_island/island_performance_card.h"
 #include "platform/windows/dynamic_island/island_clock_card.h"
 #include "platform/windows/dynamic_island/system_media_session.h"
@@ -1862,6 +1863,103 @@ void CheckSmartStack() {
     window.Stop();
     CoUninitialize();
 }
+void CheckLongNoticeTitles(){
+    using namespace platform::windows;
+    const auto measureW=[](std::wstring_view text,float size,bool){return EstimateNoticeTextWidth(text,size);};
+    const auto measureH=[](std::wstring_view text,float w,float size,bool){return EstimateNoticeWrappedHeight(text,w,size);};
+    const auto concat=[](const std::vector<std::wstring>& pages){
+        std::wstring all;for(const auto& p:pages)all+=p;return all;
+    };
+    const auto validUtf16=[](std::wstring_view s){
+        for(std::size_t i=0;i<s.size();++i){
+            if(IsHighSurrogate(s[i])){if(i+1>=s.size()||!IsLowSurrogate(s[i+1]))return false;++i;}
+            else if(IsLowSurrogate(s[i]))return false;
+        }
+        return true;
+    };
+
+    // 1. Short title preserves exact legacy 340x62 layout and duration.
+    IslandNoticeLayoutInput shortIn;shortIn.title=L"短标题";shortIn.body=L"正文";shortIn.baseDurationMs=10000;
+    const auto shortOut=ComputeIslandNoticeLayout(shortIn,measureW,measureH);
+    Check(!shortOut.extended&&shortOut.capsuleWidth==kIslandNoticeBaseWidth&&
+          shortOut.capsuleHeight==kIslandNoticeBaseHeight&&shortOut.showBody&&
+          shortOut.pages.size()==1&&shortOut.pages[0]==shortIn.title&&shortOut.recommendedDurationMs==10000,
+          "short notice title keeps exact legacy 340x62 layout");
+
+    // 2. Long Chinese title widens first, wraps without ellipsis, and yields body when needed.
+    const std::wstring longZh(80,L'标');
+    IslandNoticeLayoutInput zhIn;zhIn.title=longZh;zhIn.body=L"次要正文让位";
+    const auto zhOut=ComputeIslandNoticeLayout(zhIn,measureW,measureH);
+    Check(zhOut.extended&&zhOut.capsuleWidth>kIslandNoticeBaseWidth&&
+          concat(zhOut.pages)==longZh&&zhOut.recommendedDurationMs>=10000,
+          "long Chinese title widens and keeps full text with no dropped characters");
+
+    // 3. Long unspaced English string never drops chars across lines/pages.
+    const std::wstring longEn(260,L'A');
+    IslandNoticeLayoutInput enIn;enIn.title=longEn;enIn.body=L"body";enIn.availableWidth=420.f;enIn.availableHeight=110.f;
+    const auto enOut=ComputeIslandNoticeLayout(enIn,measureW,measureH);
+    Check(enOut.extended&&enOut.capsuleWidth<=420.f&&enOut.capsuleHeight<=110.f&&
+          concat(enOut.pages)==longEn,
+          "unspaced English title stays inside work area and retains every character");
+
+    // 4. Surrogate-pair emojis, ZWJ sequence, and variation selector are never split.
+    const std::wstring emojiUnit=L"\U0001F680\U0001F468\u200D\U0001F4BB\u2764\uFE0F";
+    std::wstring emojiTitle;
+    for(int i=0;i<60;++i)emojiTitle+=emojiUnit;
+    const auto trimmed=TrimNoticeUtf16(emojiTitle,121);
+    Check(validUtf16(trimmed),"TrimNoticeUtf16 never splits a surrogate pair");
+    IslandNoticeLayoutInput emojiIn;emojiIn.title=emojiTitle;emojiIn.availableWidth=360.f;emojiIn.availableHeight=86.f;
+    const auto emojiOut=ComputeIslandNoticeLayout(emojiIn,measureW,measureH);
+    Check(emojiOut.pages.size()>=2&&concat(emojiOut.pages)==emojiTitle,"emoji title pages losslessly");
+    for(const auto& p:emojiOut.pages)Check(validUtf16(p)&&!p.empty(),"emoji page keeps valid UTF-16 pairs");
+    Check(emojiOut.pageDwellMs>=2800&&emojiOut.recommendedDurationMs>=emojiOut.pages.size()*emojiOut.pageDwellMs,
+          "paged extreme title adapts dwell time so the final page stays readable");
+
+    // A narrow display must not turn page 16 or UTF-16 offset 512 into a hidden text limit.
+    const std::wstring manyPages=std::wstring(2500,L'文')+L"\U0001F680最后一行";
+    IslandNoticeLayoutInput manyIn;manyIn.title=manyPages;manyIn.availableWidth=340.f;
+    manyIn.availableHeight=72.f;manyIn.baseDurationMs=60000;
+    const auto manyOut=ComputeIslandNoticeLayout(manyIn,measureW,measureH);
+    Check(manyOut.pages.size()>16&&concat(manyOut.pages)==manyPages&&manyOut.recommendedDurationMs>=60000&&
+          manyOut.recommendedDurationMs>=manyOut.pages.size()*manyOut.pageDwellMs,
+          "large title retains its tail and full dwell time");
+    for(const auto& p:manyOut.pages)Check(!p.empty()&&validUtf16(p),"large title pages are nonempty UTF-16");
+
+    // 5. No-body notification leaves no empty body gap.
+    IslandNoticeLayoutInput noBodyIn;noBodyIn.title=longZh;noBodyIn.body=L"";
+    const auto noBodyOut=ComputeIslandNoticeLayout(noBodyIn,measureW,measureH);
+    Check(!noBodyOut.showBody&&concat(noBodyOut.pages)==longZh,"no-body notice hides body lane cleanly");
+
+    // 6. Narrow / high-DPI work area (100%, 150%, 200% equivalents) bounds width cleanly.
+    for(const float avail:{360.f,480.f,640.f,960.f}){
+        IslandNoticeLayoutInput dpiIn;dpiIn.title=longEn;dpiIn.availableWidth=avail;dpiIn.availableHeight=120.f;
+        const auto dpiOut=ComputeIslandNoticeLayout(dpiIn,measureW,measureH);
+        Check(dpiOut.capsuleWidth<=std::max(kIslandNoticeBaseWidth,avail)&&concat(dpiOut.pages)==longEn,
+              "multi-DPI work-area bound keeps full title across pages");
+    }
+
+    // 7. Burst badge and update chevron reserve right-hand clearance.
+    IslandNoticeLayoutInput badgeIn;badgeIn.title=longZh;badgeIn.burstCount=12;badgeIn.update=true;
+    const auto badgeOut=ComputeIslandNoticeLayout(badgeIn,measureW,measureH);
+    Check(badgeOut.reserveRight>=32.f&&badgeOut.textWidth<=badgeOut.capsuleWidth-62.f-42.f-32.f+.5f,
+          "burst badge and update chevron reserve clearance");
+
+    // 8. Live IslandWindow on isolated desktop expands for long title and clears cleanly.
+    platform::windows::IslandWindow window(GetModuleHandleW(nullptr),{},[]{return true;});
+    widget::Preferences prefs;prefs.enabled=true;
+    platform::windows::IslandDisplay display;display.autoHide=false;
+    Check(window.Start(prefs,display),"start island for long notice check");
+    IslandNotification shortN{"long:short",L"短标题",L"正文"};
+    Check(window.ShowNotification(shortN),"show short notification");window.Settle();
+    RECT shortRect{};Check(GetWindowRect(window.Handle(),&shortRect)!=FALSE,"measure short notice");
+    IslandNotification longN{"long:full",std::wstring(90,L'长'),L"正文可让位"};
+    Check(window.ShowNotification(longN),"show long notification");window.Settle();
+    RECT longRect{};Check(GetWindowRect(window.Handle(),&longRect)!=FALSE,"measure long notice");
+    Check(longRect.right-longRect.left>=shortRect.right-shortRect.left,"long notification widens island capsule");
+    SendMessageW(window.Handle(),WM_TIMER,19,0);
+    window.ClearNotifications();window.Settle();
+    window.Stop();
+}
 void CheckNotificationSurface(){
     using namespace platform::windows;
     namespace layer = window_layer;
@@ -3214,7 +3312,7 @@ int main(int argc,char** argv){
             CheckMusicRedesign();
             CoUninitialize();
             AutoPopupScenario();
-            if(!autoPopupOnly){CheckSmartStack();Scenario();}
+            if(!autoPopupOnly){CheckLongNoticeTitles();CheckSmartStack();Scenario();}
         }
         Gdiplus::GdiplusShutdown(token);});runner.join();
     const auto closed=CloseDesktop(desktop);

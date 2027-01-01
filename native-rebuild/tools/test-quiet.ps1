@@ -53,6 +53,7 @@ $ui = Resolve-HaloPath (Join-Path $source 'ui')
 # Positive lists only. "isolated" CTest labels alone do not rule out SendInput.
 # Check both the entry point and its arguments before admitting a new test.
 $core = @'
+dock-telemetry-demand glass-scene-policy dock-minimize-target
 panel-wireless panel-usage panel-antigravity panel-shortcut panel-start frame-clock dock-model dock-reflection dock-quick_panel launchpad-wheel wpn-notifications island-notification-preferences
 island-reminder-scheduler island-shape-mask island-almanac organizer-model organizer-interaction
 desktop-icons-policy desktop-icons-store taskbar-controller taskbar-store taskbar-port taskbar-early-shutdown device-battery-model
@@ -64,7 +65,7 @@ icon-art static-wallpaper-image calendar-layout calendar-todo-form_layout calend
 calendar-antialias organizer-motion source-boundaries private-messages ui-integrity
 '@ -split '\s+'
 $privateDesktop = @'
-taskbar-visibility dock-tray_host dock-window-isolated dock-application-layer dock-context-menu launchpad-diagnostics dock-interaction launchpad-collection
+taskbar-visibility dock-tray_host dock-window-isolated dock-application-layer dock-context-menu dock-startup-recovery dock-popup-drag dock-game-win dock-manager-compat launchpad-diagnostics dock-interaction launchpad-collection
 dynamic-island island-reminder-history island-animation-updates island-content-motion island-notification-session
 '@ -split '\s+'
 $releaseExtra = @'
@@ -98,7 +99,7 @@ spectrum-session performance-runtime
 widget-layer-stress
 '@ -split '\s+'
     'live-desktop-window' = @'
-desktop-taskbar desktop-dock-settings desktop-dock-acrylic desktop-dock-summon dock-system-items
+desktop-taskbar desktop-dock-settings desktop-dock-apps-status desktop-dock-acrylic desktop-dock-summon dock-system-items
 dynamic-island-glass desktop-dynamic-island desktop-island-notifications desktop-icons-windows
 desktop-icons-runtime desktop-icons-session desktop-icons-persistence desktop-icons-manager widget-menu-native
 direct-write-edit direct-write-tooltip organizer-desktop organizer-icon-host organizer-instance-selection
@@ -411,6 +412,10 @@ function Assert-HaloReleaseCommands($Tests) {
         'taskbar-early-shutdown' = 'taskbar-runtime','--early-shutdown-only'
         'dock-window-isolated' = 'dock-window','--isolated'
         'launchpad-diagnostics' = 'dock-context-menu','--drag-diagnostics'
+        'dock-startup-recovery' = 'dock-context-menu','--startup-recovery'
+        'dock-popup-drag' = 'dock-context-menu','--popup-drag'
+        'dock-game-win' = 'dock-context-menu','--game-win'
+        'dock-manager-compat' = 'dock-context-menu','--manager-compat'
         'island-reminder-history' = 'dynamic-island','--reminder-history-only'
         'island-browser-overlay' = 'dynamic-island','--browser-overlay-only'
         'organizer-display-restore' = 'organizer-session','--display-restore'

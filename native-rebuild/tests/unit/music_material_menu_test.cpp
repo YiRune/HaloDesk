@@ -2,6 +2,7 @@
 // No SMTC registration, user preferences, audio, capture or consent request.
 #include "platform/windows/music_desktop_controls.h"
 #include "platform/windows/lume_window_ids.h"
+#include "private_desktop_scenario.h"
 #include <objbase.h>
 #include <atomic>
 #include <chrono>
@@ -82,11 +83,11 @@ void Choose(MusicDesktopControls& controls,bool frosted) {
 }
 }
 
-int main() {
-    const auto original = GetThreadDesktop(GetCurrentThreadId());
-    const auto name = L"LumeMusicMaterial-" + std::to_wstring(GetCurrentProcessId());
-    const auto desktop = CreateDesktopW(name.c_str(),nullptr,nullptr,0,GENERIC_ALL,nullptr);
-    Expect(desktop && SetThreadDesktop(desktop),"create isolated material-test desktop");
+int main(int argc, char** argv) {
+    constexpr auto prefix = L"LumeMusicMaterial-";
+    if (argc == 1) return lume::test::RunOnPrivateDesktop(prefix);
+    Expect(argc == 2 && std::string_view(argv[1]) == "--private-test" &&
+           !lume::test::PrivateDesktopName(prefix).empty(), "bind music test to private desktop");
     Expect(SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)),"initialize test apartment");
     std::cout << "isolated desktop and apartment ready" << std::endl;
     {
@@ -131,7 +132,6 @@ int main() {
     }
     std::cout << "controls destroyed; uninitializing apartment" << std::endl;
     CoUninitialize();
-    std::cout << "apartment released; restoring thread desktop" << std::endl;
-    Expect(SetThreadDesktop(original) && CloseDesktop(desktop),"release the isolated test desktop");
+    // The shared display worker retires at process exit. Its desktop is closed by the parent.
     std::cout << "PASS real music material intent, deferred application and standalone fallback\n";
 }

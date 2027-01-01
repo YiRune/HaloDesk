@@ -280,7 +280,28 @@ bool HasAntigravityData(const Json& rl) noexcept {
     return buckIt != rl.end() && buckIt->is_array() && !buckIt->empty();
 }
 
-std::wstring ReadNestedEmail(const Json& root, std::initializer_list<const char*> path) {
+bool NormalizeJsonPayload(std::string_view& json) noexcept {
+    if (json.empty() || json.size() > MaxUsageBytes) return false;
+    if (json.size() >= 3 &&
+        static_cast<unsigned char>(json[0]) == 0xEFu &&
+        static_cast<unsigned char>(json[1]) == 0xBBu &&
+        static_cast<unsigned char>(json[2]) == 0xBFu) {
+        json.remove_prefix(3);
+    }
+    if (json.empty() || json.find('\0') != std::string_view::npos) return false;
+    return true;
+}
+
+std::string LowerAscii(std::string_view text) {
+    text = TrimAscii(text);
+    std::string out(text);
+    for (char& ch : out) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    return out;
+}
+
+std::string ReadNestedString(const Json& root, std::initializer_list<const char*> path) {
     const Json* cur = &root;
     for (const char* key : path) {
         if (!cur->is_object()) return {};
@@ -288,8 +309,11 @@ std::wstring ReadNestedEmail(const Json& root, std::initializer_list<const char*
         if (it == cur->end()) return {};
         cur = &(*it);
     }
-    if (!cur->is_string()) return {};
-    return ShortAccountLabel(cur->get<std::string>());
+    return cur->is_string() ? cur->get<std::string>() : std::string{};
+}
+
+std::wstring ReadNestedEmail(const Json& root, std::initializer_list<const char*> path) {
+    return ShortAccountLabel(ReadNestedString(root, path));
 }
 
 void AppendOrcaSummaryWindow(std::vector<UsageWindow>& windows,
@@ -318,7 +342,7 @@ void AppendOrcaSummaryWindow(std::vector<UsageWindow>& windows,
     windows.push_back(std::move(entry));
 }
 
-void AppendOrcaAccountRateLimits(std::vector<UsageWindow>& windows,
+bool AppendOrcaAccountRateLimits(std::vector<UsageWindow>& windows,
                                   const std::wstring& provider,
                                   const std::wstring& account,
                                   bool activeAccount,
@@ -327,15 +351,16 @@ void AppendOrcaAccountRateLimits(std::vector<UsageWindow>& windows,
                                   bool includeBuckets) {
     constexpr std::int64_t kDefaultSessionSeconds = 300 * 60;
     constexpr std::int64_t kDefaultWeeklySeconds = 10080 * 60;
+    const std::size_t before = windows.size();
 
     AppendOrcaSummaryWindow(windows, provider, account, activeAccount, seen, rl,
                             "session", kDefaultSessionSeconds);
     AppendOrcaSummaryWindow(windows, provider, account, activeAccount, seen, rl,
                             "weekly", kDefaultWeeklySeconds);
 
-    if (!includeBuckets) return;
+    if (!includeBuckets) return windows.size() > before;
     const auto bucketsIt = rl.find("buckets");
-    if (bucketsIt == rl.end() || !bucketsIt->is_array()) return;
+    if (bucketsIt == rl.end() || !bucketsIt->is_array()) return windows.size() > before;
 
     for (const auto& bucket : *bucketsIt) {
         if (windows.size() >= kMaxWindows) break;
@@ -363,13 +388,14 @@ void AppendOrcaAccountRateLimits(std::vector<UsageWindow>& windows,
         entry.isDetail = true;
         windows.push_back(std::move(entry));
     }
+    return windows.size() > before;
 }
 
 }  // namespace
 
 std::vector<UsageWindow> ParseAntigravityUsage(std::string_view json, std::int64_t seen) {
     std::vector<UsageWindow> details;
-    if (json.empty() || json.size() > MaxUsageBytes) return details;
+    if (!NormalizeJsonPayload(json)) return details;
 
     const Json root = Json::parse(json.begin(), json.end(), nullptr, false);
     if (!root.is_object()) return details;
@@ -496,7 +522,7 @@ std::vector<UsageWindow> ParseAntigravityUsage(std::string_view json, std::int64
 
 std::vector<UsageWindow> ParseOrcaAccountsUsage(std::string_view json, std::int64_t seen) {
     std::vector<UsageWindow> windows;
-    if (json.empty() || json.size() > MaxUsageBytes) return windows;
+    if (!NormalizeJsonPayload(json)) return windows;
 
     const Json root = Json::parse(json.begin(), json.end(), nullptr, false);
     if (!root.is_object()) return windows;
@@ -512,7 +538,9 @@ std::vector<UsageWindow> ParseOrcaAccountsUsage(std::string_view json, std::int6
     if (rateLimitsIt == result.end() || !rateLimitsIt->is_object()) return windows;
     const Json& rateLimits = *rateLimitsIt;
 
-    // 1. Antigravity multi-account (preferred) or single-account fallback.
+    // 1. Antigravity multi-account (preferred) with single-account fallback when
+    // no account entry yields usable windows.
+    bool appendedAntigravity = false;
     const auto agAccountsIt = rateLimits.find("antigravityAccounts");
     if (agAccountsIt != rateLimits.end() && agAccountsIt->is_array() && !agAccountsIt->empty()) {
         struct EntryRef {
@@ -532,29 +560,45 @@ std::vector<UsageWindow> ParseOrcaAccountsUsage(std::string_view json, std::int6
             return a.active && !b.active;
         });
 
+        std::vector<std::string> seenAgAccounts;
         for (const auto& ref : ordered) {
             if (windows.size() >= kMaxWindows) break;
             const auto rlIt = ref.entry->find("rateLimits");
             if (rlIt == ref.entry->end() || !HasAntigravityData(*rlIt)) continue;
-            std::wstring account = ReadNestedEmail(*ref.entry, {"email"});
-            if (account.empty()) {
-                account = ReadNestedEmail(*rlIt, {"usageMetadata", "account", "email"});
+            std::string rawEmail = ReadNestedString(*ref.entry, {"email"});
+            if (rawEmail.empty()) rawEmail = ReadNestedString(*rlIt, {"usageMetadata", "account", "email"});
+            std::string identity = LowerAscii(rawEmail);
+            if (identity.empty()) identity = LowerAscii(ReadNestedString(*ref.entry, {"accountId"}));
+            if (identity.empty()) identity = LowerAscii(ReadNestedString(*rlIt, {"usageMetadata", "account", "id"}));
+            if (!identity.empty() &&
+                std::find(seenAgAccounts.begin(), seenAgAccounts.end(), identity) != seenAgAccounts.end()) {
+                continue;
             }
-            AppendOrcaAccountRateLimits(windows, L"Antigravity", account, ref.active, seen, *rlIt, true);
+            if (AppendOrcaAccountRateLimits(windows, L"Antigravity", ShortAccountLabel(rawEmail),
+                                            ref.active, seen, *rlIt, true)) {
+                appendedAntigravity = true;
+                if (!identity.empty()) seenAgAccounts.push_back(std::move(identity));
+            }
         }
-    } else {
+    }
+    if (!appendedAntigravity) {
         const auto agIt = rateLimits.find("antigravity");
-        if (agIt != rateLimits.end() && HasOkStatus(*agIt)) {
+        if (agIt != rateLimits.end() && HasAntigravityData(*agIt)) {
             const std::wstring account = ReadNestedEmail(*agIt, {"usageMetadata", "account", "email"});
             AppendOrcaAccountRateLimits(windows, L"Antigravity", account, true, seen, *agIt, true);
         }
     }
 
-    // 2. Codex (primary + inactive accounts).
+    // 2. Codex (primary + inactive accounts, deduplicated by email).
+    std::vector<std::string> seenCodexAccounts;
     const auto codexIt = rateLimits.find("codex");
     if (codexIt != rateLimits.end() && HasOkStatus(*codexIt)) {
-        const std::wstring account = ReadNestedEmail(result, {"codex", "systemDefault", "email"});
-        AppendOrcaAccountRateLimits(windows, L"Codex", account, true, seen, *codexIt, false);
+        const std::string rawEmail = ReadNestedString(result, {"codex", "systemDefault", "email"});
+        const std::string identity = LowerAscii(rawEmail);
+        if (AppendOrcaAccountRateLimits(windows, L"Codex", ShortAccountLabel(rawEmail),
+                                        true, seen, *codexIt, false) && !identity.empty()) {
+            seenCodexAccounts.push_back(identity);
+        }
     }
     const auto inactiveCodexIt = rateLimits.find("inactiveCodexAccounts");
     if (inactiveCodexIt != rateLimits.end() && inactiveCodexIt->is_array()) {
@@ -563,12 +607,21 @@ std::vector<UsageWindow> ParseOrcaAccountsUsage(std::string_view json, std::int6
             if (!item.is_object()) continue;
             const auto rlIt = item.find("rateLimits");
             if (rlIt == item.end() || !HasOkStatus(*rlIt)) continue;
-            const std::wstring account = ReadNestedEmail(item, {"email"});
-            AppendOrcaAccountRateLimits(windows, L"Codex", account, false, seen, *rlIt, false);
+            const std::string rawEmail = ReadNestedString(item, {"email"});
+            const std::string identity = LowerAscii(rawEmail);
+            if (!identity.empty() &&
+                std::find(seenCodexAccounts.begin(), seenCodexAccounts.end(), identity) != seenCodexAccounts.end()) {
+                continue;
+            }
+            if (AppendOrcaAccountRateLimits(windows, L"Codex", ShortAccountLabel(rawEmail),
+                                            false, seen, *rlIt, false) && !identity.empty()) {
+                seenCodexAccounts.push_back(identity);
+            }
         }
     }
 
-    // 3. Claude (primary + inactive accounts).
+    // 3. Claude (primary + inactive accounts, deduplicated by email).
+    std::vector<std::string> seenClaudeAccounts;
     const auto claudeIt = rateLimits.find("claude");
     if (claudeIt != rateLimits.end() && HasOkStatus(*claudeIt)) {
         AppendOrcaAccountRateLimits(windows, L"Claude", {}, true, seen, *claudeIt, false);
@@ -580,8 +633,16 @@ std::vector<UsageWindow> ParseOrcaAccountsUsage(std::string_view json, std::int6
             if (!item.is_object()) continue;
             const auto rlIt = item.find("rateLimits");
             if (rlIt == item.end() || !HasOkStatus(*rlIt)) continue;
-            const std::wstring account = ReadNestedEmail(item, {"email"});
-            AppendOrcaAccountRateLimits(windows, L"Claude", account, false, seen, *rlIt, false);
+            const std::string rawEmail = ReadNestedString(item, {"email"});
+            const std::string identity = LowerAscii(rawEmail);
+            if (!identity.empty() &&
+                std::find(seenClaudeAccounts.begin(), seenClaudeAccounts.end(), identity) != seenClaudeAccounts.end()) {
+                continue;
+            }
+            if (AppendOrcaAccountRateLimits(windows, L"Claude", ShortAccountLabel(rawEmail),
+                                            false, seen, *rlIt, false) && !identity.empty()) {
+                seenClaudeAccounts.push_back(identity);
+            }
         }
     }
 

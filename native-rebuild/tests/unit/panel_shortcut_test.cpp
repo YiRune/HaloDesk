@@ -1,4 +1,5 @@
 #include "apps/shell/dock_ime_target.h"
+#include "apps/shell/dock_shortcut_policy.h"
 #include "platform/windows/control_center/panel_shortcut_machine.h"
 #include "platform/windows/dock/shortcut_batch.h"
 
@@ -48,6 +49,58 @@ bool SwallowOnly(const ShortcutVerdict& v) {
 
 bool MaskOnly(const ShortcutVerdict& v) {
     return !v.swallow && v.maskWinRelease && !v.triggerQuick && !v.triggerStart;
+}
+
+void TestGameSwitch() {
+    using lume::shell::DockWinAction;
+    using lume::shell::SelectDockShortcuts;
+    for (bool smooth : {true, false}) for (bool native : {true, false}) {
+        const auto desktop = SelectDockShortcuts(true, false, false, false, false, native, smooth);
+        Expect(desktop.quickPanel == !native &&
+               desktop.win == (smooth ? DockWinAction::SmoothStart : DockWinAction::Windows),
+               "desktop shortcuts keep both independent settings");
+        const auto power = SelectDockShortcuts(true, false, true, false, false, native, smooth);
+        Expect(!power.quickPanel && power.win == DockWinAction::Windows,
+               "power / remote / grace pause cannot masquerade as a game");
+        for (bool paused : {false, true}) {
+            const auto game = SelectDockShortcuts(true, false, paused, true, false, native, smooth);
+            Expect(!game.quickPanel && game.win == DockWinAction::ToggleDock, "same game route before and after reveal");
+            for (auto route : {SelectDockShortcuts(false, false, paused, true, false, native, smooth),
+                               SelectDockShortcuts(true, true, paused, true, false, native, smooth),
+                               SelectDockShortcuts(true, false, paused, true, true, native, smooth)}) {
+                Expect(!route.quickPanel && route.win == DockWinAction::Windows,
+                       "off, verification and shortcut capture never install game shortcuts");
+            }
+        }
+    }
+    for (auto side : {kLWin, kRWin}) {
+        PanelShortcutMachine machine;
+        for (const auto key : {kA, 0x44u, 0x47u, kE, kL, kSpace, 0x09u}) {
+            machine.Step(side, true, kNoMod, kStartOnly);
+            Expect(IsEmpty(machine.Step(key, true, kWinHeld, kStartOnly)) &&
+                   IsEmpty(machine.Step(key, false, kWinHeld, kStartOnly)) &&
+                   IsEmpty(machine.Step(side, false, kNoMod, kStartOnly)),
+                   "game Win chords neither open Dock nor steal Win+A/D/G/E/L/Space/Tab");
+        }
+        machine.Step(side, true, kNoMod, kBoth);
+        Expect(IsEmpty(machine.Step(side, true, kWinHeld, kStartOnly)), "Win auto-repeat during a mode change");
+        Expect(machine.Step(side, false, kNoMod, kStartOnly).triggerStart &&
+               IsEmpty(machine.Step(side, false, kNoMod, kStartOnly)), "honor the current route exactly once");
+        machine.Step(side, true, kNoMod, kBoth);
+        Expect(machine.Step(kA, true, kWinHeld, kBoth).triggerQuick, "begin Win+A before game entry");
+        Expect(MaskOnly(machine.Step(side, false, kNoMod, kStartOnly)) &&
+               SwallowOnly(machine.Step(kA, false, kNoMod, kStartOnly)), "keep paired release through game switch");
+        machine.Step(kA, true, kNoMod, kBoth);
+        Expect(IsEmpty(machine.Step(kA, false, kNoMod, kStartOnly)), "held plain A release continues to the game");
+        for (unsigned press = 0; press != 8; ++press) {
+            machine.Step(side, true, kNoMod, kStartOnly);
+            Expect(machine.Step(side, false, kNoMod, kStartOnly).triggerStart,
+                   "mode changes leave no stuck A state and rapid taps remain separate");
+        }
+        machine.Step(side, true, kNoMod, kStartOnly);
+        machine.OnMouseActivity();
+        Expect(IsEmpty(machine.Step(side, false, kNoMod, kBoth)), "mouse chord cannot reopen Start on return");
+    }
 }
 
 void TestStartToggle() {
@@ -456,6 +509,7 @@ void TestDeferredReplayAndLostRelease() {
 }  // namespace
 
 int main() {
+    TestGameSwitch();
     TestStartToggle();
     TestBareWinTap();
     TestWinA();

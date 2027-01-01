@@ -7,7 +7,8 @@
 #include "platform/windows/clock_runtime.h"
 #include "platform/windows/local_settings_file_store.h"
 #include "platform/windows/lume_window_ids.h"
-#include "platform/windows/widget_ui/resource.h"
+#include "platform/windows/widget_ui/LumeWidgetColorPicker.h"
+#include "platform/windows/widget_ui/LumeWidgetPositionEditor.h"
 #include <windows.h>
 #include <algorithm>
 #include <cmath>
@@ -78,7 +79,6 @@ struct PopupDriver {
     bool position=false;
     bool accept=true;
     bool cancelMenu=false;
-    bool scrollSizeToEnd=false;
     ColorInput colorInput=ColorInput::Hex;
     int stage=0;
     HWND root=nullptr;
@@ -86,32 +86,18 @@ struct PopupDriver {
     ULONGLONG deadline=GetTickCount64()+5000;
     bool completed=false;
     bool timedOut=false;
-    UINT command=0;
-    bool submenuPending=false;
     bool selectionPosted=false;
     bool editorActionPosted=false;
-    UINT rootMovesRemaining=0;
-    UINT childMovesRemaining=0;
 };
 PopupDriver* activePopup=nullptr;
-UINT PopupCommand(const PopupDriver& popup) {
-    if(popup.rootRow==0)return 15u+static_cast<UINT>(popup.childRow);
-    if(popup.rootRow==1)return popup.scrollSizeToEnd?IDM_LUME_WIDGET_SIZE_FIRST+25:IDM_LUME_WIDGET_SIZE_FIRST+static_cast<UINT>(popup.childRow);
-    if(popup.rootRow==2)return popup.childRow==3?IDM_LUME_WIDGET_CENTER:
-        popup.childRow==4?IDM_LUME_WIDGET_CENTER_HORIZONTAL:IDM_LUME_WIDGET_POSITION;
-    if(popup.rootRow==4)return IDM_LUME_WIDGET_COLOR;
-    if(popup.rootRow==5)return 11;
-    if(popup.rootRow==6)return IDM_LUME_WIDGET_LOCK;
-    if(popup.rootRow==8)return IDM_CLOSESKIN;
-    return 0;
-}
-UINT RootIndex(const PopupDriver& popup) {
-    // HOME selects the first action; DOWN skips separators in the real menu.
-    switch(popup.rootRow){case 0:return 0;case 1:return 2;case 2:return 3;case 4:return 4;case 5:return 5;case 6:return 6;case 8:return 7;default:return 99;}
-}
-UINT ChildIndex(const PopupDriver& popup) {
-    if(popup.rootRow==2)return popup.childRow==3?2:popup.childRow==4?3:static_cast<UINT>(popup.childRow);
-    return popup.scrollSizeToEnd?25:static_cast<UINT>(popup.childRow);
+// HOME selects New Clock. DOWN skips separators and visits style, material,
+// settings, lock, and close. The legacy size and position submenus are gone.
+enum ClockRow { StyleRow=1, SettingsRow=3, LockRow=4, CloseRow=5 };
+// Navigate synchronously while the popup holds capture. Delaying each DOWN
+// to a different tick allows a real WM_MOUSELEAVE to clear the hovered row.
+void SelectMenuRow(HWND popup,int row) {
+    SendMessageW(popup,WM_KEYDOWN,VK_HOME,0);
+    for(int i=0;i<row;++i)SendMessageW(popup,WM_KEYDOWN,VK_DOWN,0);
 }
 void CALLBACK DrivePopup(HWND,UINT,UINT_PTR timer,DWORD) {
     if(!activePopup)return;
@@ -124,22 +110,24 @@ void CALLBACK DrivePopup(HWND,UINT,UINT_PTR timer,DWORD) {
         return;
     }
     if(p.stage==0) {
-        p.root=OwnWindow(window_ids::WidgetMenuClass,Clock());if(!p.root||!IsWindowVisible(p.root))return;p.stage=1;
-        if(p.cancelMenu){PostMenuKey(p.root,VK_ESCAPE);p.selectionPosted=true;p.stage=4;return;}
-        p.command=PopupCommand(p);if(!p.command||RootIndex(p)==99){
-            p.timedOut=true;KillTimer(nullptr,timer);CloseMenus(Clock());return;}
-        p.rootMovesRemaining=RootIndex(p);p.submenuPending=p.rootRow==0||p.rootRow==1||p.rootRow==2;
-        PostMenuKey(p.root,VK_HOME);p.selectionPosted=true;return;
-    } else if(p.stage==1) {
-        if(p.rootMovesRemaining){PostMenuKey(p.root,VK_DOWN);--p.rootMovesRemaining;return;}
-        if(p.submenuPending){PostMenuKey(p.root,VK_RIGHT);p.stage=2;return;}
-        PostMenuKey(p.root,VK_RETURN);p.stage=(p.color||p.position)?3:4;return;
-    } else if(p.stage==2 && p.submenuPending) {
-        p.child=OwnWindow(window_ids::WidgetMenuClass,p.root);if(!p.child||!IsWindowVisible(p.child))return;
-        p.childMovesRemaining=ChildIndex(p);PostMenuKey(p.child,VK_HOME);p.stage=5;return;
-    } else if(p.stage==5 && p.submenuPending) {
-        if(p.childMovesRemaining){PostMenuKey(p.child,VK_DOWN);--p.childMovesRemaining;return;}
-        PostMenuKey(p.child,VK_RETURN);p.submenuPending=false;p.stage=(p.color||p.position)?3:4;return;
+        p.root=OwnWindow(window_ids::WidgetMenuClass,Clock());
+        if(!p.root||!IsWindowVisible(p.root)||GetCapture()!=p.root)return;
+        p.selectionPosted=true;
+        if(p.cancelMenu){p.stage=4;PostMenuKey(p.root,VK_ESCAPE);return;}
+        SelectMenuRow(p.root,p.rootRow);
+        if(p.rootRow==StyleRow) {
+            // Opening a submenu enters another message loop. Do not nest it
+            // inside this timer while selecting the parent row.
+            p.stage=2;PostMenuKey(p.root,VK_RIGHT);
+        } else {
+            p.stage=4;SendMessageW(p.root,WM_KEYDOWN,VK_RETURN,0);
+        }
+        return;
+    } else if(p.stage==2) {
+        p.child=OwnWindow(window_ids::WidgetMenuClass,p.root);
+        if(!p.child||!IsWindowVisible(p.child)||GetCapture()!=p.child)return;
+        SelectMenuRow(p.child,p.childRow);
+        p.stage=4;SendMessageW(p.child,WM_KEYDOWN,VK_RETURN,0);return;
     } else if(p.stage==3 && (p.color || p.position)) {
         HWND editor=OwnWindow(p.color?L"LumeWidgetColorPickerWindow":L"LumeWidgetPositionEditorWindow",Clock());
         if(!editor)return;
@@ -179,13 +167,36 @@ void CALLBACK DrivePopup(HWND,UINT,UINT_PTR timer,DWORD) {
         p.completed=true;KillTimer(nullptr,timer);
     }
 }
-void Menu(PopupDriver action) {
+void Menu(PopupDriver action,clock::ClockController* controller=nullptr) {
     Check(Clock()!=nullptr,"clock must exist before menu");
-    action.command=PopupCommand(action);action.deadline=GetTickCount64()+5000;
+    action.deadline=GetTickCount64()+5000;
     activePopup=&action;
     const auto timer=SetTimer(nullptr,0,25,DrivePopup);
     Check(timer!=0,"create bounded popup driver");
-    PostMessageW(Clock(),WM_CONTEXTMENU,0,MAKELPARAM(80,80));
+    if(action.color||action.position) {
+        // Exercise the actual modal controls separately now that their old
+        // menu commands are no longer reachable through the clock's menu.
+        Check(controller!=nullptr,"clock controller supplied for editor");
+        const auto profile=controller->Snapshot().Active();
+        action.stage=3;
+        clock::Action change{};
+        bool accepted=false;
+        if(action.color) {
+            LumeWidgetColor color{static_cast<BYTE>((profile.color>>16)&255),static_cast<BYTE>((profile.color>>8)&255),
+                                  static_cast<BYTE>(profile.color&255),static_cast<BYTE>(profile.alpha)};
+            accepted=LumeWidgetColorPicker::Show(Clock(),color);
+            change={clock::ActionType::Color,(color.red<<16)|(color.green<<8)|color.blue,color.alpha};
+        } else {
+            int x=profile.x,y=profile.y;
+            accepted=LumeWidgetPositionEditor::Show(Clock(),x,y);
+            change={clock::ActionType::Position,x,y};
+        }
+        Check(accepted==action.accept,"editor returns the requested accept/cancel result");
+        if(accepted)Check(controller->Handle(change),"persist confirmed clock edit");
+    } else {
+        Check(action.rootRow>0&&(action.rootRow!=StyleRow||action.childRow>=0||action.cancelMenu),"valid menu command");
+        PostMessageW(Clock(),WM_CONTEXTMENU,0,MAKELPARAM(80,80));
+    }
     const auto deadline=GetTickCount64()+5500;
     while(!action.completed&&!action.timedOut&&GetTickCount64()<deadline){MSG message{};
         if(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){if(message.message==WM_QUIT){PostQuitMessage(static_cast<int>(message.wParam));break;}
@@ -195,7 +206,7 @@ void Menu(PopupDriver action) {
     if(action.timedOut || !action.completed)
         std::cerr<<"popup failure: root="<<action.rootRow<<" child="<<action.childRow
                  <<" color="<<action.color<<" position="<<action.position<<" stage="<<action.stage
-                 <<" remaining="<<action.childMovesRemaining<<" command="<<action.command<<'\n';
+                 <<" capture="<<GetCapture()<<" rootWindow="<<action.root<<" childWindow="<<action.child<<'\n';
     Check(!action.timedOut && action.completed,"real menu/editor sequence completed before deadline");
     Check(NativeMenus(Clock()).empty()&&!OwnWindow(L"LumeWidgetColorPickerWindow")&&
           !OwnWindow(L"LumeWidgetPositionEditorWindow"),"menu and editors release their windows");
@@ -308,58 +319,61 @@ void Run(bool resetOnly) {
     int styleRow=0;  // Retired styles have no menu row.
     for(int style=0;style<static_cast<int>(clock::kStyleCount);++style) {
         if(clock::Retired(static_cast<clock::Style>(style)))continue;
-        Menu({0,styleRow++});
+        Menu({StyleRow,styleRow++});
         Check(controller.Snapshot().style==clock::StyleName(static_cast<clock::Style>(style)),"menu changes actual clock style");
         const int beforeCancel=saves;const auto before=Encoded(preferences,controller.Snapshot());
-        PopupDriver cancel{0};cancel.cancelMenu=true;Menu(cancel);
-        PopupDriver color{4};color.color=true;color.accept=false;Menu(color);
-        PopupDriver position{2,0};position.position=true;position.accept=false;Menu(position);
+        PopupDriver cancel{StyleRow};cancel.cancelMenu=true;Menu(cancel);
+        PopupDriver color{-1};color.color=true;color.accept=false;Menu(color,&controller);
+        PopupDriver position{-1};position.position=true;position.accept=false;Menu(position,&controller);
         Check(saves==beforeCancel&&Encoded(preferences,controller.Snapshot())==before,"menu/color/position cancellation performs no save");
         const auto initialColor=controller.Snapshot().Active().color;
-        color.accept=true;color.colorInput=ColorInput::AlphaOnly;Menu(color);
+        color.accept=true;color.colorInput=ColorInput::AlphaOnly;Menu(color,&controller);
         Check(controller.Snapshot().Active().color==initialColor&&controller.Snapshot().Active().alpha==64,"alpha-only input preserves the initial color");
         color.colorInput=ColorInput::Hex;
-        color.accept=true;Menu(color);
+        color.accept=true;Menu(color,&controller);
         Check(controller.Snapshot().Active().color==0x1267AB&&controller.Snapshot().Active().alpha==128&&controller.Snapshot().Active().customColor,"HEX then alpha input preserves both values in persisted clock state");
-        color.colorInput=ColorInput::Rgb;Menu(color);
+        color.colorInput=ColorInput::Rgb;Menu(color,&controller);
         Check(controller.Snapshot().Active().color==0x2D59AA&&controller.Snapshot().Active().alpha==96,"RGB then alpha input preserves both values");
-        color.colorInput=ColorInput::HexAlphaSlider;Menu(color);
+        color.colorInput=ColorInput::HexAlphaSlider;Menu(color,&controller);
         Check(controller.Snapshot().Active().color==0x1267AB&&std::abs(controller.Snapshot().Active().alpha-128)<=1,"alpha slider preserves pending HEX input");
-        color.colorInput=ColorInput::RgbAlphaSlider;Menu(color);
+        color.colorInput=ColorInput::RgbAlphaSlider;Menu(color,&controller);
         Check(controller.Snapshot().Active().color==0x2D59AA&&std::abs(controller.Snapshot().Active().alpha-191)<=1,"alpha slider preserves pending RGB input");
-        position.accept=true;Menu(position);
+        position.accept=true;Menu(position,&controller);
         Check(controller.Snapshot().Active().x==420&&controller.Snapshot().Active().y==260,"coordinate confirmation reaches persisted state");
-        Menu({1,0});Check(controller.Snapshot().Active().scale==50,"size submenu lower bound 50 percent");
-        PopupDriver largest{1,0};largest.scrollSizeToEnd=true;Menu(largest);
-        Check(controller.Snapshot().Active().scale==300,"scroll size submenu upper bound 300 percent");
+        Check(controller.Handle({clock::ActionType::Scale,50})&&controller.Snapshot().Active().scale==50,"scale lower bound 50 percent");
+        Check(controller.Handle({clock::ActionType::Scale,300})&&controller.Snapshot().Active().scale==300,"scale upper bound 300 percent");
         Check(controller.Handle({clock::ActionType::Scale,100}),"return to 100 percent for drag checks");
-        Menu({6});Check(controller.Snapshot().Active().locked,"menu locks clock");
-        SendMessageW(Clock(),WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(10,10));
+        // A corner press now starts resize. Drag from the client interior on every style and DPI.
+        RECT dragArea{};
+        Check(GetClientRect(Clock(),&dragArea)!=FALSE,"query clock drag area");
+        const auto dragPoint=MAKELPARAM(dragArea.right/2,dragArea.bottom/2);
+        Menu({LockRow});Check(controller.Snapshot().Active().locked,"menu locks clock");
+        SendMessageW(Clock(),WM_LBUTTONDOWN,MK_LBUTTON,dragPoint);
         Check(GetCapture()!=Clock(),"locked clock refuses drag capture");
-        Menu(position);Check(controller.Snapshot().Active().x==420,"locked clock still accepts coordinate editor");
-        Menu({6});Check(!controller.Snapshot().Active().locked,"menu unlocks clock");
+        Menu(position,&controller);Check(controller.Snapshot().Active().x==420,"locked clock still accepts coordinate editor");
+        Menu({LockRow});Check(!controller.Snapshot().Active().locked,"menu unlocks clock");
         const int beforeDrag=saves;
-        SendMessageW(Clock(),WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(10,10));
+        SendMessageW(Clock(),WM_LBUTTONDOWN,MK_LBUTTON,dragPoint);
         Check(GetCapture()==Clock(),"unlocked clock captures drag");
-        SendMessageW(Clock(),WM_LBUTTONUP,0,MAKELPARAM(10,10));
+        SendMessageW(Clock(),WM_LBUTTONUP,0,dragPoint);
         Check(saves==beforeDrag+1&&GetCapture()==nullptr,"drag release persists once and releases capture");
         const int beforeAbortedDrag=saves;
-        SendMessageW(Clock(),WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(10,10));ReleaseCapture();
+        SendMessageW(Clock(),WM_LBUTTONDOWN,MK_LBUTTON,dragPoint);ReleaseCapture();
         Check(saves==beforeAbortedDrag,"lost capture cancels drag without persisting");
-        Menu({2,3});
+        Check(controller.Handle({clock::ActionType::Center}),"center from settings");
         RECT bounds{};GetWindowRect(Clock(),&bounds);MONITORINFO monitor{};monitor.cbSize=sizeof(monitor);
         GetMonitorInfoW(MonitorFromWindow(Clock(),MONITOR_DEFAULTTONEAREST),&monitor);
         Check(std::abs((bounds.left+bounds.right)-(monitor.rcWork.left+monitor.rcWork.right))<=2&&
               std::abs((bounds.top+bounds.bottom)-(monitor.rcWork.top+monitor.rcWork.bottom))<=2,"center command centers visible native bounds");
-        position.accept=true;Menu(position);GetWindowRect(Clock(),&bounds);
+        position.accept=true;Menu(position,&controller);GetWindowRect(Clock(),&bounds);
         const LONG topBeforeHorizontalCenter=bounds.top;
         const int yBeforeHorizontalCenter=controller.Snapshot().Active().y;
-        Menu({2,4});GetWindowRect(Clock(),&bounds);
+        Check(controller.Handle({clock::ActionType::CenterHorizontal}),"center horizontally from settings");GetWindowRect(Clock(),&bounds);
         GetMonitorInfoW(MonitorFromWindow(Clock(),MONITOR_DEFAULTTONEAREST),&monitor);
         Check(std::abs((bounds.left+bounds.right)-(monitor.rcWork.left+monitor.rcWork.right))<=2&&
               bounds.top==topBeforeHorizontalCenter&&controller.Snapshot().Active().y==yBeforeHorizontalCenter,
               "horizontal center preserves vertical position and centers visible native bounds");
-        Menu({5});Check(openSettings==styleRow,"open settings routed once without closing clock");
+        Menu({SettingsRow});Check(openSettings==styleRow,"open settings routed once without closing clock");
         Check(ui::ClockPageState(controller).find(L"\"running\":true")!=std::wstring::npos,"page snapshot reflects running native state");
         std::cout<<"PASS style "<<clock::StyleName(static_cast<clock::Style>(style))<<": menus, cancel/confirm, scale bounds, locks, drag lifecycle, center, settings route\n";
     }
@@ -373,7 +387,7 @@ void Run(bool resetOnly) {
     preferences=store.Load(path.string());
     clock::ClockController restored(preferences.clock,restoredRuntime,saveClock);active=&restored;
     Check(restored.Restore()&&restored.Running(),"restore parent after child restart check");
-    Menu({8});
+    Menu({CloseRow});
     Check(!restored.Running()&&!restored.Snapshot().enabled&&!store.Load(path.string()).clock.enabled,"menu close synchronizes runtime, state and persisted file");
     Check(ui::ClockPageState(restored).find(L"\"enabled\":false")!=std::wstring::npos,"closed component is disabled in page snapshot");
     Check(callbackOk,"close action accepted");restored.Shutdown();Check(!Clock(),"final native resources released");

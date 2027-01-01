@@ -3,6 +3,8 @@
 #include <iptypes.h>
 #include "apps/shell/dock_session.h"
 #include "apps/shell/dock_ime_target.h"
+#include "apps/shell/dock_refresh_policy.h"
+#include "apps/shell/dock_telemetry_demand.h"
 #include "core/dock/dock_launch.h"
 #include "platform/windows/dock/dock_foreground.h"
 #include "platform/windows/control_center/system_controls.h"
@@ -61,6 +63,7 @@
 namespace lume::shell::dock_session_internal {
 inline constexpr UINT OpenControlCenter = WM_APP + 0x7bd;
 inline constexpr UINT OpenSmoothStart = WM_APP + 0x7be, PanelFeedReady = WM_APP + 0x7bf;
+inline constexpr UINT ToggleGameDock = WM_APP + 0x7c0;
 inline constexpr UINT IconsUpdated = WM_APP + 0x7b1, SummonedDockDismissed = WM_APP + 0x7b6;
 inline constexpr UINT EdgeSummonRequested = WM_APP + 0x7b7, EdgeSummonCancelled = WM_APP + 0x7b8;
 inline constexpr UINT SystemNotificationsUpdated = WM_APP + 0x7ba, TelemetryUpdated = WM_APP + 0x7bb;
@@ -116,6 +119,7 @@ struct DockSession::Impl {
     }
     std::vector<std::string> targets;
     dock::PendingDockLaunch pendingLaunch;
+    void OpenPinnedTarget(const dock::Item& item, const std::string& target, bool middle);
     std::set<std::string> trayPrograms;
     bool runningRefreshQueued = false;
     std::map<std::string, std::string> startDockPins;
@@ -123,9 +127,17 @@ struct DockSession::Impl {
     std::string load = "fresh", error;
     std::string lumePath;
     std::string collectionId;
+    std::uint64_t categoryEditorGeneration = 0;
+    std::string categoryEditorId;
+    std::map<std::string, std::string> categoryEditorPaths;
     std::string popupId;
     std::string popupFolderPath;
     bool stopped = false, applying = false, ready = false, gameIdle = false;
+    // Policy suspension includes remote sessions, power saving and the
+    // post-game grace period. Only a real foreground match owns bare Win.
+    bool policyIdle = false;
+    HWND gameWindow = nullptr, interactionDock = nullptr;
+    DWORD gamePid = 0;
     bool keepAwake = false;
     bool doNotDisturb = false;
     std::function<void(bool)> onDoNotDisturbToggle;
@@ -139,7 +151,19 @@ struct DockSession::Impl {
     platform::windows::dock_sources::ImeStatus liveIme;
     bool liveImeReady = false;
     using RunningSnapshot = std::shared_ptr<const std::vector<dock::RunningApp>>;
-    RunningSnapshot cachedRunningApps;
+    RunningSnapshot cachedRunningApps, minimizeApps;
+    struct MinimizeClick {
+        std::size_t monitor = 0, item = 0;
+        ULONGLONG at = 0;
+        std::string identity;
+    } minimizeClick;
+    struct MinimizePulseTarget {
+        std::size_t slot = 0, item = 0;
+        std::string identity;
+        bool restore = false;
+        bool valid = false;
+    };
+    RECT MinimizeDestination(HWND source, MinimizePulseTarget* pulseTarget = nullptr) const;
     std::shared_ptr<std::atomic_bool> iconCallbackAlive = std::make_shared<std::atomic_bool>(true);
     struct PendingMenu {
         UINT_PTR token;
@@ -169,6 +193,7 @@ struct DockSession::Impl {
     platform::windows::dock_sources::LiveNetworkStatus liveNetwork;
     platform::windows::dock_sources::TrayAppPresence liveTrayPresence;
     bool liveTrayPresenceReady = false;
+    bool reloadIconLinks = false;
     bool liveLightTheme = false;
     bool volumeHudActive = false;
     platform::windows::control_center::SliderWheel volumeWheel;
@@ -180,6 +205,8 @@ struct DockSession::Impl {
         bool stop = false;
         bool paused = false;
         bool wakeNow = false;
+        bool wakeBattery = false;
+        bool windowEvents = false;
         bool wakeIme = false;
         bool wakeRunning = false;
         bool requestDesktop = false;
@@ -201,12 +228,11 @@ struct DockSession::Impl {
         platform::windows::dock_sources::ImeStatus ime;
         RunningSnapshot runningApps;
         bool lightTheme = false;
-        bool recycleBinEmpty = true;
-        bool recycleBinReady = false;
+        DockTelemetryDemand demand;
+        std::vector<std::wstring> changedRecycleIcons;
         bool ready = false;
         bool batteryChanged = false;
         bool trayChanged = false;
-        bool recycleBinChanged = false;
     };
     std::shared_ptr<TelemetryShared> telemetryState;
     std::thread telemetryThread;
@@ -296,9 +322,9 @@ struct DockSession::Impl {
     // --- dock_session.cpp ---
     static bool SameRunningApps(const std::vector<dock::RunningApp>& a, const std::vector<dock::RunningApp>& b);
     void StartTelemetryWorker();
+    void RefreshPowerStatus();
     void SyncTelemetryOptions(bool wake = false, bool crossedOtherWindow = false, bool wakeRunning = false);
     void StopTelemetryWorker();
-    void RefreshRecycleBinIcons();
     void PullTelemetrySnapshot();
     platform::windows::DockWindow& ActiveDock() const;
     platform::windows::DockWindowPorts Ports(std::size_t slot);
@@ -309,7 +335,7 @@ struct DockSession::Impl {
     int SelectedScreen(const std::vector<platform::windows::DisplayMonitor>& inventory) const;
     std::vector<platform::windows::DisplayMonitor> Targets() const;
     void StopDocks();
-    bool DragHover(POINT point);
+    bool DragHover(POINT point, bool shortcut = true);
     Impl(HINSTANCE i, DockSessionOptions o, Notify n, std::function<void()> manager, std::function<void()> settings,
          std::function<bool()> visible, settings::IFileStore* f);
     void EnsureDesktopPaths();
@@ -332,7 +358,10 @@ struct DockSession::Impl {
     void PopupEntryMenu(const dock::Entry& entry, POINT point);
     ~Impl();
     bool Runtime(const dock::Preferences& value);
-    void SetGameIdle(bool idle);
+    void SetGameIdle(bool idle, HWND foregroundGame);
+    void SyncGameIdle();
+    bool OwnsGameInteraction(HWND foreground) const;
+    void ToggleGameInteraction();
     void CancelRestore();
     static void CALLBACK RetryRestore(HWND, UINT, UINT_PTR timer, DWORD);
     void ScheduleRestore();
@@ -348,6 +377,7 @@ struct DockSession::Impl {
     bool Save(const dock::Preferences& value);
     static platform::windows::DockAppearance Look(const dock::Preferences& value);
     static void ResetLook(dock::Preferences& value);
+    std::optional<bool> WindowAnimations(std::optional<bool> request = {}) const;
     bool Running() const;
     std::wstring State(bool applied = false, bool saved = false) const;
     std::shared_ptr<const platform::windows::WidgetBitmap> DockArtwork(Artwork id);
@@ -405,6 +435,9 @@ struct DockSession::Impl {
     void DismissTrayNotice(std::uint64_t id);
     void ClearAllTrayAttention();
     void ObserveImeForeground(HWND announced = nullptr);
+    bool ClockVisible() const {
+        return prefs.showStatusCapsule && (prefs.showClock || dock::StatusDate(prefs));
+    }
     void UpdateTrayStatus();
     bool PruneAttention();
     void ClearAttentionForItem(const dock::Item& item);
@@ -453,7 +486,20 @@ struct DockSession::Impl {
     bool MoveIntoCollection(const dock::Entry& entry, const std::string& id);
     bool RemoveCollectionMember(const dock::Entry& entry);
     bool DropIntoCollection(const std::vector<std::string>& paths, const std::string& id);
-    bool DropPathsToLaunchpad(const std::vector<std::string>& paths);
+    bool DropPathsToLaunchpad(const std::vector<std::string>& paths, const std::string& category = {});
+    std::vector<dock::Entry> ApplicationEntries();
+    dock::Change SeedCategories(dock::Preferences& next);
+    std::vector<dock::Entry> CategoryEntries(const std::string& id);
+    std::wstring CategoryEditor(const std::string& id, bool saved);
+    std::wstring HandleCategory(const ui::DockCategoryCommand& command);
+    bool SaveCategories(dock::Preferences next, dock::Change change);
+    bool SetMembership(const std::string& path, const std::string& id, bool include);
+    void MembershipMenu(HWND owner, POINT point, const std::string& path);
+    std::string ExistingApp(const dock::Item& item);
+    UINT AppsCommand(const dock::Item& item);
+    bool RunAppsCommand(UINT command, const dock::Item& item, HWND owner, POINT point);
+    bool AddDockApp(const dock::Item& item, POINT screen, bool toIcon);
+    void ShowApp(const std::string& path);
     void Place(std::size_t index, std::size_t pinnedSlot, std::size_t lumePosition);
     bool DropPaths(const std::vector<std::string>& paths, std::size_t slot);
     void Arrange(std::vector<std::string> order);

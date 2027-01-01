@@ -37,9 +37,9 @@ void BalancedGames(){
     // The fullscreen bounds deliberately do not cover this other screen.
     const RECT secondDisplay{1000,0,2000,1000};
     simulated.fullscreen.push_back(secondDisplay);Refresh();
-    Check(balancedIdle && !IsWindowVisible(widget),"fullscreen pauses the other desktop");
+    Check(balancedIdle && !IsWindowVisible(widget) && policy.WinGame()==widget,"fullscreen pauses the other desktop");
     simulated.fullscreen.clear();now+=1500;Refresh();
-    Check(balancedIdle && !IsWindowVisible(widget),"short task switch keeps surfaces parked");
+    Check(balancedIdle && !IsWindowVisible(widget) && !policy.WinGame(),"short task switch keeps surfaces parked but releases game Win");
     now+=600;Refresh();
     Check(!balancedIdle && IsWindowVisible(widget),"return restores the desktop");
     simulated.foregroundBounds=secondDisplay;
@@ -52,10 +52,53 @@ void BalancedGames(){
     simulated.foreignForeground=true;
     wchar_t image[MAX_PATH]{};GetModuleFileNameW(nullptr,image,MAX_PATH);
     policy.Configure(true,{std::filesystem::path(image).u8string()});Refresh();
-    Check(balancedIdle,"explicit windowed game matches its foreground executable");
+    Check(balancedIdle && policy.WinGame()==widget,"explicit windowed game matches its foreground executable");
     policy.Configure(false,{std::filesystem::path(image).u8string()});Refresh();
-    Check(!balancedIdle && IsWindowVisible(widget),"turning off balanced mode restores immediately");
+    Check(!balancedIdle && IsWindowVisible(widget) && policy.WinGame()==widget,
+          "turning off balanced mode restores immediately without losing a configured game");
+    policy.Configure(false,{});Refresh();
+    Check(!balancedIdle && !policy.WinGame(),"unlisted windowed application keeps desktop Win");
+    policy.Configure(true,{});
+    simulated.fullscreen.push_back(secondDisplay);
+    ApplyForegroundProtection(simulated,false,QUNS_PRESENTATION_MODE);Refresh();
+    Check(balancedIdle && !policy.WinGame(),"presentation settings protect the desktop without redirecting Win");
+    policy.Configure(false,{});
+    ApplyForegroundProtection(simulated,false,QUNS_RUNNING_D3D_FULL_SCREEN);Refresh();
+    Check(!balancedIdle && policy.WinGame()==widget,"exclusive game input is independent of throttling");
+    simulated.foreignForeground=false;Refresh();
+    Check(!policy.WinGame(),"stale exclusive notification on a system surface never intercepts Win");
     Stop();contextReader={};DestroyWindow(widget);
+}
+void ExplicitDockPopups(){
+    using namespace window_layer;
+    const RECT box{20,20,260,185};
+    const HWND dock=Make(L"GameSessionDock", box), popup=Make(L"GameSessionPopup",box);
+    const HWND nested=Make(L"GameSessionNested",box), menu=Make(L"GameSessionMenu",box);
+    const HWND other=Make(L"GameSessionUnrelated",box);
+    Context simulated;
+    contextReader=[&]{return simulated;};
+    balancedPolicy=[](const Context&){return true;};
+    Start();
+    Check(Register(dock,Kind::Desktop) && Register(popup,Kind::Popup) && Register(nested,Kind::Popup,popup) &&
+          Register(menu,Kind::ExplicitTool,popup) && Register(other,Kind::Popup),"register isolated popup family");
+    BindDockPopup(popup,dock);
+    Check(!BeginDockInteraction(dock)&&!BelongsToDock(popup,dock)&&Suppressed(popup),
+          "uninvoked desktop windows cannot elevate a popup");
+    SetAboveApplications(dock,true);
+    Check(SetFullscreenBypass(dock,true),"explicit Dock pair accepts a bypass");
+    ShowWindow(dock,SW_SHOWNOACTIVATE);
+    Check(BeginDockInteraction(dock),"open one verified interaction root");
+    BindDockPopup(popup,dock);
+    ShowWindow(popup,SW_SHOWNOACTIVATE);
+    ShowWindow(nested,SW_SHOWNOACTIVATE);
+    Refresh();
+    Check(BelongsToDock(nested,dock)&&BelongsToDock(menu,dock)&&!Suppressed(nested)&&
+          Suppressed(other)&&!BelongsToDock(other,dock),"nested search/menu inherit, unrelated widgets stay parked");
+    DestroyWindow(dock);
+    Check(windows.at(popup).interactionDock==nullptr && !BelongsToDock(nested,dock) && Suppressed(popup),
+          "destroyed Dock revokes popup authorization before a reused handle can inherit it");
+    Stop();contextReader={};
+    for (auto hwnd : {other,menu,nested,popup}) DestroyWindow(hwnd);
 }
 void FullscreenProtectionDisabled(){
     using namespace window_layer;
@@ -1080,7 +1123,7 @@ int main(){
     if(!desktop)return 2;
     std::thread test([&]{if(!SetThreadDesktop(desktop)){++failures;return;}BalancedGames();FullscreenProtectionDisabled();PopupContentOcclusion();DesktopPeekScenario();BlockedMaterialRestackScenario();ShellTransitionScenario();NotificationGateScenario();MaximizedWorkAreaTransitionScenario();FullscreenInputReleaseScenario();Scenario();DesktopRestoreScenario();DesktopMenuScenario();ImmediateRestackScenario();
         RaisedHostScenario(L"WorkerW"); RaisedHostScenario(L"Progman");
-        NestedMenuOwnerScenario();MaximizedRefreshNoOpScenario();DisplayHostScenario();});test.join();CloseDesktop(desktop);
+        ExplicitDockPopups();NestedMenuOwnerScenario();MaximizedRefreshNoOpScenario();DisplayHostScenario();});test.join();CloseDesktop(desktop);
     if(!failures)std::puts("PASS isolated display policy: WorkerW/Progman reorder, fullscreen, multimonitor, families, late callbacks and application ceilings");
     return failures?1:0;
 }

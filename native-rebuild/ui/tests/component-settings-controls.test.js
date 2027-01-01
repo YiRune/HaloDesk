@@ -395,8 +395,27 @@ for(const [scope,file,requests] of fixtureCases) {
     const source=readFileSync(new URL(`../../tests/unit/${file}`,import.meta.url),'utf8');
     const script=source.match(/options\.readyScript=LR"JS\(([\s\S]*?)\)JS";/)?.[1];
     assert.ok(script,`${file} 保留 WebView 操作脚本`);
-    const startScript=dom=>new Function('document','window','MutationObserver','Event',script)(
-      dom.window.document,dom.window,dom.window.MutationObserver,dom.window.Event);
+    const timers=new Set();
+    const startScript=dom=>{
+      // Run the WebView driver on a local clock. Some fixtures use an interval
+      // to allow navigation to settle, others react to DOM mutations. A wall
+      // clock interval here would escape the test and race the simulated ACK.
+      const schedule=(tick,delay)=>{
+        assert.ok(Number.isFinite(delay) && delay>0);
+        timers.add(tick);
+        return tick;
+      };
+      new Function('document','window','MutationObserver','Event','setInterval','clearInterval',script)(
+        dom.window.document,dom.window,dom.window.MutationObserver,dom.window.Event,
+        schedule,tick=>timers.delete(tick));
+      return async()=>{
+        await flushMutations();
+        for(let frame=0;frame<6 && timers.size;frame++){
+          for(const tick of [...timers])tick();
+          await flushMutations();
+        }
+      };
+    };
     let preferences=scope==='weather'?{city:'shanghai'}:{},enabled=false;
     const reply=(applied,revision)=>({...hostMessage(scope,enabled,{applied,revision}),...preferences});
     await withApp(scope,'fixture-enable',async({dom,receive,commands,find})=>{
@@ -404,9 +423,9 @@ for(const [scope,file,requests] of fixtureCases) {
       receive({version:1,type:'navigate',page:scope});
       const writes=()=>commands;
       const before=writes().length;
-      startScript(dom);
+      const advance=startScript(dom);
       for(const [index,[key,value]] of requests.entries()) {
-        await flushMutations();
+        await advance();
         assert.equal(writes().length,before+index+1,'夹具应逐项等待宿主确认，不能停在已移除的主开关');
         assert.equal(writes().at(-1),`v1|${scope}|${key}|${value}`,`${file} 第 ${index+1} 条命令`);
         if(key==='enabled') {
@@ -418,38 +437,40 @@ for(const [scope,file,requests] of fixtureCases) {
             transparent:'transparentTaskbar',autoHide:'autoHideTaskbar'}[key] || key;
           preferences[property]=value;
         }
-        await flushMutations();
+        await advance();
         assert.equal(writes().length,before+index+1,'忙碌时不跳过当前确认');
         receive(reply(true,index+1));
       }
-      await flushMutations();
+      await advance();
       assert.equal(writes().length,before+requests.length,'确认结束后不得重复提交');
       assert.ok(find(`[data-settings-scope="${scope}"]`),'启用后回到详情页');
     });
+    assert.equal(timers.size,0,'页面卸载时停止夹具计时器');
     await withApp(scope,'fixture-reopen',async({dom,receive,commands,find})=>{
       receive(reply(false,requests.length));
       receive({version:1,type:'navigate',page:scope});
       const writes=()=>commands;
       const before=writes().length;
-      startScript(dom);
-      await flushMutations();
+      const advance=startScript(dom);
+      await advance();
       if(['icons','taskbar'].includes(scope)) {
         assert.equal(writes().length,before+1);
         assert.equal(writes().at(-1),`v1|${scope}|enabled|false`,'重开管理页仍从卡片关闭服务');
         assert.ok(find(`.hd-card [data-action="${action(scope)}"]`));
         enabled=false;
         receive(reply(true,requests.length+1));
-        await flushMutations();
+        await advance();
         assert.equal(writes().length,before+1,'关闭确认后不重复提交');
       } else if(scope==='weather') {
         assert.equal(writes().length,before+1);
         assert.equal(writes().at(-1),'v1|weather|style|2','重开天气页在回填区县后切换样式二');
         preferences.style='2';
         receive(reply(true,requests.length+1));
-        await flushMutations();
+        await advance();
         assert.equal(writes().length,before+1,'样式确认后不重复提交');
       } else assert.equal(writes().length,before,'重开组件页保留已经启用和保存的参数');
       assert.ok(find(`[data-settings-scope="${scope}"]`),'重开操作结束后仍回到详情页');
     });
+    assert.equal(timers.size,0,'重开的页面卸载时停止夹具计时器');
   });
 }

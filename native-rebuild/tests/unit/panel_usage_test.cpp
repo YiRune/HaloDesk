@@ -213,7 +213,42 @@ void TestUsageCaptionAndMultiAccountResets() {
     Expect(!feed.RefreshCountdowns(), "repeated RefreshCountdowns without change returns false");
 }
 
+void TestAccountFallback() {
+    using namespace lume::platform::windows::control_center;
+    PanelFeed feed;
+    UsageWindow codex;
+    codex.provider = L"Codex";
+    codex.seconds = 18000;
+    codex.used = 18;
+    UsageWindow ag = codex;
+    ag.provider = L"Antigravity";
+    ag.used = 53;
+    UsageWindow weekly = ag;
+    weekly.seconds = 604800;
+    weekly.used = 27;
+    feed.UpdateAccounts({codex}, {weekly, ag});
+    const auto& summary = feed.Usage();
+    Expect(!summary.refreshing && !summary.cliUnavailable && summary.cards && summary.cards->size() == 2 &&
+           summary.used == 53, "other Orca providers cannot hide the Antigravity fallback");
+    const auto& rows = summary.cards->back().summary;
+    Expect(rows.size() == 2 && rows.front().used == 53 && rows.back().used == 27 &&
+           summary.rings[0] == 18 && summary.rings[1] == 53,
+           "5-hour and weekly quotas are ordered, not added together");
+    UsageWindow current = ag;
+    current.used = 31;
+    feed.UpdateAccounts({codex, current}, {ag});
+    Expect(summary.cards->size() == 2 && summary.used == 31 && !summary.cliUnavailable,
+           "Orca Antigravity replaces CLI without duplicate accounts or stale percentage");
+    feed.UpdateAccounts({codex}, {});
+    Expect(summary.cliUnavailable && summary.cards->size() == 1 && summary.rings[1] == -1 &&
+           summary.used == 18, "missing provider is not reported as zero usage");
+    feed.UpdateAccounts({}, {ag});
+    Expect(summary.cards->size() == 1 && summary.rings[0] == 53 && !summary.cliUnavailable,
+           "CLI-only data restores availability on the next refresh");
+}
+
 int main() {
+    TestAccountFallback();
     TestFormatResetCountdown();
     TestResetReminders();
     TestUsageCaptionAndMultiAccountResets();

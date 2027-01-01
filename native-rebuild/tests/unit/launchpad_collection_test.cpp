@@ -116,6 +116,184 @@ void TestLaunchpadBackground() {
               "solid fallback covers the interior without squaring the corners");
     }
 }
+void TestCategories(){
+    using lume::dock::Collection;
+    std::vector<Entry> all{{"collection:c1","收纳",true,true,"c1"}};
+    for(int i=0;i<25;++i)all.push_back({"C:\\CatFixture\\app"+std::to_string(i)+".exe","App "+std::to_string(i),false});
+    std::vector<Entry> colMembers;
+    for(int i=0;i<11;++i)colMembers.push_back({"C:\\CatFixture\\m"+std::to_string(i)+".exe","Member "+std::to_string(i),false});
+    std::vector<Collection> cats{
+        {"cat1","开发",{all[1].path,all[2].path}},
+        {"cat2","工具",{all[3].path}},
+        {"catEmpty","空分类",{}}
+    };
+    bool inCollection=false,enableCats=false,acceptOutside=false;
+    int categoryLoads=0,categoryEntryLoads=0,arrangeCalls=0,contextCalls=0,openCalls=0,outsideDrops=0,categorizeCalls=0;
+    std::string lastCategorizedId,lastCategorizedPath,lastContextPath,lastOpenedPath,lastOutsidePath;
+    LaunchpadWindow* window=nullptr;
+    LaunchpadPorts ports;
+    ports.entries=[&]{ return inCollection?colMembers:all; };
+    ports.filter=[](const auto& list,const auto& q){
+        if(q.empty())return list;
+        std::vector<Entry> out;
+        for(const auto& e:list)if(e.name.find(q)!=std::string::npos)out.push_back(e);
+        return out;
+    };
+    ports.icon=[](const std::string&){
+        return std::make_shared<const WidgetBitmap>(WidgetBitmap{32,32,std::vector<std::uint32_t>(32*32,0xff4ea1ff)});
+    };
+    ports.open=[&](const Entry& e){
+        if(e.collection){inCollection=true;window->SetCollection("c1","收纳");}
+        else{++openCalls;lastOpenedPath=e.path;}
+    };
+    ports.context=[&](const Entry& e,POINT){++contextCalls;lastContextPath=e.path;};
+    ports.back=[&]{inCollection=false;window->SetCollection("","");};
+    ports.arrange=[&](std::vector<std::string>){++arrangeCalls;};
+    ports.dragOutside=[&](POINT){return acceptOutside;};
+    ports.dropOutside=[&](const Entry& e,POINT){++outsideDrops;lastOutsidePath=e.path;return acceptOutside;};
+    ports.categories=[&]{++categoryLoads;return enableCats?cats:std::vector<Collection>{};};
+    ports.categoryEntries=[&](const std::string& id){
+        ++categoryEntryLoads;
+        std::vector<Entry> out;
+        for(const auto& c:cats)if(c.id==id)for(const auto& p:c.paths)for(const auto& e:all)if(e.path==p)out.push_back(e);
+        return out;
+    };
+    ports.categorize=[&](const Entry& e,const std::string& id){
+        ++categorizeCalls;lastCategorizedPath=e.path;lastCategorizedId=id;
+        for(auto& c:cats)if(c.id==id&&std::find(c.paths.begin(),c.paths.end(),e.path)==c.paths.end())c.paths.push_back(e.path);
+        return true;
+    };
+    LaunchpadWindow pad(GetModuleHandleW(nullptr),ports);window=&pad;
+    Check(pad.Show({},true),"open launchpad for category tests");
+    pad.Settle();
+    const auto base=Layout(pad);
+    const auto toScreen=[&](float x,float y){
+        const float scale=GetDpiForWindow(pad.Handle())/96.f;
+        POINT pt{static_cast<LONG>(std::lround(x*scale)),static_cast<LONG>(std::lround(y*scale))};
+        ClientToScreen(pad.Handle(),&pt);return pt;
+    };
+    // 1. Disabled categories preserve layout, ContainsScreenPoint covers search+grid, DropCategory stays empty.
+    Check(pad.ContainsScreenPoint(toScreen(base.search.x+base.search.width/2,base.search.y+base.search.height/2))&&
+          pad.ContainsScreenPoint(toScreen(base.grid.x+base.grid.width/2,base.grid.y+base.grid.height/2))&&
+          !pad.ContainsScreenPoint(toScreen(-40,-40)),
+          "ContainsScreenPoint covers visible panel including search and rejects outside points");
+    Check(pad.DropCategory(toScreen(base.grid.x+40,base.grid.y+40)).empty(),
+          "disabled categories never return a drop category");
+
+    // 2. Enable categories: locate pills via public DropCategory API across the bar row.
+    enableCats=true;
+    pad.Refresh();pad.Settle();
+    const float barY=base.search.y+base.search.height+24.f;
+    const float catGridY=base.search.y+base.search.height+58.f;
+    const auto findPill=[&](const std::string& targetId){
+        for(float x=base.grid.x+6.f;x<base.grid.x+base.grid.width-6.f;x+=4.f){
+            if(pad.DropCategory(toScreen(x,barY))==targetId){
+                float end=x;
+                while(end<base.grid.x+base.grid.width-6.f&&pad.DropCategory(toScreen(end+4.f,barY))==targetId)end+=4.f;
+                return WidgetRect{x,barY-12.f,std::max(8.f,end-x),24.f};
+            }
+        }
+        return WidgetRect{};
+    };
+    const auto pill1=findPill("cat1"),pill2=findPill("cat2"),pillEmpty=findPill("catEmpty");
+    Check(pill1.width>0&&pill2.width>0&&pillEmpty.width>0,"custom category pills are hit-testable via DropCategory");
+    Check(pad.DropCategory(toScreen(base.grid.x+40,catGridY)).empty(),
+          "grid returns empty drop category while All is active");
+    const auto loadsAfterRefresh=categoryLoads;
+    SendMessageW(pad.Handle(),WM_MOUSEMOVE,0,At(pad,pill1.x+pill1.width/2,pill1.y+pill1.height/2));
+    pad.Paint();
+    Check(categoryLoads==loadsAfterRefresh,"hover and paint never re-fetch categories");
+
+    // 3. Drag ordinary file from All onto cat2 pill: calls categorize, never arrange, keeps item in All.
+    auto catLayout=base;
+    catLayout.grid.y=base.search.y+base.search.height+48.f;
+    catLayout.grid.height=std::max(60.f,base.height-catLayout.grid.y-56.f);
+    const auto allCount=pad.PageEntries().size();
+    const auto draggedFromAll=all[1].path;
+    Drag(pad,LaunchpadWindow::Cell(catLayout,1),pill2);
+    Check(categorizeCalls==1&&lastCategorizedPath==draggedFromAll&&lastCategorizedId=="cat2"&&
+          arrangeCalls==0&&pad.PageEntries().size()==allCount,
+          "dragging from All to category pill adds membership without moving or arranging");
+
+    // 4. Select cat1: grid becomes drop zone, no internal reorder, context/open/drag-out work.
+    Click(pad,pill1);pad.Settle();
+    Check(pad.PageEntries().size()==2&&pad.DropCategory(toScreen(catLayout.grid.x+40,catLayout.grid.y+40))=="cat1",
+          "active category filters entries and exposes grid drop category");
+    Check(pad.DropCategory(toScreen(pill2.x+pill2.width/2,pill2.y+pill2.height/2))=="cat2",
+          "hovering another category pill returns that pill id");
+    Drag(pad,LaunchpadWindow::Cell(catLayout,0),LaunchpadWindow::Cell(catLayout,1));
+    Check(arrangeCalls==0,"dragging inside a custom category never reorders global order");
+    Drag(pad,LaunchpadWindow::Cell(catLayout,0),pill2);
+    Check(categorizeCalls==2&&lastCategorizedId=="cat2"&&arrangeCalls==0,
+          "dragging from one category to another pill only adds membership");
+    const auto c0=LaunchpadWindow::Cell(catLayout,0);
+    SendMessageW(pad.Handle(),WM_RBUTTONUP,0,At(pad,c0.x+c0.width/2,c0.y+c0.height/2));
+    Check(contextCalls==1&&lastContextPath==all[1].path,"right click works inside custom category");
+    acceptOutside=true;
+    Drag(pad,LaunchpadWindow::Cell(catLayout,0),{base.width/2,base.height+60,2,2});
+    Check(outsideDrops==1&&lastOutsidePath==all[1].path&&arrangeCalls==0,
+          "drag out to Dock works from inside a custom category without altering order");
+    acceptOutside=false;
+
+    // 5. Search uses full unfiltered list and clears DropCategory; clearing search restores cat1.
+    Click(pad,base.search);Pump(20);
+    const HWND liveEdit=pad.SearchHandle();
+    Check(liveEdit!=nullptr,"live search created");
+    SetWindowTextW(liveEdit,L"App 20");Pump(20);
+    Check(pad.PageEntries().size()==1&&pad.PageEntries().front().name=="App 20"&&
+          pad.DropCategory(toScreen(catLayout.grid.x+40,catLayout.grid.y+40)).empty(),
+          "search runs over full list and disables category drop zone");
+    SetWindowTextW(liveEdit,L"");Pump(20);
+    Check(pad.PageEntries().size()==2&&pad.DropCategory(toScreen(catLayout.grid.x+40,catLayout.grid.y+40))=="cat1",
+          "clearing search restores previously selected category");
+
+    // 6. Empty category hint renders cleanly.
+    Click(pad,pillEmpty);pad.Settle();
+    Check(pad.PageEntries().empty(),"empty category displays zero entries");
+    SaveFrame(pad,L"category-empty.bmp");
+
+    // 7. RevealEntry clears category/search, turns page, and highlights entry in root and collection.
+    Check(pad.RevealEntry(all[23].path)&&pad.Page()==1&&
+          pad.DropCategory(toScreen(catLayout.grid.x+40,catLayout.grid.y+40)).empty(),
+          "RevealEntry resets category and turns to the target page");
+    Check(!pad.RevealEntry("C:\\CatFixture\\missing.exe"),"RevealEntry returns false for absent entry");
+
+    // 8. Collection view hides DropCategory and preserves ContainsScreenPoint.
+    Click(pad,pill1);pad.Settle();
+    inCollection=true;pad.SetCollection("c1","收纳");pad.Settle();
+    Check(pad.ContainsScreenPoint(toScreen(base.grid.x+40,base.grid.y+40))&&
+          pad.DropCategory(toScreen(base.grid.x+40,base.grid.y+40)).empty(),
+          "collection view keeps ContainsScreenPoint true and DropCategory empty");
+    Check(pad.RevealEntry(colMembers[10].path)&&pad.Page()==1,"RevealEntry locates page-two member inside collection");
+    inCollection=false;pad.SetCollection("","");pad.Settle();
+    Check(pad.PageEntries().size()==2,"returning from collection restores active category");
+
+    // 9. Ordinary click launches entry from category.
+    Click(pad,LaunchpadWindow::Cell(catLayout,0));
+    Check(openCalls==1&&lastOpenedPath==all[1].path,"clicking item in category opens normally");
+    Check(pad.Show({},true),"reopen for delete/disable and 32-category paging");pad.Settle();
+
+    // 10. Deleting active category resets to All; disabling hides bar.
+    cats.erase(cats.begin());
+    pad.Refresh();pad.Settle();
+    Check(pad.PageEntries().size()==21,"deleting active category resets to All");
+    enableCats=false;pad.Refresh();pad.Settle();
+    Check(pad.DropCategory(toScreen(pill2.x+pill2.width/2,pill2.y+pill2.height/2)).empty(),
+          "disabling categories clears category bar hits");
+
+    // 11. 32 long-titled categories paginate cleanly without crashing.
+    cats.clear();
+    for(int i=0;i<32;++i)
+        cats.push_back({"long"+std::to_string(i),"分类名称特别长用于验证省略号与翻页_"+std::to_string(i),{}});
+    enableCats=true;pad.Refresh();pad.Settle();
+    SaveFrame(pad,L"category-32.bmp");
+    Check(findPill("long0").width>0,"first pill visible in 32-category bar");
+    pad.Hide();
+    Check(!pad.ContainsScreenPoint(toScreen(base.grid.x+40,base.grid.y+40)),
+          "ContainsScreenPoint is false after Hide");
+    pad.Stop();
+    std::cout<<"launchpad category bar interactions passed\n";
+}
 void Scenario(){
     CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     TestLaunchpadBackground();
@@ -406,7 +584,7 @@ void Scenario(){
                  <<" p95="<<frameCosts[(frameCosts.size()-1)*95/100]<<" max="<<frameCosts.back()
                  <<" samples="<<frameCosts.size()<<" collection open ms="<<collectionCost<<'\n';
     }
-    pad.Stop();CoUninitialize();std::cout<<"launchpad collection interactions passed\n";
+    pad.Stop();TestCategories();CoUninitialize();std::cout<<"launchpad collection interactions passed\n";
 }
 
 // The drag paths use real capture, frame messages and edit focus. Keep

@@ -105,13 +105,18 @@ int main(){
     options.onMessage=[&](const auto& message){state.Message(message);};
     options.readyScript=LR"JS((()=>{
       let mode=null,step=0;
+      const returned=new WeakSet();
       const act=()=>{
         const closeWhatsNew=document.querySelector('.hd-whats-new-backdrop[role="dialog"] [data-whats-new-close]');
         if(closeWhatsNew){closeWhatsNew.click();return;}
         // A queued native navigation can replace the overview before the toggle ACK.
         if(step<2){
           const toggle=document.querySelector('.hd-card [data-action="icons-toggle"]');
-          if(!toggle){document.querySelector('[data-action="back"]')?.click();return;}
+          if(!toggle){
+            const back=document.querySelector('[data-action="back"]');
+            if(back&&!returned.has(back)){returned.add(back);back.click();}
+            return;
+          }
           if(toggle.disabled||toggle.getAttribute('aria-disabled')==='true')return;
           const checked=toggle.getAttribute('aria-checked');
           if(step===0){
@@ -129,10 +134,10 @@ int main(){
         const restore=document.querySelector('[data-action="icons-restoreOnInput"]');
         if(step===3&&restore&&!restore.disabled){step++;restore.click();}
       };
-      const observer=new MutationObserver(act);
-      observer.observe(document.querySelector('#content'),{subtree:true,childList:true,attributes:true});
-      observer.observe(document.body,{childList:true});
-      act();window.addEventListener('beforeunload',()=>observer.disconnect(),{once:true});
+      // Navigation is asynchronous. Re-entering via MutationObserver during
+      // the transition can repeatedly click Back before WebView paints.
+      const timer=setInterval(act,40);
+      window.addEventListener('beforeunload',()=>clearInterval(timer),{once:true});
     })();)JS";
     shell::DesktopApplication app(GetModuleHandleW(nullptr),std::move(options));
     app.Open(shell::ManagerPage::Icons);

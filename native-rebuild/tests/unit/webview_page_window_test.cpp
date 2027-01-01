@@ -130,6 +130,20 @@ double ChangedFraction(const std::vector<COLORREF>& a,const std::vector<COLORREF
             std::abs(static_cast<int>(GetBValue(a[i]))-GetBValue(b[i]))})>3)++changed;
     return changed/static_cast<double>(a.size());
 }
+unsigned ContentRows(const std::vector<COLORREF>& pixels) {
+    constexpr std::size_t columns=63;
+    unsigned rows=0;
+    for (std::size_t start=0; start+columns<=pixels.size(); start+=columns) {
+        int low=255, high=0;
+        for (std::size_t i=start; i<start+columns; ++i) {
+            const int value=(GetRValue(pixels[i])+2*GetGValue(pixels[i])+GetBValue(pixels[i]))/4;
+            low=std::min(low,value);
+            high=std::max(high,value);
+        }
+        if(high-low>=48)++rows;
+    }
+    return rows;
+}
 void CALLBACK CaptureFirstVisible(HWND,UINT,UINT_PTR id,DWORD) {
     if(!verificationWindow)return;
     const auto target=verificationWindow->Handle();
@@ -145,18 +159,18 @@ void CALLBACK CaptureFirstVisible(HWND,UINT,UINT_PTR id,DWORD) {
     }
     KillTimer(nullptr,id);firstSampleTimer=0;
     firstVisiblePixels=sample;
-    unsigned colored=0;
-    for(const auto pixel:firstVisiblePixels) {
-        const int low=std::min({GetRValue(pixel),GetGValue(pixel),GetBValue(pixel)});
-        const int high=std::max({GetRValue(pixel),GetGValue(pixel),GetBValue(pixel)});
-        if(pixel!=CLR_INVALID&&high>24&&high-low>12)++colored;
-    }
-    const double coloredFraction=firstVisiblePixels.empty()?0:colored/static_cast<double>(firstVisiblePixels.size());
-    firstVisibleHomepage=IsWindowVisible(target)&&corner_test::Unoccluded(target,bounds)&&coloredFraction>.60;
+    // Both themes use neutral fills. Saturation measures the palette (and
+    // accepts our bright magenta backdrop), not whether the UI is painted.
+    // Require actual coverage and contrasting content in multiple rows, then
+    // compare this exact frame, including text, to the settled homepage.
+    const auto coverage = ChangedFraction(firstVisiblePixels, beforeShowPixels);
+    const auto contrastRows = ContentRows(firstVisiblePixels);
+    firstVisibleHomepage = !beforeShowPixels.empty() && firstVisiblePixels.size() == beforeShowPixels.size() &&
+        IsWindowVisible(target) && corner_test::Unoccluded(target,bounds) && coverage > .98 && contrastRows >= 6;
     corner_test::Diagnose(target,nullptr,bounds,-1,"first-visible.bmp");
     std::cout<<"first visible compositor sample delayMs="<<(sampleTick-firstShowTick)
         <<" precedingDesktopFrames="<<precedingDesktopFrames
-        <<" coloredFraction="<<coloredFraction<<" ready="<<readyMessages
+        <<" coverage="<<coverage<<" contentRows="<<contrastRows<<" ready="<<readyMessages
         <<" homepage="<<firstVisibleHomepage<<'\n';
 }
 LRESULT CALLBACK ObserveFirstShow(int code,WPARAM wp,LPARAM lp) {
@@ -240,10 +254,8 @@ void CALLBACK CloseVerificationWindow(HWND, UINT, UINT_PTR id, DWORD) {
         DwmFlush();
         const auto settled=SampleHomepage(target);
         const double changedFraction=ChangedFraction(settled,firstVisiblePixels);
-        // The light-home case deliberately applies a settings snapshot after
-        // Ready; its titlebar can change colour before the corner sample.
-        // Default mode still verifies an unchanged first homepage frame.
-        if(changedFraction>.02&&!lightHome)firstVisibleHomepage=false;
+        // The theme is selected in the previous visit, before first-frame sampling.
+        if(changedFraction>.02)firstVisibleHomepage=false;
         std::cout<<"first visible versus settled homepage changedFraction="<<changedFraction<<'\n';
         // A normal HWND_TOP cannot establish a screen-sampling fixture over
         // a topmost notification/tool window. Keep that regression reproducible.
@@ -274,6 +286,40 @@ void CALLBACK CloseVerificationWindow(HWND, UINT, UINT_PTR id, DWORD) {
         verificationWindow->RequestClose();
     }
 }
+// A new per-process verification profile opens the release highlights above
+// the home page. Dismiss them via the real action before sampling an ordinary
+// home-page launch. The startup hook and all pixel checks run on the next Run.
+bool VisitReleaseHighlights() {
+    lume::platform::windows::WebViewPageWindow first;
+    bool acknowledged=false;
+    int ready=0;
+    first.ConfigureApplicationCommands([&](std::wstring_view text) {
+        const auto message=nlohmann::json::parse(text.begin(),text.end(),nullptr,false);
+        if(!message.is_object()||message.value("scope","")!="highlights-probe")return;
+        acknowledged=message.value("dismissed",false);
+        std::cout<<"verification highlights visible="<<message.value("visible",false)
+                 <<" dismissed and persisted="<<acknowledged<<'\n';
+        first.RequestClose();
+    });
+    const int result=first.Run(GetModuleHandleW(nullptr),[&](lume::ui::PageCommand command) {
+        if(command==lume::ui::PageCommand::Ready)++ready;
+        return std::wstring(LR"({"version":1,"type":"settings","clock":{"enabled":false,"style":"mond"},"saved":true})");
+    },true,std::wstring(lightHome?L"const expected='halodesk-light';":L"const expected='halodesk-dark';")+LR"JS(
+        (async()=>{
+          const overlay=document.querySelector('.hd-whats-new-backdrop[role="dialog"]');
+          const visible=!!overlay?.getClientRects().length;
+          const {hasSeenWhatsNew}=await import('https://lume.local/whats-new.js');
+          const seen=hasSeenWhatsNew();
+          overlay?.querySelector('[data-whats-new-close]')?.click();
+          if(document.documentElement.dataset.uiTheme!==expected)
+            document.querySelector('[data-action="toggle-theme"]')?.click();
+          const dismissed=(visible||seen)&&hasSeenWhatsNew()&&!document.querySelector('.hd-whats-new-backdrop')&&
+            document.documentElement.dataset.uiTheme===expected;
+          chrome.webview.postMessage({scope:'highlights-probe',visible,dismissed});
+        })().catch(()=>chrome.webview.postMessage({scope:'highlights-probe',dismissed:false}));
+    )JS");
+    return result==0&&ready==1&&acknowledged;
+}
 }
 
 int main(int argc,char** argv) {
@@ -293,13 +339,17 @@ int main(int argc,char** argv) {
     verificationHoldMs=requestedHold?static_cast<UINT>(std::clamp(std::atoi(requestedHold),500,10000)):500;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if(!handshakeOnly&&!CheckRegionOcclusion())return 1;
+    if(!handshakeOnly&&!VisitReleaseHighlights()){
+        std::cerr<<"failed to prepare the isolated home-page profile\n";
+        return 1;
+    }
     CursorIsolation cursorIsolation(!handshakeOnly);
     WebViewPageWindow window;
     verificationWindow = &window;
     if(lightHome)window.ConfigureApplicationCommands([](std::wstring_view message) {
         const auto payload=nlohmann::json::parse(message.begin(),message.end(),nullptr,false);
         if(!payload.is_object()||payload.value("scope","")!="surface-probe")return;
-        lightThemeConfirmed=payload.value("theme","")=="light-blue"&&payload.value("rootTransparent",false);
+        lightThemeConfirmed=payload.value("theme","")=="halodesk-light"&&payload.value("rootTransparent",false);
         const bool reducedMotion=payload.value("reducedMotion",false);
         std::cout<<"light homepage theme and transparent root confirmed="<<lightThemeConfirmed
             <<" prefersReducedMotion="<<reducedMotion<<'\n';
@@ -314,12 +364,11 @@ int main(int argc,char** argv) {
             // Observation only: no compositor waits, diagnostics I/O,
             // fixture changes or timers before production ShowWindow.
             readyTick=GetTickCount64();
-            if(lightHome)return std::wstring(LR"({"version":1,"type":"app-settings-state","revision":1,"language":"zh-CN","uiTheme":"light-blue","interfaceScale":75,"balancedMode":true,"autostart":false,"busy":false,"error":"","update":{"status":"idle","version":"","progress":0}})");
         }
         return std::wstring(L"{\"version\":1,\"type\":\"settings\",\"clock\":{\"enabled\":false,\"style\":\"mond\"},\"saved\":true}");
     },true,lightHome?LR"JS(
       (async()=>{
-        for(let frame=0;frame<60&&document.documentElement.dataset.uiTheme!=='light-blue';++frame)
+        for(let frame=0;frame<60&&document.documentElement.dataset.uiTheme!=='halodesk-light';++frame)
           await new Promise(requestAnimationFrame);
         await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
         chrome.webview.postMessage({scope:'surface-probe',theme:document.documentElement.dataset.uiTheme,

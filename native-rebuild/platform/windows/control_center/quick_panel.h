@@ -48,6 +48,7 @@ struct PanelAnchor {
     std::function<RECT()> returnCapsule;
     // An isolated desktop can supply its own hit test without moving the system pointer.
     std::function<HWND(POINT&)> trayPointerWindow;
+    HWND interactionDock = nullptr; // Window-layer policy only, independent of capsule ownership.
 };
 class QuickPanel {
 public:

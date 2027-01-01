@@ -14,7 +14,7 @@ UINT DesktopDisplayHost::ReadyMessage() {
 }
 namespace {
 using namespace lume::window_ids;
-constexpr wchar_t SurfaceClass[] = L"LumeWidgetDisplaySurface";
+constexpr auto& SurfaceClass = DesktopDisplayClass;
 constexpr UINT_PTR InputSubclass = 0x4c445350;
 constexpr UINT PlaceFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
 
@@ -158,6 +158,8 @@ struct Member {
     const Slot* slot;
     HWND window;
     unsigned rank;
+    unsigned visualRank = UINT_MAX;
+    HWND firstRemaining = nullptr;
 };
 bool Topmost(HWND window) { return (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0; }
 void Bind(HWND window, HWND host) {
@@ -170,7 +172,11 @@ void Stack(Mailbox& mail, std::vector<Member>& members, HWND host) {
     // be transitive if Explorer or the UI moved an input concurrently.
     unsigned rank = 0;
     for (HWND w = GetTopWindow(nullptr); w; w = GetWindow(w, GW_HWNDNEXT)) {
-        for (auto& member : members) if (member.slot->input == w) member.rank = rank;
+        for (auto& member : members) {
+            if (member.slot->input == w) member.rank = rank;
+            if (member.window == w && member.slot->group.mode == DisplayMode::Desktop &&
+                IsWindowVisible(w) && !Topmost(w)) member.visualRank = rank;
+        }
         ++rank;
     }
     for (auto& member : members) for (const auto& other : members)
@@ -182,10 +188,33 @@ void Stack(Mailbox& mail, std::vector<Member>& members, HWND host) {
         return a.slot->role > b.slot->role;
     });
 
-    HWND ceiling = desktop_level::ApplicationCeiling(host);
-    // Explorer may already have crossed an app before its foreground event
-    // arrives. That app cannot be a safe insert-after for an owned window.
-    if (host && desktop_level::Above(host, ceiling)) ceiling = nullptr;
+    // Order the visible desktop members by lifting a new leader, never by
+    // dropping a display through the glass its render thread still owns.
+    // A suffix minimum identifies the frontmost not-yet-placed visual using
+    // the same snapshot as the sort, even if its input is trailing Progman.
+    HWND first = nullptr;
+    unsigned firstRank = UINT_MAX;
+    for (auto it = members.rbegin(); it != members.rend(); ++it) {
+        if (it->visualRank < firstRank) {
+            firstRank = it->visualRank;
+            first = it->window;
+        }
+        it->firstRemaining = first;
+    }
+    // Explorer may already have crossed an app. Keep the last real ceiling
+    // above the host instead of discarding it together with the covered apps.
+    HWND ceiling = desktop_level::ApplicationCeiling(host, host != nullptr);
+    // During activation an app may already be in front while its separate
+    // background is still at the old depth. Ask that worker to catch up.
+    // Keeping all real application windows as ceilings, do not demote a
+    // composed widget through its own material to chase that moving canvas.
+    if (first && ceiling && IsClass(ceiling, GlassSurfaceClass)) {
+        const auto owner = static_cast<HWND>(GetPropW(ceiling, GlassSurfaceOwnerProp));
+        if (LocalWindow(owner) && desktop_level::Above(owner, first) && desktop_level::Above(first, ceiling)) {
+            WakeGlass(owner);
+            ceiling = desktop_level::ApplicationCeiling(host, host != nullptr, ceiling);
+        }
+    }
     HWND previous = nullptr;
     std::map<std::uint64_t, HWND> groupTail;
     for (const auto& member : members) {
@@ -201,11 +230,25 @@ void Stack(Mailbox& mail, std::vector<Member>& members, HWND host) {
             if (!after) after = IsWindow(slot.group.anchor) ? slot.group.anchor : slot.input;
             if ((host && !desktop_level::Above(after, host)) || Topmost(after)) {
                 after = host ? GetWindow(host, GW_HWNDPREV) : nullptr;
-                while (after && (after == w || GetPropW(after, DisplayHostThreadProp)))
+                while (after && (after == w || GetPropW(after, DisplayHostThreadProp) ||
+                                 !IsWindowVisible(after) || IsClass(after, GlassSurfaceClass)))
                     after = GetWindow(after, GW_HWNDPREV);
             }
             if (!after || Topmost(after)) after = ceiling;
-            if (ceiling && desktop_level::Above(after, ceiling)) after = ceiling;
+            const auto head = member.firstRemaining;
+            if (head && (after == head || desktop_level::Above(head, after))) {
+                // Only an application ceiling may force a downward crossing.
+                // The input exists solely for hit testing. Its reordering cannot
+                // take precedence over the already composed display/glass pair.
+                after = GetWindow(head, GW_HWNDPREV);
+                // Never use another asynchronous material as the insertion
+                // anchor. Its worker can move it below our own glass between
+                // the snapshot and SetWindowPos. Reapply the app ceiling below.
+                while (after && (!IsWindowVisible(after) || IsClass(after, GlassSurfaceClass)))
+                    after = GetWindow(after, GW_HWNDPREV);
+                if (after && Topmost(after)) after = nullptr;
+            }
+            if (ceiling && (!after || desktop_level::Above(after, ceiling))) after = ceiling;
             if (previous && (!after || desktop_level::Above(after, previous))) after = previous;
             if (!after) after = host ? HWND_TOP : HWND_BOTTOM;
             // A visible topmost HWND must go directly below its final normal

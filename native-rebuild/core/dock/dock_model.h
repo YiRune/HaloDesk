@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace lume::dock {
@@ -17,7 +18,8 @@ inline constexpr std::array<std::string_view, 16> QuickTileIds{
 // Preferences::controlCenter is on. Paired with systemTrayAvailable in ui/dock.js.
 inline constexpr bool SystemTrayAvailable = true;
 inline constexpr std::size_t MaxPinned = 32, MaxAdded = 200, MaxOrder = 1000,
-                                 MaxPreferencesBytes = 512 * 1024, MaxCollections = 32, MaxTrayOrder = 512,
+                                 MaxPreferencesBytes = 512 * 1024, MaxCollections = 32,
+                                 MaxCategories = 32, MaxCategoryPaths = MaxAdded, MaxTrayOrder = 512,
                                  MaxStartPins = 512, MaxStartPinIdLength = 2048;
 inline constexpr int Columns = 7, Rows = 3, PageSize = Columns * Rows;
 
@@ -117,7 +119,22 @@ struct Preferences {
     std::vector<std::wstring> startPins;        // manually pinned Start stable app IDs
     std::vector<std::wstring> startHiddenPins;  // hidden native Start pinned stable app IDs (mutually exclusive)
     std::vector<std::string> quickTileOrder;
+    bool categoriesEnabled = false;
+    bool categoriesInitialized = false; // An explicit empty list means the user cleared their groups.
+    std::vector<Collection> categories;  // custom categories, independent of collections; paths may repeat across categories
+    bool showStatusCapsule = true;
+    bool showStatusUsage = true;
+    // Unset inherits showClock for legacy callers/configs; set explicitly for independent date visibility.
+    std::optional<bool> showStatusDate;
+    bool showStatusBatteryPercent = true;
+    bool showImeBadge = true;
+    bool showTrayBadge = true;
+    bool showClockBadge = true;
+    bool minimizeToDock = true; // Only choose a native animation destination, never change SPI on restore.
 };
+constexpr bool StatusDate(const Preferences& value) noexcept {
+    return value.showStatusDate.value_or(value.showClock);
+}
 using TextKey = organizer::TextKey;
 bool Valid(const Preferences&, const TextKey& pathKey);
 bool Encode(const Preferences&, std::string& output);
@@ -163,6 +180,7 @@ std::string EntryName(std::string_view normalizedPath);
 std::string CollectionKey(std::string_view id);
 bool IsCollectionKey(std::string_view value);
 const Collection* FindCollection(const Preferences&, std::string_view id);
+const Collection* FindCategory(const Preferences&, std::string_view id);
 // Desktop and user-added paths merged, de-duplicated by path key and ordered
 // by display name; an added path that is also on the desktop stays "added".
 // Paths contained in a collection are replaced by one collection entry.
@@ -203,6 +221,9 @@ struct RunningApp {
     std::uint64_t frontWindow = 0;
     float progress = -1.f;
     ProgressState progressState = ProgressState::None;
+    // Captured by the existing enumeration. A single-window group needs no allocation.
+    std::uint32_t frontProcess = 0;
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> otherWindows;
 };
 // A program window shown at the end of the Dock as a live thumbnail: every
 // window of a program that is not pinned, and minimized windows of pinned ones.
@@ -257,6 +278,11 @@ Change Pin(Preferences&, std::string_view path, const TextKey& pathKey);
 Change Unpin(Preferences&, std::string_view path, const TextKey& pathKey);
 bool IsPinned(const Preferences&, std::string_view path, const TextKey& pathKey);
 Change Add(Preferences&, const std::vector<std::string>& paths, const TextKey& pathKey);
+// Launchpad-aware add: skips paths already on the desktop, in `added`, or inside
+// collections so they never consume a MaxAdded slot; restores removed desktop items;
+// atomic on Invalid or Limit; leaves pinned items and original Add() unchanged.
+Change AddToLaunchpad(Preferences&, const std::vector<std::string>& paths,
+                      const std::vector<std::string>& desktop, const TextKey& pathKey);
 Change RemoveAdded(Preferences&, std::string_view path, const TextKey& pathKey);
 // Removes an item from the flat launchpad: drops it from `added` and, when it
 // is on the desktop, hides it there (the file itself is untouched). Adding the
@@ -288,4 +314,15 @@ Change UnpinCollection(Preferences&, std::string_view id);
 Change MoveToDockCollection(Preferences&, std::string_view id, const std::vector<std::string>& paths, const TextKey& pathKey);
 Change MoveFromDockCollection(Preferences&, std::string_view id, std::string_view path,
                               std::size_t slot, const TextKey& pathKey, std::string_view lumePath = {});
+// Independent custom categories (paths may belong to multiple categories).
+// Disabling preserves configured categories; deleting unbinds only.
+Change SetCategoriesEnabled(Preferences&, bool enabled);
+Change SeedLaunchpadCategories(Preferences&, const std::vector<Entry>& visible, const TextKey& pathKey);
+Change CreateCategory(Preferences&, std::string id, std::string title);
+Change RenameCategory(Preferences&, std::string_view id, std::string_view title);
+Change DeleteCategory(Preferences&, std::string_view id);
+Change ArrangeCategories(Preferences&, std::vector<std::string> ids);
+Change SetCategoryItem(Preferences&, std::string_view id, std::string_view path, bool included,
+                       const TextKey& pathKey);
+Change PruneCategoryPaths(Preferences&, const std::vector<std::string>& validPaths, const TextKey& pathKey);
 }  // namespace lume::dock

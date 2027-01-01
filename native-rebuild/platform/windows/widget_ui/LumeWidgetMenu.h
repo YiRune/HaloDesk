@@ -32,14 +32,15 @@ public:
     static UINT ShowDockItem(HWND owner, POINT position, bool pinned, bool removable,
                              bool inCollection = false, bool dockActions = false, bool frosted = false, bool none = false,
                               bool runningItem = false, bool startPinned = true, bool acrylicAvailable = false, bool acrylic = false,
-                              bool canReveal = true);
+                              bool canReveal = true, UINT appsAction = 0, bool categories = false);
     // Dock running-area item (Windows taskbar style, centered above icon):
     // 25 activate app (displays app name + optional app bitmap icon), 24 close window.
     static constexpr UINT ActivateRunningItem = 25;
     static UINT ShowDockRunningItem(HWND owner, POINT anchorCenterTop, const std::wstring& appName,
                                     bool canClose,
                                     const std::uint32_t* iconPixels = nullptr,
-                                    unsigned iconWidth = 0, unsigned iconHeight = 0);
+                                    unsigned iconWidth = 0, unsigned iconHeight = 0,
+                                    UINT appsAction = 0, bool categories = false, bool canPin = false);
     // Start button right-click Quick Links menu, anchored to the Dock Start icon
     // instead of popping over the native Windows taskbar.
     static UINT ShowStartQuickMenu(HWND owner, POINT anchorCenterTop);

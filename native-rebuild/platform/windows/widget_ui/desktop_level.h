@@ -76,8 +76,17 @@ inline bool InDesktopLayer(HWND window) {
     // Another Lume process counts too: taken for applications, two instances
     // would keep pushing their widgets below each other.
     if (IsDesktopWidget(window)) return true;
-    const HWND owner = SurfaceOwner(window);
-    return owner && IsDesktopWidget(owner);
+    // A split display has a shorter-lived connection to its input than to
+    // its display worker. Peers and retiring surfaces are not application
+    // ceilings. Never operate on them as if they were local companions.
+    if (GetPropW(window, lume::window_ids::DisplayHostThreadProp) &&
+        lume::window_ids::IsClass(window, lume::window_ids::DesktopDisplayClass)) return true;
+    if (const HWND owner = SurfaceOwner(window)) {
+        if (IsDesktopWidget(owner)) return true;
+        return !IsWindow(owner) && lume::window_ids::IsClass(window, lume::window_ids::GlassSurfaceClass);
+    }
+    // A retiring canvas may already have lost its owner properties.
+    return lume::window_ids::IsClass(window, lume::window_ids::GlassSurfaceClass);
 }
 inline bool AtBottom(HWND window) { return GetPropW(window, lume::window_ids::DesktopBottomProp) != nullptr; }
 // Fixed bands inside the desktop layer, bottom to top: decorations that only
@@ -201,11 +210,12 @@ inline HWND ManagerCeiling() {
 // Every normal application is a ceiling, including one Explorer temporarily
 // moved below the desktop host. Never exempt an entire process: manager windows
 // in this process must still cover its desktop widgets.
-inline HWND ApplicationCeiling(HWND host, bool desktop) {
-    struct Scan { HWND host, last; bool desktop; } scan{host, nullptr, desktop};
+inline HWND ApplicationCeiling(HWND host, bool desktop, HWND relocatingSurface = nullptr) {
+    struct Scan { HWND host, last, relocating; bool desktop; } scan{host, nullptr, relocatingSurface, desktop};
     EnumWindows([](HWND window, LPARAM data) -> BOOL {
         auto& s = *reinterpret_cast<Scan*>(data);
         if (s.desktop && window == s.host) return FALSE;
+        if (window == s.relocating) return TRUE;
         if (window == s.host || !IsWindowVisible(window) || IsIconic(window) || InDesktopLayer(window) ||
             window_layer::DesktopFamily(window) || window_layer::ShellDesktop(window) || NotificationSink(window) ||
             (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST)) return TRUE;
@@ -313,8 +323,9 @@ inline void Deselect() {
     selectedWidget = nullptr;
     RequestAll();
 }
-inline void ManagerSelected() {
+inline void ManagerSelected(HWND manager = nullptr) {
     selectedWidget = nullptr;
+    if (manager && GetPropW(manager, window_layer::OwnerGlassSurfaceProp)) KeepOwnedGlassBelow(manager);
     RequestAll();
 }
 inline void Forget(HWND window) {

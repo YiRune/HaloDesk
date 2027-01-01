@@ -21,10 +21,10 @@ constexpr WORD kMaskVk = 0xE8u;  // Unassigned VK used to suppress Start on Win 
 constexpr ULONG_PTR kOwnExtraInfo = 0x48445741u;  // "HDWA"
 constexpr DWORD kLlkfLowerIlInjected = 0x00000002u;
 
+struct ShortcutMessages { UINT quick, start; };
 struct SharedState {
     std::atomic<HWND> owner{nullptr};
-    std::atomic<UINT> quickMessage{0};
-    std::atomic<UINT> startMessage{0};
+    std::atomic<ShortcutMessages> messages{ShortcutMessages{}};
     std::atomic<bool> active{false};
     PanelShortcutMachine machine{};
     std::shared_ptr<StartGestures> gestures;
@@ -89,8 +89,7 @@ LRESULT CALLBACK KeyboardHookProc(int code, WPARAM wParam, LPARAM lParam) {
             if (down || up) {
                 const auto* info = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
                 if (info && info->dwExtraInfo != kOwnExtraInfo) {
-                    const UINT quickMsg = state->quickMessage.load(std::memory_order_relaxed);
-                    const UINT startMsg = state->startMessage.load(std::memory_order_relaxed);
+                    const auto [quickMsg, startMsg] = state->messages.load(std::memory_order_acquire);
                     const ShortcutOptions opts{quickMsg != 0, startMsg != 0};
                     if (opts.quickEnabled || opts.startEnabled) {
                         const auto key = static_cast<std::uint32_t>(info->vkCode);
@@ -99,7 +98,7 @@ LRESULT CALLBACK KeyboardHookProc(int code, WPARAM wParam, LPARAM lParam) {
                         auto& machine = state->machine;
                         if (machine.winDown || key == PanelShortcutMachine::kVkLWin ||
                             key == PanelShortcutMachine::kVkRWin ||
-                            (opts.quickEnabled && key == PanelShortcutMachine::kVkA)) {
+                            ((opts.quickEnabled || machine.aDown) && key == PanelShortcutMachine::kVkA)) {
                             const ShortcutModifiers held = CurrentModifiers();
                             if (opts.startEnabled && !injected && down && !machine.winDown &&
                                 (key == PanelShortcutMachine::kVkLWin || key == PanelShortcutMachine::kVkRWin))
@@ -173,18 +172,23 @@ struct PanelShortcut::Impl {
             Stop();
             return false;
         }
-        if (worker.joinable() && owner == targetOwner &&
-            quickMessage == targetQuickMessage && startMessage == targetStartMessage &&
-            shared && shared->active.load(std::memory_order_acquire)) {
-            return true;
+        if (worker.joinable() && owner == targetOwner && shared && shared->active.load(std::memory_order_acquire)) {
+            if (quickMessage == targetQuickMessage && startMessage == targetStartMessage) return true;
+            // Both modes already own the same two hooks. A game transition
+            // must not lose a pressed Win or the matching release of Win+A.
+            if (startMessage && targetStartMessage) {
+                shared->messages.store({targetQuickMessage, targetStartMessage}, std::memory_order_release);
+                quickMessage = targetQuickMessage;
+                startMessage = targetStartMessage;
+                return true;
+            }
         }
         Stop();
 
         auto nextShared = std::make_shared<SharedState>();
         nextShared->gestures = gestures;
         nextShared->owner.store(targetOwner, std::memory_order_relaxed);
-        nextShared->quickMessage.store(targetQuickMessage, std::memory_order_relaxed);
-        nextShared->startMessage.store(targetStartMessage, std::memory_order_relaxed);
+        nextShared->messages.store({targetQuickMessage, targetStartMessage}, std::memory_order_relaxed);
         nextShared->active.store(true, std::memory_order_release);
 
         const bool wantQuick = targetQuickMessage != 0;
@@ -244,7 +248,7 @@ struct PanelShortcut::Impl {
                             msg.wParam == static_cast<WPARAM>(kHotkeyId)) {
                             PostShortcutMessage(
                                 *nextShared,
-                                nextShared->quickMessage.load(std::memory_order_relaxed));
+                                nextShared->messages.load(std::memory_order_relaxed).quick);
                         }
                     }
                 }
@@ -282,8 +286,7 @@ struct PanelShortcut::Impl {
         if (shared) {
             shared->active.store(false, std::memory_order_release);
             shared->owner.store(nullptr, std::memory_order_release);
-            shared->quickMessage.store(0, std::memory_order_release);
-            shared->startMessage.store(0, std::memory_order_release);
+            shared->messages.store({}, std::memory_order_release);
         }
         if (sync) {
             DWORD tid = 0;

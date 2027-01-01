@@ -20,6 +20,7 @@
   justify-content: space-between;
   gap: 16px;
   width: 100%;
+  min-height: 72px;
   padding: 16px 20px;
   border: 1px solid var(--hd-line);
   border-radius: var(--hd-radius-lg);
@@ -44,16 +45,19 @@
 .hd-banner-link__text {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
   min-width: 0;
 }
+.hd-banner-link__main > strong,
 .hd-banner-link__text strong {
   font-size: 14.5px;
+  line-height: 20px;
   font-weight: 680;
   color: var(--hd-text);
 }
 .hd-banner-link__text span {
   font-size: 12.5px;
+  line-height: 18px;
   color: var(--hd-text-secondary);
 }
 .hd-banner-link__cta {
@@ -64,6 +68,7 @@
   padding: 7px 14px;
   border-radius: 999px;
   font-size: 12.5px;
+  line-height: 16px;
   font-weight: 620;
   color: var(--hd-accent);
   background: var(--hd-accent-soft);
@@ -158,7 +163,7 @@
   margin: 0;
   font-size: 14.5px;
   font-weight: 680;
-  line-height: 1.3;
+  line-height: 20px;
   color: var(--hd-text);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -175,7 +180,7 @@
 .hd-card__desc {
   margin: 0;
   font-size: 12px;
-  line-height: 1.48;
+  line-height: 18px;
   color: var(--hd-text-secondary);
   display: -webkit-box;
   -webkit-box-orient: vertical;

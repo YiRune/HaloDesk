@@ -63,17 +63,6 @@ class GlassScene {
     return true;
   }
 
-  static std::vector<RECT> Subtract(RECT source, const RECT& cut) {
-    RECT overlap{};
-    if (!IntersectRect(&overlap, &source, &cut)) return {source};
-    std::vector<RECT> result;
-    if (source.top < overlap.top) result.push_back({source.left, source.top, source.right, overlap.top});
-    if (overlap.bottom < source.bottom) result.push_back({source.left, overlap.bottom, source.right, source.bottom});
-    if (source.left < overlap.left) result.push_back({source.left, overlap.top, overlap.left, overlap.bottom});
-    if (overlap.right < source.right) result.push_back({overlap.right, overlap.top, source.right, overlap.bottom});
-    return result;
-  }
-
   std::vector<Source> SourcesBelow(HWND owner, HWND surface, const RECT& lens,
       std::vector<std::shared_ptr<GlassCaptureRegistry::SurfaceFeed>>& pendingFeeds) {
     std::vector<Source> sources;
@@ -82,10 +71,9 @@ class GlassScene {
     const HWND boundHost = DesktopOwner(visual);
     const HWND input = static_cast<HWND>(GetPropW(surface, lume::window_ids::GlassSurfaceOwnerProp));
     const HWND desktopHost = FindDesktopHost();
-    const HWND desktopIconView = FindDesktopIconView(desktopHost);
     // Opening a nearby stream allocates full-window WGC buffers, even if none
     // of its pixels are sampled. Only capture the lens and its optical margin.
-    std::vector<RECT> uncovered = {lens};
+    lume::material::GlassSceneCoverage uncovered(lens);
     for (HWND hwnd = GetWindow(visual, GW_HWNDNEXT); hwnd; hwnd = GetWindow(hwnd, GW_HWNDNEXT)) {
       // Add Explorer's desktop layers explicitly below. Their child view is
       // not part of the top-level Z-order walk, and treating the parent as a
@@ -115,12 +103,8 @@ class GlassScene {
       }
       DWORD cloaked = 0;
       if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) continue;
-      wchar_t name[128]{};
-      GetClassNameW(hwnd, name, ARRAYSIZE(name));
-      if (wcscmp(name, L"LumeNativeGlassSurfaceV3") == 0 && !surfaceOwner) continue;
-      const bool nativeSurface = surfaceOwner != nullptr;
-      RECT bounds{}, overlap{};
-      if (nativeSurface) {
+      RECT bounds{};
+      if (surfaceOwner) {
         const auto lower = lowerGlassOwners.find(surfaceOwner);
         if (lower == lowerGlassOwners.end() || GetPropW(surfaceOwner, kOwnerGlassSurfaceProp) != hwnd ||
             ResolveDisplaySurface(surfaceOwner) != lower->second) continue;
@@ -131,11 +115,7 @@ class GlassScene {
         RECT coverage{};
         if (!Bounds(lower->second, &coverage) || IsRectEmpty(&coverage)) continue;
         InflateRect(&coverage, 34, 34);
-        bool visible = false;
-        for (const auto& region : uncovered) {
-          if (IntersectRect(&overlap, &region, &coverage)) { visible = true; break; }
-        }
-        if (!visible) continue;
+        if (!uncovered.Intersects(coverage)) continue;
         g_glassCaptureRegistry.RequestSurfaceFeed(hwnd);
         if (!surfaceFeed->view) {
           pendingFeeds.push_back(surfaceFeed);
@@ -143,39 +123,27 @@ class GlassScene {
         }
         bounds = surfaceFeed->bounds;
         if (IsRectEmpty(&bounds)) continue;
-        sources.push_back({hwnd, bounds, IntersectRect(&overlap, &coverage, &lens) != FALSE,
+        sources.push_back({hwnd, bounds, true,
             false, false, true, surfaceFeed, surfaceFeed->revision.load()});
         continue;
       }
       if (!Bounds(hwnd, &bounds) || IsRectEmpty(&bounds)) continue;
-      RECT coverage = bounds;
-      bool visible = false;
-      for (const auto& region : uncovered) {
-        if (IntersectRect(&overlap, &region, &coverage)) { visible = true; break; }
-      }
-      if (!visible) continue;
-      sources.push_back({hwnd, bounds, IntersectRect(&overlap, &coverage, &lens) != FALSE,
-          false, false, false, nullptr, 0});
-      // Preserve a border for rounded corners and shadows over lower windows.
-      if (!companion && !glassOwner && !surfaceOwner && !(extended & WS_EX_LAYERED)) {
-        RECT interior = bounds;
-        InflateRect(&interior, -16, -16);
-        if (!IsRectEmpty(&interior)) {
-          std::vector<RECT> remaining;
-          for (const auto& region : uncovered) {
-            auto pieces = Subtract(region, interior);
-            remaining.insert(remaining.end(), pieces.begin(), pieces.end());
-          }
-          uncovered = std::move(remaining);
-        }
-      }
-      if (uncovered.empty()) break;
+      if (!uncovered.Intersects(bounds)) continue;
+      // Only a contributing window without a registered surface owner needs
+      // the stale-surface class check. Keep it before capture and occlusion.
+      wchar_t name[128]{};
+      GetClassNameW(hwnd, name, ARRAYSIZE(name));
+      if (wcscmp(name, L"LumeNativeGlassSurfaceV3") == 0) continue;
+      sources.push_back({hwnd, bounds, true, false, false, false, nullptr, 0});
+      if (!companion && !glassOwner && !(extended & WS_EX_LAYERED))
+        uncovered.OccludeOpaqueWindow(bounds);
+      if (uncovered.Empty()) break;
     }
     // Graphics Capture accepts the top-level Explorer host reliably. A direct
     // capture of SHELLDLL_DefView is not guaranteed to produce frames because
     // it is a child window, so use it as an icon-presence anchor while the
     // parent supplies the already-composed wallpaper + icon pixels.
-    auto appendDesktopLayer = [&](HWND window, bool isHost, bool containsIcons) {
+    auto appendDesktopLayer = [&](HWND window) {
       if (!window || std::any_of(sources.begin(), sources.end(), [window](const Source& source) {
             return source.window == window;
           })) return;
@@ -188,12 +156,12 @@ class GlassScene {
       }
       RECT overlap{};
       if (IntersectRect(&overlap, &bounds, &lens))
-        sources.push_back({window, bounds, true, isHost, containsIcons, false, nullptr, 0});
+        sources.push_back({window, bounds, true, true, FindDesktopIconView(window) != nullptr, false, nullptr, 0});
     };
     // A fully opaque app already covering the optical margin makes Explorer
     // irrelevant. Capturing it anyway keeps a static lens awake when wallpaper
     // animates (and needlessly allocates another full-desktop capture stream).
-    if (!uncovered.empty()) appendDesktopLayer(desktopHost, true, desktopIconView != nullptr);
+    if (!uncovered.Empty()) appendDesktopLayer(desktopHost);
     return sources;
   }
 
@@ -276,7 +244,7 @@ public:
     }
     for (auto it = feedSubscriptions.begin(); it != feedSubscriptions.end();) {
       const bool inVisible = std::any_of(visible.begin(), visible.end(), [&](const Source& source) { return source.surface == it->first; });
-      const bool inPending = std::any_of(pendingFeeds.begin(), pendingFeeds.end(), [&](const auto& feed) { return feed == it->first; });
+      const bool inPending = !inVisible && std::any_of(pendingFeeds.begin(), pendingFeeds.end(), [&](const auto& feed) { return feed == it->first; });
       if (!inVisible && !inPending)
         it = feedSubscriptions.erase(it);
       else ++it;

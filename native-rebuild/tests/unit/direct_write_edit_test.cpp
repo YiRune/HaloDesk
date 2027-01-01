@@ -178,10 +178,25 @@ int main(){
         SendMessageW(edit,WM_SETFONT,reinterpret_cast<WPARAM>(font),TRUE);Paint(edit,width,height);CheckSelectionAndClip(edit,width,height);
         CheckVerticalCenter(edit,width,height);
 #ifndef DIRECT_WRITE_EDIT_BASELINE
-        ValidateRect(edit,nullptr);
+        // Themed EDIT can redraw its border on entry and leave. Compare those
+        // transitions to a native sibling, and check steady hover separately.
+        const auto reference=CreateWindowExW(0,L"EDIT",L"中文内容 ABC 123",WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL,
+            0,height+2,width,height,owner,nullptr,wc.hInstance,nullptr);
+        Check(reference!=nullptr,"create native edit hover reference");
+        SendMessageW(reference,WM_SETFONT,reinterpret_cast<WPARAM>(font),TRUE);
+        ValidateRect(edit,nullptr);ValidateRect(reference,nullptr);
+        SendMessageW(reference,WM_MOUSEMOVE,0,MAKELPARAM(1,height/2));
+        SendMessageW(edit,WM_MOUSEMOVE,0,MAKELPARAM(1,height/2));
+        Check(!GetUpdateRect(edit,nullptr,FALSE)||GetUpdateRect(reference,nullptr,FALSE),
+              "pointer entry repaints only when the native theme does");
+        ValidateRect(edit,nullptr);ValidateRect(reference,nullptr);
         for(int i=0;i<100;++i)SendMessageW(edit,WM_MOUSEMOVE,0,MAKELPARAM(i%width,height/2));
+        Check(!GetUpdateRect(edit,nullptr,FALSE),"steady edit hover does not invalidate its text layout");
+        SendMessageW(reference,WM_MOUSELEAVE,0,0);
         SendMessageW(edit,WM_MOUSELEAVE,0,0);
-        Check(!GetUpdateRect(edit,nullptr,FALSE),"stationary edit hover does not invalidate its text layout");
+        Check(!GetUpdateRect(edit,nullptr,FALSE)||GetUpdateRect(reference,nullptr,FALSE),
+              "pointer exit repaints only when the native theme does");
+        DestroyWindow(reference);
         if(dpi==96){
             CheckMenu(edit);CheckMenu(edit,MenuAction::Deactivate);CheckMenu(edit,MenuAction::ReleaseCapture);
             const auto temporary=CreateWindowExW(0,L"EDIT",L"临时输入框",WS_CHILD|WS_VISIBLE,0,0,width,height,owner,nullptr,wc.hInstance,nullptr);

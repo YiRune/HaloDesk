@@ -261,6 +261,65 @@ void StatusIsland() {
     const RECT gone = dock.StatusBounds();
     Check(IsRectEmpty(&gone), "stopping drops the status anchor");
 }
+void CapsuleOptions() {
+    using lume::dock::Edge;
+    DockSystemTrayStatus state;
+    state.time = L"14:00"; state.date = L"周三 1"; state.input = L"中"; state.imeBadge = L"微";
+    state.usagePercent = 37; state.batteryAvailable = true; state.batteryPercent = 79;
+    unsigned opens = 0;
+    DockStatusLayout captured{};
+    DockWindowPorts ports;
+    ports.systemTray = [&] { return state; };
+    ports.openUsage = [&] { ++opens; };
+    ports.statusImage = [&](const DockSystemTrayStatus&, const DockStatusLayout& layout) {
+        captured = layout;
+        return std::shared_ptr<const WidgetBitmap>{}; // exercise the native fallback too
+    };
+    DockWindow dock(GetModuleHandleW(nullptr), ports);
+    const std::vector<Item> app{{Kind::Pinned,"fixture.exe"}};
+    const std::vector<Item> split{{Kind::Pinned,"fixture.exe"}, {Kind::Separator}, {Kind::Battery},
+                                  {Kind::ImeIndicator}, {Kind::Clock}};
+    for (const auto edge : {Edge::Bottom, Edge::Left, Edge::Right, Edge::Top}) {
+        DockAppearance look;
+        look.edge = edge;
+        look.transparent = look.usageStandalone = true;
+        Check(dock.Show(app, look), "show usage-only capsule");
+        Pump(500);
+        RECT zone = dock.StatusBounds();
+        Check(!IsRectEmpty(&zone) && captured.usage.width > 0.f, "usage-only capsule reserves a real slot");
+        POINT center{(zone.left + zone.right)/2, (zone.top + zone.bottom)/2};
+        ScreenToClient(dock.Handle(), &center);
+        const auto point = MAKELPARAM(center.x, center.y);
+        const auto before = opens;
+        SendMessageW(dock.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, point);
+        SendMessageW(dock.Handle(), WM_LBUTTONUP, 0, point);
+        Check(opens == before + 1, "usage-only capsule routes clicks on each edge");
+        SendMessageW(dock.Handle(), WM_MOUSELEAVE, 0, 0);
+        look.usageVisible = false;
+        Check(dock.Show(app, look), "hide last status control");
+        Pump(100);
+        zone = dock.StatusBounds();
+        Check(IsRectEmpty(&zone), "no invisible input zone without status items");
+        look.showTime = look.showBatteryPercent = look.showImeBadge = false;
+        Check(dock.Show(split, look), "show date only with glyph-only battery and IME");
+        Check(Await([&] { return !dock.Animating(); }), "short date layout settles");
+        Check(captured.hiddenParts == 13 && !captured.usage.width,
+              "date-only flags and usage removal reach the actual renderer");
+        if (edge == Edge::Bottom) {
+            const auto shortDay = dock.ScreenBounds();
+            state.date = L"周三 28";
+            Check(dock.Show(split, look), "refresh date on same screen");
+            Check(Await([&] { return !dock.Animating(); }), "long date layout settles");
+            const auto longDay = dock.ScreenBounds();
+            Check(longDay.right - longDay.left == shortDay.right - shortDay.left, "date length does not move Dock");
+        }
+        look.showTime = true; look.showDate = false;
+        Check(dock.Show(split, look), "show time only");
+        Pump(240);
+        Check(captured.hiddenParts == 14, "time-only renderer invalidates cached status layout");
+        dock.Stop();
+    }
+}
 void SummonedDivider() {
     using lume::dock::Edge;
     DockSystemTrayStatus state;
@@ -335,9 +394,303 @@ void SummonedDivider() {
         }
     }
 }
+void LaunchpadDrop() {
+    struct LaunchpadRecord {
+        Item item;
+        POINT screen{};
+        bool toIcon = false;
+        bool captureHeld = false;
+        bool busy = false;
+        bool removing = false;
+    };
+    const auto clientPt = [](const DockWindow& dock, POINT screen) {
+        ScreenToClient(dock.Handle(), &screen);
+        return MAKELPARAM(screen.x, screen.y);
+    };
+    const auto centerOf = [](RECT r) { return POINT{(r.left + r.right) / 2, (r.top + r.bottom) / 2}; };
+    const auto beginDrag = [&](DockWindow& dock, std::size_t i) {
+        const auto start = At(dock, i);
+        const int dpi = static_cast<int>(GetDpiForWindow(dock.Handle()));
+        SendMessageW(dock.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, start);
+        const auto wake = Move(start, MulDiv(12, dpi, 96), 0);
+        SendMessageW(dock.Handle(), WM_MOUSEMOVE, MK_LBUTTON, wake);
+        Pump(30);
+        return start;
+    };
+    const auto moveTo = [&](DockWindow& dock, LPARAM target) {
+        SendMessageW(dock.Handle(), WM_MOUSEMOVE, MK_LBUTTON, target);
+        Pump(50);
+    };
+    const auto releaseAt = [&](DockWindow& dock, LPARAM target) {
+        SendMessageW(dock.Handle(), WM_LBUTTONUP, 0, target);
+        SendMessageW(dock.Handle(), WM_MOUSELEAVE, 0, 0);
+        Pump(80);
+    };
+
+    std::vector<LaunchpadRecord> drops;
+    std::string activated, discarded;
+    unsigned places = 0, collections = 0, discards = 0;
+    bool gridOpen = false, dropResult = true, reenterShow = false;
+    unsigned appDrops = 0, pinDrops = 0, openedFiles = 0;
+    RECT gridRect{};
+    std::vector<Item> items{
+        {Kind::Launchpad, "", "应用"},
+        {Kind::Collection, "collection:fixture", "收纳"},
+        {Kind::Pinned, "C:/pin1.exe", "左一", false, 0},
+        {Kind::Pinned, "C:/pin2.exe", "左二", false, 1},
+        {Kind::Pinned, "shell:RecycleBinFolder", "回收站", false, 2},
+        {Kind::Separator},
+        {Kind::Running, "C:/A.exe", "应用 A", true},
+        {Kind::Running, "C:/B.exe", "应用 B", true}
+    };
+    DockWindow* view = nullptr;
+    DockWindowPorts ports;
+    ports.icon = [](const Item&) {
+        auto image = std::make_shared<WidgetBitmap>();
+        image->width = image->height = 48;
+        image->pixels.assign(48 * 48, 0xff4499dd);
+        return image;
+    };
+    ports.activate = [&](std::size_t i) {
+        if (const auto item = view->ItemAt(i)) activated = item->path.empty() ? item->name : item->path;
+    };
+    ports.place = [&](std::size_t, std::size_t, std::size_t) { ++places; };
+    ports.collect = [&](const std::string&, const std::string&) { ++collections; return true; };
+    ports.acceptsDiscard = [](const Item& item) { return item.path == "shell:RecycleBinFolder"; };
+    ports.discard = [&](const Item& item) { ++discards; discarded = item.path; };
+    ports.addApplications = [&](const auto& paths) { ++appDrops; return paths.size() == 1; };
+    ports.acceptsDrop = [](const Item& item) { return item.kind == Kind::Pinned; };
+    ports.openWithFiles = [&](const auto&, const Item&) { ++openedFiles; return true; };
+    ports.drop = [&](const auto&, std::size_t) { ++pinDrops; return true; };
+    ports.overLaunchpad = [&](POINT pt) { return gridOpen && PtInRect(&gridRect, pt) != FALSE; };
+    ports.dropToLaunchpad = [&](const Item& item, POINT pt, bool toIcon) {
+        drops.push_back({item, pt, toIcon, GetCapture() == view->Handle(), view->BusyInteracting(), view->Removing()});
+        if (reenterShow) {
+            reenterShow = false;
+            view->Show(items, false);
+        }
+        return dropResult;
+    };
+
+    DockWindow dock(GetModuleHandleW(nullptr), ports);
+    view = &dock;
+    Check(dock.Show(items, false), "show Dock for Launchpad drop tests");
+    Pump(600);
+    const int unit = static_cast<int>(GetDpiForWindow(dock.Handle()));
+    const RECT bar = dock.ScreenBounds();
+    const POINT launchCenter = centerOf(dock.IconBounds(0));
+    const LPARAM launchClient = clientPt(dock, launchCenter);
+
+    const std::vector<std::string> paths{"C:\\LumeFixture\\GridApp.lnk"};
+    Check(dock.DragHover(launchCenter) && dock.DropPathsAt(paths, launchCenter) &&
+          appDrops == 1 && !pinDrops && !openedFiles, "external drop on Apps never pins or launches");
+    dock.DragLeave();
+    const auto pin = centerOf(dock.IconBounds(2));
+    Check(dock.DragHover(pin, true) && dock.DropPathsAt(paths, pin, true) &&
+          pinDrops == 1 && !openedFiles, "grid shortcut on a pinned icon inserts without opening as a file");
+    dock.DragLeave();
+    Pump(600);
+    const auto fileTarget = centerOf(dock.IconBounds(2));
+    Check(dock.DropPathsAt(paths, fileTarget) && openedFiles == 1 && pinDrops == 1 &&
+          appDrops == 1, "external file drop still routes to the pinned application");
+    dock.DragLeave();
+    Pump(500);
+
+    // 1. Pinned -> Launchpad icon center (success), keeping pinned state and order.
+    beginDrag(dock, 2);
+    moveTo(dock, launchClient);
+    const HWND ghost = Find(L"LumeNativeDockDragIcon");
+    Check(ghost && IsWindowVisible(ghost) && Title(ghost) == L"添加到应用" && !dock.Removing(),
+          "dragging pinned icon onto Launchpad center shows add-to-Launchpad feedback");
+    releaseAt(dock, launchClient);
+    Check(drops.size() == 1 && drops[0].toIcon && drops[0].item.kind == Kind::Pinned &&
+          drops[0].item.path == "C:/pin1.exe" && !drops[0].captureHeld && !drops[0].busy && !drops[0].removing &&
+          drops[0].screen.x == launchCenter.x && drops[0].screen.y == launchCenter.y,
+          "dropping pinned item on Launchpad center releases capture first and copies item value");
+    Check(places == 0 && collections == 0 && discards == 0 && activated.empty(),
+          "dropping on Launchpad center never leaks into place/collect/discard/activate");
+    Check(dock.IconBounds(2).left < dock.IconBounds(3).left,
+          "dropping on Launchpad center keeps pinned order");
+
+    // 2. Save failure (callback returns false) still consumes the release.
+    dropResult = false;
+    beginDrag(dock, 2);
+    moveTo(dock, launchClient);
+    releaseAt(dock, launchClient);
+    Check(drops.size() == 2 && drops[1].toIcon && places == 0 && collections == 0 && discards == 0 && activated.empty(),
+          "failed Launchpad drop still consumes release without fallback actions");
+
+    // 3. Repeated drop works cleanly and re-entrancy inside callback is safe.
+    dropResult = true;
+    reenterShow = true;
+    beginDrag(dock, 2);
+    moveTo(dock, launchClient);
+    releaseAt(dock, launchClient);
+    Check(drops.size() == 3 && drops[2].toIcon && !dock.BusyInteracting() && places == 0 && discards == 0,
+          "repeated Launchpad drop and re-entrant refresh succeed cleanly");
+
+    // 4. Running -> Launchpad icon center (preserves running order, no pin/close).
+    beginDrag(dock, 6);
+    moveTo(dock, launchClient);
+    Check(IsWindowVisible(ghost) && Title(ghost) == L"添加到应用" && !dock.Removing(),
+          "dragging running icon onto Launchpad center shows add-to-Launchpad feedback");
+    releaseAt(dock, launchClient);
+    Check(drops.size() == 4 && drops[3].toIcon && drops[3].item.kind == Kind::Running &&
+          drops[3].item.path == "C:/A.exe" && !drops[3].captureHeld && !drops[3].busy,
+          "running item drops onto Launchpad center cleanly");
+    Check(places == 0 && collections == 0 && discards == 0 && activated.empty() &&
+          dock.IconBounds(6).left < dock.IconBounds(7).left,
+          "running drop onto Launchpad neither pins nor closes nor reorders");
+
+    // 5. Outer edge of Launchpad icon does not trigger add-to-Launchpad.
+    const RECT launchRect = dock.IconBounds(0);
+    const LPARAM launchEdge = clientPt(dock, {launchRect.right - 2, launchCenter.y});
+    beginDrag(dock, 2);
+    moveTo(dock, launchEdge);
+    Check(Title(ghost) != L"添加到应用", "Launchpad icon outer band stays clear of add feedback");
+    releaseAt(dock, launchEdge);
+    Check(drops.size() == 4, "Launchpad icon outer band never triggers dropToLaunchpad");
+    places = 0;
+
+    // 6. Open Launchpad grid: outside -> grid -> outside -> re-enter -> drop (toIcon = false).
+    gridRect = {bar.left, bar.top - MulDiv(240, unit, 96), bar.right, bar.top - MulDiv(120, unit, 96)};
+    gridOpen = true;
+    const LPARAM outsideFar = clientPt(dock, {(bar.left + bar.right) / 2, bar.top - MulDiv(300, unit, 96)});
+    const LPARAM inGrid = clientPt(dock, centerOf(gridRect));
+    beginDrag(dock, 6);
+    moveTo(dock, outsideFar);
+    Check(dock.Removing() && Title(ghost) == L"关闭窗口",
+          "outside grid still shows running close-window feedback");
+    moveTo(dock, inGrid);
+    Check(!dock.Removing() && Title(ghost) == L"添加到应用",
+          "entering open Launchpad grid cancels close feedback and shows add label");
+    moveTo(dock, outsideFar);
+    Check(dock.Removing() && Title(ghost) == L"关闭窗口",
+          "leaving open Launchpad grid restores close-window feedback");
+    moveTo(dock, inGrid);
+    Check(!dock.Removing() && Title(ghost) == L"添加到应用",
+          "re-entering open Launchpad grid restores add label");
+    releaseAt(dock, inGrid);
+    Check(drops.size() == 5 && !drops[4].toIcon && drops[4].item.kind == Kind::Running &&
+          drops[4].item.path == "C:/A.exe" && !drops[4].captureHeld && !drops[4].busy &&
+          places == 0 && collections == 0 && discards == 0,
+          "dropping running item on open Launchpad grid consumes release with toIcon=false");
+
+    // 7. Grid inside the 36-DIP halo right above the bar (still !overBar && !outside).
+    gridRect = {bar.left, bar.top - MulDiv(28, unit, 96), bar.right, bar.top - MulDiv(4, unit, 96)};
+    const LPARAM inHaloGrid = clientPt(dock, centerOf(gridRect));
+    dropResult = false;
+    beginDrag(dock, 2);
+    moveTo(dock, inHaloGrid);
+    Check(!dock.Removing() && Title(ghost) == L"添加到应用",
+          "grid inside remove halo shows add-to-Launchpad feedback");
+    releaseAt(dock, inHaloGrid);
+    Check(drops.size() == 6 && !drops[5].toIcon && drops[5].item.path == "C:/pin1.exe" &&
+          places == 0 && collections == 0 && discards == 0,
+          "failed drop in halo grid still consumes release");
+    dropResult = true;
+
+    // 8. Window vanishes before release (no intermediate WM_MOUSEMOVE) -> safe cancel.
+    gridRect = {bar.left, bar.top - MulDiv(240, unit, 96), bar.right, bar.top - MulDiv(120, unit, 96)};
+    gridOpen = true;
+    beginDrag(dock, 6);
+    moveTo(dock, inGrid);
+    Check(Title(ghost) == L"添加到应用", "grid armed before window vanishes");
+    gridOpen = false;
+    releaseAt(dock, inGrid);
+    Check(drops.size() == 6 && discards == 0 && places == 0 && collections == 0 &&
+          GetCapture() != dock.Handle() && !dock.BusyInteracting(),
+          "vanishing Launchpad grid cancels release without closing or dropping");
+
+    // 9. Escape cancels while hovering open grid.
+    gridOpen = true;
+    beginDrag(dock, 2);
+    moveTo(dock, inGrid);
+    SendMessageW(dock.Handle(), WM_KEYDOWN, VK_ESCAPE, 0);
+    SendMessageW(dock.Handle(), WM_MOUSELEAVE, 0, 0);
+    Pump(550);
+    Check(drops.size() == 6 && discards == 0 && places == 0 && !dock.BusyInteracting(),
+          "Escape cancels drag over Launchpad grid");
+
+    // 10. Pending Show() refresh during drag preserves captured item value on drop.
+    beginDrag(dock, 2);
+    const auto afterCancel = At(dock, 0);
+    moveTo(dock, afterCancel);
+    auto refreshed = items;
+    refreshed.erase(refreshed.begin() + 2);
+    dock.Show(refreshed, false);
+    releaseAt(dock, afterCancel);
+    Check(drops.size() == 7 && drops[6].toIcon && drops[6].item.path == "C:/pin1.exe" &&
+          discards == 0 && places == 0,
+          "Launchpad drop keeps captured item identity across pending refresh");
+    Check(dock.ItemAt(2) && dock.ItemAt(2)->path == "C:/pin2.exe",
+          "pending refresh applies cleanly after Launchpad drop ends");
+    Check(dock.Show(items, false), "restore full items after pending refresh");
+    Pump(600);
+
+    // 11. Preserve Collection, Recycle Bin, non-eligible Collection drag, and normal drag-out.
+    gridRect = bar;
+    gridOpen = true;
+    const LPARAM collectCenter = clientPt(dock, centerOf(dock.IconBounds(1)));
+    beginDrag(dock, 2);
+    moveTo(dock, collectCenter);
+    Check(Title(ghost) != L"添加到应用", "Collection keeps priority over overlapping grid");
+    releaseAt(dock, collectCenter);
+    Check(drops.size() == 7 && collections == 1 && discards == 0, "Collection drop still calls collect");
+
+    const LPARAM binCenter = clientPt(dock, centerOf(dock.IconBounds(4)));
+    beginDrag(dock, 2);
+    moveTo(dock, binCenter);
+    Check(Title(ghost) != L"添加到应用", "Recycle Bin keeps priority over overlapping grid");
+    releaseAt(dock, binCenter);
+    Check(drops.size() == 7 && discards == 1 && discarded == "C:/pin1.exe", "Recycle Bin drop still calls discard");
+
+    beginDrag(dock, 1);
+    moveTo(dock, launchClient);
+    Check(Title(ghost) != L"添加到应用", "dragging a Collection never targets Launchpad");
+    releaseAt(dock, launchClient);
+    Check(drops.size() == 7, "Collection drag never calls dropToLaunchpad");
+
+    gridOpen = false;
+    discards = 0;
+    discarded.clear();
+    beginDrag(dock, 7);
+    moveTo(dock, outsideFar);
+    Check(dock.Removing() && Title(ghost) == L"关闭窗口", "normal drag-out feedback remains intact");
+    releaseAt(dock, outsideFar);
+    Check(discards == 1 && discarded == "C:/B.exe" && drops.size() == 7, "normal drag-out still closes running app");
+
+    // 12. Left Dock edge coordinate mapping (icon center + open grid).
+    DockAppearance leftLook;
+    leftLook.edge = lume::dock::Edge::Left;
+    Check(dock.Show(items, leftLook), "show left Dock for Launchpad drop check");
+    Pump(600);
+    const RECT leftBar = dock.ScreenBounds();
+    const POINT leftLaunch = centerOf(dock.IconBounds(0));
+    const LPARAM leftLaunchClient = clientPt(dock, leftLaunch);
+    beginDrag(dock, 2);
+    moveTo(dock, leftLaunchClient);
+    Check(Title(ghost) == L"添加到应用", "left Dock Launchpad icon shows add feedback");
+    releaseAt(dock, leftLaunchClient);
+    Check(drops.size() == 8 && drops[7].toIcon && drops[7].screen.x == leftLaunch.x && drops[7].screen.y == leftLaunch.y,
+          "left Dock icon drop sends accurate screen coordinates");
+    gridRect = {leftBar.right + MulDiv(80, unit, 96), leftBar.top, leftBar.right + MulDiv(200, unit, 96), leftBar.bottom};
+    gridOpen = true;
+    const POINT leftGrid = centerOf(gridRect);
+    const LPARAM leftGridClient = clientPt(dock, leftGrid);
+    beginDrag(dock, 6);
+    moveTo(dock, leftGridClient);
+    Check(!dock.Removing() && Title(ghost) == L"添加到应用", "left Dock open grid shows add feedback");
+    releaseAt(dock, leftGridClient);
+    Check(drops.size() == 9 && !drops[8].toIcon && drops[8].screen.x == leftGrid.x && drops[8].screen.y == leftGrid.y,
+          "left Dock open grid drop sends accurate screen coordinates");
+
+    dock.Stop();
+    std::puts("PASS Launchpad drop (icon center/grid/halo/failure/repeat/reentry/vanish/escape/pending/priority/edges)");
+}
 void Scenario(bool visual) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    if (!visual) { StatusIsland(); SummonedDivider(); }
+    if (!visual) { StatusIsland(); CapsuleOptions(); SummonedDivider(); LaunchpadDrop(); }
     WNDCLASSW wc{}; wc.lpfnWndProc = FixtureProcedure; wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = L"LumeDockInteractionFixture"; wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
     RegisterClassW(&wc);
